@@ -1,0 +1,27 @@
+# Local working documents are intentionally excluded from commits.
+/docs/
+
+# Local agent plans and verification evidence must not be published.
+/.local/
+
+# Python / uv environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local environment secrets and runtime data
+.env
+.env.*
+!.env.example
+.data/
+
+# OS artifacts
+.DS_Store
+Thumbs.db

@@ -1,0 +1,60 @@
+name: Backend Fast CI
+
+on:
+  push:
+    paths:
+      - "backend/**"
+      - "contracts/**"
+      - ".github/workflows/backend-ci.yml"
+  pull_request:
+    paths:
+      - "backend/**"
+      - "contracts/**"
+      - ".github/workflows/backend-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  backend-checks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure local working paths are not tracked
+        working-directory: .
+        run: |
+          tracked=$(git ls-files docs .local)
+          if [ -n "$tracked" ]; then
+            echo "Local-only paths are tracked in Git:"
+            echo "$tracked"
+            exit 1
+          fi
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install locked Python and dependencies
+        run: uv sync --frozen
+
+      - name: Verify CPython 3.14 standard GIL runtime
+        run: |
+          uv run python -c "import sys; assert sys.version_info[:2] == (3, 14); assert sys._is_gil_enabled() is True"
+
+      - name: Lint with Ruff
+        run: uv run ruff check src tests
+
+      - name: Check formatting with Ruff
+        run: uv run ruff format --check src tests
+
+      - name: Typecheck with mypy
+        run: uv run mypy src tests
+
+      - name: Run unit and architecture tests
+        run: uv run pytest
