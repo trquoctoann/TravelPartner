@@ -15,6 +15,9 @@ dependencies = [
     "uvicorn[standard]>=0.34.0,<1.0.0",
 ]
 
+[project.scripts]
+travel-partner-api = "travel_partner.main:main"
+
 [dependency-groups]
 dev = [
     "mypy>=1.19.0,<2.0.0",
