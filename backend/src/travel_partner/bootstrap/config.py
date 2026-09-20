@@ -1,0 +1,493 @@
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated, Any
+from urllib.parse import urlparse
+
+from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+LOCAL_DEFAULT_TRUSTED_HOSTS: tuple[str, ...] = ("localhost", "127.0.0.1", "testserver")
+_LOCAL_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
+_PROXY_WILDCARD_NETWORKS: frozenset[ipaddress.IPv4Network | ipaddress.IPv6Network] = frozenset(
+    {
+        ipaddress.IPv4Network("0.0.0.0/0"),
+        ipaddress.IPv6Network("::/0"),
+    }
+)
+
+
+class Environment(StrEnum):
+    LOCAL = "local"
+    STAGING = "staging"
+    PRODUCTION = "production"
+
+
+class LogLevel(StrEnum):
+    DEBUG = "DEBUG"
+    INFO = "INFO"
+    WARNING = "WARNING"
+    ERROR = "ERROR"
+
+
+class AuthAlgorithm(StrEnum):
+    ES256 = "ES256"
+    RS256 = "RS256"
+
+
+class StorageProvider(StrEnum):
+    LOCAL = "local"
+    SUPABASE = "supabase"
+    S3 = "s3"
+
+
+class S3AddressingStyle(StrEnum):
+    AUTO = "auto"
+    PATH = "path"
+    VIRTUAL = "virtual"
+
+
+class S3ServerSideEncryption(StrEnum):
+    AES256 = "AES256"
+    AWS_KMS = "aws:kms"
+
+
+type ProxyNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _parse_string_sequence(value: Any) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return ()
+        if stripped.startswith("["):
+            parsed = json.loads(stripped)
+            if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+                raise ValueError("Expected a JSON list of strings.")
+            return tuple(item.strip() for item in parsed if item.strip())
+        return tuple(part.strip() for part in stripped.split(",") if part.strip())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items: list[str] = []
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("Expected string items.")
+            cleaned = item.strip()
+            if cleaned:
+                items.append(cleaned)
+        return tuple(items)
+    raise ValueError("Expected a string or sequence of strings.")
+
+
+def _validate_http_url(
+    url: str,
+    *,
+    field_name: str,
+    allow_local_http: bool,
+    origin_only: bool = False,
+) -> str:
+    cleaned = url.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"{field_name} must be a valid HTTP(S) URL with a hostname.")
+    if parsed.username or parsed.password:
+        raise ValueError(f"{field_name} must not embed credentials in the URL.")
+    if parsed.scheme == "http":
+        is_loopback = parsed.hostname.lower() in {"localhost", "127.0.0.1", "::1"}
+        if not (allow_local_http and is_loopback):
+            raise ValueError(f"{field_name} must use HTTPS.")
+    if origin_only and (parsed.path not in {"", "/"} or parsed.query or parsed.fragment):
+        raise ValueError(f"{field_name} entries must be origin URLs without path or query.")
+    return cleaned.rstrip("/") if origin_only else cleaned
+
+
+def _validate_postgres_dsn(secret_dsn: SecretStr, *, field_name: str) -> None:
+    """Validate DSN after SecretStr wrapping so validation errors never echo raw credentials."""
+    raw = secret_dsn.get_secret_value().strip()
+    if not raw:
+        raise ValueError(f"{field_name} must not be empty.")
+    parsed = urlparse(raw)
+    if parsed.scheme != "postgresql+psycopg":
+        raise ValueError(f"{field_name} must use the 'postgresql+psycopg' scheme.")
+    if not parsed.hostname:
+        raise ValueError(f"{field_name} must include a database host.")
+    if not parsed.path or parsed.path == "/":
+        raise ValueError(f"{field_name} must include a database name.")
+
+
+def _resolve_dotenv_path(
+    *,
+    overrides: dict[str, Any],
+    env_file: Path | str | None,
+) -> Path | str | None:
+    """Disable dotenv auto-loading outside local development."""
+    raw_env = overrides.get("environment")
+    if raw_env is None:
+        raw_env = os.environ.get("TP_ENVIRONMENT")
+    if raw_env is not None and str(raw_env).strip().lower() != Environment.LOCAL.value:
+        return None
+    return env_file
+
+
+class _BaseTravelPartnerSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="TP_",
+        extra="ignore",
+        case_sensitive=False,
+        env_file_encoding="utf-8",
+    )
+
+    environment: Environment = Environment.LOCAL
+    log_level: LogLevel = LogLevel.INFO
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalize_log_level(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+
+class _RuntimeSharedSettings(_BaseTravelPartnerSettings):
+    """Settings shared by API and worker processes; excludes migrator credentials."""
+
+    metrics_enabled: bool = True
+
+    database_enabled: bool = False
+    database_url: SecretStr | None = None
+    db_pool_size: int = Field(default=5, ge=1)
+    db_max_overflow: int = Field(default=0, ge=0)
+    db_connect_timeout_seconds: float = Field(default=3.0, gt=0)
+    ready_timeout_seconds: float = Field(default=2.0, gt=0)
+
+    http_connect_timeout_seconds: float = Field(default=3.0, gt=0)
+    http_read_timeout_seconds: float = Field(default=10.0, gt=0)
+
+    storage_provider: StorageProvider = StorageProvider.LOCAL
+    storage_local_root: Path = Path(".data/objects")
+    storage_max_object_bytes: int = Field(default=10_000_000, gt=0)
+    storage_signed_url_ttl_seconds: int = Field(default=60, ge=1, le=300)
+
+    supabase_url: str | None = None
+    supabase_storage_bucket: str | None = None
+    supabase_storage_key: SecretStr | None = None
+
+    s3_bucket: str | None = None
+    s3_region: str | None = None
+    s3_endpoint_url: str | None = None
+    s3_addressing_style: S3AddressingStyle = S3AddressingStyle.AUTO
+    s3_sse: S3ServerSideEncryption = S3ServerSideEncryption.AES256
+    s3_kms_key_id: str | None = None
+
+    @field_validator("database_url", "supabase_storage_key", mode="before")
+    @classmethod
+    def _blank_secret_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator(
+        "supabase_url",
+        "supabase_storage_bucket",
+        "s3_bucket",
+        "s3_region",
+        "s3_endpoint_url",
+        "s3_kms_key_id",
+        mode="before",
+    )
+    @classmethod
+    def _blank_str_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
+
+    @model_validator(mode="after")
+    def _validate_runtime_shared(self) -> _RuntimeSharedSettings:
+        is_deployed = self.environment in {Environment.STAGING, Environment.PRODUCTION}
+
+        if is_deployed and not self.database_enabled:
+            raise ValueError("TP_DATABASE_ENABLED must be true in staging and production.")
+        if self.database_enabled:
+            if self.database_url is None:
+                raise ValueError("TP_DATABASE_URL is required when TP_DATABASE_ENABLED is true.")
+            _validate_postgres_dsn(self.database_url, field_name="TP_DATABASE_URL")
+        elif self.database_url is not None:
+            _validate_postgres_dsn(self.database_url, field_name="TP_DATABASE_URL")
+
+        if is_deployed and self.storage_provider == StorageProvider.LOCAL:
+            raise ValueError(
+                "TP_STORAGE_PROVIDER cannot be 'local' in staging or production; "
+                "select 'supabase' or 's3'."
+            )
+
+        if self.storage_provider == StorageProvider.LOCAL:
+            # Resolve without creating directories so config load and OpenAPI export stay pure.
+            self.storage_local_root = self.storage_local_root.expanduser().resolve()
+        elif self.storage_provider == StorageProvider.SUPABASE:
+            if self.supabase_url is None:
+                raise ValueError("TP_SUPABASE_URL is required when TP_STORAGE_PROVIDER=supabase.")
+            self.supabase_url = _validate_http_url(
+                self.supabase_url,
+                field_name="TP_SUPABASE_URL",
+                allow_local_http=False,
+            )
+            if self.supabase_storage_bucket is None:
+                raise ValueError(
+                    "TP_SUPABASE_STORAGE_BUCKET is required when TP_STORAGE_PROVIDER=supabase."
+                )
+            if self.supabase_storage_key is None or not (
+                self.supabase_storage_key.get_secret_value().strip()
+            ):
+                raise ValueError(
+                    "TP_SUPABASE_STORAGE_KEY is required when TP_STORAGE_PROVIDER=supabase."
+                )
+        elif self.storage_provider == StorageProvider.S3:
+            if self.s3_bucket is None:
+                raise ValueError("TP_S3_BUCKET is required when TP_STORAGE_PROVIDER=s3.")
+            if self.s3_region is None:
+                raise ValueError("TP_S3_REGION is required when TP_STORAGE_PROVIDER=s3.")
+            if self.s3_endpoint_url is not None:
+                self.s3_endpoint_url = _validate_http_url(
+                    self.s3_endpoint_url,
+                    field_name="TP_S3_ENDPOINT_URL",
+                    allow_local_http=not is_deployed,
+                )
+            if self.s3_sse == S3ServerSideEncryption.AWS_KMS and self.s3_kms_key_id is None:
+                raise ValueError("TP_S3_KMS_KEY_ID is required when TP_S3_SSE=aws:kms.")
+
+        return self
+
+
+class AppSettings(_RuntimeSharedSettings):
+    """Typed configuration contract for the FastAPI HTTP process."""
+
+    debug: bool = False
+    http_host: str = Field(default="127.0.0.1", min_length=1)
+    http_port: int = Field(default=8000, ge=1, le=65535)
+    cors_origins: Annotated[tuple[str, ...], NoDecode] = ()
+    trusted_hosts: Annotated[tuple[str, ...], NoDecode] = LOCAL_DEFAULT_TRUSTED_HOSTS
+    trusted_proxy_cidrs: Annotated[tuple[ProxyNetwork, ...], NoDecode] = ()
+
+    auth_enabled: bool = False
+    auth_issuer: str | None = None
+    auth_audience: Annotated[tuple[str, ...], NoDecode] = ()
+    auth_jwks_url: str | None = None
+    auth_algorithms: Annotated[tuple[AuthAlgorithm, ...], NoDecode] = (
+        AuthAlgorithm.ES256,
+        AuthAlgorithm.RS256,
+    )
+    auth_jwks_ttl_seconds: int = Field(default=300, ge=1)
+    auth_jwks_refresh_cooldown_seconds: int = Field(default=30, ge=1)
+    auth_clock_skew_seconds: int = Field(default=30, ge=0, le=60)
+
+    @field_validator("http_host", mode="before")
+    @classmethod
+    def _strip_host(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("auth_issuer", "auth_jwks_url", mode="before")
+    @classmethod
+    def _blank_auth_url_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
+
+    @field_validator("cors_origins", "trusted_hosts", "auth_audience", mode="before")
+    @classmethod
+    def _parse_str_tuple_fields(cls, value: Any) -> tuple[str, ...]:
+        return _parse_string_sequence(value)
+
+    @field_validator("auth_algorithms", mode="before")
+    @classmethod
+    def _parse_auth_algorithms(cls, value: Any) -> tuple[AuthAlgorithm, ...]:
+        if isinstance(value, (list, tuple, set, frozenset)) and all(
+            isinstance(item, AuthAlgorithm) for item in value
+        ):
+            return tuple(value)
+        raw_items = _parse_string_sequence(value)
+        return tuple(AuthAlgorithm(item) for item in raw_items)
+
+    @field_validator("trusted_proxy_cidrs", mode="before")
+    @classmethod
+    def _parse_proxy_cidrs(cls, value: Any) -> tuple[ProxyNetwork, ...]:
+        if isinstance(value, (list, tuple, set, frozenset)) and all(
+            isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network)) for item in value
+        ):
+            return tuple(value)
+        raw_items = _parse_string_sequence(value)
+        networks: list[ProxyNetwork] = []
+        for item in raw_items:
+            network = ipaddress.ip_network(item, strict=False)
+            if network in _PROXY_WILDCARD_NETWORKS:
+                raise ValueError("TP_TRUSTED_PROXY_CIDRS must not include wildcard ranges.")
+            networks.append(network)
+        return tuple(networks)
+
+    @model_validator(mode="after")
+    def _validate_app_contract(self) -> AppSettings:
+        is_deployed = self.environment in {Environment.STAGING, Environment.PRODUCTION}
+
+        if is_deployed and self.debug:
+            raise ValueError("TP_DEBUG must be false in staging and production.")
+
+        normalized_origins: list[str] = []
+        for origin in self.cors_origins:
+            if "*" in origin:
+                raise ValueError("TP_CORS_ORIGINS must not contain wildcards.")
+            normalized_origins.append(
+                _validate_http_url(
+                    origin,
+                    field_name="TP_CORS_ORIGINS",
+                    allow_local_http=not is_deployed,
+                    origin_only=True,
+                )
+            )
+        self.cors_origins = tuple(normalized_origins)
+
+        if not self.trusted_hosts:
+            raise ValueError("TP_TRUSTED_HOSTS must contain at least one host.")
+        for host in self.trusted_hosts:
+            if "*" in host:
+                raise ValueError("TP_TRUSTED_HOSTS must not contain wildcards.")
+            if is_deployed and host.lower() == "testserver":
+                raise ValueError("TP_TRUSTED_HOSTS must not include 'testserver' outside local.")
+        if is_deployed and all(
+            host.lower() in _LOCAL_LOOPBACK_HOSTS for host in self.trusted_hosts
+        ):
+            raise ValueError(
+                "TP_TRUSTED_HOSTS must configure explicit deployment hostnames "
+                "in staging and production."
+            )
+
+        if not self.auth_algorithms:
+            raise ValueError("TP_AUTH_ALGORITHMS must not be empty.")
+
+        if is_deployed and not self.auth_enabled:
+            raise ValueError("TP_AUTH_ENABLED must be true in staging and production.")
+
+        if self.auth_enabled:
+            if self.auth_issuer is None:
+                raise ValueError("TP_AUTH_ISSUER is required when TP_AUTH_ENABLED is true.")
+            self.auth_issuer = _validate_http_url(
+                self.auth_issuer,
+                field_name="TP_AUTH_ISSUER",
+                allow_local_http=not is_deployed,
+            )
+            if not self.auth_audience:
+                raise ValueError("TP_AUTH_AUDIENCE is required when TP_AUTH_ENABLED is true.")
+            if self.auth_jwks_url is None:
+                raise ValueError("TP_AUTH_JWKS_URL is required when TP_AUTH_ENABLED is true.")
+            self.auth_jwks_url = _validate_http_url(
+                self.auth_jwks_url,
+                field_name="TP_AUTH_JWKS_URL",
+                allow_local_http=not is_deployed,
+            )
+
+        return self
+
+    def redacted_summary(self) -> dict[str, Any]:
+        """Return an allowlisted diagnostic view that never exposes secret values."""
+        return {
+            "environment": self.environment.value,
+            "debug": self.debug,
+            "http_host": self.http_host,
+            "http_port": self.http_port,
+            "log_level": self.log_level.value,
+            "metrics_enabled": self.metrics_enabled,
+            "database_enabled": self.database_enabled,
+            "database_url_configured": self.database_url is not None,
+            "auth_enabled": self.auth_enabled,
+            "auth_algorithms": [alg.value for alg in self.auth_algorithms],
+            "storage_provider": self.storage_provider.value,
+            "supabase_storage_key_configured": self.supabase_storage_key is not None,
+            "s3_sse": self.s3_sse.value if self.storage_provider == StorageProvider.S3 else None,
+        }
+
+
+class WorkerSettings(_RuntimeSharedSettings):
+    """Typed configuration contract for the background worker process."""
+
+    worker_poll_seconds: float = Field(default=2.0, gt=0)
+    worker_batch_size: int = Field(default=10, ge=1)
+    worker_lease_seconds: int = Field(default=60, ge=1)
+    worker_max_attempts: int = Field(default=8, ge=1)
+    worker_backoff_base_seconds: float = Field(default=2.0, gt=0)
+    worker_backoff_max_seconds: float = Field(default=300.0, gt=0)
+
+    @model_validator(mode="after")
+    def _validate_worker_backoff(self) -> WorkerSettings:
+        if self.worker_backoff_max_seconds < self.worker_backoff_base_seconds:
+            raise ValueError(
+                "TP_WORKER_BACKOFF_MAX_SECONDS must be greater than or equal to "
+                "TP_WORKER_BACKOFF_BASE_SECONDS."
+            )
+        return self
+
+
+class MigratorSettings(_BaseTravelPartnerSettings):
+    """Isolated settings for migration CLI; does not require API, auth, or storage secrets."""
+
+    db_migrator_url: SecretStr
+    db_connect_timeout_seconds: float = Field(default=3.0, gt=0)
+
+    @model_validator(mode="after")
+    def _validate_migrator_dsn(self) -> MigratorSettings:
+        _validate_postgres_dsn(self.db_migrator_url, field_name="TP_DB_MIGRATOR_URL")
+        return self
+
+
+def load_app_settings(
+    *,
+    env_file: Path | str | None = ".env",
+    **overrides: Any,
+) -> AppSettings:
+    """Load AppSettings honoring override > process env > local-only dotenv > defaults."""
+    effective_env_file = _resolve_dotenv_path(overrides=overrides, env_file=env_file)
+    settings = AppSettings(_env_file=effective_env_file, **overrides)
+    if effective_env_file is not None and settings.environment != Environment.LOCAL:
+        raise ValueError(
+            "Dotenv files are permitted only in local development; set TP_ENVIRONMENT "
+            "via process environment in staging and production."
+        )
+    return settings
+
+
+def load_worker_settings(
+    *,
+    env_file: Path | str | None = ".env",
+    **overrides: Any,
+) -> WorkerSettings:
+    """Load WorkerSettings honoring override > process env > local-only dotenv > defaults."""
+    effective_env_file = _resolve_dotenv_path(overrides=overrides, env_file=env_file)
+    settings = WorkerSettings(_env_file=effective_env_file, **overrides)
+    if effective_env_file is not None and settings.environment != Environment.LOCAL:
+        raise ValueError(
+            "Dotenv files are permitted only in local development; set TP_ENVIRONMENT "
+            "via process environment in staging and production."
+        )
+    return settings
+
+
+def load_migrator_settings(
+    *,
+    env_file: Path | str | None = ".env",
+    **overrides: Any,
+) -> MigratorSettings:
+    """Load MigratorSettings with migrator credentials only."""
+    effective_env_file = _resolve_dotenv_path(overrides=overrides, env_file=env_file)
+    settings = MigratorSettings(_env_file=effective_env_file, **overrides)
+    if effective_env_file is not None and settings.environment != Environment.LOCAL:
+        raise ValueError(
+            "Dotenv files are permitted only in local development; set TP_ENVIRONMENT "
+            "via process environment in staging and production."
+        )
+    return settings
