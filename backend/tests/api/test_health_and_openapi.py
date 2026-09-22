@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+
+from travel_partner.api.errors import PROBLEM_MEDIA_TYPE
+from travel_partner.bootstrap.app import create_app
+from travel_partner.bootstrap.config import load_app_settings
+from travel_partner.core.ports import ReadinessStatus
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
+CONTRACT_PATH = REPO_ROOT / "contracts" / "openapi.json"
+EXPORT_SCRIPT = BACKEND_ROOT / "scripts" / "export_openapi.py"
+
+
+class _StaticReadinessChecker:
+    def __init__(self, status: ReadinessStatus) -> None:
+        self._status = status
+
+    async def check(self) -> ReadinessStatus:
+        return self._status
+
+
+class _ExplodingReadinessChecker:
+    async def check(self) -> ReadinessStatus:
+        raise RuntimeError(
+            "connection failed for postgresql+psycopg://app:db-secret-999@internal-db:5432/travel"
+        )
+
+
+class _SlowReadinessChecker:
+    async def check(self) -> ReadinessStatus:
+        await asyncio.sleep(1.0)
+        return ReadinessStatus(ready=True, code="READY", detail="Ready.")
+
+
+async def test_liveness_returns_200_and_default_readiness_returns_503_unwired() -> None:
+    app = create_app(load_app_settings(env_file=None))
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        live = await client.get("/health/live")
+        ready = await client.get("/health/ready")
+
+    assert live.status_code == 200
+    assert live.json() == {"status": "alive"}
+    assert live.headers["x-request-id"]
+
+    assert ready.status_code == 503
+    assert ready.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
+    ready_req_id = ready.headers["x-request-id"]
+    assert ready.json() == {
+        "type": "urn:travel-partner:problem:readiness-unwired",
+        "title": "Readiness Checks Not Wired",
+        "status": 503,
+        "detail": "Database and schema readiness checks are not wired in this build.",
+        "instance": f"urn:travel-partner:request:{ready_req_id}",
+        "code": "READINESS_UNWIRED",
+        "request_id": ready_req_id,
+    }
+
+
+async def test_readiness_with_test_doubles_handles_ready_failure_and_timeout_safely() -> None:
+    ready_app = create_app(
+        load_app_settings(env_file=None),
+        readiness_checker=_StaticReadinessChecker(
+            ReadinessStatus(ready=True, code="READY", detail="All dependencies ready.")
+        ),
+    )
+    async with (
+        ready_app.router.lifespan_context(ready_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=ready_app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        response = await client.get("/health/ready")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
+
+    exploding_app = create_app(
+        load_app_settings(env_file=None),
+        readiness_checker=_ExplodingReadinessChecker(),
+    )
+    async with (
+        exploding_app.router.lifespan_context(exploding_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=exploding_app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        live = await client.get("/health/live")
+        ready = await client.get("/health/ready")
+
+    assert live.status_code == 200
+    assert ready.status_code == 503
+    assert ready.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
+    assert ready.json()["code"] == "DEPENDENCY_UNAVAILABLE"
+    assert "db-secret-999" not in ready.text
+    assert "internal-db" not in ready.text
+
+    timeout_app = create_app(
+        load_app_settings(env_file=None, ready_timeout_seconds=0.05),
+        readiness_checker=_SlowReadinessChecker(),
+    )
+    async with (
+        timeout_app.router.lifespan_context(timeout_app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=timeout_app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        timed_out = await client.get("/health/ready")
+    assert timed_out.status_code == 503
+    assert timed_out.json()["code"] == "DEPENDENCY_UNAVAILABLE"
+    assert timed_out.json()["detail"] == "Readiness check timed out."
+
+
+def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Pollute environment to prove OpenAPI export does not require DB or cloud credentials.
+    monkeypatch.setenv("TP_ENVIRONMENT", "production")
+    monkeypatch.setenv("TP_DATABASE_ENABLED", "true")
+    monkeypatch.setenv("TP_STORAGE_PROVIDER", "s3")
+
+    out_a = tmp_path / "openapi-a.json"
+    out_b = tmp_path / "openapi-b.json"
+
+    for target in (out_a, out_b):
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, str(EXPORT_SCRIPT), "--output", str(target)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+
+    text_a = out_a.read_text(encoding="utf-8")
+    text_b = out_b.read_text(encoding="utf-8")
+    assert text_a == text_b
+
+    schema = json.loads(text_a)
+    assert set(schema["paths"].keys()) == {"/health/live", "/health/ready"}
+    assert schema["paths"]["/health/live"]["get"]["operationId"] == "getLiveness"
+    assert schema["paths"]["/health/ready"]["get"]["operationId"] == "getReadiness"
+    ready_503 = schema["paths"]["/health/ready"]["get"]["responses"]["503"]["content"]
+    assert list(ready_503.keys()) == [PROBLEM_MEDIA_TYPE]
+    assert "ProblemDetails" in schema["components"]["schemas"]
+    assert "ValidationIssue" in schema["components"]["schemas"]
+
+    check_result = subprocess.run(  # noqa: S603
+        [sys.executable, str(EXPORT_SCRIPT), "--check", "--output", str(CONTRACT_PATH)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert check_result.returncode == 0, check_result.stderr

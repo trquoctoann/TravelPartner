@@ -10,8 +10,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from travel_partner import __version__
-from travel_partner.api.errors import register_exception_handlers
+from travel_partner.api.errors import (
+    PROBLEM_MEDIA_TYPE,
+    ProblemDetails,
+    register_exception_handlers,
+)
 from travel_partner.api.middleware import RequestContextMiddleware
+from travel_partner.api.routes import create_health_router
 from travel_partner.bootstrap.config import AppSettings, Environment, load_app_settings
 from travel_partner.core.clock import Clock, SystemUtcClock
 from travel_partner.core.ports import ReadinessChecker, UnwiredReadinessChecker
@@ -74,6 +79,7 @@ def create_app(
             readiness_checker=resolved_checker,
         )
         application.state.resources = resources
+        application.state.readiness_checker = resolved_checker
         log_event(
             logger,
             logging.INFO,
@@ -88,6 +94,7 @@ def create_app(
             finally:
                 resources.closed = True
                 application.state.resources = None
+                application.state.readiness_checker = None
                 log_event(logger, logging.INFO, "app.stopped")
 
     app = FastAPI(
@@ -101,8 +108,12 @@ def create_app(
     )
     app.state.settings = resolved_settings
     app.state.resources = None
+    app.state.readiness_checker = None
 
     register_exception_handlers(app)
+    app.include_router(
+        create_health_router(ready_timeout_seconds=resolved_settings.ready_timeout_seconds)
+    )
 
     if resolved_settings.cors_origins:
         app.add_middleware(
@@ -118,4 +129,51 @@ def create_app(
         RequestContextMiddleware,
         trusted_hosts=resolved_settings.trusted_hosts,
     )
+
+    _attach_problem_details_openapi(app)
     return app
+
+
+def _attach_problem_details_openapi(app: FastAPI) -> None:
+    """Normalize 503 problem responses to application/problem+json in deterministic OpenAPI."""
+    original_openapi = app.openapi
+
+    def custom_openapi() -> dict[str, object]:
+        if app.openapi_schema is not None:
+            return app.openapi_schema
+
+        schema = original_openapi()
+        components = schema.setdefault("components", {})
+        schemas = components.setdefault("schemas", {})
+        if "ProblemDetails" not in schemas:
+            problem_schema = ProblemDetails.model_json_schema(
+                ref_template="#/components/schemas/{model}"
+            )
+            defs = problem_schema.pop("$defs", {})
+            for def_name, def_schema in defs.items():
+                schemas.setdefault(def_name, def_schema)
+            schemas["ProblemDetails"] = problem_schema
+
+        for path_item in schema.get("paths", {}).values():
+            if not isinstance(path_item, dict):
+                continue
+            for operation in path_item.values():
+                if not isinstance(operation, dict):
+                    continue
+                responses = operation.get("responses", {})
+                if not isinstance(responses, dict):
+                    continue
+                problem_resp = responses.get("503")
+                if isinstance(problem_resp, dict):
+                    content = problem_resp.get("content", {})
+                    if isinstance(content, dict) and PROBLEM_MEDIA_TYPE in content:
+                        # Remove FastAPI's auto-added application/json entry on RFC 9457 responses.
+                        content.pop("application/json", None)
+                        content[PROBLEM_MEDIA_TYPE] = {
+                            "schema": {"$ref": "#/components/schemas/ProblemDetails"}
+                        }
+
+        app.openapi_schema = schema
+        return schema
+
+    app.openapi = custom_openapi  # type: ignore[method-assign]
