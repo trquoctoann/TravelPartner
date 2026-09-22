@@ -7,8 +7,11 @@ from dataclasses import dataclass
 
 import httpx
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from travel_partner import __version__
+from travel_partner.api.errors import register_exception_handlers
+from travel_partner.api.middleware import RequestContextMiddleware
 from travel_partner.bootstrap.config import AppSettings, Environment, load_app_settings
 from travel_partner.core.clock import Clock, SystemUtcClock
 from travel_partner.core.ports import ReadinessChecker, UnwiredReadinessChecker
@@ -98,4 +101,21 @@ def create_app(
     )
     app.state.settings = resolved_settings
     app.state.resources = None
+
+    register_exception_handlers(app)
+
+    if resolved_settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(resolved_settings.cors_origins),
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-Correlation-ID"],
+            expose_headers=["X-Request-ID"],
+        )
+
+    app.add_middleware(
+        RequestContextMiddleware,
+        trusted_hosts=resolved_settings.trusted_hosts,
+    )
     return app
