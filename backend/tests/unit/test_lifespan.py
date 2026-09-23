@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import uvicorn
 
 from travel_partner.bootstrap.app import AppResources, create_app
 from travel_partner.bootstrap.config import (
@@ -175,3 +176,40 @@ def test_log_event_enforces_field_allowlist_and_context_reset() -> None:
     assert "booking_code" not in entry
     assert "secret-jwt-value" not in stream.getvalue()
     assert "PNR-SECRET" not in stream.getvalue()
+
+
+def test_uvicorn_startup_wires_proxy_trust_and_disables_forwarded_headers_when_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from travel_partner import main as main_module
+
+    empty_proxy_settings = load_app_settings(env_file=None, trusted_proxy_cidrs=())
+    disabled_kwargs = main_module.build_uvicorn_kwargs(empty_proxy_settings)
+    assert disabled_kwargs["proxy_headers"] is False
+    assert disabled_kwargs["forwarded_allow_ips"] == []
+    assert disabled_kwargs["access_log"] is False
+
+    configured_settings = load_app_settings(
+        env_file=None,
+        http_host="0.0.0.0",  # noqa: S104
+        http_port=9000,
+        trusted_proxy_cidrs=("10.0.0.0/8", "fd00::/8"),
+    )
+    enabled_kwargs = main_module.build_uvicorn_kwargs(configured_settings)
+    assert enabled_kwargs["host"] == "0.0.0.0"  # noqa: S104
+    assert enabled_kwargs["port"] == 9000
+    assert enabled_kwargs["proxy_headers"] is True
+    assert enabled_kwargs["forwarded_allow_ips"] == ["10.0.0.0/8", "fd00::/8"]
+
+    captured_call: dict[str, object] = {}
+
+    def _fake_uvicorn_run(app_target: str, **kwargs: object) -> None:
+        captured_call["app_target"] = app_target
+        captured_call["kwargs"] = kwargs
+
+    monkeypatch.setattr(main_module, "load_app_settings", lambda: configured_settings)
+    monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
+    main_module.main()
+
+    assert captured_call["app_target"] == "travel_partner.main:create_app"
+    assert captured_call["kwargs"] == enabled_kwargs

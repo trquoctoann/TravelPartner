@@ -3,11 +3,11 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import traceback
 from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
 
 from travel_partner.bootstrap.config import (
     AppSettings,
@@ -16,6 +16,7 @@ from travel_partner.bootstrap.config import (
     LogLevel,
     S3AddressingStyle,
     S3ServerSideEncryption,
+    SettingsValidationError,
     StorageProvider,
     load_app_settings,
     load_migrator_settings,
@@ -121,13 +122,13 @@ def test_production_and_staging_never_auto_load_dotenv(
     )
     monkeypatch.setenv("TP_ENVIRONMENT", "production")
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(SettingsValidationError):
         load_app_settings(env_file=dotenv_path)
 
     # Also reject a dotenv file attempting to switch the environment to staging/production.
     monkeypatch.delenv("TP_ENVIRONMENT")
     dotenv_path.write_text("TP_ENVIRONMENT=staging\n", encoding="utf-8")
-    with pytest.raises((ValidationError, ValueError)):
+    with pytest.raises(SettingsValidationError):
         load_app_settings(env_file=dotenv_path)
 
 
@@ -171,6 +172,14 @@ def test_valid_production_settings_supabase_and_s3() -> None:
         ({"cors_origins": ("*",)}, "wildcards"),
         ({"cors_origins": ("http://app.travelpartner.example",)}, "HTTPS"),
         ({"trusted_proxy_cidrs": ("0.0.0.0/0",)}, "wildcard"),
+        ({"trusted_proxy_cidrs": ("::/0",)}, "wildcard"),
+        ({"trusted_proxy_cidrs": (ipaddress.IPv4Network("0.0.0.0/0"),)}, "wildcard"),
+        ({"trusted_proxy_cidrs": (ipaddress.IPv6Network("::/0"),)}, "wildcard"),
+        ({"trusted_proxy_cidrs": ipaddress.IPv4Network("0.0.0.0/0")}, "wildcard"),
+        (
+            {"trusted_proxy_cidrs": ("10.0.0.0/8", ipaddress.IPv4Network("0.0.0.0/0"))},
+            "wildcard",
+        ),
         ({"storage_provider": StorageProvider.LOCAL}, "TP_STORAGE_PROVIDER"),
         ({"supabase_storage_bucket": None}, "TP_SUPABASE_STORAGE_BUCKET"),
         ({"supabase_storage_key": None}, "TP_SUPABASE_STORAGE_KEY"),
@@ -181,15 +190,15 @@ def test_production_validation_rejects_unsafe_or_incomplete_overrides(
     expected_fragment: str,
 ) -> None:
     overrides = _valid_production_overrides(**bad_override)
-    with pytest.raises(ValidationError, match=expected_fragment):
+    with pytest.raises(SettingsValidationError, match=expected_fragment):
         AppSettings(_env_file=None, **overrides)
 
 
 def test_s3_validation_rules() -> None:
-    with pytest.raises(ValidationError, match="TP_S3_BUCKET"):
+    with pytest.raises(SettingsValidationError, match="TP_S3_BUCKET"):
         load_app_settings(env_file=None, storage_provider=StorageProvider.S3, s3_region="us-east-1")
 
-    with pytest.raises(ValidationError, match="TP_S3_KMS_KEY_ID"):
+    with pytest.raises(SettingsValidationError, match="TP_S3_KMS_KEY_ID"):
         load_app_settings(
             env_file=None,
             storage_provider=StorageProvider.S3,
@@ -218,19 +227,34 @@ def test_s3_validation_rules() -> None:
         s3_region="ap-southeast-1",
         s3_endpoint_url="http://127.0.0.1:9000",
     )
-    with pytest.raises(ValidationError, match="HTTPS"):
+    with pytest.raises(SettingsValidationError, match="HTTPS"):
         load_app_settings(env_file=None, **prod_s3_http)
 
 
 def test_auth_algorithm_rejects_none_and_symmetric_algorithms() -> None:
     for forbidden in ("none", "HS256", "HS512"):
-        with pytest.raises(ValidationError):
+        with pytest.raises(SettingsValidationError):
             load_app_settings(env_file=None, auth_algorithms=forbidden)
 
 
+def _assert_error_never_leaks(exc: SettingsValidationError, *secrets: str) -> None:
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+    views = [
+        str(exc),
+        repr(exc),
+        json.dumps(exc.errors()),
+        exc.to_json(),
+        "".join(traceback.format_exception(exc)),
+    ]
+    for view in views:
+        for secret in secrets:
+            assert secret not in view
+
+
 def test_secrets_are_redacted_in_repr_str_dumps_summary_and_validation_errors() -> None:
-    db_secret = "super-sensitive-db-password-123"
-    supa_secret = "super-sensitive-supabase-key-456"
+    db_secret = "s3cr3t"
+    supa_secret = "k3y"
     settings = load_app_settings(
         env_file=None,
         **_valid_production_overrides(
@@ -250,15 +274,41 @@ def test_secrets_are_redacted_in_repr_str_dumps_summary_and_validation_errors() 
         assert db_secret not in view
         assert supa_secret not in view
 
-    # Invalid DSN must also never echo the embedded credential in the exception string.
-    bad_secret = "never-leak-this-dsn-password-789"
-    with pytest.raises(ValidationError) as exc_info:
+    # Short credentials in an invalid DSN must never leak in str, errors(), JSON, or tracebacks.
+    with pytest.raises(SettingsValidationError) as dsn_exc:
         load_app_settings(
             env_file=None,
             database_enabled=True,
-            database_url=f"mysql://user:{bad_secret}@db.internal:3306/travel",
+            database_url=f"mysql://u:{db_secret}@h/db",
         )
-    assert bad_secret not in str(exc_info.value)
+    _assert_error_never_leaks(dsn_exc.value, db_secret)
+
+    # Unrelated validation failure when valid secrets are present must never leak credentials.
+    with pytest.raises(SettingsValidationError) as unrelated_exc:
+        load_app_settings(
+            env_file=None,
+            **_valid_production_overrides(
+                debug=True,
+                database_url=f"postgresql+psycopg://u:{db_secret}@h/db",
+                supabase_storage_key=supa_secret,
+            ),
+        )
+    _assert_error_never_leaks(unrelated_exc.value, db_secret, supa_secret)
+
+    # Field-level failure on an unrelated field with short secrets supplied must also stay clean.
+    with pytest.raises(SettingsValidationError) as field_exc:
+        AppSettings(
+            _env_file=None,
+            http_port="not-a-port",
+            database_url=f"postgresql+psycopg://u:{db_secret}@h/db",
+            supabase_storage_key=supa_secret,
+        )
+    _assert_error_never_leaks(field_exc.value, db_secret, supa_secret)
+
+    # Migrator invalid DSN must also redact short credentials across every error view.
+    with pytest.raises(SettingsValidationError) as mig_exc:
+        load_migrator_settings(env_file=None, db_migrator_url=f"mysql://m:{db_secret}@h/db")
+    _assert_error_never_leaks(mig_exc.value, db_secret)
 
 
 def test_migrator_and_api_settings_are_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -284,12 +334,28 @@ def test_worker_settings_backoff_bounds() -> None:
     assert worker.worker_lease_seconds == 60
     assert worker.worker_max_attempts == 8
 
-    with pytest.raises(ValidationError, match="TP_WORKER_BACKOFF_MAX_SECONDS"):
+    with pytest.raises(SettingsValidationError, match="TP_WORKER_BACKOFF_MAX_SECONDS"):
         load_worker_settings(
             env_file=None,
             worker_backoff_base_seconds=30,
             worker_backoff_max_seconds=10,
         )
+
+
+def test_for_openapi_export_ignores_all_ambient_environment_variables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TP_HTTP_PORT", "not-a-port")
+    monkeypatch.setenv("TP_DB_POOL_SIZE", "not-an-int")
+    monkeypatch.setenv("TP_ENVIRONMENT", "production")
+    monkeypatch.setenv("TP_DATABASE_ENABLED", "true")
+    monkeypatch.setenv("TP_STORAGE_PROVIDER", "s3")
+
+    isolated = AppSettings.for_openapi_export()
+    assert isolated.environment == Environment.LOCAL
+    assert isolated.http_port == 8000
+    assert isolated.database_enabled is False
+    assert isolated.storage_provider == StorageProvider.LOCAL
 
 
 def test_env_example_contains_no_real_secrets_and_loads_cleanly(

@@ -3,13 +3,19 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
-from pydantic import Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic_settings import (
+    BaseSettings,
+    NoDecode,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 
 LOCAL_DEFAULT_TRUSTED_HOSTS: tuple[str, ...] = ("localhost", "127.0.0.1", "testserver")
 _LOCAL_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
@@ -18,6 +24,9 @@ _PROXY_WILDCARD_NETWORKS: frozenset[ipaddress.IPv4Network | ipaddress.IPv6Networ
         ipaddress.IPv4Network("0.0.0.0/0"),
         ipaddress.IPv6Network("::/0"),
     }
+)
+_SECRET_FIELD_NAMES: frozenset[str] = frozenset(
+    {"database_url", "db_migrator_url", "supabase_storage_key"}
 )
 
 
@@ -59,6 +68,41 @@ class S3ServerSideEncryption(StrEnum):
 type ProxyNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
+class SettingsValidationError(ValueError):
+    """Sanitized startup configuration error that never exposes raw secret inputs."""
+
+    def __init__(self, *, model_name: str, issues: tuple[dict[str, Any], ...]) -> None:
+        self.model_name = model_name
+        self._issues = issues
+        lines = [f"{len(issues)} validation error(s) for {model_name}"]
+        for issue in issues:
+            loc_parts = issue["loc"]
+            loc = ".".join(str(part) for part in loc_parts) if loc_parts else "__root__"
+            lines.append(f"  {loc}: {issue['msg']} [type={issue['type']}]")
+        super().__init__("\n".join(lines))
+
+    def errors(self) -> list[dict[str, Any]]:
+        return [dict(issue) for issue in self._issues]
+
+    def to_json(self) -> str:
+        return json.dumps(self.errors(), sort_keys=True)
+
+
+def _sanitize_validation_error(model_name: str, exc: ValidationError) -> SettingsValidationError:
+    """Strip raw input dicts and exception contexts so startup errors never leak credentials."""
+    sanitized_issues: list[dict[str, Any]] = []
+    for raw in exc.errors(include_input=False, include_context=False, include_url=False):
+        loc = list(raw.get("loc", ()))
+        error_type = str(raw.get("type", "value_error"))
+        msg = str(raw.get("msg", "Invalid configuration value."))
+        if any(str(part) in _SECRET_FIELD_NAMES for part in loc) and not (
+            msg.startswith("Value error, TP_") or msg == "Field required"
+        ):
+            msg = "Invalid secret configuration value."
+        sanitized_issues.append({"loc": loc, "type": error_type, "msg": msg})
+    return SettingsValidationError(model_name=model_name, issues=tuple(sanitized_issues))
+
+
 def _parse_string_sequence(value: Any) -> tuple[str, ...]:
     if value is None:
         return ()
@@ -82,6 +126,37 @@ def _parse_string_sequence(value: Any) -> tuple[str, ...]:
                 items.append(cleaned)
         return tuple(items)
     raise ValueError("Expected a string or sequence of strings.")
+
+
+def _normalize_proxy_networks(value: Any) -> tuple[ProxyNetwork, ...]:
+    """Normalize string and typed network inputs first so wildcard rules apply uniformly."""
+    if value is None:
+        return ()
+    raw_items: Sequence[Any]
+    if isinstance(value, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+        raw_items = (value,)
+    elif isinstance(value, str):
+        raw_items = _parse_string_sequence(value)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        raw_items = tuple(value)
+    else:
+        raise ValueError("TP_TRUSTED_PROXY_CIDRS must be a CIDR string or sequence.")
+
+    networks: list[ProxyNetwork] = []
+    for item in raw_items:
+        if isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network)):
+            network: ProxyNetwork = item
+        elif isinstance(item, str):
+            cleaned = item.strip()
+            if not cleaned:
+                continue
+            network = ipaddress.ip_network(cleaned, strict=False)
+        else:
+            raise ValueError("TP_TRUSTED_PROXY_CIDRS entries must be CIDR strings or networks.")
+        if network.prefixlen == 0 or network in _PROXY_WILDCARD_NETWORKS:
+            raise ValueError("TP_TRUSTED_PROXY_CIDRS must not include wildcard ranges.")
+        networks.append(network)
+    return tuple(networks)
 
 
 def _validate_http_url(
@@ -140,10 +215,21 @@ class _BaseTravelPartnerSettings(BaseSettings):
         extra="ignore",
         case_sensitive=False,
         env_file_encoding="utf-8",
+        hide_input_in_errors=True,
     )
 
     environment: Environment = Environment.LOCAL
     log_level: LogLevel = LogLevel.INFO
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        sanitized: SettingsValidationError | None = None
+        try:
+            super().__init__(*args, **kwargs)
+        except ValidationError as exc:
+            sanitized = _sanitize_validation_error(type(self).__name__, exc)
+        if sanitized is not None:
+            # Raise outside the except handler so Python does not retain raw inputs in __context__.
+            raise sanitized
 
     @field_validator("log_level", mode="before")
     @classmethod
@@ -286,6 +372,14 @@ class AppSettings(_RuntimeSharedSettings):
     auth_jwks_refresh_cooldown_seconds: int = Field(default=30, ge=1)
     auth_clock_skew_seconds: int = Field(default=30, ge=0, le=60)
 
+    @classmethod
+    def for_openapi_export(cls) -> AppSettings:
+        """Build local AppSettings completely isolated from process environment and dotenv."""
+        return _EnvIsolatedAppSettings(
+            environment=Environment.LOCAL,
+            log_level=LogLevel.WARNING,
+        )
+
     @field_validator("http_host", mode="before")
     @classmethod
     def _strip_host(cls, value: Any) -> Any:
@@ -319,18 +413,7 @@ class AppSettings(_RuntimeSharedSettings):
     @field_validator("trusted_proxy_cidrs", mode="before")
     @classmethod
     def _parse_proxy_cidrs(cls, value: Any) -> tuple[ProxyNetwork, ...]:
-        if isinstance(value, (list, tuple, set, frozenset)) and all(
-            isinstance(item, (ipaddress.IPv4Network, ipaddress.IPv6Network)) for item in value
-        ):
-            return tuple(value)
-        raw_items = _parse_string_sequence(value)
-        networks: list[ProxyNetwork] = []
-        for item in raw_items:
-            network = ipaddress.ip_network(item, strict=False)
-            if network in _PROXY_WILDCARD_NETWORKS:
-                raise ValueError("TP_TRUSTED_PROXY_CIDRS must not include wildcard ranges.")
-            networks.append(network)
-        return tuple(networks)
+        return _normalize_proxy_networks(value)
 
     @model_validator(mode="after")
     def _validate_app_contract(self) -> AppSettings:
@@ -413,6 +496,22 @@ class AppSettings(_RuntimeSharedSettings):
         }
 
 
+class _EnvIsolatedAppSettings(AppSettings):
+    """AppSettings variant restricted strictly to init kwargs for deterministic OpenAPI export."""
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        _ = (settings_cls, env_settings, dotenv_settings, file_secret_settings)
+        return (init_settings,)
+
+
 class WorkerSettings(_RuntimeSharedSettings):
     """Typed configuration contract for the background worker process."""
 
@@ -454,9 +553,18 @@ def load_app_settings(
     effective_env_file = _resolve_dotenv_path(overrides=overrides, env_file=env_file)
     settings = AppSettings(_env_file=effective_env_file, **overrides)
     if effective_env_file is not None and settings.environment != Environment.LOCAL:
-        raise ValueError(
-            "Dotenv files are permitted only in local development; set TP_ENVIRONMENT "
-            "via process environment in staging and production."
+        raise SettingsValidationError(
+            model_name="AppSettings",
+            issues=(
+                {
+                    "loc": ["environment"],
+                    "type": "value_error",
+                    "msg": (
+                        "Dotenv files are permitted only in local development; set TP_ENVIRONMENT "
+                        "via process environment in staging and production."
+                    ),
+                },
+            ),
         )
     return settings
 
@@ -470,9 +578,18 @@ def load_worker_settings(
     effective_env_file = _resolve_dotenv_path(overrides=overrides, env_file=env_file)
     settings = WorkerSettings(_env_file=effective_env_file, **overrides)
     if effective_env_file is not None and settings.environment != Environment.LOCAL:
-        raise ValueError(
-            "Dotenv files are permitted only in local development; set TP_ENVIRONMENT "
-            "via process environment in staging and production."
+        raise SettingsValidationError(
+            model_name="WorkerSettings",
+            issues=(
+                {
+                    "loc": ["environment"],
+                    "type": "value_error",
+                    "msg": (
+                        "Dotenv files are permitted only in local development; set TP_ENVIRONMENT "
+                        "via process environment in staging and production."
+                    ),
+                },
+            ),
         )
     return settings
 
@@ -486,8 +603,17 @@ def load_migrator_settings(
     effective_env_file = _resolve_dotenv_path(overrides=overrides, env_file=env_file)
     settings = MigratorSettings(_env_file=effective_env_file, **overrides)
     if effective_env_file is not None and settings.environment != Environment.LOCAL:
-        raise ValueError(
-            "Dotenv files are permitted only in local development; set TP_ENVIRONMENT "
-            "via process environment in staging and production."
+        raise SettingsValidationError(
+            model_name="MigratorSettings",
+            issues=(
+                {
+                    "loc": ["environment"],
+                    "type": "value_error",
+                    "msg": (
+                        "Dotenv files are permitted only in local development; set TP_ENVIRONMENT "
+                        "via process environment in staging and production."
+                    ),
+                },
+            ),
         )
     return settings
