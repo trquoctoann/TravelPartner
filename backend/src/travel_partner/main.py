@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Callable
 from typing import Any
 
 import uvicorn
@@ -11,10 +10,9 @@ from travel_partner.bootstrap.app import create_app
 from travel_partner.bootstrap.config import AppSettings, load_app_settings
 
 
-def selector_loop_factory(use_subprocess: bool = False) -> Callable[[], asyncio.AbstractEventLoop]:
-    """Return SelectorEventLoop on Windows for psycopg async compatibility."""
-    _ = use_subprocess
-    return asyncio.SelectorEventLoop
+def selector_loop_factory() -> asyncio.AbstractEventLoop:
+    """Create a SelectorEventLoop instance on Windows for psycopg async compatibility."""
+    return asyncio.SelectorEventLoop()
 
 
 def build_uvicorn_kwargs(settings: AppSettings) -> dict[str, Any]:

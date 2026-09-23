@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import importlib
 import io
 import json
 import logging
+import socket
+import sys
+import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -213,3 +218,59 @@ def test_uvicorn_startup_wires_proxy_trust_and_disables_forwarded_headers_when_e
 
     assert captured_call["app_target"] == "travel_partner.main:create_app"
     assert captured_call["kwargs"] == enabled_kwargs
+
+
+def test_uvicorn_real_server_boots_and_serves_health_through_loop_factory() -> None:
+    from travel_partner import main as main_module
+
+    settings = load_app_settings(env_file=None, http_host="127.0.0.1", http_port=8000)
+    kwargs = main_module.build_uvicorn_kwargs(settings)
+    config = uvicorn.Config("travel_partner.main:create_app", **kwargs)
+
+    loop_factory = config.get_loop_factory()
+    if sys.platform == "win32":
+        assert loop_factory is not None
+        created_loop = loop_factory()
+        try:
+            assert isinstance(created_loop, asyncio.SelectorEventLoop)
+        finally:
+            created_loop.close()
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    port = sock.getsockname()[1]
+
+    server = uvicorn.Server(config)
+    thread_errors: list[BaseException] = []
+
+    def _run_server() -> None:
+        try:
+            server.run(sockets=[sock])
+        except BaseException as exc:  # pragma: no cover - surfaced in main thread assertion
+            thread_errors.append(exc)
+
+    thread = threading.Thread(target=_run_server, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while not server.started and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not thread_errors, f"Uvicorn server failed on startup: {thread_errors!r}"
+        assert server.started, "Uvicorn server did not become ready within timeout."
+
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=2.0) as client:
+            live = client.get("/health/live")
+            ready = client.get("/health/ready")
+
+        assert live.status_code == 200
+        assert live.json() == {"status": "alive"}
+        assert ready.status_code == 503
+        assert ready.json()["code"] == "READINESS_UNWIRED"
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+        sock.close()
+
+    assert not thread_errors, f"Uvicorn server raised during shutdown: {thread_errors!r}"
+    assert not thread.is_alive()

@@ -311,6 +311,53 @@ def test_secrets_are_redacted_in_repr_str_dumps_summary_and_validation_errors() 
     _assert_error_never_leaks(mig_exc.value, db_secret)
 
 
+@pytest.mark.parametrize(
+    "bad_dsn",
+    [
+        "postgresql+psycopg://u:DEMO_PASS\uff20@h/db",
+        "postgresql+psycopg://u:DEMO_PASS@h:badport/db",
+        "postgresql+psycopg://u:DEMO_PASS@[::1/db",
+    ],
+)
+def test_dsn_parser_failures_never_leak_credentials(bad_dsn: str) -> None:
+    with pytest.raises(SettingsValidationError, match="TP_DATABASE_URL") as app_exc:
+        load_app_settings(env_file=None, database_enabled=True, database_url=bad_dsn)
+    _assert_error_never_leaks(app_exc.value, "DEMO_PASS")
+
+    with pytest.raises(SettingsValidationError, match="TP_DB_MIGRATOR_URL") as mig_exc:
+        load_migrator_settings(env_file=None, db_migrator_url=bad_dsn)
+    _assert_error_never_leaks(mig_exc.value, "DEMO_PASS")
+
+
+def test_url_parser_failures_never_leak_embedded_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "DEMO_PASS"
+    supa_secret = "k3y"
+    bad_issuer = f"https://u:{secret}\uff20@h/issuer"
+    bad_supa_url = f"https://u:{secret}\uff20@h"
+
+    with pytest.raises(SettingsValidationError, match="TP_AUTH_ISSUER") as issuer_exc:
+        load_app_settings(
+            env_file=None,
+            auth_enabled=True,
+            auth_issuer=bad_issuer,
+            auth_audience=("travel-partner",),
+            auth_jwks_url="https://auth.example.com/.well-known/jwks.json",
+        )
+    _assert_error_never_leaks(issuer_exc.value, secret)
+
+    monkeypatch.setenv("TP_SUPABASE_STORAGE_KEY", supa_secret)
+    with pytest.raises(SettingsValidationError, match="TP_SUPABASE_URL") as supa_exc:
+        load_app_settings(
+            env_file=None,
+            storage_provider=StorageProvider.SUPABASE,
+            supabase_url=bad_supa_url,
+            supabase_storage_bucket="vault",
+        )
+    _assert_error_never_leaks(supa_exc.value, secret, supa_secret)
+
+
 def test_migrator_and_api_settings_are_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
     migrator_secret = "migrator-only-secret-000"
     monkeypatch.setenv(

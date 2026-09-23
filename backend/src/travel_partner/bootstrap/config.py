@@ -89,16 +89,19 @@ class SettingsValidationError(ValueError):
 
 
 def _sanitize_validation_error(model_name: str, exc: ValidationError) -> SettingsValidationError:
-    """Strip raw input dicts and exception contexts so startup errors never leak credentials."""
+    """Strip raw input dicts, contexts, and untrusted root/secret parser messages."""
     sanitized_issues: list[dict[str, Any]] = []
     for raw in exc.errors(include_input=False, include_context=False, include_url=False):
         loc = list(raw.get("loc", ()))
         error_type = str(raw.get("type", "value_error"))
         msg = str(raw.get("msg", "Invalid configuration value."))
-        if any(str(part) in _SECRET_FIELD_NAMES for part in loc) and not (
-            msg.startswith("Value error, TP_") or msg == "Field required"
-        ):
+        is_secret_field = any(str(part) in _SECRET_FIELD_NAMES for part in loc)
+        is_root_error = not loc
+        is_vetted_rule_msg = msg.startswith("Value error, TP_") or msg == "Field required"
+        if is_secret_field and not is_vetted_rule_msg:
             msg = "Invalid secret configuration value."
+        elif is_root_error and not is_vetted_rule_msg:
+            msg = "Invalid configuration value."
         sanitized_issues.append({"loc": loc, "type": error_type, "msg": msg})
     return SettingsValidationError(model_name=model_name, issues=tuple(sanitized_issues))
 
@@ -167,31 +170,67 @@ def _validate_http_url(
     origin_only: bool = False,
 ) -> str:
     cleaned = url.strip()
-    parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    parse_failed = False
+    scheme = ""
+    hostname: str | None = None
+    username: str | None = None
+    password: str | None = None
+    path = ""
+    query = ""
+    fragment = ""
+    try:
+        parsed = urlparse(cleaned)
+        scheme = parsed.scheme
+        hostname = parsed.hostname
+        username = parsed.username
+        password = parsed.password
+        path = parsed.path
+        query = parsed.query
+        fragment = parsed.fragment
+        _ = parsed.port
+    except ValueError:
+        parse_failed = True
+    if parse_failed:
+        # Raise outside except so urllib parser details cannot retain credentials in __context__.
         raise ValueError(f"{field_name} must be a valid HTTP(S) URL with a hostname.")
-    if parsed.username or parsed.password:
+    if scheme not in {"http", "https"} or not hostname:
+        raise ValueError(f"{field_name} must be a valid HTTP(S) URL with a hostname.")
+    if username or password:
         raise ValueError(f"{field_name} must not embed credentials in the URL.")
-    if parsed.scheme == "http":
-        is_loopback = parsed.hostname.lower() in {"localhost", "127.0.0.1", "::1"}
+    if scheme == "http":
+        is_loopback = hostname.lower() in {"localhost", "127.0.0.1", "::1"}
         if not (allow_local_http and is_loopback):
             raise ValueError(f"{field_name} must use HTTPS.")
-    if origin_only and (parsed.path not in {"", "/"} or parsed.query or parsed.fragment):
+    if origin_only and (path not in {"", "/"} or query or fragment):
         raise ValueError(f"{field_name} entries must be origin URLs without path or query.")
     return cleaned.rstrip("/") if origin_only else cleaned
 
 
 def _validate_postgres_dsn(secret_dsn: SecretStr, *, field_name: str) -> None:
-    """Validate DSN after SecretStr wrapping so validation errors never echo raw credentials."""
+    """Validate DSN after SecretStr wrapping and scrub parser errors before raising."""
     raw = secret_dsn.get_secret_value().strip()
     if not raw:
         raise ValueError(f"{field_name} must not be empty.")
-    parsed = urlparse(raw)
-    if parsed.scheme != "postgresql+psycopg":
+    parse_failed = False
+    scheme = ""
+    hostname: str | None = None
+    path = ""
+    try:
+        parsed = urlparse(raw)
+        scheme = parsed.scheme
+        hostname = parsed.hostname
+        path = parsed.path
+        _ = parsed.port
+    except ValueError:
+        parse_failed = True
+    if parse_failed:
+        # Raise outside except so urllib parser details cannot retain credentials in __context__.
+        raise ValueError(f"{field_name} must be a valid PostgreSQL DSN.")
+    if scheme != "postgresql+psycopg":
         raise ValueError(f"{field_name} must use the 'postgresql+psycopg' scheme.")
-    if not parsed.hostname:
+    if not hostname:
         raise ValueError(f"{field_name} must include a database host.")
-    if not parsed.path or parsed.path == "/":
+    if not path or path == "/":
         raise ValueError(f"{field_name} must include a database name.")
 
 
