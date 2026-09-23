@@ -1,0 +1,24 @@
+name: Repository Hygiene Guard
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  forbid-local-paths:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure local working paths are not tracked
+        run: |
+          tracked=$(git ls-files docs .local)
+          if [ -n "$tracked" ]; then
+            echo "Local-only paths are tracked in Git:"
+            echo "$tracked"
+            exit 1
+          fi

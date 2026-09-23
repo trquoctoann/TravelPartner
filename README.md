@@ -25,12 +25,12 @@ Run all commands from `backend/`:
 
 ```powershell
 cd backend
-uv sync --frozen
-uv run ruff check src tests scripts
-uv run ruff format --check src tests scripts
-uv run mypy src tests scripts
-uv run pytest
-uv run python scripts/export_openapi.py --check
+uv sync --locked
+uv run --no-sync ruff check src tests scripts
+uv run --no-sync ruff format --check src tests scripts
+uv run --no-sync mypy src tests scripts
+uv run --no-sync pytest
+uv run --no-sync python scripts/export_openapi.py --check
 ```
 
 To regenerate the OpenAPI snapshot after intentional HTTP contract changes:

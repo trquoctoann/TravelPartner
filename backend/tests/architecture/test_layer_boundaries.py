@@ -3,6 +3,7 @@ from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "travel_partner"
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 CORE_FORBIDDEN_IMPORTS = {
     "alembic",
@@ -88,3 +89,22 @@ def test_no_static_aws_credential_keys_in_backend_source_or_templates() -> None:
             if forbidden_key in content:
                 violations.append(f"{path.relative_to(BACKEND_ROOT)} contains {forbidden_key}")
     assert not violations, f"Forbidden static AWS key names found: {violations}"
+
+
+def test_ci_enforces_locked_dependencies_and_always_on_local_doc_guard() -> None:
+    backend_ci = (REPO_ROOT / ".github" / "workflows" / "backend-ci.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "uv sync --locked" in backend_ci
+    assert "uv sync --frozen" not in backend_ci
+    for line in backend_ci.splitlines():
+        stripped = line.strip()
+        if "uv run " in stripped:
+            assert "uv run --no-sync " in stripped, f"CI uv run must pass --no-sync: {stripped}"
+
+    repo_guard = (REPO_ROOT / ".github" / "workflows" / "repo-guard.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "git ls-files docs .local" in repo_guard
+    guard_lines = [line.strip() for line in repo_guard.splitlines()]
+    assert not any(line.startswith(("paths:", "paths-ignore:")) for line in guard_lines)
