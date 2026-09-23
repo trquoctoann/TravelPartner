@@ -69,6 +69,46 @@ def _resolve_route_template(scope: Scope) -> str:
     return "unmatched"
 
 
+class UnhandledExceptionMiddleware:
+    """Convert unhandled route exceptions into RFC 9457 inside CORS middleware."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        response_started = False
+
+        async def track_send(message: Message) -> None:
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self._app(scope, receive, track_send)
+        except Exception as exc:
+            state = scope.setdefault("state", {})
+            request_id = state.get("request_id")
+            if not isinstance(request_id, str) or not request_id:
+                request_id = uuid4().hex
+                state["request_id"] = request_id
+            state["error_code"] = ErrorCode.INTERNAL_ERROR.value
+            state["exception_type"] = type(exc).__name__
+            if not response_started:
+                response = build_problem_response(
+                    code=ErrorCode.INTERNAL_ERROR,
+                    detail="An unexpected error occurred.",
+                    request_id=request_id,
+                )
+                await response(scope, receive, track_send)
+            else:
+                raise
+
+
 class RequestContextMiddleware:
     """Pure ASGI middleware for server request IDs, host validation, and safe access logging."""
 
@@ -141,6 +181,8 @@ class RequestContextMiddleware:
         finally:
             duration_ms = round((time.perf_counter() - started_at) * 1000, 3)
             error_code = state.get("error_code")
+            recorded_exc = state.get("exception_type")
+            effective_exc_type = recorded_exc if isinstance(recorded_exc, str) else exception_type
             log_level = logging.ERROR if status_code >= 500 else logging.INFO
             log_event(
                 self._logger,
@@ -153,6 +195,6 @@ class RequestContextMiddleware:
                 status_code=status_code,
                 duration_ms=duration_ms,
                 error_code=error_code if isinstance(error_code, str) else None,
-                exception_type=exception_type,
+                exception_type=effective_exc_type,
             )
             reset_request_context(tokens)

@@ -6,49 +6,14 @@ import sys
 from pathlib import Path
 
 from travel_partner.bootstrap.app import create_app
-from travel_partner.bootstrap.config import (
-    LOCAL_DEFAULT_TRUSTED_HOSTS,
-    AppSettings,
-    AuthAlgorithm,
-    Environment,
-    LogLevel,
-    StorageProvider,
-)
+from travel_partner.bootstrap.config import AppSettings
 
 DEFAULT_OUTPUT_PATH = Path(__file__).resolve().parents[2] / "contracts" / "openapi.json"
 
 
-def _openapi_settings() -> AppSettings:
-    """Explicit local settings so ambient TP_* env vars cannot break or skew schema export."""
-    return AppSettings(
-        _env_file=None,
-        environment=Environment.LOCAL,
-        debug=False,
-        log_level=LogLevel.WARNING,
-        cors_origins=(),
-        trusted_hosts=LOCAL_DEFAULT_TRUSTED_HOSTS,
-        trusted_proxy_cidrs=(),
-        database_enabled=False,
-        database_url=None,
-        auth_enabled=False,
-        auth_issuer=None,
-        auth_audience=(),
-        auth_jwks_url=None,
-        auth_algorithms=(AuthAlgorithm.ES256, AuthAlgorithm.RS256),
-        storage_provider=StorageProvider.LOCAL,
-        supabase_url=None,
-        supabase_storage_bucket=None,
-        supabase_storage_key=None,
-        s3_bucket=None,
-        s3_region=None,
-        s3_endpoint_url=None,
-        s3_kms_key_id=None,
-    )
-
-
 def render_openapi_json() -> str:
-    """Render deterministic OpenAPI JSON without loading .env or requiring external credentials."""
-    app = create_app(_openapi_settings())
+    """Render deterministic OpenAPI JSON isolated from ambient env vars and dotenv files."""
+    app = create_app(AppSettings.for_openapi_export())
     schema = app.openapi()
     return json.dumps(schema, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 

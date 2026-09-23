@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from travel_partner.api.errors import PROBLEM_MEDIA_TYPE
 from travel_partner.bootstrap.app import create_app
@@ -53,6 +54,26 @@ def _attach_test_probe_routes(app: FastAPI) -> None:
     @app.get("/_test/crash")
     async def crash_probe() -> dict[str, str]:
         raise RuntimeError("SELECT * FROM credentials WHERE token='raw-sql-secret-token'")
+
+    @app.get("/_test/auth-challenge")
+    async def auth_challenge_probe() -> dict[str, str]:
+        raise StarletteHTTPException(
+            status_code=401,
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": 'Bearer realm="travel-partner"'},
+        )
+
+    @app.get("/_test/retry-later")
+    async def retry_later_probe() -> dict[str, str]:
+        raise StarletteHTTPException(
+            status_code=503,
+            detail="Temporarily unavailable",
+            headers={
+                "Retry-After": "30",
+                "X-Request-ID": "spoofed-header-id",
+                "Content-Type": "text/plain",
+            },
+        )
 
     @app.get("/_test/context/{slot}")
     async def context_probe(slot: str) -> dict[str, str | None]:
@@ -286,6 +307,7 @@ async def test_app_error_and_unhandled_exception_map_safely_to_rfc9457() -> None
     assert r_method.status_code == 405
     assert r_method.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
     assert r_method.json()["code"] == "METHOD_NOT_ALLOWED"
+    assert "GET" in r_method.headers.get("allow", "")
 
     assert r_crash.status_code == 500
     assert r_crash.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
@@ -344,3 +366,66 @@ async def test_untrusted_host_returns_rfc9457_and_cors_allowlist_enforced() -> N
     assert r_cors_ok.headers.get("access-control-allow-origin") == "http://localhost:8081"
     assert r_cors_denied.status_code == 200
     assert "access-control-allow-origin" not in r_cors_denied.headers
+
+
+async def test_unhandled_500_preserves_cors_headers_for_allowed_origin_only() -> None:
+    settings = load_app_settings(
+        env_file=None,
+        trusted_hosts=("allowed.local",),
+        cors_origins=("http://localhost:8081",),
+    )
+    app = create_app(settings)
+    _attach_test_probe_routes(app)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://allowed.local",
+        ) as client,
+    ):
+        allowed_500 = await client.get(
+            "/_test/crash",
+            headers={"Origin": "http://localhost:8081"},
+        )
+        denied_500 = await client.get(
+            "/_test/crash",
+            headers={"Origin": "https://untrusted.example"},
+        )
+
+    assert allowed_500.status_code == 500
+    assert allowed_500.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
+    assert allowed_500.headers.get("access-control-allow-origin") == "http://localhost:8081"
+    assert "X-Request-ID" in allowed_500.headers.get("access-control-expose-headers", "")
+    assert allowed_500.json()["code"] == "INTERNAL_ERROR"
+    assert allowed_500.json()["request_id"] == allowed_500.headers["x-request-id"]
+
+    assert denied_500.status_code == 500
+    assert denied_500.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
+    assert "access-control-allow-origin" not in denied_500.headers
+
+
+async def test_http_exception_preserves_protocol_headers_without_header_spoofing() -> None:
+    app = create_app(load_app_settings(env_file=None))
+    _attach_test_probe_routes(app)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        r_401 = await client.get("/_test/auth-challenge")
+        r_503 = await client.get("/_test/retry-later")
+
+    assert r_401.status_code == 401
+    assert r_401.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
+    assert r_401.headers.get("www-authenticate") == 'Bearer realm="travel-partner"'
+    assert r_401.json()["code"] == "UNAUTHENTICATED"
+
+    assert r_503.status_code == 503
+    assert r_503.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
+    assert r_503.headers.get("retry-after") == "30"
+    assert r_503.headers["x-request-id"] != "spoofed-header-id"
+    assert r_503.json()["request_id"] == r_503.headers["x-request-id"]

@@ -15,7 +15,10 @@ from travel_partner.api.errors import (
     ProblemDetails,
     register_exception_handlers,
 )
-from travel_partner.api.middleware import RequestContextMiddleware
+from travel_partner.api.middleware import (
+    RequestContextMiddleware,
+    UnhandledExceptionMiddleware,
+)
 from travel_partner.api.routes import create_health_router
 from travel_partner.bootstrap.config import AppSettings, Environment, load_app_settings
 from travel_partner.core.clock import Clock, SystemUtcClock
@@ -114,6 +117,10 @@ def create_app(
     app.include_router(
         create_health_router(ready_timeout_seconds=resolved_settings.ready_timeout_seconds)
     )
+
+    # Starlette wraps middleware in reverse registration order:
+    # RequestContextMiddleware (outer) -> CORSMiddleware -> UnhandledExceptionMiddleware (inner).
+    app.add_middleware(UnhandledExceptionMiddleware)
 
     if resolved_settings.cors_origins:
         app.add_middleware(

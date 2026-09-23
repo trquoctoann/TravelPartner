@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from enum import StrEnum
 
 
@@ -31,9 +32,11 @@ class AppError(Exception):
         detail: str,
         title: str | None = None,
         status_code: int | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__(detail)
         self.code = code
         self.detail = detail
         self.title = title
         self.status_code = status_code
+        self.headers = dict(headers) if headers is not None else None

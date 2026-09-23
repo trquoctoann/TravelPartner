@@ -52,11 +52,17 @@ async def test_liveness_returns_200_and_default_readiness_returns_503_unwired() 
         ) as client,
     ):
         live = await client.get("/health/live")
+        live_wrong_method = await client.post("/health/live")
         ready = await client.get("/health/ready")
 
     assert live.status_code == 200
     assert live.json() == {"status": "alive"}
     assert live.headers["x-request-id"]
+
+    assert live_wrong_method.status_code == 405
+    assert live_wrong_method.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
+    assert live_wrong_method.json()["code"] == "METHOD_NOT_ALLOWED"
+    assert "GET" in live_wrong_method.headers.get("allow", "")
 
     assert ready.status_code == 503
     assert ready.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
@@ -132,10 +138,12 @@ def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Pollute environment to prove OpenAPI export does not require DB or cloud credentials.
+    # Pollute environment including malformed values to prove full isolation from env vars.
     monkeypatch.setenv("TP_ENVIRONMENT", "production")
     monkeypatch.setenv("TP_DATABASE_ENABLED", "true")
     monkeypatch.setenv("TP_STORAGE_PROVIDER", "s3")
+    monkeypatch.setenv("TP_HTTP_PORT", "not-a-port")
+    monkeypatch.setenv("TP_DB_POOL_SIZE", "invalid")
 
     out_a = tmp_path / "openapi-a.json"
     out_b = tmp_path / "openapi-b.json"

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 from uuid import uuid4
 
@@ -16,6 +16,12 @@ from travel_partner.platform.observability import get_request_id
 PROBLEM_MEDIA_TYPE = "application/problem+json"
 PROBLEM_TYPE_PREFIX = "urn:travel-partner:problem:"
 PROBLEM_INSTANCE_PREFIX = "urn:travel-partner:request:"
+
+# Allowlist protocol headers preserved from HTTP exceptions without allowing media-type or
+# request-ID spoofing.
+_PRESERVED_PROTOCOL_HEADERS: frozenset[str] = frozenset(
+    {"allow", "www-authenticate", "retry-after", "cache-control", "vary"}
+)
 
 _STATUS_BY_CODE: dict[ErrorCode, int] = {
     ErrorCode.INVALID_HOST: 400,
@@ -159,6 +165,16 @@ def build_problem_details(
     )
 
 
+def _filter_protocol_headers(raw_headers: Mapping[str, str] | None) -> dict[str, str]:
+    if not raw_headers:
+        return {}
+    return {
+        name: value
+        for name, value in raw_headers.items()
+        if name.lower() in _PRESERVED_PROTOCOL_HEADERS
+    }
+
+
 def build_problem_response(
     *,
     code: ErrorCode,
@@ -167,6 +183,7 @@ def build_problem_response(
     status_code: int | None = None,
     title: str | None = None,
     errors: list[ValidationIssue] | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> JSONResponse:
     problem = build_problem_details(
         code=code,
@@ -176,11 +193,13 @@ def build_problem_response(
         title=title,
         errors=errors,
     )
+    response_headers = _filter_protocol_headers(headers)
+    response_headers["X-Request-ID"] = request_id
     return JSONResponse(
         status_code=problem.status,
         content=problem.model_dump(mode="json", exclude_none=True),
         media_type=PROBLEM_MEDIA_TYPE,
-        headers={"X-Request-ID": request_id},
+        headers=response_headers,
     )
 
 
@@ -224,6 +243,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             request_id=request_id,
             status_code=exc.status_code,
             title=exc.title,
+            headers=exc.headers,
         )
 
     @app.exception_handler(RequestValidationError)
@@ -278,6 +298,7 @@ def register_exception_handlers(app: FastAPI) -> None:
             detail=detail,
             request_id=request_id,
             status_code=status_code,
+            headers=exc.headers,
         )
 
     @app.exception_handler(Exception)
