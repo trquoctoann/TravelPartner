@@ -9,6 +9,7 @@ CORE_FORBIDDEN_IMPORTS = {
     "alembic",
     "boto3",
     "botocore",
+    "cryptography",
     "fastapi",
     "httpx",
     "jwt",
