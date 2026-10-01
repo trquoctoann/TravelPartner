@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
+from travel_partner.api.dependencies import get_current_principal
 from travel_partner.api.errors import PROBLEM_MEDIA_TYPE, ProblemDetails
+from travel_partner.core.auth import Principal
 from travel_partner.core.errors import AppError, ErrorCode
 from travel_partner.core.ports import ReadinessChecker
 
@@ -17,6 +19,14 @@ class LivenessResponse(BaseModel):
 
 class ReadinessResponse(BaseModel):
     status: Literal["ready"] = Field(description="Runtime dependency readiness indicator.")
+
+
+class CurrentPrincipalResponse(BaseModel):
+    """Minimal verified identity claims exposed by the foundation auth boundary."""
+
+    issuer: str = Field(description="Trusted token issuer.")
+    subject: str = Field(description="Verified external subject identifier.")
+    scopes: list[str] = Field(description="Sorted list of verified token scopes.")
 
 
 def create_health_router(*, ready_timeout_seconds: float) -> APIRouter:
@@ -80,5 +90,45 @@ def create_health_router(*, ready_timeout_seconds: float) -> APIRouter:
             raise AppError(code=error_code, detail=status.detail)
 
         return ReadinessResponse(status="ready")
+
+    return router
+
+
+def create_identity_router() -> APIRouter:
+    """Create foundation identity verification endpoint protected by Bearer JWT verification."""
+    router = APIRouter(prefix="/api/v1", tags=["Identity"])
+
+    @router.get(
+        "/me",
+        operation_id="getCurrentPrincipal",
+        summary="Return verified caller identity claims",
+        description=(
+            "Verifies the caller Bearer JWT against the trusted JWKS configuration and returns "
+            "minimal identity claims without exposing account lifecycle or membership policies."
+        ),
+        response_model=CurrentPrincipalResponse,
+        responses={
+            401: {
+                "description": "Missing, malformed, expired, or invalid Bearer token.",
+                "model": ProblemDetails,
+                "content": {PROBLEM_MEDIA_TYPE: {}},
+            },
+            503: {
+                "description": (
+                    "Authentication is not configured or the identity provider is unavailable."
+                ),
+                "model": ProblemDetails,
+                "content": {PROBLEM_MEDIA_TYPE: {}},
+            },
+        },
+    )
+    async def get_me(
+        principal: Annotated[Principal, Depends(get_current_principal)],
+    ) -> CurrentPrincipalResponse:
+        return CurrentPrincipalResponse(
+            issuer=principal.issuer,
+            subject=principal.subject,
+            scopes=sorted(principal.scopes),
+        )
 
     return router

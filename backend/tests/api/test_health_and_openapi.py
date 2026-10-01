@@ -162,11 +162,18 @@ def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
     assert text_a == text_b
 
     schema = json.loads(text_a)
-    assert set(schema["paths"].keys()) == {"/health/live", "/health/ready"}
+    assert set(schema["paths"].keys()) == {"/health/live", "/health/ready", "/api/v1/me"}
     assert schema["paths"]["/health/live"]["get"]["operationId"] == "getLiveness"
     assert schema["paths"]["/health/ready"]["get"]["operationId"] == "getReadiness"
+    assert schema["paths"]["/api/v1/me"]["get"]["operationId"] == "getCurrentPrincipal"
     ready_503 = schema["paths"]["/health/ready"]["get"]["responses"]["503"]["content"]
     assert list(ready_503.keys()) == [PROBLEM_MEDIA_TYPE]
+    me_401 = schema["paths"]["/api/v1/me"]["get"]["responses"]["401"]["content"]
+    me_503 = schema["paths"]["/api/v1/me"]["get"]["responses"]["503"]["content"]
+    assert list(me_401.keys()) == [PROBLEM_MEDIA_TYPE]
+    assert list(me_503.keys()) == [PROBLEM_MEDIA_TYPE]
+    assert "BearerAuth" in schema["components"]["securitySchemes"]
+    assert "CurrentPrincipalResponse" in schema["components"]["schemas"]
     assert "ProblemDetails" in schema["components"]["schemas"]
     assert "ValidationIssue" in schema["components"]["schemas"]
 

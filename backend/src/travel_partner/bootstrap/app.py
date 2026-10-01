@@ -19,10 +19,17 @@ from travel_partner.api.middleware import (
     RequestContextMiddleware,
     UnhandledExceptionMiddleware,
 )
-from travel_partner.api.routes import create_health_router
+from travel_partner.api.routes import create_health_router, create_identity_router
 from travel_partner.bootstrap.config import AppSettings, Environment, load_app_settings
+from travel_partner.core.auth import (
+    Authorizer,
+    DenyByDefaultAuthorizer,
+    TokenVerifier,
+    UnconfiguredTokenVerifier,
+)
 from travel_partner.core.clock import Clock, SystemUtcClock
 from travel_partner.core.ports import ReadinessChecker, UnwiredReadinessChecker
+from travel_partner.platform.identity.jwks import JwksTokenVerifier
 from travel_partner.platform.observability import configure_logging, log_event
 
 type HttpClientFactory = Callable[[AppSettings], httpx.AsyncClient]
@@ -36,6 +43,8 @@ class AppResources:
     clock: Clock
     http_client: httpx.AsyncClient
     readiness_checker: ReadinessChecker
+    token_verifier: TokenVerifier
+    authorizer: Authorizer
     closed: bool = False
 
 
@@ -49,11 +58,40 @@ def _default_http_client_factory(settings: AppSettings) -> httpx.AsyncClient:
     return httpx.AsyncClient(timeout=timeout)
 
 
+def _build_token_verifier(
+    settings: AppSettings,
+    *,
+    http_client: httpx.AsyncClient,
+    clock: Clock,
+) -> TokenVerifier:
+    if not settings.auth_enabled:
+        return UnconfiguredTokenVerifier()
+
+    # Validated by AppSettings whenever auth_enabled is True.
+    if settings.auth_issuer is None or settings.auth_jwks_url is None:
+        raise RuntimeError("Auth settings are incomplete despite TP_AUTH_ENABLED=true.")
+
+    return JwksTokenVerifier(
+        http_client=http_client,
+        clock=clock,
+        issuer=settings.auth_issuer,
+        audience=settings.auth_audience,
+        jwks_url=settings.auth_jwks_url,
+        algorithms=[alg.value for alg in settings.auth_algorithms],
+        jwks_ttl_seconds=settings.auth_jwks_ttl_seconds,
+        jwks_refresh_cooldown_seconds=settings.auth_jwks_refresh_cooldown_seconds,
+        clock_skew_seconds=settings.auth_clock_skew_seconds,
+        fetch_timeout_seconds=settings.http_read_timeout_seconds,
+    )
+
+
 def create_app(
     settings: AppSettings | None = None,
     *,
     clock: Clock | None = None,
     readiness_checker: ReadinessChecker | None = None,
+    token_verifier: TokenVerifier | None = None,
+    authorizer: Authorizer | None = None,
     http_client_factory: HttpClientFactory | None = None,
 ) -> FastAPI:
     """Build the FastAPI application without triggering I/O or cloud calls at creation time."""
@@ -66,6 +104,7 @@ def create_app(
     resolved_checker = (
         readiness_checker if readiness_checker is not None else UnwiredReadinessChecker()
     )
+    resolved_authorizer = authorizer if authorizer is not None else DenyByDefaultAuthorizer()
     client_factory = (
         http_client_factory if http_client_factory is not None else _default_http_client_factory
     )
@@ -75,14 +114,27 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         http_client = client_factory(resolved_settings)
+        active_verifier = (
+            token_verifier
+            if token_verifier is not None
+            else _build_token_verifier(
+                resolved_settings,
+                http_client=http_client,
+                clock=resolved_clock,
+            )
+        )
         resources = AppResources(
             settings=resolved_settings,
             clock=resolved_clock,
             http_client=http_client,
             readiness_checker=resolved_checker,
+            token_verifier=active_verifier,
+            authorizer=resolved_authorizer,
         )
         application.state.resources = resources
         application.state.readiness_checker = resolved_checker
+        application.state.token_verifier = active_verifier
+        application.state.authorizer = resolved_authorizer
         log_event(
             logger,
             logging.INFO,
@@ -98,6 +150,8 @@ def create_app(
                 resources.closed = True
                 application.state.resources = None
                 application.state.readiness_checker = None
+                application.state.token_verifier = None
+                application.state.authorizer = None
                 log_event(logger, logging.INFO, "app.stopped")
 
     app = FastAPI(
@@ -112,11 +166,14 @@ def create_app(
     app.state.settings = resolved_settings
     app.state.resources = None
     app.state.readiness_checker = None
+    app.state.token_verifier = None
+    app.state.authorizer = None
 
     register_exception_handlers(app)
     app.include_router(
         create_health_router(ready_timeout_seconds=resolved_settings.ready_timeout_seconds)
     )
+    app.include_router(create_identity_router())
 
     # Starlette wraps middleware in reverse registration order:
     # RequestContextMiddleware (outer) -> CORSMiddleware -> UnhandledExceptionMiddleware (inner).
@@ -142,7 +199,7 @@ def create_app(
 
 
 def _attach_problem_details_openapi(app: FastAPI) -> None:
-    """Normalize 503 problem responses to application/problem+json in deterministic OpenAPI."""
+    """Normalize RFC 9457 error responses to application/problem+json in deterministic OpenAPI."""
     original_openapi = app.openapi
 
     def custom_openapi() -> dict[str, object]:
@@ -170,9 +227,10 @@ def _attach_problem_details_openapi(app: FastAPI) -> None:
                 responses = operation.get("responses", {})
                 if not isinstance(responses, dict):
                     continue
-                problem_resp = responses.get("503")
-                if isinstance(problem_resp, dict):
-                    content = problem_resp.get("content", {})
+                for response_obj in responses.values():
+                    if not isinstance(response_obj, dict):
+                        continue
+                    content = response_obj.get("content", {})
                     if isinstance(content, dict) and PROBLEM_MEDIA_TYPE in content:
                         # Remove FastAPI's auto-added application/json entry on RFC 9457 responses.
                         content.pop("application/json", None)
