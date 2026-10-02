@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import Protocol
+from types import TracebackType
+from typing import Protocol, Self
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,3 +29,20 @@ class UnwiredReadinessChecker:
             code="READINESS_UNWIRED",
             detail="Database and schema readiness checks are not wired in this build.",
         )
+
+
+class UnitOfWork(Protocol):
+    """Explicit transaction boundary owned by application use cases."""
+
+    async def __aenter__(self) -> Self: ...
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None: ...
+
+    async def commit(self) -> None: ...
+
+    async def rollback(self) -> None: ...

@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import subprocess
+import sys
+from pathlib import Path
+from uuid import uuid4
+
+import psycopg
+import pytest
+from alembic.config import Config as AlembicConfig
+from alembic.script import ScriptDirectory
+from sqlalchemy import Column, Integer, MetaData, String, Table, insert, select, text
+from sqlalchemy.exc import ProgrammingError
+
+from travel_partner.platform.database import create_async_db_engine, create_session_factory
+from travel_partner.platform.schema_manifest import load_schema_manifest
+from travel_partner.platform.uow import SqlAlchemyUnitOfWork
+
+pytestmark = pytest.mark.integration
+
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _run_alembic(migrator_db_url: str, *args: str) -> subprocess.CompletedProcess[str]:
+    # Strip unrelated TP_* variables to prove migration CLI depends solely on MigratorSettings.
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("TP_")}
+    clean_env["TP_DB_MIGRATOR_URL"] = migrator_db_url
+    return subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "alembic", *args],
+        cwd=BACKEND_ROOT,
+        env=clean_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_schema_manifest_matches_reviewed_alembic_head() -> None:
+    manifest = load_schema_manifest()
+    alembic_cfg = AlembicConfig(str(BACKEND_ROOT / "alembic.ini"))
+    script_dir = ScriptDirectory.from_config(alembic_cfg)
+    heads = script_dir.get_heads()
+    assert len(heads) == 1
+    assert heads[0] in manifest.compatible_revisions
+    assert manifest.minimum_revision in manifest.compatible_revisions
+
+
+async def test_alembic_migration_from_clean_state_and_readonly_version_table(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    # Start from a clean base, upgrade to head, verify downgrade/re-upgrade reversibility.
+    down = _run_alembic(migrator_db_url, "downgrade", "base")
+    assert down.returncode == 0, down.stderr
+
+    up = _run_alembic(migrator_db_url, "upgrade", "head")
+    assert up.returncode == 0, up.stderr
+
+    manifest = load_schema_manifest()
+    app_engine = create_async_db_engine(
+        app_db_url,
+        pool_size=2,
+        max_overflow=0,
+        connect_timeout_seconds=3.0,
+    )
+    try:
+        async with app_engine.connect() as conn:
+            revision = await conn.scalar(text("SELECT version_num FROM public.alembic_version"))
+        assert isinstance(revision, str)
+        assert revision in manifest.compatible_revisions
+
+        # Runtime app role must not be allowed to modify alembic_version.
+        with pytest.raises(ProgrammingError) as exc_info:
+            async with app_engine.begin() as conn:
+                await conn.execute(text("DELETE FROM public.alembic_version"))
+        assert isinstance(exc_info.value.orig, psycopg.errors.InsufficientPrivilege)
+    finally:
+        await app_engine.dispose()
+
+
+async def test_uow_commit_rollback_uncommitted_and_cancellation_release_connections(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    migrator_engine = create_async_db_engine(
+        migrator_db_url,
+        pool_size=1,
+        max_overflow=0,
+        connect_timeout_seconds=3.0,
+    )
+    # Single-connection pool proves rollback/cancellation always releases the connection back.
+    app_engine = create_async_db_engine(
+        app_db_url,
+        pool_size=1,
+        max_overflow=0,
+        connect_timeout_seconds=2.0,
+    )
+    session_factory = create_session_factory(app_engine)
+
+    scratch_name = f"_uow_test_{uuid4().hex[:12]}"
+    metadata = MetaData()
+    scratch_table = Table(
+        scratch_name,
+        metadata,
+        Column("id", Integer, primary_key=True),
+        Column("label", String(64), nullable=False),
+        schema="public",
+    )
+
+    try:
+        async with migrator_engine.begin() as mig_conn:
+            await mig_conn.run_sync(metadata.create_all)
+
+        # 1. Explicit commit persists the write.
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            await uow.session.execute(insert(scratch_table).values(id=1, label="committed"))
+            await uow.commit()
+
+        # 2. Clean exit without commit rolls back (never auto-commits).
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            await uow.session.execute(insert(scratch_table).values(id=2, label="uncommitted"))
+
+        # 3. Exception rolls back and releases the connection.
+        with pytest.raises(RuntimeError, match="abort-uow"):
+            async with SqlAlchemyUnitOfWork(session_factory) as uow:
+                await uow.session.execute(insert(scratch_table).values(id=3, label="failed"))
+                raise RuntimeError("abort-uow")
+
+        # 4. Task cancellation mid-transaction rolls back and releases the connection to the pool.
+        inserted_event = asyncio.Event()
+        release_event = asyncio.Event()
+
+        async def _cancelled_writer() -> None:
+            async with SqlAlchemyUnitOfWork(session_factory) as uow:
+                await uow.session.execute(insert(scratch_table).values(id=4, label="cancelled"))
+                await uow.session.flush()
+                inserted_event.set()
+                await release_event.wait()
+                await uow.commit()  # pragma: no cover
+
+        task = asyncio.create_task(_cancelled_writer())
+        await inserted_event.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Pool size is 1 with max_overflow=0: succeeding here proves zero leaked connections.
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            rows = (
+                await uow.session.execute(
+                    select(scratch_table.c.id, scratch_table.c.label).order_by(scratch_table.c.id)
+                )
+            ).all()
+        assert rows == [(1, "committed")]
+    finally:
+        async with migrator_engine.begin() as mig_conn:
+            await mig_conn.run_sync(metadata.drop_all)
+        await app_engine.dispose()
+        await migrator_engine.dispose()
+
+
+async def test_uow_isolates_concurrent_tasks_and_transaction_local_settings(
+    app_db_url: str,
+) -> None:
+    app_engine = create_async_db_engine(
+        app_db_url,
+        pool_size=2,
+        max_overflow=0,
+        connect_timeout_seconds=3.0,
+    )
+    session_factory = create_session_factory(app_engine)
+
+    try:
+        # Concurrent tasks each receive an isolated AsyncSession without sharing transaction state.
+        async def _run_isolated(actor_label: str) -> tuple[int, str | None]:
+            async with SqlAlchemyUnitOfWork(session_factory) as uow:
+                session_id = id(uow.session)
+                await uow.session.execute(
+                    text("SELECT set_config('app.test_actor', :actor, true)"),
+                    {"actor": actor_label},
+                )
+                await asyncio.sleep(0.02)
+                observed = await uow.session.scalar(
+                    text("SELECT current_setting('app.test_actor', true)")
+                )
+                await uow.commit()
+                return session_id, str(observed) if observed is not None else None
+
+        results = await asyncio.gather(
+            _run_isolated("actor-1"),
+            _run_isolated("actor-2"),
+            _run_isolated("actor-3"),
+            _run_isolated("actor-4"),
+        )
+        session_ids = {sid for sid, _ in results}
+        assert len(session_ids) == 4
+        assert [actor for _, actor in results] == ["actor-1", "actor-2", "actor-3", "actor-4"]
+
+        # Transaction-local settings (SET LOCAL / set_config(..., true)) must not leak on reuse.
+        async with SqlAlchemyUnitOfWork(session_factory) as uow:
+            leaked = await uow.session.scalar(
+                text("SELECT current_setting('app.test_actor', true)")
+            )
+            assert leaked in (None, "")
+    finally:
+        await app_engine.dispose()
