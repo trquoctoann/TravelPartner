@@ -5,11 +5,15 @@ on:
     paths:
       - "backend/**"
       - "contracts/**"
+      - "infra/postgres/**"
+      - "docker-compose.yml"
       - ".github/workflows/backend-ci.yml"
   pull_request:
     paths:
       - "backend/**"
       - "contracts/**"
+      - "infra/postgres/**"
+      - "docker-compose.yml"
       - ".github/workflows/backend-ci.yml"
 
 permissions:
@@ -38,16 +42,59 @@ jobs:
           uv run --no-sync python -c "import sys; assert sys.version_info[:2] == (3, 14); assert sys._is_gil_enabled() is True"
 
       - name: Lint with Ruff
-        run: uv run --no-sync ruff check src tests scripts
+        run: uv run --no-sync ruff check src tests scripts migrations
 
       - name: Check formatting with Ruff
-        run: uv run --no-sync ruff format --check src tests scripts
+        run: uv run --no-sync ruff format --check src tests scripts migrations
 
       - name: Typecheck with mypy
         run: uv run --no-sync mypy src tests scripts
 
-      - name: Run unit, API, and architecture tests
-        run: uv run --no-sync pytest
+      - name: Run fast unit, API, and architecture tests
+        run: uv run --no-sync pytest -m "not integration"
 
       - name: Verify OpenAPI contract has no drift
         run: uv run --no-sync python scripts/export_openapi.py --check
+
+  backend-db-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:17-3.5-alpine
+        env:
+          POSTGRES_DB: travel_partner
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_ci_test_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d travel_partner"
+          --health-interval=3s
+          --health-timeout=3s
+          --health-retries=20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install and verify locked Python and dependencies
+        run: uv sync --locked
+
+      - name: Bootstrap PostGIS extension and least-privilege roles
+        env:
+          CI_SUPERUSER_DSN: postgresql://postgres:postgres_ci_test_only@127.0.0.1:5432/travel_partner
+        run: |
+          uv run --no-sync python -c "import os, pathlib, psycopg; sql = pathlib.Path('../infra/postgres/init/01-roles.sql').read_text(encoding='utf-8'); conn = psycopg.connect(os.environ['CI_SUPERUSER_DSN'], autocommit=True); conn.execute(sql); conn.close()"
+
+      - name: Run PostgreSQL/PostGIS integration tests
+        env:
+          TP_TEST_DATABASE_URL: postgresql+psycopg://tp_app:tp_app_local_dev@127.0.0.1:5432/travel_partner
+          TP_TEST_MIGRATOR_URL: postgresql+psycopg://tp_migrator:tp_migrator_local_dev@127.0.0.1:5432/travel_partner
+        run: uv run --no-sync pytest -m integration -v

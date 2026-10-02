@@ -48,8 +48,9 @@ def create_health_router(*, ready_timeout_seconds: float) -> APIRouter:
         operation_id="getReadiness",
         summary="Check API dependency readiness",
         description=(
-            "Reports whether required runtime dependencies are ready. Returns HTTP 503 with "
-            "READINESS_UNWIRED until database and schema checks are wired."
+            "Reports whether database connectivity and build-manifest schema revision checks "
+            "pass within the bounded timeout. Returns HTTP 503 with READINESS_UNWIRED when "
+            "database checks are disabled."
         ),
         response_model=ReadinessResponse,
         responses={
