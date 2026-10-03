@@ -32,8 +32,12 @@ BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _run_alembic(migrator_db_url: str, *args: str) -> subprocess.CompletedProcess[str]:
-    # Strip unrelated TP_* variables to prove migration CLI depends solely on MigratorSettings.
-    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("TP_")}
+    # Strip unrelated TP_* and libpq PG* variables so migration CLI uses only TP_DB_MIGRATOR_URL.
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("TP_") and not k.upper().startswith("PG")
+    }
     clean_env["TP_DB_MIGRATOR_URL"] = migrator_db_url
     return subprocess.run(  # noqa: S603
         [sys.executable, "-m", "alembic", *args],
@@ -119,6 +123,73 @@ async def test_alembic_migration_from_clean_state_and_readonly_version_table(
         assert isinstance(exc_info.value.orig, psycopg.errors.InsufficientPrivilege)
     finally:
         await app_engine.dispose()
+
+
+def test_alembic_compare_metadata_tracks_ordinary_public_layer_table(
+    migrator_db_url: str,
+) -> None:
+    """An ordinary non-extension table named `public.layer` must never be hidden by filters."""
+    app_metadata = MetaData()
+    Table(
+        "layer",
+        app_metadata,
+        Column("id", Integer, primary_key=True),
+        Column("label", String(64), nullable=False),
+    )
+
+    explicit_schema_metadata = MetaData()
+    Table(
+        "layer",
+        explicit_schema_metadata,
+        Column("id", Integer, primary_key=True),
+        Column("label", String(64), nullable=False),
+        schema="public",
+    )
+
+    sync_engine = create_engine(migrator_db_url, echo=False)
+    try:
+        # Use explicit `public` schema DDL so checkfirst/drop never collides with `topology.layer`.
+        with sync_engine.begin() as conn:
+            explicit_schema_metadata.create_all(conn)
+
+        with sync_engine.connect() as conn:
+            ext_relations = load_extension_owned_relations(conn)
+            include_name, include_object = build_alembic_include_filters(ext_relations)
+
+            # Default-schema comparison: matching `public.layer` produces zero diff.
+            default_ctx = MigrationContext.configure(
+                conn,
+                opts={
+                    "include_name": include_name,
+                    "include_object": include_object,
+                    "compare_type": True,
+                    "compare_server_default": True,
+                },
+            )
+            assert compare_metadata(default_ctx, app_metadata) == []
+
+            # Empty Base.metadata must detect `public.layer` removal while still ignoring PostGIS.
+            drift = compare_metadata(default_ctx, Base.metadata)
+            assert len(drift) == 1
+            assert drift[0][0] == "remove_table"
+            assert drift[0][1].name == "layer"
+
+            # Explicit schema comparison (`include_schemas=True`) also matches `public.layer`.
+            schema_ctx = MigrationContext.configure(
+                conn,
+                opts={
+                    "include_name": include_name,
+                    "include_object": include_object,
+                    "include_schemas": True,
+                    "compare_type": True,
+                    "compare_server_default": True,
+                },
+            )
+            assert compare_metadata(schema_ctx, explicit_schema_metadata) == []
+    finally:
+        with sync_engine.begin() as conn:
+            explicit_schema_metadata.drop_all(conn)
+        sync_engine.dispose()
 
 
 async def test_uow_commit_rollback_uncommitted_and_cancellation_release_connections(

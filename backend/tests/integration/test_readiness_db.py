@@ -21,7 +21,11 @@ BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _run_alembic(migrator_db_url: str, *args: str) -> subprocess.CompletedProcess[str]:
-    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("TP_")}
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("TP_") and not k.upper().startswith("PG")
+    }
     clean_env["TP_DB_MIGRATOR_URL"] = migrator_db_url
     return subprocess.run(  # noqa: S603
         [sys.executable, "-m", "alembic", *args],

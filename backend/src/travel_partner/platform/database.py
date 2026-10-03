@@ -17,36 +17,74 @@ from sqlalchemy.ext.asyncio import (
 from travel_partner.core.ports import ReadinessStatus
 from travel_partner.platform.observability import log_event
 
-# Extension schemas and fallback PostGIS table names excluded from Alembic autogenerate diffs.
+# System and PostGIS extension schemas excluded from Alembic schema reflection.
 _EXTENSION_IGNORED_SCHEMAS: frozenset[str] = frozenset(
     {"topology", "tiger", "tiger_data", "pg_catalog", "information_schema"}
 )
-_EXTENSION_FALLBACK_TABLES: frozenset[str] = frozenset(
-    {"spatial_ref_sys", "geometry_columns", "geography_columns", "topology", "layer"}
+# Schema-qualified fallback exclusions used only when live pg_depend inspection is unavailable.
+_EXTENSION_FALLBACK_RELATIONS: frozenset[tuple[str | None, str]] = frozenset(
+    {
+        (None, "spatial_ref_sys"),
+        ("public", "spatial_ref_sys"),
+        (None, "geometry_columns"),
+        ("public", "geometry_columns"),
+        (None, "geography_columns"),
+        ("public", "geography_columns"),
+        ("topology", "topology"),
+        ("topology", "layer"),
+    }
+)
+_ALEMBIC_VERSION_RELATIONS: frozenset[tuple[str | None, str]] = frozenset(
+    {(None, "alembic_version"), ("public", "alembic_version")}
 )
 
 
-def load_extension_owned_relations(connection: Connection) -> frozenset[tuple[str, str]]:
-    """Query pg_depend for all relations owned by installed extensions such as PostGIS."""
+def load_extension_owned_relations(connection: Connection) -> frozenset[tuple[str | None, str]]:
+    """Query pg_depend for extension-owned relations by schema and search_path visibility.
+
+    Each extension relation is keyed by `(schema, relname)` and, when `pg_table_is_visible(c.oid)`
+    is true, also by `(None, relname)` so default-schema Alembic reflection skips visible extension
+    tables (e.g. `topology.layer` when `topology` is on `search_path`) without hiding ordinary
+    application tables such as `public.layer` that shadow them.
+    """
     rows = connection.execute(
         text(
-            "SELECT n.nspname, c.relname "
+            "SELECT n.nspname, c.relname, pg_table_is_visible(c.oid) "
             "FROM pg_depend d "
             "JOIN pg_class c ON d.objid = c.oid "
             "JOIN pg_namespace n ON c.relnamespace = n.oid "
             "WHERE d.deptype = 'e'"
         )
     ).all()
-    return frozenset((str(row[0]), str(row[1])) for row in rows)
+    relations: set[tuple[str | None, str]] = set()
+    for schema_name, rel_name, is_visible in rows:
+        schema_str = str(schema_name)
+        rel_str = str(rel_name)
+        relations.add((schema_str, rel_str))
+        if bool(is_visible):
+            relations.add((None, rel_str))
+    return frozenset(relations)
 
 
 def build_alembic_include_filters(
-    extension_relations: frozenset[tuple[str, str]] = frozenset(),
+    extension_relations: frozenset[tuple[str | None, str]] | None = None,
 ) -> tuple[
     Callable[[str | None, str, Mapping[str, str | None]], bool],
     Callable[[Any, str | None, str, bool, Any], bool],
 ]:
     """Build Alembic include_name and include_object filters that ignore extension-owned objects."""
+    excluded_relations = (
+        _EXTENSION_FALLBACK_RELATIONS if extension_relations is None else extension_relations
+    )
+
+    def _is_excluded_table(schema: str | None, name: str | None) -> bool:
+        if schema in _EXTENSION_IGNORED_SCHEMAS:
+            return True
+        if name is None:
+            return False
+        if (schema, name) in _ALEMBIC_VERSION_RELATIONS:
+            return True
+        return (schema, name) in excluded_relations
 
     def include_name(
         name: str | None,
@@ -55,13 +93,8 @@ def build_alembic_include_filters(
     ) -> bool:
         if type_ == "schema":
             return name not in _EXTENSION_IGNORED_SCHEMAS
-        if type_ == "table" and name is not None:
-            if name == "alembic_version" or name in _EXTENSION_FALLBACK_TABLES:
-                return False
-            schema = parent_names.get("schema_name") or "public"
-            if schema in _EXTENSION_IGNORED_SCHEMAS:
-                return False
-            return (schema, name) not in extension_relations
+        if type_ == "table":
+            return not _is_excluded_table(parent_names.get("schema_name"), name)
         return True
 
     def include_object(
@@ -75,23 +108,14 @@ def build_alembic_include_filters(
         if not reflected:
             return True
         if type_ == "table":
-            schema = getattr(obj, "schema", None) or "public"
-            if schema in _EXTENSION_IGNORED_SCHEMAS:
-                return False
-            if name in _EXTENSION_FALLBACK_TABLES or name == "alembic_version":
-                return False
-            return name is None or (schema, name) not in extension_relations
+            return not _is_excluded_table(getattr(obj, "schema", None), name)
 
         parent_table = getattr(obj, "table", None)
         if parent_table is not None:
-            table_schema = getattr(parent_table, "schema", None) or "public"
-            table_name = getattr(parent_table, "name", None)
-            if table_schema in _EXTENSION_IGNORED_SCHEMAS:
-                return False
-            if table_name in _EXTENSION_FALLBACK_TABLES or table_name == "alembic_version":
-                return False
-            if table_name is not None and (table_schema, table_name) in extension_relations:
-                return False
+            return not _is_excluded_table(
+                getattr(parent_table, "schema", None),
+                getattr(parent_table, "name", None),
+            )
         return True
 
     return include_name, include_object

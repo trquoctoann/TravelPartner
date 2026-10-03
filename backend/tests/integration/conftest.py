@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
-from urllib.parse import urlparse
+import re
+from collections.abc import Mapping
 
 import pytest
+from sqlalchemy.engine import make_url
 
 DEFAULT_LOCAL_APP_DB_URL = (
     "postgresql+psycopg://tp_app:tp_app_local_dev@127.0.0.1:5432/travel_partner_test"
@@ -11,28 +13,113 @@ DEFAULT_LOCAL_APP_DB_URL = (
 DEFAULT_LOCAL_MIGRATOR_DB_URL = (
     "postgresql+psycopg://tp_migrator:tp_migrator_local_dev@127.0.0.1:5432/travel_partner_test"
 )
+_ALLOWED_DRIVERS: frozenset[str] = frozenset({"postgresql+psycopg", "postgresql"})
 _LOCAL_SAFE_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+# Query parameters that override or redirect SQLAlchemy/libpq connection targets.
+_FORBIDDEN_TARGET_QUERY_PARAMS: frozenset[str] = frozenset(
+    {
+        "conninfo",
+        "database",
+        "dbname",
+        "dsn",
+        "host",
+        "hostaddr",
+        "pgservice",
+        "port",
+        "service",
+        "servicefile",
+    }
+)
+# Ambient libpq variables that can silently redirect even an explicit host/dbname URL.
+_FORBIDDEN_PG_ENV_OVERRIDES: tuple[str, ...] = ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE")
+
+
+def assert_no_unsafe_pg_env_overrides(env: Mapping[str, str] | None = None) -> None:
+    """Refuse ambient libpq target override variables that bypass URL host/database checks."""
+    source = os.environ if env is None else env
+    for key in _FORBIDDEN_PG_ENV_OVERRIDES:
+        if source.get(key, "").strip():
+            raise ValueError(
+                f"Refusing to run integration tests while libpq override variable {key!r} is set."
+            )
 
 
 def assert_safe_test_database_url(url: str, *, allow_remote: bool = False) -> None:
-    """Refuse to run destructive integration tests against non-test or unexpected remote DBs."""
-    parsed = urlparse(url.strip())
-    db_name = parsed.path.lstrip("/")
-    host = (parsed.hostname or "").lower()
-    if not db_name or not (db_name.endswith("_test") or db_name == "test"):
+    """Refuse to run destructive integration tests against non-test or redirected DB targets."""
+    raw = url.strip()
+    if not raw:
+        raise ValueError("Refusing to run integration tests with an empty database URL.")
+
+    try:
+        parsed = make_url(raw)
+    except Exception:
         raise ValueError(
-            f"Refusing to run integration tests against non-test database {db_name!r}; "
+            "Refusing to run integration tests with an invalid database URL."
+        ) from None
+
+    if parsed.drivername not in _ALLOWED_DRIVERS:
+        raise ValueError(
+            f"Refusing to run integration tests with unsupported database driver "
+            f"{parsed.drivername!r}; expected PostgreSQL."
+        )
+
+    for raw_key in parsed.query:
+        if raw_key.lower() in _FORBIDDEN_TARGET_QUERY_PARAMS:
+            raise ValueError(
+                f"Refusing test database URL with connection-target query parameter {raw_key!r}; "
+                "specify host, port, and test database name solely in the URL authority and path."
+            )
+
+    dialect = parsed.get_dialect()()
+    _, connect_kwargs = dialect.create_connect_args(parsed)
+    for key in connect_kwargs:
+        key_lower = str(key).lower()
+        if key_lower in _FORBIDDEN_TARGET_QUERY_PARAMS and key_lower not in {
+            "dbname",
+            "host",
+            "port",
+        }:
+            raise ValueError(
+                f"Refusing test database URL with effective target override argument {key!r}."
+            )
+
+    effective_db = connect_kwargs.get("dbname")
+    if (
+        not isinstance(effective_db, str)
+        or effective_db != parsed.database
+        or not _SAFE_DB_NAME_RE.fullmatch(effective_db)
+        or not (effective_db.endswith("_test") or effective_db == "test")
+    ):
+        raise ValueError(
+            f"Refusing to run integration tests against non-test database {effective_db!r}; "
             "use a dedicated '*_test' database such as 'travel_partner_test'."
         )
-    if not allow_remote and host not in _LOCAL_SAFE_HOSTS:
+
+    effective_host = connect_kwargs.get("host")
+    if (
+        not isinstance(effective_host, str)
+        or not effective_host
+        or effective_host != parsed.host
+        or "," in effective_host
+        or any(ch.isspace() for ch in effective_host)
+    ):
         raise ValueError(
-            f"Refusing to run destructive integration tests against non-local host {host!r}; "
-            "set TP_ALLOW_REMOTE_TEST_DB=1 only for disposable remote CI databases."
+            f"Refusing to run integration tests against ambiguous or empty host {effective_host!r}."
+        )
+
+    normalized_host = effective_host.strip("[]").lower()
+    if not allow_remote and normalized_host not in _LOCAL_SAFE_HOSTS:
+        raise ValueError(
+            f"Refusing to run destructive integration tests against non-local host "
+            f"{normalized_host!r}; set TP_ALLOW_REMOTE_TEST_DB=1 only for disposable remote CI "
+            "databases."
         )
 
 
 @pytest.fixture(scope="session")
 def app_db_url() -> str:
+    assert_no_unsafe_pg_env_overrides()
     url = os.environ.get("TP_TEST_DATABASE_URL", DEFAULT_LOCAL_APP_DB_URL)
     assert_safe_test_database_url(
         url,
@@ -43,6 +130,7 @@ def app_db_url() -> str:
 
 @pytest.fixture(scope="session")
 def migrator_db_url() -> str:
+    assert_no_unsafe_pg_env_overrides()
     url = os.environ.get("TP_TEST_MIGRATOR_URL", DEFAULT_LOCAL_MIGRATOR_DB_URL)
     assert_safe_test_database_url(
         url,
