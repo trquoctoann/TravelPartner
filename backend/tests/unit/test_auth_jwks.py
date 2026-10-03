@@ -382,3 +382,135 @@ async def test_unconfigured_verifier_and_deny_by_default_authorizer() -> None:
     with pytest.raises(AppError) as forbid_exc:
         await require_authorized(authorizer, request)
     assert forbid_exc.value.code == ErrorCode.FORBIDDEN
+
+
+async def test_failed_cold_and_expired_jwks_fetches_apply_bounded_backoff() -> None:
+    now = datetime(2026, 10, 20, 12, 0, tzinfo=UTC)
+    clock = FixedClock(now)
+    ec_priv, ec_jwk = _make_ec_keypair("ec-1")
+    token = _sign_jwt(ec_priv, alg="ES256", kid="ec-1", claims=_base_claims(now))
+
+    upstream_status = 500
+    fetch_count = 0
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal fetch_count
+        fetch_count += 1
+        if upstream_status != 200:
+            return httpx.Response(upstream_status, text="upstream failure")
+        return httpx.Response(200, json={"keys": [ec_jwk]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        verifier = JwksTokenVerifier(
+            http_client=client,
+            clock=clock,
+            issuer=ISSUER,
+            audience=AUDIENCE,
+            jwks_url=JWKS_URL,
+            algorithms=("ES256",),
+            jwks_ttl_seconds=300,
+            jwks_refresh_cooldown_seconds=30,
+        )
+
+        # Cold cache outage: 5 requests at the same clock instant trigger only 1 upstream fetch.
+        for _ in range(5):
+            with pytest.raises(AppError) as exc_info:
+                await verifier.verify(token)
+            assert exc_info.value.code == ErrorCode.DEPENDENCY_UNAVAILABLE
+        assert fetch_count == 1
+
+        # After cooldown elapses and provider recovers, verification succeeds cleanly.
+        upstream_status = 200
+        clock.advance(timedelta(seconds=31))
+        principal = await verifier.verify(token)
+        assert principal.subject == "user-subject-001"
+        assert fetch_count == 2
+
+        # Expired cache outage: 5 requests at the same instant trigger only 1 retry fetch.
+        upstream_status = 500
+        clock.advance(timedelta(seconds=301))
+        later_token = _sign_jwt(
+            ec_priv,
+            alg="ES256",
+            kid="ec-1",
+            claims=_base_claims(clock.now()),
+        )
+        for _ in range(5):
+            with pytest.raises(AppError) as exc_info:
+                await verifier.verify(later_token)
+            assert exc_info.value.code == ErrorCode.DEPENDENCY_UNAVAILABLE
+        assert fetch_count == 3
+
+
+async def test_non_finite_and_overflowing_token_dates_fail_with_401() -> None:
+    now = datetime(2026, 10, 20, 12, 0, tzinfo=UTC)
+    clock = FixedClock(now)
+    ec_priv, ec_jwk = _make_ec_keypair("ec-1")
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"keys": [ec_jwk]})
+
+    bad_date_payloads = [
+        _base_claims(now, exp=float("nan")),
+        _base_claims(now, exp=float("inf")),
+        _base_claims(now, exp=float("-inf")),
+        _base_claims(now, nbf=float("nan")),
+        _base_claims(now, nbf=float("inf")),
+        _base_claims(now, exp=10**400),
+        _base_claims(now, nbf=10**400),
+        _base_claims(now, exp=True),
+        _base_claims(now, nbf=False),
+    ]
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        verifier = JwksTokenVerifier(
+            http_client=client,
+            clock=clock,
+            issuer=ISSUER,
+            audience=AUDIENCE,
+            jwks_url=JWKS_URL,
+            algorithms=("ES256",),
+        )
+        for claims in bad_date_payloads:
+            signed_token = _sign_jwt(ec_priv, alg="ES256", kid="ec-1", claims=claims)
+            with pytest.raises(AppError) as exc_info:
+                await verifier.verify(signed_token)
+            assert exc_info.value.code == ErrorCode.UNAUTHENTICATED
+
+
+async def test_whitespace_padded_subject_is_rejected_without_merging_identities() -> None:
+    now = datetime(2026, 10, 20, 12, 0, tzinfo=UTC)
+    clock = FixedClock(now)
+    ec_priv, ec_jwk = _make_ec_keypair("ec-1")
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"keys": [ec_jwk]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        verifier = JwksTokenVerifier(
+            http_client=client,
+            clock=clock,
+            issuer=ISSUER,
+            audience=AUDIENCE,
+            jwks_url=JWKS_URL,
+            algorithms=("ES256",),
+        )
+        canonical = _sign_jwt(
+            ec_priv,
+            alg="ES256",
+            kid="ec-1",
+            claims=_base_claims(now, sub="subject-1"),
+        )
+        principal = await verifier.verify(canonical)
+        assert principal.subject == "subject-1"
+
+        for noncanonical_sub in (" subject-1 ", "subject-1 ", " subject-1", "\tsubject-1"):
+            bad_token = _sign_jwt(
+                ec_priv,
+                alg="ES256",
+                kid="ec-1",
+                claims=_base_claims(now, sub=noncanonical_sub),
+            )
+            with pytest.raises(AppError) as exc_info:
+                await verifier.verify(bad_token)
+            assert exc_info.value.code == ErrorCode.UNAUTHENTICATED

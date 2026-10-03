@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -105,7 +106,13 @@ def _extract_scopes(claims: dict[str, Any]) -> frozenset[str]:
 def _parse_numeric_claim(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        numeric = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(numeric):
+        return None
+    return numeric
 
 
 class JwksTokenVerifier:
@@ -161,6 +168,7 @@ class JwksTokenVerifier:
         self._keys_by_kid: dict[str, _CachedJwkEntry] = {}
         self._fetched_at: datetime | None = None
         self._last_refresh_attempt_at: datetime | None = None
+        self._last_failed_fetch_at: datetime | None = None
 
     async def verify(self, token: str) -> Principal:
         cleaned = token.strip()
@@ -209,25 +217,41 @@ class JwksTokenVerifier:
 
         now_ts = self._clock.now().timestamp()
         exp_ts = _parse_numeric_claim(claims.get("exp"))
-        if exp_ts is None or now_ts > exp_ts + self._clock_skew_seconds:
+        if (
+            exp_ts is None
+            or not math.isfinite(exp_ts + self._clock_skew_seconds)
+            or now_ts > exp_ts + self._clock_skew_seconds
+        ):
             raise _unauthenticated()
 
         if "nbf" in claims:
             nbf_ts = _parse_numeric_claim(claims.get("nbf"))
-            if nbf_ts is None or now_ts + self._clock_skew_seconds < nbf_ts:
+            if (
+                nbf_ts is None
+                or not math.isfinite(nbf_ts)
+                or now_ts + self._clock_skew_seconds < nbf_ts
+            ):
                 raise _unauthenticated()
 
         subject = claims.get("sub")
         issuer = claims.get("iss")
-        if not isinstance(subject, str) or not subject.strip() or issuer != self._issuer:
+        # Reject whitespace-padded subjects instead of trimming so distinct identities never merge.
+        if (
+            not isinstance(subject, str)
+            or not subject
+            or subject != subject.strip()
+            or issuer != self._issuer
+        ):
             raise _unauthenticated()
 
         raw_jti = claims.get("jti")
-        token_id = raw_jti.strip() if isinstance(raw_jti, str) and raw_jti.strip() else None
+        token_id = (
+            raw_jti if isinstance(raw_jti, str) and raw_jti and raw_jti == raw_jti.strip() else None
+        )
 
         return Principal(
             issuer=self._issuer,
-            subject=subject.strip(),
+            subject=subject,
             scopes=_extract_scopes(claims),
             token_id=token_id,
         )
@@ -237,6 +261,12 @@ class JwksTokenVerifier:
             now = self._clock.now()
             cache_expired = self._fetched_at is None or (now - self._fetched_at) >= self._jwks_ttl
             if cache_expired:
+                # Apply bounded backoff after failed cold/expired fetches to prevent amplification.
+                if (
+                    self._last_failed_fetch_at is not None
+                    and (now - self._last_failed_fetch_at) < self._refresh_cooldown
+                ):
+                    raise _provider_unavailable()
                 await self._fetch_jwks(now)
                 return self._keys_by_kid.get(kid)
 
@@ -263,17 +293,21 @@ class JwksTokenVerifier:
                 timeout=self._fetch_timeout_seconds,
             )
         except (httpx.HTTPError, TimeoutError) as exc:
+            self._last_failed_fetch_at = now
             raise _provider_unavailable() from exc
 
         if response.status_code != 200:
+            self._last_failed_fetch_at = now
             raise _provider_unavailable()
 
         try:
             payload = response.json()
         except ValueError as exc:
+            self._last_failed_fetch_at = now
             raise _provider_unavailable() from exc
 
         if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
+            self._last_failed_fetch_at = now
             raise _provider_unavailable()
 
         parsed_keys: dict[str, _CachedJwkEntry] = {}
@@ -284,3 +318,4 @@ class JwksTokenVerifier:
 
         self._keys_by_kid = parsed_keys
         self._fetched_at = now
+        self._last_failed_fetch_at = None
