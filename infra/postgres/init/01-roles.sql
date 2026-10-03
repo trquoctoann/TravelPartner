@@ -1,9 +1,12 @@
 -- Local development and integration test bootstrap for separate migrator and runtime roles.
+-- Database-agnostic: applies PostGIS and role privileges to whichever database it executes on.
 -- Never reuse these local-only passwords in staging or production environments.
 
 CREATE EXTENSION IF NOT EXISTS postgis;
 
 DO $$
+DECLARE
+    target_db text := current_database();
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'tp_migrator') THEN
         CREATE ROLE tp_migrator
@@ -26,14 +29,14 @@ BEGIN
             NOBYPASSRLS
             PASSWORD 'tp_app_local_dev';
     END IF;
+
+    EXECUTE format('REVOKE ALL ON DATABASE %I FROM PUBLIC', target_db);
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO tp_migrator', target_db);
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO tp_app', target_db);
 END
 $$;
 
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
-REVOKE ALL ON DATABASE travel_partner FROM PUBLIC;
-
-GRANT CONNECT ON DATABASE travel_partner TO tp_migrator;
-GRANT CONNECT ON DATABASE travel_partner TO tp_app;
 
 -- Migrator may create/alter schema objects in public; runtime app role may only use existing objects.
 GRANT USAGE, CREATE ON SCHEMA public TO tp_migrator;

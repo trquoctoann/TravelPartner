@@ -9,12 +9,20 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from alembic.autogenerate import compare_metadata
 from alembic.config import Config as AlembicConfig
+from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import Column, Integer, MetaData, String, Table, insert, select, text
+from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, insert, select, text
 from sqlalchemy.exc import ProgrammingError
 
-from travel_partner.platform.database import create_async_db_engine, create_session_factory
+from travel_partner.platform.database import (
+    build_alembic_include_filters,
+    create_async_db_engine,
+    create_session_factory,
+    load_extension_owned_relations,
+)
+from travel_partner.platform.models import Base
 from travel_partner.platform.schema_manifest import load_schema_manifest
 from travel_partner.platform.uow import SqlAlchemyUnitOfWork
 
@@ -57,6 +65,39 @@ async def test_alembic_migration_from_clean_state_and_readonly_version_table(
 
     up = _run_alembic(migrator_db_url, "upgrade", "head")
     assert up.returncode == 0, up.stderr
+
+    # Offline SQL script generation must succeed without live bind queries.
+    offline_up = _run_alembic(migrator_db_url, "upgrade", "head", "--sql")
+    assert offline_up.returncode == 0, offline_up.stderr
+    assert "pg_extension" in offline_up.stdout
+    assert "GRANT SELECT ON TABLE public.alembic_version TO tp_app" in offline_up.stdout
+
+    offline_down = _run_alembic(migrator_db_url, "downgrade", "20261009_0001:base", "--sql")
+    assert offline_down.returncode == 0, offline_down.stderr
+    assert "REVOKE SELECT ON TABLE public.alembic_version FROM tp_app" in offline_down.stdout
+
+    # Autogenerate comparison against freshly migrated PostGIS DB must propose zero changes.
+    check = _run_alembic(migrator_db_url, "check")
+    assert check.returncode == 0, f"Unexpected autogenerate diff: {check.stdout}\n{check.stderr}"
+
+    sync_engine = create_engine(migrator_db_url, echo=False)
+    try:
+        with sync_engine.connect() as conn:
+            ext_relations = load_extension_owned_relations(conn)
+            include_name, include_object = build_alembic_include_filters(ext_relations)
+            migration_ctx = MigrationContext.configure(
+                conn,
+                opts={
+                    "include_name": include_name,
+                    "include_object": include_object,
+                    "compare_type": True,
+                    "compare_server_default": True,
+                },
+            )
+            diff = compare_metadata(migration_ctx, Base.metadata)
+            assert diff == []
+    finally:
+        sync_engine.dispose()
 
     manifest = load_schema_manifest()
     app_engine = create_async_db_engine(

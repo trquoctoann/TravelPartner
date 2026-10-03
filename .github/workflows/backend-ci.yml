@@ -87,14 +87,13 @@ jobs:
       - name: Install and verify locked Python and dependencies
         run: uv sync --locked
 
-      - name: Bootstrap PostGIS extension and least-privilege roles
+      - name: Bootstrap PostGIS extension, roles, and isolated test database
         env:
-          CI_SUPERUSER_DSN: postgresql://postgres:postgres_ci_test_only@127.0.0.1:5432/travel_partner
-        run: |
-          uv run --no-sync python -c "import os, pathlib, psycopg; sql = pathlib.Path('../infra/postgres/init/01-roles.sql').read_text(encoding='utf-8'); conn = psycopg.connect(os.environ['CI_SUPERUSER_DSN'], autocommit=True); conn.execute(sql); conn.close()"
+          TP_BOOTSTRAP_SUPERUSER_DSN: postgresql://postgres:postgres_ci_test_only@127.0.0.1:5432/postgres
+        run: uv run --no-sync python scripts/bootstrap_test_db.py
 
       - name: Run PostgreSQL/PostGIS integration tests
         env:
-          TP_TEST_DATABASE_URL: postgresql+psycopg://tp_app:tp_app_local_dev@127.0.0.1:5432/travel_partner
-          TP_TEST_MIGRATOR_URL: postgresql+psycopg://tp_migrator:tp_migrator_local_dev@127.0.0.1:5432/travel_partner
+          TP_TEST_DATABASE_URL: postgresql+psycopg://tp_app:tp_app_local_dev@127.0.0.1:5432/travel_partner_test
+          TP_TEST_MIGRATOR_URL: postgresql+psycopg://tp_migrator:tp_migrator_local_dev@127.0.0.1:5432/travel_partner_test
         run: uv run --no-sync pytest -m integration -v

@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+from collections.abc import Callable, Mapping
+from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -14,6 +16,85 @@ from sqlalchemy.ext.asyncio import (
 
 from travel_partner.core.ports import ReadinessStatus
 from travel_partner.platform.observability import log_event
+
+# Extension schemas and fallback PostGIS table names excluded from Alembic autogenerate diffs.
+_EXTENSION_IGNORED_SCHEMAS: frozenset[str] = frozenset(
+    {"topology", "tiger", "tiger_data", "pg_catalog", "information_schema"}
+)
+_EXTENSION_FALLBACK_TABLES: frozenset[str] = frozenset(
+    {"spatial_ref_sys", "geometry_columns", "geography_columns", "topology", "layer"}
+)
+
+
+def load_extension_owned_relations(connection: Connection) -> frozenset[tuple[str, str]]:
+    """Query pg_depend for all relations owned by installed extensions such as PostGIS."""
+    rows = connection.execute(
+        text(
+            "SELECT n.nspname, c.relname "
+            "FROM pg_depend d "
+            "JOIN pg_class c ON d.objid = c.oid "
+            "JOIN pg_namespace n ON c.relnamespace = n.oid "
+            "WHERE d.deptype = 'e'"
+        )
+    ).all()
+    return frozenset((str(row[0]), str(row[1])) for row in rows)
+
+
+def build_alembic_include_filters(
+    extension_relations: frozenset[tuple[str, str]] = frozenset(),
+) -> tuple[
+    Callable[[str | None, str, Mapping[str, str | None]], bool],
+    Callable[[Any, str | None, str, bool, Any], bool],
+]:
+    """Build Alembic include_name and include_object filters that ignore extension-owned objects."""
+
+    def include_name(
+        name: str | None,
+        type_: str,
+        parent_names: Mapping[str, str | None],
+    ) -> bool:
+        if type_ == "schema":
+            return name not in _EXTENSION_IGNORED_SCHEMAS
+        if type_ == "table" and name is not None:
+            if name == "alembic_version" or name in _EXTENSION_FALLBACK_TABLES:
+                return False
+            schema = parent_names.get("schema_name") or "public"
+            if schema in _EXTENSION_IGNORED_SCHEMAS:
+                return False
+            return (schema, name) not in extension_relations
+        return True
+
+    def include_object(
+        obj: Any,
+        name: str | None,
+        type_: str,
+        reflected: bool,
+        compare_to: Any,
+    ) -> bool:
+        _ = compare_to
+        if not reflected:
+            return True
+        if type_ == "table":
+            schema = getattr(obj, "schema", None) or "public"
+            if schema in _EXTENSION_IGNORED_SCHEMAS:
+                return False
+            if name in _EXTENSION_FALLBACK_TABLES or name == "alembic_version":
+                return False
+            return name is None or (schema, name) not in extension_relations
+
+        parent_table = getattr(obj, "table", None)
+        if parent_table is not None:
+            table_schema = getattr(parent_table, "schema", None) or "public"
+            table_name = getattr(parent_table, "name", None)
+            if table_schema in _EXTENSION_IGNORED_SCHEMAS:
+                return False
+            if table_name in _EXTENSION_FALLBACK_TABLES or table_name == "alembic_version":
+                return False
+            if table_name is not None and (table_schema, table_name) in extension_relations:
+                return False
+        return True
+
+    return include_name, include_object
 
 
 def create_async_db_engine(

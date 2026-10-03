@@ -19,14 +19,21 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    bind = op.get_bind()
-    postgis_installed = bind.scalar(
-        sa.text("SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'postgis')")
-    )
-    if not postgis_installed:
-        raise RuntimeError(
-            "PostGIS extension must be installed by a database administrator before migrating."
+    # Emit the PostGIS prerequisite as SQL so both online upgrades and offline --sql scripts work.
+    op.execute(
+        sa.text(
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'postgis') THEN
+                    RAISE EXCEPTION
+                        'PostGIS extension must be installed by an administrator before migrating.';
+                END IF;
+            END
+            $$;
+            """
         )
+    )
 
     # Allow the runtime app role read-only visibility into alembic_version for readiness checks
     # while blocking any runtime mutation of migration state.

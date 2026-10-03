@@ -7,6 +7,10 @@ from alembic import context
 from sqlalchemy import create_engine, pool
 
 from travel_partner.bootstrap.config import load_migrator_settings
+from travel_partner.platform.database import (
+    build_alembic_include_filters,
+    load_extension_owned_relations,
+)
 from travel_partner.platform.models import Base
 
 config = context.config
@@ -28,12 +32,15 @@ def _migrator_url_and_timeout() -> tuple[str, int]:
 
 def run_migrations_offline() -> None:
     url, _ = _migrator_url_and_timeout()
+    include_name, include_object = build_alembic_include_filters()
     context.configure(
         url=url,
         target_metadata=target_metadata,
         literal_binds=True,
         compare_type=True,
         compare_server_default=True,
+        include_name=include_name,
+        include_object=include_object,
         dialect_opts={"paramstyle": "named"},
     )
     with context.begin_transaction():
@@ -49,12 +56,20 @@ def run_migrations_online() -> None:
         connect_args={"connect_timeout": connect_timeout},
     )
     try:
+        # Inspect extension-owned relations on a separate connection so SQLAlchemy autobegin
+        # cannot leave an uncommitted outer transaction wrapping context.begin_transaction().
+        with connectable.connect() as inspect_conn:
+            extension_relations = load_extension_owned_relations(inspect_conn)
+        include_name, include_object = build_alembic_include_filters(extension_relations)
+
         with connectable.connect() as connection:
             context.configure(
                 connection=connection,
                 target_metadata=target_metadata,
                 compare_type=True,
                 compare_server_default=True,
+                include_name=include_name,
+                include_object=include_object,
             )
             with context.begin_transaction():
                 context.run_migrations()

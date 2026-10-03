@@ -35,3 +35,27 @@ def test_fixed_clock_rejects_naive_or_non_utc_datetime() -> None:
     bangkok = timezone(timedelta(hours=7))
     with pytest.raises(ValueError, match="UTC"):
         FixedClock(datetime(2026, 9, 20, 10, 0, tzinfo=bangkok))
+
+
+def test_integration_db_safety_guard_rejects_dev_and_remote_targets() -> None:
+    from tests.integration.conftest import assert_safe_test_database_url
+
+    assert_safe_test_database_url(
+        "postgresql+psycopg://tp_app:pw@127.0.0.1:5432/travel_partner_test"
+    )
+    assert_safe_test_database_url("postgresql+psycopg://tp_app:pw@localhost:5432/test")
+
+    with pytest.raises(ValueError, match="non-test database"):
+        assert_safe_test_database_url(
+            "postgresql+psycopg://tp_app:pw@127.0.0.1:5432/travel_partner"
+        )
+
+    with pytest.raises(ValueError, match="non-local host"):
+        assert_safe_test_database_url(
+            "postgresql+psycopg://tp_app:pw@db.staging.internal:5432/travel_partner_test"
+        )
+
+    assert_safe_test_database_url(
+        "postgresql+psycopg://tp_app:pw@db.ci.internal:5432/travel_partner_test",
+        allow_remote=True,
+    )

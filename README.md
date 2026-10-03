@@ -49,10 +49,11 @@ uv run --no-sync pytest -m "not integration"
 uv run --no-sync python scripts/export_openapi.py --check
 ```
 
-Run real PostgreSQL/PostGIS integration tests (requires running PostGIS container):
+Run real PostgreSQL/PostGIS integration tests against the isolated `travel_partner_test` database (never targets the shared `travel_partner` dev database):
 
 ```powershell
 cd backend
+uv run --no-sync python scripts/bootstrap_test_db.py
 uv run --no-sync pytest -m integration -v
 ```
 
