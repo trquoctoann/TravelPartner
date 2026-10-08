@@ -75,9 +75,14 @@ async def test_alembic_migration_from_clean_state_and_readonly_version_table(
     assert offline_up.returncode == 0, offline_up.stderr
     assert "pg_extension" in offline_up.stdout
     assert "GRANT SELECT ON TABLE public.alembic_version TO tp_app" in offline_up.stdout
+    assert "CREATE TABLE idempotency_records" in offline_up.stdout
+    assert "CREATE TABLE audit_events" in offline_up.stdout
+    assert "CREATE TABLE outbox_messages" in offline_up.stdout
+    assert "CREATE TABLE job_records" in offline_up.stdout
 
-    offline_down = _run_alembic(migrator_db_url, "downgrade", "20261009_0001:base", "--sql")
+    offline_down = _run_alembic(migrator_db_url, "downgrade", "20261025_0002:base", "--sql")
     assert offline_down.returncode == 0, offline_down.stderr
+    assert "DROP TABLE job_records" in offline_down.stdout
     assert "REVOKE SELECT ON TABLE public.alembic_version FROM tp_app" in offline_down.stdout
 
     # Autogenerate comparison against freshly migrated PostGIS DB must propose zero changes.
@@ -129,7 +134,18 @@ def test_alembic_compare_metadata_tracks_ordinary_public_layer_table(
     migrator_db_url: str,
 ) -> None:
     """An ordinary non-extension table named `public.layer` must never be hidden by filters."""
-    app_metadata = MetaData()
+    layer_ddl_metadata = MetaData()
+    Table(
+        "layer",
+        layer_ddl_metadata,
+        Column("id", Integer, primary_key=True),
+        Column("label", String(64), nullable=False),
+        schema="public",
+    )
+
+    app_metadata = MetaData(naming_convention=Base.metadata.naming_convention)
+    for base_table in Base.metadata.tables.values():
+        base_table.to_metadata(app_metadata)
     Table(
         "layer",
         app_metadata,
@@ -137,20 +153,11 @@ def test_alembic_compare_metadata_tracks_ordinary_public_layer_table(
         Column("label", String(64), nullable=False),
     )
 
-    explicit_schema_metadata = MetaData()
-    Table(
-        "layer",
-        explicit_schema_metadata,
-        Column("id", Integer, primary_key=True),
-        Column("label", String(64), nullable=False),
-        schema="public",
-    )
-
     sync_engine = create_engine(migrator_db_url, echo=False)
     try:
         # Use explicit `public` schema DDL so checkfirst/drop never collides with `topology.layer`.
         with sync_engine.begin() as conn:
-            explicit_schema_metadata.create_all(conn)
+            layer_ddl_metadata.create_all(conn)
 
         with sync_engine.connect() as conn:
             ext_relations = load_extension_owned_relations(conn)
@@ -168,7 +175,7 @@ def test_alembic_compare_metadata_tracks_ordinary_public_layer_table(
             )
             assert compare_metadata(default_ctx, app_metadata) == []
 
-            # Empty Base.metadata must detect `public.layer` removal while still ignoring PostGIS.
+            # Base.metadata without `layer` must detect its removal while ignoring PostGIS.
             drift = compare_metadata(default_ctx, Base.metadata)
             assert len(drift) == 1
             assert drift[0][0] == "remove_table"
@@ -185,10 +192,10 @@ def test_alembic_compare_metadata_tracks_ordinary_public_layer_table(
                     "compare_server_default": True,
                 },
             )
-            assert compare_metadata(schema_ctx, explicit_schema_metadata) == []
+            assert compare_metadata(schema_ctx, app_metadata) == []
     finally:
         with sync_engine.begin() as conn:
-            explicit_schema_metadata.drop_all(conn)
+            layer_ddl_metadata.drop_all(conn)
         sync_engine.dispose()
 
 

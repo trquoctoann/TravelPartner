@@ -13,7 +13,7 @@ import pytest
 from travel_partner.api.errors import PROBLEM_MEDIA_TYPE
 from travel_partner.bootstrap.app import create_app
 from travel_partner.bootstrap.config import load_app_settings
-from travel_partner.platform.schema_manifest import SchemaManifest
+from travel_partner.platform.schema_manifest import SchemaManifest, load_schema_manifest
 
 pytestmark = pytest.mark.integration
 
@@ -206,13 +206,15 @@ async def test_readiness_rejects_schema_mismatch_and_accepts_expand_compatible_m
     assert live.status_code == 200
     assert ready.status_code == 503
     assert ready.json()["code"] == "DEPENDENCY_UNAVAILABLE"
+    current_manifest = load_schema_manifest()
     assert "99999999_9999" not in ready.text
-    assert "20261009_0001" not in ready.text
+    for rev in current_manifest.compatible_revisions:
+        assert rev not in ready.text
 
-    # Expand-compatible manifest accepting baseline + newer revision remains healthy on baseline DB.
+    # Expand-compatible manifest accepting current + newer revision stays healthy on current DB.
     expand_manifest = SchemaManifest(
-        compatible_revisions=frozenset({"20261009_0001", "20261020_0002"}),
-        minimum_revision="20261009_0001",
+        compatible_revisions=current_manifest.compatible_revisions | {"20990101_9999"},
+        minimum_revision=current_manifest.minimum_revision,
     )
     expand_app = create_app(
         load_app_settings(env_file=None, database_enabled=True, database_url=app_db_url),
