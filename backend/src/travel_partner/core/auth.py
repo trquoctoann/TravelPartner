@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Protocol
 
 from travel_partner.core.errors import AppError, ErrorCode
@@ -8,6 +12,75 @@ from travel_partner.core.errors import AppError, ErrorCode
 BEARER_CHALLENGE_HEADERS: dict[str, str] = {
     "WWW-Authenticate": 'Bearer realm="travel-partner"',
 }
+_SYSTEM_ACTOR_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{0,119}$")
+_MAX_INTERNAL_ACCOUNT_ID_LENGTH = 120
+
+
+class ActorType(StrEnum):
+    """Canonical actor classification stored in audit and reliability ledgers."""
+
+    ACCOUNT = "account"
+    EXTERNAL = "external"
+    SYSTEM = "system"
+
+
+def _validate_canonical_identity_part(
+    value: str,
+    *,
+    field_name: str,
+    max_length: int | None,
+) -> str:
+    if not value or value != value.strip():
+        raise ValueError(f"{field_name} must be a non-empty canonical string without outer spaces.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"{field_name} must not contain control characters.")
+    if max_length is not None and len(value) > max_length:
+        raise ValueError(f"{field_name} exceeds maximum length of {max_length} characters.")
+    return value
+
+
+def derive_actor_identity(principal: Principal) -> tuple[str, ActorType]:
+    """Derive a collision-free canonical `(actor_id, actor_type)` pair from a verified Principal.
+
+    Uses `acct:<internal_account_id>` when an internal account mapping exists; otherwise hashes
+    the JSON-encoded `[issuer, subject]` pair into `ext:sha256:<hex>` so arbitrary subject
+    characters cannot collide and raw IdP subjects are not persisted directly.
+    """
+    if principal.internal_account_id is not None:
+        account_id = _validate_canonical_identity_part(
+            principal.internal_account_id,
+            field_name="internal_account_id",
+            max_length=_MAX_INTERNAL_ACCOUNT_ID_LENGTH,
+        )
+        return f"acct:{account_id}", ActorType.ACCOUNT
+
+    issuer = _validate_canonical_identity_part(
+        principal.issuer, field_name="issuer", max_length=None
+    )
+    subject = _validate_canonical_identity_part(
+        principal.subject, field_name="subject", max_length=None
+    )
+    encoded = json.dumps([issuer, subject], separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+    digest = hashlib.sha256(encoded).hexdigest()
+    return f"ext:sha256:{digest}", ActorType.EXTERNAL
+
+
+def derive_actor_key(principal: Principal) -> str:
+    """Return the canonical `actor_id` used for idempotency scope and audit attribution."""
+    actor_id, _ = derive_actor_identity(principal)
+    return actor_id
+
+
+def derive_system_actor_key(component: str) -> str:
+    """Return a namespaced system actor key (`sys:<component>`) for runtime/operator actions."""
+    if not _SYSTEM_ACTOR_RE.fullmatch(component):
+        raise ValueError(
+            "System actor component must match lowercase identifier pattern "
+            "'^[a-z0-9][a-z0-9._:-]{0,119}$'."
+        )
+    return f"sys:{component}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +97,11 @@ class Principal:
     def external_identity(self) -> str:
         """Canonical external identity key combining trusted issuer and subject."""
         return f"{self.issuer}|{self.subject}"
+
+    @property
+    def actor_key(self) -> str:
+        """Server-derived canonical actor key for idempotency and audit isolation."""
+        return derive_actor_key(self)
 
 
 class TokenVerifier(Protocol):

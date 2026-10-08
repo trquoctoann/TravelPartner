@@ -1,8 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
 from types import TracebackType
-from typing import Protocol, Self
+from typing import Any, Protocol, Self
+from uuid import UUID
+
+from travel_partner.core.auth import ActorType
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,3 +51,105 @@ class UnitOfWork(Protocol):
     async def commit(self) -> None: ...
 
     async def rollback(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class IdempotencyFingerprint:
+    """Immutable command identity and RFC 8785 SHA-256 payload/envelope digests."""
+
+    command_type: str
+    schema_version: str
+    rule_set_version: str | None
+    payload_hash: str
+    fingerprint_hash: str
+
+
+@dataclass(frozen=True, slots=True)
+class IdempotencyExecutionResult:
+    """Outcome of executing or replaying an idempotent command."""
+
+    operation_id: str
+    actor_id: str
+    status_code: int
+    response_payload: dict[str, Any]
+    replayed: bool
+    fingerprint: IdempotencyFingerprint
+
+
+@dataclass(frozen=True, slots=True)
+class AuditEventInput:
+    """Pure application input for an append-only transactional audit event."""
+
+    actor_id: str
+    actor_type: ActorType
+    action: str
+    target_type: str
+    target_id: str
+    before_version: int | None = None
+    after_version: int | None = None
+    on_behalf_of_actor_id: str | None = None
+    request_id: str | None = None
+    correlation_id: str | None = None
+    operation_id: str | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class OutboxMessageInput:
+    """Pure durable domain intent written to the outbox within the domain transaction."""
+
+    event_type: str
+    dedup_key: str
+    aggregate_type: str
+    aggregate_id: str
+    payload: Mapping[str, Any]
+    available_at: datetime | None = None
+    request_id: str | None = None
+    correlation_id: str | None = None
+    operation_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class JobContext:
+    """Immutable execution context passed to an asynchronous background job handler."""
+
+    job_id: UUID
+    job_type: str
+    dedup_key: str
+    payload: Mapping[str, Any]
+    attempt_count: int
+    max_attempts: int
+    lease_token: UUID
+    lease_expires_at: datetime
+    source_outbox_id: UUID | None = None
+    request_id: str | None = None
+    correlation_id: str | None = None
+    operation_id: str | None = None
+
+
+class JobHandler(Protocol):
+    """Async background job handler invoked outside database claim transactions."""
+
+    async def __call__(self, context: JobContext) -> None: ...
+
+
+class RetryableJobError(Exception):
+    """Classified transient job failure that should be retried with backoff until max attempts."""
+
+    def __init__(self, *, error_code: str = "HANDLER_TRANSIENT_ERROR", safe_summary: str) -> None:
+        super().__init__(safe_summary)
+        self.error_code = error_code
+        self.safe_summary = safe_summary
+
+
+class PermanentJobError(Exception):
+    """Classified non-retryable job failure that should move directly to DEAD_LETTER."""
+
+    def __init__(self, *, error_code: str = "HANDLER_PERMANENT_ERROR", safe_summary: str) -> None:
+        super().__init__(safe_summary)
+        self.error_code = error_code
+        self.safe_summary = safe_summary
+
+
+class LeaseLostError(RuntimeError):
+    """Raised when a worker attempts to finalize a job with an expired or superseded lease."""
