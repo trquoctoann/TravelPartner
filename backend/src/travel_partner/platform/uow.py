@@ -21,6 +21,10 @@ class SqlAlchemyUnitOfWork:
             raise RuntimeError("SqlAlchemyUnitOfWork is not active; enter it with 'async with'.")
         return self._session
 
+    @property
+    def is_committed(self) -> bool:
+        return self._committed
+
     async def __aenter__(self) -> Self:
         if self._session is not None:
             raise RuntimeError("SqlAlchemyUnitOfWork cannot be re-entered while active.")
