@@ -1,0 +1,201 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import socket
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from uuid import uuid4
+
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from travel_partner.bootstrap.config import WorkerSettings, load_worker_settings
+from travel_partner.core.clock import Clock, SystemUtcClock
+from travel_partner.platform.database import create_async_db_engine, create_session_factory
+from travel_partner.platform.observability import configure_logging, log_event
+from travel_partner.platform.outbox import JobHandlerRegistry, JobRunner, OutboxDispatcher
+
+
+def default_worker_id() -> str:
+    host = socket.gethostname()[:32] or "host"
+    return f"worker-{host}-{os.getpid()}-{uuid4().hex[:8]}"
+
+
+@dataclass(slots=True)
+class WorkerResources:
+    """Process-scoped resources initialized and torn down by WorkerRuntime.lifespan()."""
+
+    settings: WorkerSettings
+    clock: Clock
+    worker_id: str
+    registry: JobHandlerRegistry
+    db_engine: AsyncEngine
+    session_factory: async_sessionmaker[AsyncSession]
+    dispatcher: OutboxDispatcher
+    runner: JobRunner
+    closed: bool = False
+
+
+class WorkerRuntime:
+    """Composition root for the standalone background worker process (pure at construction)."""
+
+    def __init__(
+        self,
+        settings: WorkerSettings,
+        *,
+        clock: Clock | None = None,
+        registry: JobHandlerRegistry | None = None,
+        worker_id: str | None = None,
+        handler_timeout_seconds: float | None = None,
+    ) -> None:
+        self._settings = settings
+        self._clock = clock if clock is not None else SystemUtcClock()
+        self._registry = registry if registry is not None else JobHandlerRegistry()
+        self._worker_id = worker_id if worker_id is not None else default_worker_id()
+        self._handler_timeout_seconds = handler_timeout_seconds
+        self._logger = configure_logging(
+            level=settings.log_level.value,
+            environment=settings.environment.value,
+            service="travel-partner-worker",
+        )
+        self._resources: WorkerResources | None = None
+
+    @property
+    def settings(self) -> WorkerSettings:
+        return self._settings
+
+    @property
+    def worker_id(self) -> str:
+        return self._worker_id
+
+    @property
+    def resources(self) -> WorkerResources | None:
+        return self._resources
+
+    @asynccontextmanager
+    async def lifespan(self) -> AsyncIterator[WorkerResources]:
+        """Initialize DB pool, dispatcher, and job runner; dispose cleanly on exit."""
+        if not self._settings.database_enabled or self._settings.database_url is None:
+            raise RuntimeError(
+                "Worker requires TP_DATABASE_ENABLED=true and a configured TP_DATABASE_URL."
+            )
+
+        db_engine = create_async_db_engine(
+            self._settings.database_url.get_secret_value(),
+            pool_size=self._settings.db_pool_size,
+            max_overflow=self._settings.db_max_overflow,
+            connect_timeout_seconds=self._settings.db_connect_timeout_seconds,
+        )
+        session_factory = create_session_factory(db_engine)
+        dispatcher = OutboxDispatcher(
+            session_factory,
+            clock=self._clock,
+            worker_id=self._worker_id,
+            batch_size=self._settings.worker_batch_size,
+            default_max_attempts=self._settings.worker_max_attempts,
+        )
+        runner = JobRunner(
+            session_factory,
+            registry=self._registry,
+            clock=self._clock,
+            worker_id=self._worker_id,
+            batch_size=self._settings.worker_batch_size,
+            lease_seconds=self._settings.worker_lease_seconds,
+            backoff_base_seconds=self._settings.worker_backoff_base_seconds,
+            backoff_max_seconds=self._settings.worker_backoff_max_seconds,
+            handler_timeout_seconds=self._handler_timeout_seconds,
+        )
+        resources = WorkerResources(
+            settings=self._settings,
+            clock=self._clock,
+            worker_id=self._worker_id,
+            registry=self._registry,
+            db_engine=db_engine,
+            session_factory=session_factory,
+            dispatcher=dispatcher,
+            runner=runner,
+        )
+        self._resources = resources
+        log_event(
+            self._logger,
+            logging.INFO,
+            "worker.started",
+            worker_id=self._worker_id,
+            config_summary=self._settings.redacted_summary(),
+        )
+        try:
+            yield resources
+        finally:
+            try:
+                await db_engine.dispose()
+            finally:
+                resources.closed = True
+                self._resources = None
+                log_event(
+                    self._logger,
+                    logging.INFO,
+                    "worker.stopped",
+                    worker_id=self._worker_id,
+                )
+
+    async def run_cycle(self) -> tuple[int, list[str]]:
+        """Execute one dispatcher batch followed by one runner batch inside an active lifespan."""
+        resources = self._resources
+        if resources is None:
+            raise RuntimeError(
+                "WorkerRuntime is not active; enter it with 'async with lifespan()'."
+            )
+        dispatched = await resources.dispatcher.dispatch_batch()
+        outcomes = await resources.runner.run_batch()
+        return dispatched, outcomes
+
+    async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
+        """Continuously poll outbox and job queues until stop_event is set or cancelled."""
+        stop = stop_event if stop_event is not None else asyncio.Event()
+        async with self.lifespan():
+            while not stop.is_set():
+                try:
+                    dispatched, outcomes = await self.run_cycle()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log_event(
+                        self._logger,
+                        logging.ERROR,
+                        "worker.poll_failed",
+                        worker_id=self._worker_id,
+                        outcome="error",
+                        exception_type=type(exc).__name__,
+                    )
+                    dispatched, outcomes = 0, []
+
+                # Immediately poll again when full work was found; otherwise wait for poll interval.
+                if dispatched == 0 and not outcomes:
+                    try:
+                        await asyncio.wait_for(
+                            stop.wait(),
+                            timeout=self._settings.worker_poll_seconds,
+                        )
+                    except TimeoutError:
+                        continue
+
+
+def create_worker_runtime(
+    settings: WorkerSettings | None = None,
+    *,
+    clock: Clock | None = None,
+    registry: JobHandlerRegistry | None = None,
+    worker_id: str | None = None,
+    handler_timeout_seconds: float | None = None,
+) -> WorkerRuntime:
+    """Build WorkerRuntime without opening database connections or running I/O on construction."""
+    resolved = settings if settings is not None else load_worker_settings()
+    return WorkerRuntime(
+        resolved,
+        clock=clock,
+        registry=registry,
+        worker_id=worker_id,
+        handler_timeout_seconds=handler_timeout_seconds,
+    )

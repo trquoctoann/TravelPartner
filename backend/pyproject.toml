@@ -22,6 +22,7 @@ dependencies = [
 
 [project.scripts]
 travel-partner-api = "travel_partner.main:main"
+travel-partner-worker = "travel_partner.worker:main"
 
 [dependency-groups]
 dev = [

@@ -570,6 +570,23 @@ class WorkerSettings(_RuntimeSharedSettings):
             )
         return self
 
+    def redacted_summary(self) -> dict[str, Any]:
+        """Return an allowlisted diagnostic view for worker startup logs without secrets."""
+        return {
+            "environment": self.environment.value,
+            "log_level": self.log_level.value,
+            "metrics_enabled": self.metrics_enabled,
+            "database_enabled": self.database_enabled,
+            "database_url_configured": self.database_url is not None,
+            "worker_poll_seconds": self.worker_poll_seconds,
+            "worker_batch_size": self.worker_batch_size,
+            "worker_lease_seconds": self.worker_lease_seconds,
+            "worker_max_attempts": self.worker_max_attempts,
+            "worker_backoff_base_seconds": self.worker_backoff_base_seconds,
+            "worker_backoff_max_seconds": self.worker_backoff_max_seconds,
+            "storage_provider": self.storage_provider.value,
+        }
+
 
 class MigratorSettings(_BaseTravelPartnerSettings):
     """Isolated settings for migration CLI; does not require API, auth, or storage secrets."""

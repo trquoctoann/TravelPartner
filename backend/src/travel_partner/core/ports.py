@@ -130,7 +130,7 @@ class JobContext:
 class JobHandler(Protocol):
     """Async background job handler invoked outside database claim transactions."""
 
-    async def __call__(self, context: JobContext) -> None: ...
+    async def __call__(self, context: JobContext, /) -> None: ...
 
 
 class RetryableJobError(Exception):
