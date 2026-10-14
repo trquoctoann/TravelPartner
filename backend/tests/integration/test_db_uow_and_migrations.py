@@ -66,9 +66,12 @@ async def test_alembic_migration_from_clean_state_and_readonly_version_table(
     # Start from a clean base, upgrade to head, verify downgrade/re-upgrade reversibility.
     down = _run_alembic(migrator_db_url, "downgrade", "base")
     assert down.returncode == 0, down.stderr
-
-    up = _run_alembic(migrator_db_url, "upgrade", "head")
-    assert up.returncode == 0, up.stderr
+    try:
+        up = _run_alembic(migrator_db_url, "upgrade", "head")
+        assert up.returncode == 0, up.stderr
+    except BaseException:
+        _run_alembic(migrator_db_url, "upgrade", "head")
+        raise
 
     # Offline SQL script generation must succeed without live bind queries.
     offline_up = _run_alembic(migrator_db_url, "upgrade", "head", "--sql")

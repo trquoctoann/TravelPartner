@@ -163,14 +163,21 @@ async def test_transactional_outbox_commit_rollback_and_idempotent_dispatcher(
             assert job_rows[0].status == "PENDING"
             assert job_rows[0].operation_id == "op-outbox-1"
     finally:
-        async with migrator_engine.begin() as mig_conn:
-            await mig_conn.execute(delete(JobRecordModel).where(JobRecordModel.dedup_key.in_(keys)))
-            await mig_conn.execute(
-                delete(OutboxMessageModel).where(OutboxMessageModel.dedup_key.in_(keys))
-            )
-            await mig_conn.run_sync(metadata.drop_all)
-        await app_engine.dispose()
-        await migrator_engine.dispose()
+        try:
+            try:
+                async with migrator_engine.begin() as mig_conn:
+                    await mig_conn.execute(
+                        delete(JobRecordModel).where(JobRecordModel.dedup_key.in_(keys))
+                    )
+                    await mig_conn.execute(
+                        delete(OutboxMessageModel).where(OutboxMessageModel.dedup_key.in_(keys))
+                    )
+            finally:
+                async with migrator_engine.begin() as mig_conn:
+                    await mig_conn.run_sync(metadata.drop_all)
+        finally:
+            await app_engine.dispose()
+            await migrator_engine.dispose()
 
 
 async def test_two_workers_disjoint_skip_locked_claims_and_no_db_lock_held_during_handler(
@@ -839,13 +846,177 @@ async def test_two_os_worker_processes_hard_crash_and_lease_recovery(
             if proc is not None and proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
-        async with migrator_engine.begin() as mig_conn:
-            await mig_conn.execute(
-                delete(JobRecordModel).where(JobRecordModel.dedup_key == dedup_key)
+        try:
+            try:
+                async with migrator_engine.begin() as mig_conn:
+                    await mig_conn.execute(
+                        delete(JobRecordModel).where(JobRecordModel.dedup_key == dedup_key)
+                    )
+                    await mig_conn.execute(
+                        delete(OutboxMessageModel).where(OutboxMessageModel.dedup_key == dedup_key)
+                    )
+            finally:
+                async with migrator_engine.begin() as mig_conn:
+                    await mig_conn.run_sync(metadata.drop_all)
+        finally:
+            await app_engine.dispose()
+            await migrator_engine.dispose()
+
+
+async def test_run_batch_claims_per_slot_so_later_jobs_never_lose_leases_while_waiting(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    """With a 60s lease and three 40s handlers, sequential batch slots never expire queued jobs."""
+    migrator_engine = create_async_db_engine(
+        migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+    )
+    engine_1 = create_async_db_engine(
+        app_db_url, pool_size=2, max_overflow=0, connect_timeout_seconds=3.0
+    )
+    engine_2 = create_async_db_engine(
+        app_db_url, pool_size=2, max_overflow=0, connect_timeout_seconds=3.0
+    )
+    sf_1 = create_session_factory(engine_1)
+    sf_2 = create_session_factory(engine_2)
+
+    clock = FixedClock(datetime(2026, 11, 7, 10, 0, tzinfo=UTC))
+    writer = OutboxWriter(clock)
+    prefix = f"batch-lease-{uuid4().hex[:10]}"
+    batch_keys = [f"{prefix}-{i}" for i in range(3)]
+    stale_skip_key = f"{prefix}-stale-skip"
+    all_keys = [*batch_keys, stale_skip_key]
+
+    executed: list[tuple[str, str]] = []
+    expired_reclaims = 0
+
+    try:
+        async with SqlAlchemyUnitOfWork(sf_1) as uow:
+            for key in batch_keys:
+                await writer.enqueue(
+                    uow.session,
+                    OutboxMessageInput(
+                        event_type="test.slow_batch_job",
+                        dedup_key=key,
+                        aggregate_type="test_batch",
+                        aggregate_id=key,
+                        payload={"key": key},
+                    ),
+                )
+            await uow.commit()
+
+        dispatcher = OutboxDispatcher(
+            sf_1, clock=clock, worker_id="disp-batch-lease", batch_size=10, default_max_attempts=3
+        )
+        assert await dispatcher.dispatch_batch() == 3
+
+        async def _check_second_runner_reclaims_no_expired_leases() -> None:
+            nonlocal expired_reclaims
+            # Confirm no OTHER job in this batch is sitting LEASED with an expired lease.
+            now = clock.now()
+            async with SqlAlchemyUnitOfWork(sf_2) as check_uow:
+                expired_rows = (
+                    await check_uow.session.scalars(
+                        select(JobRecordModel).where(
+                            JobRecordModel.dedup_key.in_(batch_keys),
+                            JobRecordModel.status == "LEASED",
+                            JobRecordModel.lease_expires_at <= now,
+                        )
+                    )
+                ).all()
+                expired_reclaims += len(expired_rows)
+
+        reg_1 = JobHandlerRegistry()
+
+        async def _slow_handler(ctx: JobContext) -> None:
+            # Verify only the currently executing job is LEASED while remaining jobs stay PENDING.
+            async with SqlAlchemyUnitOfWork(sf_2) as inspect_uow:
+                leased = (
+                    await inspect_uow.session.scalars(
+                        select(JobRecordModel.dedup_key).where(
+                            JobRecordModel.dedup_key.in_(batch_keys),
+                            JobRecordModel.status == "LEASED",
+                        )
+                    )
+                ).all()
+                assert leased == [ctx.dedup_key]
+            clock.advance(timedelta(seconds=40))
+            await _check_second_runner_reclaims_no_expired_leases()
+            executed.append(("worker-1", ctx.dedup_key))
+
+        reg_1.register("test.slow_batch_job", _slow_handler)
+        runner_1 = JobRunner(
+            sf_1,
+            registry=reg_1,
+            clock=clock,
+            worker_id="worker-1",
+            batch_size=10,
+            lease_seconds=60,
+        )
+
+        outcomes = await runner_1.run_batch()
+        assert outcomes == ["succeeded", "succeeded", "succeeded"]
+        assert expired_reclaims == 0
+        assert len(executed) == 3
+        assert len({key for _, key in executed}) == 3
+
+        async with SqlAlchemyUnitOfWork(sf_1) as uow:
+            rows = (
+                await uow.session.scalars(
+                    select(JobRecordModel).where(JobRecordModel.dedup_key.in_(batch_keys))
+                )
+            ).all()
+            assert len(rows) == 3
+            assert all(row.status == "SUCCEEDED" and row.attempt_count == 1 for row in rows)
+
+        # Direct pre-execution guard: if a claimed job's lease expires before execute_claimed_job
+        # starts, the runner must skip invoking the handler completely.
+        async with SqlAlchemyUnitOfWork(sf_1) as uow:
+            await writer.enqueue(
+                uow.session,
+                OutboxMessageInput(
+                    event_type="test.stale_skip_job",
+                    dedup_key=stale_skip_key,
+                    aggregate_type="test_batch",
+                    aggregate_id=stale_skip_key,
+                    payload={"key": stale_skip_key},
+                ),
             )
-            await mig_conn.execute(
-                delete(OutboxMessageModel).where(OutboxMessageModel.dedup_key == dedup_key)
-            )
-            await mig_conn.run_sync(metadata.drop_all)
-        await app_engine.dispose()
-        await migrator_engine.dispose()
+            await uow.commit()
+        assert await dispatcher.dispatch_batch() == 1
+
+        stale_calls = 0
+        skip_reg = JobHandlerRegistry()
+
+        async def _must_not_run(ctx: JobContext) -> None:
+            nonlocal stale_calls
+            _ = ctx
+            stale_calls += 1
+
+        skip_reg.register("test.stale_skip_job", _must_not_run)
+        skip_runner = JobRunner(
+            sf_1,
+            registry=skip_reg,
+            clock=clock,
+            worker_id="worker-skip",
+            batch_size=1,
+            lease_seconds=60,
+        )
+        claimed_stale = await skip_runner.claim_batch(limit=1)
+        assert len(claimed_stale) == 1
+        clock.advance(timedelta(seconds=61))
+        assert await skip_runner.execute_claimed_job(claimed_stale[0]) == "lease_lost"
+        assert stale_calls == 0
+    finally:
+        try:
+            async with migrator_engine.begin() as mig_conn:
+                await mig_conn.execute(
+                    delete(JobRecordModel).where(JobRecordModel.dedup_key.in_(all_keys))
+                )
+                await mig_conn.execute(
+                    delete(OutboxMessageModel).where(OutboxMessageModel.dedup_key.in_(all_keys))
+                )
+        finally:
+            await engine_1.dispose()
+            await engine_2.dispose()
+            await migrator_engine.dispose()

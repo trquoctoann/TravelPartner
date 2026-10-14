@@ -173,13 +173,20 @@ async def test_audit_commits_atomically_rolls_back_without_orphans_and_is_append
                 )
         assert isinstance(delete_exc.value.orig, psycopg.errors.InsufficientPrivilege)
     finally:
-        # Clean up test audit row with migrator role (table owner) and drop scratch domain table.
-        async with migrator_engine.begin() as mig_conn:
-            await mig_conn.execute(
-                delete(AuditEventModel).where(
-                    AuditEventModel.operation_id.in_([committed_op, rolled_back_op, cancelled_op])
-                )
-            )
-            await mig_conn.run_sync(metadata.drop_all)
-        await app_engine.dispose()
-        await migrator_engine.dispose()
+        # Always drop the scratch table even if foundation audit-row cleanup fails.
+        try:
+            try:
+                async with migrator_engine.begin() as mig_conn:
+                    await mig_conn.execute(
+                        delete(AuditEventModel).where(
+                            AuditEventModel.operation_id.in_(
+                                [committed_op, rolled_back_op, cancelled_op]
+                            )
+                        )
+                    )
+            finally:
+                async with migrator_engine.begin() as mig_conn:
+                    await mig_conn.run_sync(metadata.drop_all)
+        finally:
+            await app_engine.dispose()
+            await migrator_engine.dispose()

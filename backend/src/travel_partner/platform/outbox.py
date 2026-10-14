@@ -374,8 +374,12 @@ class JobRunner:
             )
         return reaped
 
-    async def claim_batch(self) -> list[JobContext]:
+    async def claim_batch(self, *, limit: int | None = None) -> list[JobContext]:
         """Atomically claim due PENDING or expired-lease jobs and commit before handler I/O."""
+        effective_limit = self._batch_size if limit is None else limit
+        if effective_limit < 1:
+            raise ValueError("limit must be at least 1.")
+
         await self.reap_expired_exhausted_leases()
 
         now = self._clock.now()
@@ -404,7 +408,7 @@ class JobRunner:
                         JobRecordModel.available_at.asc(),
                         JobRecordModel.created_at.asc(),
                     )
-                    .limit(self._batch_size)
+                    .limit(effective_limit)
                     .with_for_update(skip_locked=True)
                 )
             ).all()
@@ -640,6 +644,18 @@ class JobRunner:
             else None
         )
         try:
+            # Skip invocation completely if the lease already expired before execution starts.
+            remaining_lease_seconds = (ctx.lease_expires_at - self._clock.now()).total_seconds()
+            if remaining_lease_seconds <= 0:
+                self._log_completion(
+                    ctx,
+                    started=started,
+                    level=logging.WARNING,
+                    event="job.stale_claim_skipped",
+                    outcome="lease_lost",
+                )
+                return "lease_lost"
+
             handler = self._registry.get(ctx.job_type)
             if handler is None:
                 applied = await self.move_to_dead_letter(
@@ -664,8 +680,9 @@ class JobRunner:
                 )
                 return outcome
 
+            effective_timeout = min(self._handler_timeout_seconds, remaining_lease_seconds)
             try:
-                async with asyncio.timeout(self._handler_timeout_seconds):
+                async with asyncio.timeout(effective_timeout):
                     await handler(ctx)
             except PermanentJobError as exc:
                 applied = await self.move_to_dead_letter(
@@ -802,11 +819,14 @@ class JobRunner:
         )
 
     async def run_batch(self) -> list[str]:
-        """Claim a batch of executable jobs and run each one outside the claim transaction."""
-        claimed = await self.claim_batch()
+        """Claim and execute up to batch_size jobs one slot at a time so leases never idle."""
         outcomes: list[str] = []
-        for job_ctx in claimed:
-            outcomes.append(await self.execute_claimed_job(job_ctx))
+        for _ in range(self._batch_size):
+            # Claim only when an execution slot is free so later jobs do not age out in memory.
+            claimed = await self.claim_batch(limit=1)
+            if not claimed:
+                break
+            outcomes.append(await self.execute_claimed_job(claimed[0]))
         return outcomes
 
 

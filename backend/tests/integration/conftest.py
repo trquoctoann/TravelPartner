@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
+import sys
 from collections.abc import Mapping
+from pathlib import Path
 
 import pytest
 from sqlalchemy.engine import make_url
+
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 DEFAULT_LOCAL_APP_DB_URL = (
     "postgresql+psycopg://tp_app:tp_app_local_dev@127.0.0.1:5432/travel_partner_test"
@@ -137,3 +142,28 @@ def migrator_db_url() -> str:
         allow_remote=os.environ.get("TP_ALLOW_REMOTE_TEST_DB") == "1",
     )
     return url
+
+
+def run_alembic_cli(migrator_db_url: str, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run Alembic CLI isolated from ambient TP_* and PG* variables."""
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("TP_") and not k.upper().startswith("PG")
+    }
+    clean_env["TP_DB_MIGRATOR_URL"] = migrator_db_url
+    return subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "alembic", *args],
+        cwd=BACKEND_ROOT,
+        env=clean_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _ensure_test_database_migrated(migrator_db_url: str) -> None:
+    """Ensure migrations are applied before any integration test runs on a fresh database."""
+    result = run_alembic_cli(migrator_db_url, "upgrade", "head")
+    assert result.returncode == 0, f"Alembic upgrade head failed: {result.stderr}"

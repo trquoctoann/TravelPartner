@@ -261,18 +261,23 @@ async def test_idempotency_replay_cross_device_isolation_mismatch_and_revoked_au
             assert rec.expires_at >= rec.created_at + timedelta(days=180)
             assert rec.lock_token is None
     finally:
-        async with migrator_engine.begin() as mig_conn:
-            await mig_conn.execute(
-                delete(IdempotencyRecordModel).where(
-                    IdempotencyRecordModel.operation_id == shared_op
-                )
-            )
-            await mig_conn.execute(
-                delete(AuditEventModel).where(AuditEventModel.operation_id == shared_op)
-            )
-            await mig_conn.run_sync(metadata.drop_all)
-        await app_engine.dispose()
-        await migrator_engine.dispose()
+        try:
+            try:
+                async with migrator_engine.begin() as mig_conn:
+                    await mig_conn.execute(
+                        delete(IdempotencyRecordModel).where(
+                            IdempotencyRecordModel.operation_id == shared_op
+                        )
+                    )
+                    await mig_conn.execute(
+                        delete(AuditEventModel).where(AuditEventModel.operation_id == shared_op)
+                    )
+            finally:
+                async with migrator_engine.begin() as mig_conn:
+                    await mig_conn.run_sync(metadata.drop_all)
+        finally:
+            await app_engine.dispose()
+            await migrator_engine.dispose()
 
 
 async def test_idempotency_real_postgres_races_crash_after_commit_and_stale_lease_fencing(
@@ -602,18 +607,25 @@ async def test_idempotency_real_postgres_races_crash_after_commit_and_stale_leas
         assert recovered_res.response_payload == committed_res.response_payload
         assert lost_calls == 1
     finally:
-        async with migrator_engine.begin() as mig_conn:
-            await mig_conn.execute(
-                delete(IdempotencyRecordModel).where(
-                    IdempotencyRecordModel.operation_id.in_(all_ops)
-                )
-            )
-            await mig_conn.execute(
-                delete(AuditEventModel).where(AuditEventModel.operation_id.in_(all_ops))
-            )
-            await mig_conn.execute(
-                delete(OutboxMessageModel).where(OutboxMessageModel.operation_id.in_(all_ops))
-            )
-            await mig_conn.run_sync(metadata.drop_all)
-        await app_engine.dispose()
-        await migrator_engine.dispose()
+        try:
+            try:
+                async with migrator_engine.begin() as mig_conn:
+                    await mig_conn.execute(
+                        delete(IdempotencyRecordModel).where(
+                            IdempotencyRecordModel.operation_id.in_(all_ops)
+                        )
+                    )
+                    await mig_conn.execute(
+                        delete(AuditEventModel).where(AuditEventModel.operation_id.in_(all_ops))
+                    )
+                    await mig_conn.execute(
+                        delete(OutboxMessageModel).where(
+                            OutboxMessageModel.operation_id.in_(all_ops)
+                        )
+                    )
+            finally:
+                async with migrator_engine.begin() as mig_conn:
+                    await mig_conn.run_sync(metadata.drop_all)
+        finally:
+            await app_engine.dispose()
+            await migrator_engine.dispose()
