@@ -5,7 +5,6 @@ import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from decimal import Decimal, InvalidOperation
 from typing import Annotated, Any
 from uuid import UUID, uuid4
 
@@ -38,8 +37,16 @@ DEFAULT_IN_PROGRESS_TTL_SECONDS = 30.0
 _MAX_CLAIM_RETRIES = 4
 _INT64_MIN = -(2**63)
 _INT64_MAX = (2**63) - 1
+MAX_DECIMAL_INPUT_LENGTH = 64
+MAX_DECIMAL_SIGNIFICANT_DIGITS = 34
+MAX_DECIMAL_INTEGER_DIGITS = 18
+MAX_DECIMAL_SCALE = 18
+MAX_DECIMAL_EXPONENT = 36
 
 _MINOR_AMOUNT_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
+_CANONICAL_DECIMAL_RE = re.compile(
+    r"^(?P<sign>-?)(?P<int>[0-9]+)(?:\.(?P<frac>[0-9]+))?(?:[eE](?P<exp>[+-]?[0-9]+))?$"
+)
 _CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
 _FORBIDDEN_RESULT_KEYS: frozenset[str] = frozenset(
     {
@@ -76,25 +83,81 @@ def _validate_minor_amount_str(value: Any) -> str:
 
 
 def _validate_canonical_decimal_str(value: Any) -> str:
-    """Accept finite decimal strings only (forbidding JSON floats) and normalize representation."""
+    """Validate and canonicalize finite decimal strings exactly, independent of decimal context.
+
+    Never relies on `decimal.getcontext()` or `Decimal.normalize()`, so ambient precision changes
+    cannot alter fingerprints and excess precision, scale, or exponents are rejected explicitly.
+    """
     if not isinstance(value, str):
         raise ValueError("Decimal amount or rate must be a string, never a JSON float.")
-    stripped = value.strip()
-    if not stripped or stripped != value:
-        raise ValueError("Decimal string must not have leading or trailing whitespace.")
-    try:
-        dec = Decimal(stripped)
-    except InvalidOperation as exc:
-        raise ValueError("Value must be a valid base-10 decimal string.") from exc
-    if not dec.is_finite():
-        raise ValueError("Decimal value must be finite.")
-    normalized = dec.normalize()
-    if normalized == 0:
+    if not value or value != value.strip():
+        raise ValueError("Decimal string must not be empty or have outer whitespace.")
+    if len(value) > MAX_DECIMAL_INPUT_LENGTH:
+        raise ValueError(
+            f"Decimal string exceeds maximum length of {MAX_DECIMAL_INPUT_LENGTH} characters."
+        )
+
+    match = _CANONICAL_DECIMAL_RE.fullmatch(value)
+    if match is None:
+        raise ValueError("Value must be a valid finite base-10 decimal string.")
+
+    sign = match.group("sign")
+    int_part = match.group("int")
+    frac_part = match.group("frac") or ""
+    exp_part = match.group("exp")
+
+    exp_val = 0
+    if exp_part is not None:
+        exp_sign = -1 if exp_part[0] == "-" else 1
+        exp_digits = exp_part.lstrip("+-").lstrip("0")
+        if len(exp_digits) > 4:
+            raise ValueError("Decimal exponent is out of supported bounds.")
+        exp_val = exp_sign * (int(exp_digits) if exp_digits else 0)
+        if abs(exp_val) > MAX_DECIMAL_EXPONENT:
+            raise ValueError(
+                f"Decimal exponent must be within "
+                f"[-{MAX_DECIMAL_EXPONENT}, {MAX_DECIMAL_EXPONENT}]."
+            )
+
+    raw_digits = (int_part + frac_part).lstrip("0")
+    if not raw_digits:
         return "0"
-    rendered = format(normalized, "f")
-    if "." in rendered:
-        rendered = rendered.rstrip("0").rstrip(".")
-    return rendered
+
+    trimmed_digits = raw_digits.rstrip("0")
+    trailing_zeros = len(raw_digits) - len(trimmed_digits)
+    if len(trimmed_digits) > MAX_DECIMAL_SIGNIFICANT_DIGITS:
+        raise ValueError(
+            f"Decimal exceeds maximum supported precision "
+            f"({MAX_DECIMAL_SIGNIFICANT_DIGITS} significant digits)."
+        )
+
+    scale_exp = -len(frac_part) + exp_val + trailing_zeros
+    if scale_exp >= 0:
+        integer_digits = len(trimmed_digits) + scale_exp
+        if integer_digits > MAX_DECIMAL_INTEGER_DIGITS:
+            raise ValueError(
+                f"Decimal exceeds maximum supported integer magnitude "
+                f"({MAX_DECIMAL_INTEGER_DIGITS} digits)."
+            )
+        rendered = trimmed_digits + ("0" * scale_exp)
+    else:
+        fractional_scale = -scale_exp
+        if fractional_scale > MAX_DECIMAL_SCALE:
+            raise ValueError(
+                f"Decimal exceeds maximum supported fractional scale ({MAX_DECIMAL_SCALE} digits)."
+            )
+        dot_pos = len(trimmed_digits) + scale_exp
+        if dot_pos > 0:
+            if dot_pos > MAX_DECIMAL_INTEGER_DIGITS:
+                raise ValueError(
+                    f"Decimal exceeds maximum supported integer magnitude "
+                    f"({MAX_DECIMAL_INTEGER_DIGITS} digits)."
+                )
+            rendered = f"{trimmed_digits[:dot_pos]}.{trimmed_digits[dot_pos:]}"
+        else:
+            rendered = f"0.{'0' * (-dot_pos)}{trimmed_digits}"
+
+    return f"-{rendered}" if sign == "-" else rendered
 
 
 def _validate_currency_code(value: Any) -> str:

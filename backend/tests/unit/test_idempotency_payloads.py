@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import decimal
 from datetime import datetime
 from uuid import UUID
 
@@ -135,3 +136,96 @@ def test_persisted_response_payload_rejects_signed_urls_and_secret_fields() -> N
 
     with pytest.raises(ValueError, match="tokens or signed URLs"):
         validate_persisted_response_payload({"note": "Bearer secret-jwt"})
+
+
+def test_decimal_canonicalization_is_exact_and_independent_of_ambient_decimal_context() -> None:
+    def _build_fp(rate: str) -> tuple[str, str]:
+        payload = parse_and_validate_command_payload(
+            _SampleExpenseCommand,
+            {
+                "item_id": "01937c40-8b2a-7b8e-91c2-3b60d9501111",
+                "title": "FX rate check",
+                "amount_minor": "1000",
+                "currency": "USD",
+                "fx_rate": rate,
+                "effective_at": "2026-10-30T10:00:00Z",
+                "ordered_steps": ["a"],
+            },
+        )
+        fp = build_command_fingerprint(
+            payload,
+            command_type="test.fx",
+            schema_version="1",
+        )
+        return payload.fx_rate, fp.fingerprint_hash
+
+    # Two distinct 18-decimal-place and 34-significant-digit rates never collide or round.
+    rate_a, fp_a = _build_fp("1.000000000000000001")
+    rate_b, fp_b = _build_fp("1.000000000000000002")
+    assert rate_a == "1.000000000000000001"
+    assert rate_b == "1.000000000000000002"
+    assert fp_a != fp_b
+
+    rate_34_a, fp_34_a = _build_fp("10000000000000000.00000000000000001")
+    rate_34_b, fp_34_b = _build_fp("10000000000000000.00000000000000002")
+    assert rate_34_a != rate_34_b
+    assert fp_34_a != fp_34_b
+
+    # Scientific notation within bounds matches fixed notation exactly.
+    assert _build_fp("1e-4") == _build_fp("0.0001")
+    assert _build_fp("1.5e3") == _build_fp("1500")
+    assert _build_fp("-0.000") == _build_fp("0")
+
+    # Mutating ambient decimal context precision must never alter canonical value or fingerprint.
+    with decimal.localcontext() as ctx:
+        ctx.prec = 2
+        assert _build_fp("1.000000000000000001") == (rate_a, fp_a)
+        assert _build_fp("10000000000000000.00000000000000001") == (rate_34_a, fp_34_a)
+
+
+@pytest.mark.parametrize(
+    "bad_rate",
+    [
+        # Excessive exponent expansion and decimal.Overflow triggers.
+        "1e999999",
+        "1e1000000",
+        "1e-999999",
+        "0e1000000",
+        "1e37",
+        "1e-37",
+        # Excess integer magnitude (> 18 integer digits) and excess fractional scale (> 18).
+        "1e18",
+        "1e-19",
+        "1." + ("0" * 27) + "1",
+        "1." + ("0" * 18) + "1",
+        # Excess significant digits (> 34) with valid integer/scale individually.
+        "1" + ("0" * 17) + "." + ("0" * 16) + "1",
+        # Oversized input string (> 64 chars).
+        "0." + ("0" * 65) + "1",
+        # Non-finite or malformed strings.
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "+1.5",
+        ".5",
+        "1.",
+        "1_000",
+    ],
+)
+def test_decimal_canonicalization_rejects_excess_precision_scale_and_exponents(
+    bad_rate: str,
+) -> None:
+    with pytest.raises(AppError) as exc_info:
+        parse_and_validate_command_payload(
+            _SampleExpenseCommand,
+            {
+                "item_id": "01937c40-8b2a-7b8e-91c2-3b60d9501111",
+                "title": "Bad FX rate",
+                "amount_minor": "1000",
+                "currency": "USD",
+                "fx_rate": bad_rate,
+                "effective_at": "2026-10-30T10:00:00Z",
+                "ordered_steps": ["a"],
+            },
+        )
+    assert exc_info.value.code == ErrorCode.VALIDATION_ERROR

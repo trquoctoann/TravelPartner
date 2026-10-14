@@ -23,7 +23,7 @@ Additional rules:
 Server-side fingerprinting is always recomputed by the server; client hashes are never trusted.
 
 1. **Strict JSON parsing**: Raw JSON inputs are parsed rejecting duplicate object member names and non-finite constants (`NaN`, `Infinity`, `-Infinity`).
-2. **Typed command validation**: Parsed payloads validate into command-specific typed DTOs that reject unknown fields (`extra="forbid"`), materialize schema defaults, apply schema-declared normalizations, and reject JSON floats for money/rate/integer fields (money minor amounts use canonical base-10 integer strings; rates use canonical normalized decimal strings).
+2. **Typed command validation**: Parsed payloads validate into command-specific typed DTOs that reject unknown fields (`extra="forbid"`), materialize schema defaults, apply schema-declared normalizations, and reject JSON floats for money/rate/integer fields (money minor amounts use canonical base-10 integer strings within signed 64-bit bounds; rates use exact context-independent decimal strings bounded to <= 64 input chars, <= 34 significant digits, <= 18 integer digits, <= 18 fractional digits, and exponents in `[-36, 36]`, never rounded by ambient decimal context).
 3. **Semantic envelope**:
    - Includes `command_type`, `schema_version`, `rule_set_version` (string or `null`), and the normalized `payload` (including aggregate base version/business timestamps such as `effective_at`).
    - Excludes transport and telemetry metadata: `request_id`, `correlation_id`, `device_id`, `actor_id`, authorization headers/tokens, and client telemetry timestamps.
