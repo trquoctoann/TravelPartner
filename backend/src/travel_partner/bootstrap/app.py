@@ -30,6 +30,7 @@ from travel_partner.core.auth import (
 )
 from travel_partner.core.clock import Clock, SystemUtcClock
 from travel_partner.core.ports import ReadinessChecker, UnwiredReadinessChecker
+from travel_partner.core.storage import ObjectStorage
 from travel_partner.platform.database import (
     DatabaseReadinessChecker,
     create_async_db_engine,
@@ -38,6 +39,7 @@ from travel_partner.platform.database import (
 from travel_partner.platform.identity.jwks import JwksTokenVerifier
 from travel_partner.platform.observability import configure_logging, log_event
 from travel_partner.platform.schema_manifest import SchemaManifest, load_schema_manifest
+from travel_partner.platform.storage.factory import build_object_storage
 
 type HttpClientFactory = Callable[[AppSettings], httpx.AsyncClient]
 
@@ -52,6 +54,7 @@ class AppResources:
     readiness_checker: ReadinessChecker
     token_verifier: TokenVerifier
     authorizer: Authorizer
+    object_storage: ObjectStorage
     db_engine: AsyncEngine | None = None
     session_factory: async_sessionmaker[AsyncSession] | None = None
     closed: bool = False
@@ -101,6 +104,7 @@ def create_app(
     readiness_checker: ReadinessChecker | None = None,
     token_verifier: TokenVerifier | None = None,
     authorizer: Authorizer | None = None,
+    object_storage: ObjectStorage | None = None,
     schema_manifest: SchemaManifest | None = None,
     http_client_factory: HttpClientFactory | None = None,
 ) -> FastAPI:
@@ -159,6 +163,11 @@ def create_app(
                     clock=resolved_clock,
                 )
             )
+            active_storage = (
+                object_storage
+                if object_storage is not None
+                else build_object_storage(resolved_settings, http_client=http_client)
+            )
         except Exception:
             if db_engine is not None:
                 await db_engine.dispose()
@@ -172,6 +181,7 @@ def create_app(
             readiness_checker=active_checker,
             token_verifier=active_verifier,
             authorizer=resolved_authorizer,
+            object_storage=active_storage,
             db_engine=db_engine,
             session_factory=session_factory,
         )
@@ -179,6 +189,7 @@ def create_app(
         application.state.readiness_checker = active_checker
         application.state.token_verifier = active_verifier
         application.state.authorizer = resolved_authorizer
+        application.state.object_storage = active_storage
         application.state.session_factory = session_factory
         log_event(
             logger,
@@ -190,19 +201,23 @@ def create_app(
             yield
         finally:
             try:
-                if resources.db_engine is not None:
-                    await resources.db_engine.dispose()
+                await resources.object_storage.close()
             finally:
                 try:
-                    await resources.http_client.aclose()
+                    if resources.db_engine is not None:
+                        await resources.db_engine.dispose()
                 finally:
-                    resources.closed = True
-                    application.state.resources = None
-                    application.state.readiness_checker = None
-                    application.state.token_verifier = None
-                    application.state.authorizer = None
-                    application.state.session_factory = None
-                    log_event(logger, logging.INFO, "app.stopped")
+                    try:
+                        await resources.http_client.aclose()
+                    finally:
+                        resources.closed = True
+                        application.state.resources = None
+                        application.state.readiness_checker = None
+                        application.state.token_verifier = None
+                        application.state.authorizer = None
+                        application.state.object_storage = None
+                        application.state.session_factory = None
+                        log_event(logger, logging.INFO, "app.stopped")
 
     app = FastAPI(
         title="TravelPartner API",
@@ -218,6 +233,7 @@ def create_app(
     app.state.readiness_checker = None
     app.state.token_verifier = None
     app.state.authorizer = None
+    app.state.object_storage = None
     app.state.session_factory = None
 
     register_exception_handlers(app)

@@ -2,12 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
 from uuid import uuid4
 
+import httpx
 import pytest
+from botocore.exceptions import ClientError
 
+from travel_partner.bootstrap.config import (
+    S3ServerSideEncryption,
+    StorageProvider,
+    load_app_settings,
+)
 from travel_partner.core.auth import (
     AuthorizationDecision,
     AuthorizationRequest,
@@ -25,13 +36,17 @@ from travel_partner.core.storage import (
     StoragePermissionDeniedError,
     StorageProviderKind,
     StorageTooLargeError,
+    StorageTransientError,
     StorageUnsupportedCapabilityError,
     StoredObject,
     read_verified_bytes,
     validate_opaque_object_key,
 )
+from travel_partner.platform.storage.factory import build_object_storage
 from travel_partner.platform.storage.local import LocalObjectStorage
+from travel_partner.platform.storage.s3 import S3ObjectStorage
 from travel_partner.platform.storage.service import AuthorizedStorageService
+from travel_partner.platform.storage.supabase import SupabaseObjectStorage
 
 
 def _sha256(data: bytes) -> str:
@@ -424,3 +439,564 @@ async def test_authorized_storage_service_enforces_auth_tombstones_and_locator_r
             expected_sha256=_sha256(new_data),
             content_type="text/plain",
         )
+
+
+class _ControlledSupabaseBackend:
+    """Stateful controlled Supabase Storage HTTP server mock enforcing no-upsert semantics."""
+
+    def __init__(self, *, bucket: str, expected_key: str) -> None:
+        self.bucket = bucket
+        self.expected_key = expected_key
+        self.objects: dict[str, tuple[bytes, str]] = {}
+        self.timeout_after_write_keys: set[str] = set()
+        self.observed_upsert_headers: list[str | None] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.headers.get("authorization") != f"Bearer {self.expected_key}":
+            return httpx.Response(403, json={"message": "Unauthorized"})
+
+        path = request.url.path
+        sign_prefix = f"/storage/v1/object/sign/{self.bucket}/"
+        obj_prefix = f"/storage/v1/object/{self.bucket}/"
+
+        if request.method == "POST" and path.startswith(sign_prefix):
+            key = unquote(path[len(sign_prefix) :])
+            if key not in self.objects:
+                return httpx.Response(404, json={"statusCode": "404", "message": "not found"})
+            return httpx.Response(
+                200,
+                json={"signedURL": f"/object/sign/{self.bucket}/{key}?token=ephemeral-sig"},
+            )
+
+        if not path.startswith(obj_prefix):
+            return httpx.Response(404, json={"statusCode": "404", "message": "not found"})
+        key = unquote(path[len(obj_prefix) :])
+
+        if request.method == "POST":
+            upsert = request.headers.get("x-upsert")
+            self.observed_upsert_headers.append(upsert)
+            if upsert != "false":
+                return httpx.Response(400, json={"message": "x-upsert must be false"})
+            if key in self.objects:
+                return httpx.Response(
+                    400,
+                    json={
+                        "statusCode": "409",
+                        "error": "Duplicate",
+                        "message": "The resource already exists",
+                    },
+                )
+            self.objects[key] = (
+                bytes(request.content),
+                request.headers.get("content-type", "application/octet-stream"),
+            )
+            if key in self.timeout_after_write_keys:
+                self.timeout_after_write_keys.remove(key)
+                raise httpx.ReadTimeout("simulated timeout after remote store")
+            return httpx.Response(200, json={"Key": f"{self.bucket}/{key}"})
+
+        if request.method == "HEAD":
+            found = self.objects.get(key)
+            if found is None:
+                return httpx.Response(404)
+            data, ct = found
+            return httpx.Response(
+                200,
+                headers={
+                    "content-length": str(len(data)),
+                    "content-type": ct,
+                    "etag": '"not-a-sha256-etag"',
+                },
+            )
+
+        if request.method == "GET":
+            found = self.objects.get(key)
+            if found is None:
+                return httpx.Response(404, json={"statusCode": "404", "message": "not found"})
+            data, ct = found
+            return httpx.Response(
+                200,
+                content=data,
+                headers={"content-length": str(len(data)), "content-type": ct},
+            )
+
+        if request.method == "DELETE":
+            if key not in self.objects:
+                return httpx.Response(404, json={"statusCode": "404", "message": "not found"})
+            del self.objects[key]
+            return httpx.Response(200, json={"message": "Successfully deleted"})
+
+        return httpx.Response(405)
+
+
+class _ControlledS3Client:
+    """Thread-safe stateful S3 client implementing IfNoneMatch, SSE, and optional versioning."""
+
+    def __init__(self, *, bucket: str, versioned: bool = False) -> None:
+        self.bucket = bucket
+        self.versioned = versioned
+        self._lock = threading.Lock()
+        self._versions: dict[str, list[tuple[str | None, bytes, str, str]]] = {}
+        self.timeout_after_write_keys: set[str] = set()
+        self.put_calls: list[dict[str, Any]] = []
+        self.fail_all_puts_transient = False
+
+    def _client_error(self, code: str, status: int) -> ClientError:
+        return ClientError(
+            {
+                "Error": {"Code": code, "Message": code},
+                "ResponseMetadata": {"HTTPStatusCode": status},
+            },
+            "S3Op",
+        )
+
+    def _find(
+        self,
+        key: str,
+        version_id: str | None,
+    ) -> tuple[str | None, bytes, str, str]:
+        entries = self._versions.get(key, [])
+        if not entries:
+            raise self._client_error("NoSuchKey", 404)
+        if version_id is None:
+            return entries[-1]
+        for entry in entries:
+            if entry[0] == version_id:
+                return entry
+        raise self._client_error("NoSuchVersion", 404)
+
+    def put_object(self, **kwargs: Any) -> dict[str, Any]:
+        with self._lock:
+            self.put_calls.append(dict(kwargs))
+            if self.fail_all_puts_transient:
+                raise self._client_error("ServiceUnavailable", 503)
+            if kwargs["Bucket"] != self.bucket:
+                raise self._client_error("NoSuchBucket", 404)
+            key = str(kwargs["Key"])
+            if kwargs.get("IfNoneMatch") == "*" and self._versions.get(key):
+                raise self._client_error("PreconditionFailed", 412)
+            body = bytes(kwargs["Body"])
+            ct = str(kwargs.get("ContentType", "application/octet-stream"))
+            etag = f'"{hashlib.md5(body, usedforsecurity=False).hexdigest()}"'
+            vid = f"ver-{uuid4().hex[:8]}" if self.versioned else None
+            self._versions.setdefault(key, []).append((vid, body, ct, etag))
+            if key in self.timeout_after_write_keys:
+                self.timeout_after_write_keys.remove(key)
+                raise self._client_error("RequestTimeout", 408)
+            result: dict[str, Any] = {"ETag": etag}
+            if vid is not None:
+                result["VersionId"] = vid
+            return result
+
+    def head_object(self, **kwargs: Any) -> dict[str, Any]:
+        with self._lock:
+            vid, body, ct, etag = self._find(str(kwargs["Key"]), kwargs.get("VersionId"))
+            res: dict[str, Any] = {
+                "ContentLength": len(body),
+                "ContentType": ct,
+                "ETag": etag,
+            }
+            if vid is not None:
+                res["VersionId"] = vid
+            return res
+
+    def get_object(self, **kwargs: Any) -> dict[str, Any]:
+        with self._lock:
+            vid, body, ct, etag = self._find(str(kwargs["Key"]), kwargs.get("VersionId"))
+            res: dict[str, Any] = {
+                "Body": io.BytesIO(body),
+                "ContentLength": len(body),
+                "ContentType": ct,
+                "ETag": etag,
+            }
+            if vid is not None:
+                res["VersionId"] = vid
+            return res
+
+    def delete_object(self, **kwargs: Any) -> dict[str, Any]:
+        with self._lock:
+            key = str(kwargs["Key"])
+            version_id = kwargs.get("VersionId")
+            entries = self._versions.get(key, [])
+            if not entries:
+                return {}
+            if version_id is None:
+                if_match = kwargs.get("IfMatch")
+                if if_match is not None and entries[-1][3] != if_match:
+                    raise self._client_error("PreconditionFailed", 412)
+                self._versions.pop(key, None)
+            else:
+                remaining = [e for e in entries if e[0] != version_id]
+                if remaining:
+                    self._versions[key] = remaining
+                else:
+                    self._versions.pop(key, None)
+            return {}
+
+    def generate_presigned_url(
+        self,
+        client_method: str,
+        *,
+        Params: dict[str, Any],
+        ExpiresIn: int,
+    ) -> str:
+        _ = client_method
+        vid = Params.get("VersionId")
+        suffix = f"&versionId={vid}" if vid else ""
+        return (
+            f"https://{Params['Bucket']}.s3.amazonaws.com/{Params['Key']}"
+            f"?X-Amz-Expires={ExpiresIn}&X-Amz-Signature=controlled-sig{suffix}"
+        )
+
+
+async def test_supabase_storage_conformance_and_timeout_reconciliation() -> None:
+    backend = _ControlledSupabaseBackend(bucket="vault-private", expected_key="supa-secret-key")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend.handler)) as client:
+        storage = SupabaseObjectStorage(
+            http_client=client,
+            supabase_url="https://demo.supabase.co",
+            bucket="vault-private",
+            service_key="supa-secret-key",
+            max_object_bytes=1024,
+        )
+        assert "supa-secret-key" not in repr(storage)
+        await run_shared_storage_conformance(
+            storage,
+            expect_signed_urls=True,
+            expect_versioning=False,
+        )
+        assert backend.observed_upsert_headers and all(
+            header == "false" for header in backend.observed_upsert_headers
+        )
+
+        # Timeout after remote write -> retry reconciles cleanly without overwrite.
+        timeout_key = f"v1/timeout-{uuid4().hex}"
+        payload = b"timeout-after-write-payload"
+        sha = _sha256(payload)
+        backend.timeout_after_write_keys.add(timeout_key)
+
+        with pytest.raises(StorageTransientError):
+            await storage.put(
+                object_key=timeout_key,
+                stream=_chunks(payload),
+                expected_size=len(payload),
+                expected_sha256=sha,
+                content_type="application/pdf",
+            )
+        reconciled = await storage.put(
+            object_key=timeout_key,
+            stream=_chunks(payload),
+            expected_size=len(payload),
+            expected_sha256=sha,
+            content_type="application/pdf",
+        )
+        assert reconciled.sha256 == sha
+        assert reconciled.digest_state == DigestVerificationState.SERVER_VERIFIED
+
+
+async def test_s3_storage_conformance_unversioned_versioned_and_timeout_reconciliation() -> None:
+    # 1. Unversioned S3 adapter conformance + SSE/IfNoneMatch + timeout reconciliation.
+    unversioned_client = _ControlledS3Client(bucket="tp-private", versioned=False)
+    s3_unversioned = S3ObjectStorage(
+        bucket="tp-private",
+        region="ap-southeast-1",
+        sse="aws:kms",
+        kms_key_id="arn:aws:kms:ap-southeast-1:123456789012:key/demo",
+        max_object_bytes=1024,
+        supports_versioning=False,
+        client=unversioned_client,
+    )
+    try:
+        await run_shared_storage_conformance(
+            s3_unversioned,
+            expect_signed_urls=True,
+            expect_versioning=False,
+        )
+        assert all(call.get("IfNoneMatch") == "*" for call in unversioned_client.put_calls)
+        assert all(
+            call.get("ServerSideEncryption") == "aws:kms" for call in unversioned_client.put_calls
+        )
+        assert all("ChecksumSHA256" in call for call in unversioned_client.put_calls)
+
+        # Timeout after S3 persisted bytes -> retry with same key/hash reconciles winner cleanly.
+        t_key = f"v1/s3-timeout-{uuid4().hex}"
+        payload = b"s3-timeout-reconcile"
+        sha = _sha256(payload)
+        unversioned_client.timeout_after_write_keys.add(t_key)
+        with pytest.raises(StorageTransientError):
+            await s3_unversioned.put(
+                object_key=t_key,
+                stream=_chunks(payload),
+                expected_size=len(payload),
+                expected_sha256=sha,
+                content_type="application/pdf",
+            )
+        reconciled = await s3_unversioned.put(
+            object_key=t_key,
+            stream=_chunks(payload),
+            expected_size=len(payload),
+            expected_sha256=sha,
+            content_type="application/pdf",
+        )
+        assert reconciled.sha256 == sha
+        assert reconciled.locator.provider_version is None
+    finally:
+        await s3_unversioned.close()
+
+    # 2. Versioned S3 adapter conformance + exact non-null provider_version targeting.
+    versioned_client = _ControlledS3Client(bucket="tp-versioned", versioned=True)
+    s3_versioned = S3ObjectStorage(
+        bucket="tp-versioned",
+        region="ap-southeast-1",
+        max_object_bytes=1024,
+        supports_versioning=True,
+        client=versioned_client,
+    )
+    try:
+        await run_shared_storage_conformance(
+            s3_versioned,
+            expect_signed_urls=True,
+            expect_versioning=True,
+        )
+
+        # Seed two distinct versions on the same physical key to prove exact VersionId targeting.
+        v_key = f"v1/exact-ver-{uuid4().hex}"
+        v1_bytes = b"version-one-content"
+        v2_bytes = b"version-two-content-longer"
+        stored_v1 = await s3_versioned.put(
+            object_key=v_key,
+            stream=_chunks(v1_bytes),
+            expected_size=len(v1_bytes),
+            expected_sha256=_sha256(v1_bytes),
+            content_type="application/pdf",
+        )
+        assert stored_v1.locator.provider_version is not None
+        # Add a second version directly in backend to simulate historical bucket version.
+        v2_res = versioned_client.put_object(
+            Bucket="tp-versioned",
+            Key=v_key,
+            Body=v2_bytes,
+            ContentType="application/pdf",
+        )
+        v2_locator = ObjectLocator(
+            provider=StorageProviderKind.S3,
+            namespace="tp-versioned",
+            object_key=v_key,
+            provider_version=v2_res["VersionId"],
+        )
+
+        # Reading and statting v1 targets exact v1 bytes, NOT latest v2.
+        assert (await s3_versioned.stat(stored_v1.locator)).byte_size == len(v1_bytes)
+        assert (await s3_versioned.stat(v2_locator)).byte_size == len(v2_bytes)
+        dl_v1 = await s3_versioned.download(
+            stored_v1.locator,
+            expected_size=len(v1_bytes),
+            expected_sha256=_sha256(v1_bytes),
+        )
+        assert await read_verified_bytes(dl_v1) == v1_bytes
+
+        # Deleting v1 removes ONLY v1 while leaving v2 completely intact.
+        await s3_versioned.delete(
+            stored_v1.locator,
+            expected_object_key=v_key,
+            expected_size=len(v1_bytes),
+            expected_sha256=_sha256(v1_bytes),
+        )
+        with pytest.raises(StorageNotFoundError):
+            await s3_versioned.stat(stored_v1.locator)
+        dl_v2 = await s3_versioned.download(
+            v2_locator,
+            expected_size=len(v2_bytes),
+            expected_sha256=_sha256(v2_bytes),
+        )
+        assert await read_verified_bytes(dl_v2) == v2_bytes
+    finally:
+        await s3_versioned.close()
+
+
+async def test_storage_factory_provider_routing_and_no_silent_fallback(tmp_path: Path) -> None:
+    local_settings = load_app_settings(
+        env_file=None,
+        storage_provider=StorageProvider.LOCAL,
+        storage_local_root=tmp_path / "factory-local",
+    )
+    local_adapter = build_object_storage(local_settings)
+    assert isinstance(local_adapter, LocalObjectStorage)
+
+    supa_settings = load_app_settings(
+        env_file=None,
+        storage_provider=StorageProvider.SUPABASE,
+        supabase_url="https://demo.supabase.co",
+        supabase_storage_bucket="vault",
+        supabase_storage_key="supa-key",
+    )
+    async with httpx.AsyncClient() as client:
+        supa_adapter = build_object_storage(supa_settings, http_client=client)
+        assert isinstance(supa_adapter, SupabaseObjectStorage)
+
+    s3_client = _ControlledS3Client(bucket="tp-s3")
+    s3_settings = load_app_settings(
+        env_file=None,
+        storage_provider=StorageProvider.S3,
+        s3_bucket="tp-s3",
+        s3_region="ap-southeast-1",
+        s3_sse=S3ServerSideEncryption.AES256,
+    )
+    s3_adapter = build_object_storage(s3_settings, s3_client=s3_client)
+    assert isinstance(s3_adapter, S3ObjectStorage)
+
+    principal = Principal(issuer="https://auth.example.com", subject="user-switch")
+    try:
+        # 1. Store an object when default is LOCAL.
+        svc_local_default = AuthorizedStorageService(
+            adapters={
+                StorageProviderKind.LOCAL: local_adapter,
+                StorageProviderKind.S3: s3_adapter,
+            },
+            default_provider=StorageProviderKind.LOCAL,
+            authorizer=_AllowAllTestAuthorizer(),
+        )
+        old_bytes = b"stored-before-provider-switch"
+        old_stored = await svc_local_default.put(
+            principal=principal,
+            object_key="v1/legacy-local-doc",
+            stream=_chunks(old_bytes),
+            expected_size=len(old_bytes),
+            expected_sha256=_sha256(old_bytes),
+            content_type="application/pdf",
+        )
+        assert old_stored.locator.provider == StorageProviderKind.LOCAL
+
+        # 2. Switch default_provider to S3: old locator STILL reads from LOCAL; new puts go to S3.
+        svc_s3_default = AuthorizedStorageService(
+            adapters={
+                StorageProviderKind.LOCAL: local_adapter,
+                StorageProviderKind.S3: s3_adapter,
+            },
+            default_provider=StorageProviderKind.S3,
+            authorizer=_AllowAllTestAuthorizer(),
+        )
+        dl_old = await svc_s3_default.download(
+            principal=principal,
+            locator=old_stored.locator,
+            expected_size=len(old_bytes),
+            expected_sha256=_sha256(old_bytes),
+        )
+        assert await read_verified_bytes(dl_old) == old_bytes
+
+        # 3. When S3 fails transiently, NEVER fall back silently to writing private files to LOCAL.
+        s3_client.fail_all_puts_transient = True
+        new_bytes = b"private-doc-must-not-fallback-local"
+        with pytest.raises(StorageTransientError):
+            await svc_s3_default.put(
+                principal=principal,
+                object_key="v1/no-fallback-doc",
+                stream=_chunks(new_bytes),
+                expected_size=len(new_bytes),
+                expected_sha256=_sha256(new_bytes),
+                content_type="application/pdf",
+            )
+        with pytest.raises(StorageNotFoundError):
+            await local_adapter.stat(
+                ObjectLocator(
+                    provider=StorageProviderKind.LOCAL,
+                    namespace="local",
+                    object_key="v1/no-fallback-doc",
+                )
+            )
+    finally:
+        await s3_adapter.close()
+
+
+async def test_cloud_storage_errors_sever_raw_exception_chains_and_metrics_stay_clean() -> None:
+    secret_token = "SUPER_SECRET_SUPABASE_KEY_999"
+
+    def _connect_error_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("upstream connect failed", request=request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_connect_error_handler)
+    ) as fail_client:
+        supa_fail = SupabaseObjectStorage(
+            http_client=fail_client,
+            supabase_url="https://demo.supabase.co",
+            bucket="vault-private",
+            service_key=secret_token,
+            max_object_bytes=1024,
+        )
+        with pytest.raises(StorageTransientError) as exc_info:
+            await supa_fail.stat(
+                ObjectLocator(
+                    provider=StorageProviderKind.SUPABASE,
+                    namespace="vault-private",
+                    object_key="v1/test-obj",
+                )
+            )
+        assert exc_info.value.__cause__ is None
+        assert secret_token not in str(exc_info.value)
+
+    # Collision reconciliation during Supabase put must not emit a spurious "download" metric.
+    observed: list[tuple[str, str, str]] = []
+    backend = _ControlledSupabaseBackend(bucket="vault-private", expected_key="supa-key")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend.handler)) as ok_client:
+        supa_ok = SupabaseObjectStorage(
+            http_client=ok_client,
+            supabase_url="https://demo.supabase.co",
+            bucket="vault-private",
+            service_key="supa-key",
+            max_object_bytes=1024,
+            metric_observer=lambda provider, op, outcome, _dur: observed.append(
+                (provider, op, outcome)
+            ),
+        )
+        body = b"idempotent-put-metric-check"
+        sha = _sha256(body)
+        await supa_ok.put(
+            object_key="v1/metric-check",
+            stream=_chunks(body),
+            expected_size=len(body),
+            expected_sha256=sha,
+            content_type="application/pdf",
+        )
+        observed.clear()
+        await supa_ok.put(
+            object_key="v1/metric-check",
+            stream=_chunks(body),
+            expected_size=len(body),
+            expected_sha256=sha,
+            content_type="application/pdf",
+        )
+        assert observed == [("supabase", "put", "existing")]
+
+    # S3 upstream errors also sever raw botocore ClientError chains.
+    class _SecretLeakyS3Client:
+        def head_object(self, **_kwargs: Any) -> dict[str, Any]:
+            raise ClientError(
+                {
+                    "Error": {
+                        "Code": "InternalError",
+                        "Message": "raw upstream token=AWS_SECRET_TOKEN_123",
+                    },
+                    "ResponseMetadata": {"HTTPStatusCode": 500},
+                },
+                "HeadObject",
+            )
+
+    s3_fail = S3ObjectStorage(
+        bucket="tp-private",
+        region="ap-southeast-1",
+        client=_SecretLeakyS3Client(),
+    )
+    try:
+        with pytest.raises(StorageTransientError) as s3_exc_info:
+            await s3_fail.stat(
+                ObjectLocator(
+                    provider=StorageProviderKind.S3,
+                    namespace="tp-private",
+                    object_key="v1/test-obj",
+                )
+            )
+        assert s3_exc_info.value.__cause__ is None
+        assert "AWS_SECRET_TOKEN_123" not in str(s3_exc_info.value)
+    finally:
+        await s3_fail.close()
