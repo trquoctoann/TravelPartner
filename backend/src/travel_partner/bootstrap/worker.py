@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from travel_partner.bootstrap.config import WorkerSettings, load_worker_settings
 from travel_partner.core.clock import Clock, SystemUtcClock
 from travel_partner.platform.database import create_async_db_engine, create_session_factory
+from travel_partner.platform.metrics import WorkerMetrics, WorkerMetricsServer
 from travel_partner.platform.observability import configure_logging, log_event
 from travel_partner.platform.outbox import JobHandlerRegistry, JobRunner, OutboxDispatcher
 
@@ -31,10 +32,12 @@ class WorkerResources:
     clock: Clock
     worker_id: str
     registry: JobHandlerRegistry
+    metrics: WorkerMetrics
     db_engine: AsyncEngine
     session_factory: async_sessionmaker[AsyncSession]
     dispatcher: OutboxDispatcher
     runner: JobRunner
+    metrics_server: WorkerMetricsServer | None = None
     closed: bool = False
 
 
@@ -47,12 +50,16 @@ class WorkerRuntime:
         *,
         clock: Clock | None = None,
         registry: JobHandlerRegistry | None = None,
+        metrics: WorkerMetrics | None = None,
+        metrics_server_port_override: int | None = None,
         worker_id: str | None = None,
         handler_timeout_seconds: float | None = None,
     ) -> None:
         self._settings = settings
         self._clock = clock if clock is not None else SystemUtcClock()
         self._registry = registry if registry is not None else JobHandlerRegistry()
+        self._metrics = metrics if metrics is not None else WorkerMetrics()
+        self._metrics_server_port_override = metrics_server_port_override
         self._worker_id = worker_id if worker_id is not None else default_worker_id()
         self._handler_timeout_seconds = handler_timeout_seconds
         self._logger = configure_logging(
@@ -71,12 +78,16 @@ class WorkerRuntime:
         return self._worker_id
 
     @property
+    def metrics(self) -> WorkerMetrics:
+        return self._metrics
+
+    @property
     def resources(self) -> WorkerResources | None:
         return self._resources
 
     @asynccontextmanager
     async def lifespan(self) -> AsyncIterator[WorkerResources]:
-        """Initialize DB pool, dispatcher, and job runner; dispose cleanly on exit."""
+        """Initialize DB pool, dispatcher, job runner, and optional private metrics server."""
         if not self._settings.database_enabled or self._settings.database_url is None:
             raise RuntimeError(
                 "Worker requires TP_DATABASE_ENABLED=true and a configured TP_DATABASE_URL."
@@ -95,6 +106,7 @@ class WorkerRuntime:
             worker_id=self._worker_id,
             batch_size=self._settings.worker_batch_size,
             default_max_attempts=self._settings.worker_max_attempts,
+            metrics=self._metrics,
         )
         runner = JobRunner(
             session_factory,
@@ -106,16 +118,39 @@ class WorkerRuntime:
             backoff_base_seconds=self._settings.worker_backoff_base_seconds,
             backoff_max_seconds=self._settings.worker_backoff_max_seconds,
             handler_timeout_seconds=self._handler_timeout_seconds,
+            metrics=self._metrics,
         )
+
+        metrics_server: WorkerMetricsServer | None = None
+        effective_metrics_port = (
+            self._metrics_server_port_override
+            if self._metrics_server_port_override is not None
+            else self._settings.worker_metrics_port
+        )
+        try:
+            if self._settings.metrics_enabled and effective_metrics_port is not None:
+                metrics_server = WorkerMetricsServer(
+                    metrics=self._metrics,
+                    host=self._settings.worker_metrics_host,
+                    port=effective_metrics_port,
+                    db_engine=db_engine,
+                )
+                await metrics_server.start()
+        except Exception:
+            await db_engine.dispose()
+            raise
+
         resources = WorkerResources(
             settings=self._settings,
             clock=self._clock,
             worker_id=self._worker_id,
             registry=self._registry,
+            metrics=self._metrics,
             db_engine=db_engine,
             session_factory=session_factory,
             dispatcher=dispatcher,
             runner=runner,
+            metrics_server=metrics_server,
         )
         self._resources = resources
         log_event(
@@ -129,16 +164,20 @@ class WorkerRuntime:
             yield resources
         finally:
             try:
-                await db_engine.dispose()
+                if metrics_server is not None:
+                    await metrics_server.close()
             finally:
-                resources.closed = True
-                self._resources = None
-                log_event(
-                    self._logger,
-                    logging.INFO,
-                    "worker.stopped",
-                    worker_id=self._worker_id,
-                )
+                try:
+                    await db_engine.dispose()
+                finally:
+                    resources.closed = True
+                    self._resources = None
+                    log_event(
+                        self._logger,
+                        logging.INFO,
+                        "worker.stopped",
+                        worker_id=self._worker_id,
+                    )
 
     async def run_cycle(self) -> tuple[int, list[str]]:
         """Execute one dispatcher batch followed by one runner batch inside an active lifespan."""
@@ -152,12 +191,14 @@ class WorkerRuntime:
         return dispatched, outcomes
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
-        """Continuously poll outbox and job queues until stop_event is set or cancelled."""
+        """Continuously poll outbox and job queues with isolated stage error handling."""
         stop = stop_event if stop_event is not None else asyncio.Event()
-        async with self.lifespan():
+        async with self.lifespan() as resources:
             while not stop.is_set():
+                dispatched = 0
+                outcomes: list[str] = []
                 try:
-                    dispatched, outcomes = await self.run_cycle()
+                    dispatched = await resources.dispatcher.dispatch_batch()
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -165,11 +206,26 @@ class WorkerRuntime:
                         self._logger,
                         logging.ERROR,
                         "worker.poll_failed",
+                        stage="dispatcher",
                         worker_id=self._worker_id,
                         outcome="error",
                         exception_type=type(exc).__name__,
                     )
-                    dispatched, outcomes = 0, []
+
+                try:
+                    outcomes = await resources.runner.run_batch()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log_event(
+                        self._logger,
+                        logging.ERROR,
+                        "worker.poll_failed",
+                        stage="runner",
+                        worker_id=self._worker_id,
+                        outcome="error",
+                        exception_type=type(exc).__name__,
+                    )
 
                 # Immediately poll again when full work was found; otherwise wait for poll interval.
                 if dispatched == 0 and not outcomes:
@@ -187,6 +243,8 @@ def create_worker_runtime(
     *,
     clock: Clock | None = None,
     registry: JobHandlerRegistry | None = None,
+    metrics: WorkerMetrics | None = None,
+    metrics_server_port_override: int | None = None,
     worker_id: str | None = None,
     handler_timeout_seconds: float | None = None,
 ) -> WorkerRuntime:
@@ -196,6 +254,8 @@ def create_worker_runtime(
         resolved,
         clock=clock,
         registry=registry,
+        metrics=metrics,
+        metrics_server_port_override=metrics_server_port_override,
         worker_id=worker_id,
         handler_timeout_seconds=handler_timeout_seconds,
     )

@@ -20,7 +20,11 @@ from travel_partner.api.middleware import (
     RequestContextMiddleware,
     UnhandledExceptionMiddleware,
 )
-from travel_partner.api.routes import create_health_router, create_identity_router
+from travel_partner.api.routes import (
+    create_health_router,
+    create_identity_router,
+    create_metrics_router,
+)
 from travel_partner.bootstrap.config import AppSettings, Environment, load_app_settings
 from travel_partner.core.auth import (
     Authorizer,
@@ -37,6 +41,7 @@ from travel_partner.platform.database import (
     create_session_factory,
 )
 from travel_partner.platform.identity.jwks import JwksTokenVerifier
+from travel_partner.platform.metrics import ApiMetrics
 from travel_partner.platform.observability import configure_logging, log_event
 from travel_partner.platform.schema_manifest import SchemaManifest, load_schema_manifest
 from travel_partner.platform.storage.factory import build_object_storage
@@ -55,6 +60,7 @@ class AppResources:
     token_verifier: TokenVerifier
     authorizer: Authorizer
     object_storage: ObjectStorage
+    metrics: ApiMetrics
     db_engine: AsyncEngine | None = None
     session_factory: async_sessionmaker[AsyncSession] | None = None
     closed: bool = False
@@ -75,6 +81,7 @@ def _build_token_verifier(
     *,
     http_client: httpx.AsyncClient,
     clock: Clock,
+    metrics: ApiMetrics,
 ) -> TokenVerifier:
     if not settings.auth_enabled:
         return UnconfiguredTokenVerifier()
@@ -94,6 +101,7 @@ def _build_token_verifier(
         jwks_refresh_cooldown_seconds=settings.auth_jwks_refresh_cooldown_seconds,
         clock_skew_seconds=settings.auth_clock_skew_seconds,
         fetch_timeout_seconds=settings.http_read_timeout_seconds,
+        metric_observer=metrics.observe_provider_request,
     )
 
 
@@ -105,6 +113,7 @@ def create_app(
     token_verifier: TokenVerifier | None = None,
     authorizer: Authorizer | None = None,
     object_storage: ObjectStorage | None = None,
+    metrics: ApiMetrics | None = None,
     schema_manifest: SchemaManifest | None = None,
     http_client_factory: HttpClientFactory | None = None,
 ) -> FastAPI:
@@ -116,6 +125,8 @@ def create_app(
     )
     resolved_clock = clock if clock is not None else SystemUtcClock()
     resolved_authorizer = authorizer if authorizer is not None else DenyByDefaultAuthorizer()
+    # Each FastAPI app owns an isolated CollectorRegistry to keep tests and instances independent.
+    resolved_metrics = metrics if metrics is not None else ApiMetrics()
     client_factory = (
         http_client_factory if http_client_factory is not None else _default_http_client_factory
     )
@@ -150,6 +161,7 @@ def create_app(
                     engine=db_engine,
                     compatible_revisions=active_manifest.compatible_revisions,
                     timeout_seconds=resolved_settings.ready_timeout_seconds,
+                    on_pool_timeout=lambda: resolved_metrics.record_db_pool_timeout(pool="runtime"),
                 )
             else:
                 active_checker = UnwiredReadinessChecker()
@@ -161,12 +173,17 @@ def create_app(
                     resolved_settings,
                     http_client=http_client,
                     clock=resolved_clock,
+                    metrics=resolved_metrics,
                 )
             )
             active_storage = (
                 object_storage
                 if object_storage is not None
-                else build_object_storage(resolved_settings, http_client=http_client)
+                else build_object_storage(
+                    resolved_settings,
+                    http_client=http_client,
+                    metric_observer=resolved_metrics.observe_provider_request,
+                )
             )
         except Exception:
             if db_engine is not None:
@@ -182,6 +199,7 @@ def create_app(
             token_verifier=active_verifier,
             authorizer=resolved_authorizer,
             object_storage=active_storage,
+            metrics=resolved_metrics,
             db_engine=db_engine,
             session_factory=session_factory,
         )
@@ -229,6 +247,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.settings = resolved_settings
+    app.state.metrics = resolved_metrics
     app.state.resources = None
     app.state.readiness_checker = None
     app.state.token_verifier = None
@@ -241,6 +260,8 @@ def create_app(
         create_health_router(ready_timeout_seconds=resolved_settings.ready_timeout_seconds)
     )
     app.include_router(create_identity_router())
+    if resolved_settings.metrics_enabled:
+        app.include_router(create_metrics_router())
 
     # Starlette wraps middleware in reverse registration order:
     # RequestContextMiddleware (outer) -> CORSMiddleware -> UnhandledExceptionMiddleware (inner).
@@ -259,6 +280,7 @@ def create_app(
     app.add_middleware(
         RequestContextMiddleware,
         trusted_hosts=resolved_settings.trusted_hosts,
+        metrics=resolved_metrics,
     )
 
     _attach_problem_details_openapi(app)

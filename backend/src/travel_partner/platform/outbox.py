@@ -9,8 +9,9 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from travel_partner.core.auth import (
@@ -30,6 +31,7 @@ from travel_partner.core.ports import (
 )
 from travel_partner.platform.audit import AuditWriter, build_audit_event_for_principal
 from travel_partner.platform.idempotency import validate_persisted_response_payload
+from travel_partner.platform.metrics import WorkerMetrics
 from travel_partner.platform.models import JobRecordModel, OutboxMessageModel
 from travel_partner.platform.observability import (
     bind_request_context,
@@ -146,6 +148,72 @@ class OutboxWriter:
         return inserted
 
 
+async def collect_outbox_queue_snapshot(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    clock: Clock,
+    metrics: WorkerMetrics,
+) -> None:
+    """Query bounded due PENDING outbox gauges; leaves gauges stale on DB failure."""
+    now = clock.now()
+    try:
+        async with session_factory() as session:
+            raw_rows = (
+                await session.execute(
+                    select(
+                        OutboxMessageModel.event_type,
+                        func.count(OutboxMessageModel.id),
+                        func.min(OutboxMessageModel.available_at),
+                    )
+                    .where(
+                        OutboxMessageModel.status == "PENDING",
+                        OutboxMessageModel.available_at <= now,
+                    )
+                    .group_by(OutboxMessageModel.event_type)
+                )
+            ).all()
+    except SQLAlchemyTimeoutError:
+        metrics.record_db_pool_timeout()
+        raise
+
+    snapshot_rows = [(str(row[0]), int(row[1]), row[2]) for row in raw_rows]
+    metrics.update_outbox_snapshot(snapshot_rows, now=now)
+    metrics.record_stage_successful_poll(stage="dispatcher", timestamp=now)
+
+
+async def collect_job_queue_snapshot(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    clock: Clock,
+    metrics: WorkerMetrics,
+) -> None:
+    """Query bounded due PENDING job gauges (excluding future jobs); leaves gauges stale on fail."""
+    now = clock.now()
+    try:
+        async with session_factory() as session:
+            raw_rows = (
+                await session.execute(
+                    select(
+                        JobRecordModel.job_type,
+                        func.count(JobRecordModel.id),
+                        func.min(JobRecordModel.available_at),
+                    )
+                    .where(
+                        JobRecordModel.status == "PENDING",
+                        JobRecordModel.available_at <= now,
+                    )
+                    .group_by(JobRecordModel.job_type)
+                )
+            ).all()
+    except SQLAlchemyTimeoutError:
+        metrics.record_db_pool_timeout()
+        raise
+
+    snapshot_rows = [(str(row[0]), int(row[1]), row[2]) for row in raw_rows]
+    metrics.update_job_snapshot(snapshot_rows, now=now)
+    metrics.record_stage_successful_poll(stage="runner", timestamp=now)
+
+
 class OutboxDispatcher:
     """Relays due PENDING outbox messages into idempotent executable job_records."""
 
@@ -158,6 +226,7 @@ class OutboxDispatcher:
         batch_size: int = 10,
         default_max_attempts: int = 8,
         event_to_job_type: Callable[[str], str] | None = None,
+        metrics: WorkerMetrics | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         if batch_size < 1:
@@ -172,6 +241,7 @@ class OutboxDispatcher:
         self._event_to_job_type = (
             event_to_job_type if event_to_job_type is not None else lambda event_type: event_type
         )
+        self._metrics = metrics
         self._logger = (
             logger if logger is not None else logging.getLogger("travel_partner.worker.dispatcher")
         )
@@ -183,65 +253,76 @@ class OutboxDispatcher:
         now = self._clock.now()
         dispatched_count = 0
 
-        async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
-            messages = (
-                await uow.session.scalars(
-                    select(OutboxMessageModel)
-                    .where(
-                        OutboxMessageModel.status == "PENDING",
-                        OutboxMessageModel.available_at <= now,
+        try:
+            async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
+                messages = (
+                    await uow.session.scalars(
+                        select(OutboxMessageModel)
+                        .where(
+                            OutboxMessageModel.status == "PENDING",
+                            OutboxMessageModel.available_at <= now,
+                        )
+                        .order_by(
+                            OutboxMessageModel.available_at.asc(),
+                            OutboxMessageModel.created_at.asc(),
+                        )
+                        .limit(self._batch_size)
+                        .with_for_update(skip_locked=True)
                     )
-                    .order_by(
-                        OutboxMessageModel.available_at.asc(),
-                        OutboxMessageModel.created_at.asc(),
-                    )
-                    .limit(self._batch_size)
-                    .with_for_update(skip_locked=True)
-                )
-            ).all()
+                ).all()
 
-            for msg in messages:
-                job_type = _require_non_empty(
-                    self._event_to_job_type(msg.event_type),
-                    field_name="job_type",
-                    max_length=128,
-                )
-                await uow.session.execute(
-                    pg_insert(JobRecordModel)
-                    .values(
-                        id=uuid4(),
-                        job_type=job_type,
-                        dedup_key=msg.dedup_key,
-                        source_outbox_id=msg.id,
-                        payload_json=dict(msg.payload_json),
-                        request_id=msg.request_id,
-                        correlation_id=msg.correlation_id,
-                        operation_id=msg.operation_id,
-                        status="PENDING",
-                        attempt_count=0,
-                        max_attempts=self._default_max_attempts,
-                        available_at=msg.available_at,
-                        lease_token=None,
-                        leased_by=None,
-                        leased_at=None,
-                        lease_expires_at=None,
-                        last_error_code=None,
-                        last_error_summary=None,
-                        created_at=now,
-                        updated_at=now,
-                        completed_at=None,
-                        dead_lettered_at=None,
+                for msg in messages:
+                    job_type = _require_non_empty(
+                        self._event_to_job_type(msg.event_type),
+                        field_name="job_type",
+                        max_length=128,
                     )
-                    .on_conflict_do_nothing(index_elements=[JobRecordModel.dedup_key])
-                )
-                msg.status = "DISPATCHED"
-                msg.dispatched_at = now
-                dispatched_count += 1
+                    await uow.session.execute(
+                        pg_insert(JobRecordModel)
+                        .values(
+                            id=uuid4(),
+                            job_type=job_type,
+                            dedup_key=msg.dedup_key,
+                            source_outbox_id=msg.id,
+                            payload_json=dict(msg.payload_json),
+                            request_id=msg.request_id,
+                            correlation_id=msg.correlation_id,
+                            operation_id=msg.operation_id,
+                            status="PENDING",
+                            attempt_count=0,
+                            max_attempts=self._default_max_attempts,
+                            available_at=msg.available_at,
+                            lease_token=None,
+                            leased_by=None,
+                            leased_at=None,
+                            lease_expires_at=None,
+                            last_error_code=None,
+                            last_error_summary=None,
+                            created_at=now,
+                            updated_at=now,
+                            completed_at=None,
+                            dead_lettered_at=None,
+                        )
+                        .on_conflict_do_nothing(index_elements=[JobRecordModel.dedup_key])
+                    )
+                    msg.status = "DISPATCHED"
+                    msg.dispatched_at = now
+                    dispatched_count += 1
 
-            await uow.commit()
+                await uow.commit()
+        except SQLAlchemyTimeoutError:
+            if self._metrics is not None:
+                self._metrics.record_db_pool_timeout()
+            raise
 
         self.last_poll_at = now
         self.last_heartbeat_at = now
+        if self._metrics is not None:
+            await collect_outbox_queue_snapshot(
+                self._session_factory,
+                clock=self._clock,
+                metrics=self._metrics,
+            )
         if dispatched_count > 0:
             log_event(
                 self._logger,
@@ -296,6 +377,7 @@ class JobRunner:
         backoff_max_seconds: float = 300.0,
         handler_timeout_seconds: float | None = None,
         jitter_provider: Callable[[], float] | None = None,
+        metrics: WorkerMetrics | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         if batch_size < 1:
@@ -322,6 +404,7 @@ class JobRunner:
         self._backoff_max_seconds = backoff_max_seconds
         self._handler_timeout_seconds = resolved_timeout
         self._jitter_provider = jitter_provider
+        self._metrics = metrics
         self._logger = (
             logger if logger is not None else logging.getLogger("travel_partner.worker.runner")
         )
@@ -331,37 +414,50 @@ class JobRunner:
     async def reap_expired_exhausted_leases(self) -> int:
         """Move expired LEASED jobs that already hit max_attempts directly to DEAD_LETTER."""
         now = self._clock.now()
-        reaped = 0
-        async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
-            expired_rows = (
-                await uow.session.scalars(
-                    select(JobRecordModel)
-                    .where(
-                        JobRecordModel.status == "LEASED",
-                        JobRecordModel.lease_expires_at <= now,
-                        JobRecordModel.attempt_count >= JobRecordModel.max_attempts,
+        reaped_types: list[str] = []
+        try:
+            async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
+                expired_rows = (
+                    await uow.session.scalars(
+                        select(JobRecordModel)
+                        .where(
+                            JobRecordModel.status == "LEASED",
+                            JobRecordModel.lease_expires_at <= now,
+                            JobRecordModel.attempt_count >= JobRecordModel.max_attempts,
+                        )
+                        .order_by(JobRecordModel.lease_expires_at.asc())
+                        .limit(self._batch_size)
+                        .with_for_update(skip_locked=True)
                     )
-                    .order_by(JobRecordModel.lease_expires_at.asc())
-                    .limit(self._batch_size)
-                    .with_for_update(skip_locked=True)
-                )
-            ).all()
+                ).all()
 
-            for row in expired_rows:
-                row.status = "DEAD_LETTER"
-                row.lease_token = None
-                row.leased_by = None
-                row.leased_at = None
-                row.lease_expires_at = None
-                row.last_error_code = "LEASE_EXPIRED_MAX_ATTEMPTS"
-                row.last_error_summary = "Job lease expired after reaching maximum attempts."
-                row.dead_lettered_at = now
-                row.updated_at = now
-                reaped += 1
+                for row in expired_rows:
+                    row.status = "DEAD_LETTER"
+                    row.lease_token = None
+                    row.leased_by = None
+                    row.leased_at = None
+                    row.lease_expires_at = None
+                    row.last_error_code = "LEASE_EXPIRED_MAX_ATTEMPTS"
+                    row.last_error_summary = "Job lease expired after reaching maximum attempts."
+                    row.dead_lettered_at = now
+                    row.updated_at = now
+                    reaped_types.append(row.job_type)
 
-            await uow.commit()
+                await uow.commit()
+        except SQLAlchemyTimeoutError:
+            if self._metrics is not None:
+                self._metrics.record_db_pool_timeout()
+            raise
 
+        reaped = len(reaped_types)
         if reaped > 0:
+            if self._metrics is not None:
+                for job_type in reaped_types:
+                    self._metrics.record_job_attempt(
+                        job_type=job_type,
+                        outcome="dead_letter",
+                        duration_seconds=None,
+                    )
             log_event(
                 self._logger,
                 logging.WARNING,
@@ -386,64 +482,71 @@ class JobRunner:
         lease_expires_at = now + timedelta(seconds=self._lease_seconds)
         claimed: list[JobContext] = []
 
-        async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
-            rows = (
-                await uow.session.scalars(
-                    select(JobRecordModel)
-                    .where(
-                        or_(
-                            and_(
-                                JobRecordModel.status == "PENDING",
-                                JobRecordModel.available_at <= now,
-                                JobRecordModel.attempt_count < JobRecordModel.max_attempts,
-                            ),
-                            and_(
-                                JobRecordModel.status == "LEASED",
-                                JobRecordModel.lease_expires_at <= now,
-                                JobRecordModel.attempt_count < JobRecordModel.max_attempts,
-                            ),
+        try:
+            async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
+                rows = (
+                    await uow.session.scalars(
+                        select(JobRecordModel)
+                        .where(
+                            or_(
+                                and_(
+                                    JobRecordModel.status == "PENDING",
+                                    JobRecordModel.available_at <= now,
+                                    JobRecordModel.attempt_count < JobRecordModel.max_attempts,
+                                ),
+                                and_(
+                                    JobRecordModel.status == "LEASED",
+                                    JobRecordModel.lease_expires_at <= now,
+                                    JobRecordModel.attempt_count < JobRecordModel.max_attempts,
+                                ),
+                            )
+                        )
+                        .order_by(
+                            JobRecordModel.available_at.asc(),
+                            JobRecordModel.created_at.asc(),
+                        )
+                        .limit(effective_limit)
+                        .with_for_update(skip_locked=True)
+                    )
+                ).all()
+
+                for row in rows:
+                    # Fresh lease token fences out any previous worker whose lease expired.
+                    lease_token = uuid4()
+                    row.status = "LEASED"
+                    row.attempt_count += 1
+                    row.lease_token = lease_token
+                    row.leased_by = self._worker_id
+                    row.leased_at = now
+                    row.lease_expires_at = lease_expires_at
+                    row.updated_at = now
+                    claimed.append(
+                        JobContext(
+                            job_id=row.id,
+                            job_type=row.job_type,
+                            dedup_key=row.dedup_key,
+                            payload=dict(row.payload_json),
+                            attempt_count=row.attempt_count,
+                            max_attempts=row.max_attempts,
+                            lease_token=lease_token,
+                            lease_expires_at=lease_expires_at,
+                            source_outbox_id=row.source_outbox_id,
+                            request_id=row.request_id,
+                            correlation_id=row.correlation_id,
+                            operation_id=row.operation_id,
                         )
                     )
-                    .order_by(
-                        JobRecordModel.available_at.asc(),
-                        JobRecordModel.created_at.asc(),
-                    )
-                    .limit(effective_limit)
-                    .with_for_update(skip_locked=True)
-                )
-            ).all()
 
-            for row in rows:
-                # Fresh lease token fences out any previous worker whose lease expired.
-                lease_token = uuid4()
-                row.status = "LEASED"
-                row.attempt_count += 1
-                row.lease_token = lease_token
-                row.leased_by = self._worker_id
-                row.leased_at = now
-                row.lease_expires_at = lease_expires_at
-                row.updated_at = now
-                claimed.append(
-                    JobContext(
-                        job_id=row.id,
-                        job_type=row.job_type,
-                        dedup_key=row.dedup_key,
-                        payload=dict(row.payload_json),
-                        attempt_count=row.attempt_count,
-                        max_attempts=row.max_attempts,
-                        lease_token=lease_token,
-                        lease_expires_at=lease_expires_at,
-                        source_outbox_id=row.source_outbox_id,
-                        request_id=row.request_id,
-                        correlation_id=row.correlation_id,
-                        operation_id=row.operation_id,
-                    )
-                )
-
-            await uow.commit()
+                await uow.commit()
+        except SQLAlchemyTimeoutError:
+            if self._metrics is not None:
+                self._metrics.record_db_pool_timeout()
+            raise
 
         self.last_poll_at = now
         self.last_heartbeat_at = now
+        if self._metrics is not None:
+            self._metrics.record_stage_successful_poll(stage="runner", timestamp=now)
         return claimed
 
     async def renew_lease(
@@ -665,16 +768,11 @@ class JobRunner:
                     safe_summary="No handler registered for job type.",
                 )
                 outcome = "dead_letter" if applied else "lease_lost"
-                log_event(
-                    self._logger,
-                    logging.ERROR,
-                    "job.unknown_handler_dead_lettered",
-                    stage="runner",
-                    worker_id=self._worker_id,
-                    job_id=str(ctx.job_id),
-                    job_type=ctx.job_type,
-                    operation_id=ctx.operation_id,
-                    attempt=ctx.attempt_count,
+                self._log_completion(
+                    ctx,
+                    started=started,
+                    level=logging.ERROR,
+                    event="job.unknown_handler_dead_lettered",
                     outcome=outcome,
                     error_code="UNKNOWN_HANDLER",
                 )
@@ -801,7 +899,14 @@ class JobRunner:
         error_code: str | None = None,
         exception_type: str | None = None,
     ) -> None:
-        duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        duration_seconds = max(0.0, time.perf_counter() - started)
+        duration_ms = round(duration_seconds * 1000.0, 2)
+        if self._metrics is not None:
+            self._metrics.record_job_attempt(
+                job_type=ctx.job_type,
+                outcome=outcome,
+                duration_seconds=duration_seconds,
+            )
         log_event(
             self._logger,
             level,
@@ -827,6 +932,12 @@ class JobRunner:
             if not claimed:
                 break
             outcomes.append(await self.execute_claimed_job(claimed[0]))
+        if self._metrics is not None:
+            await collect_job_queue_snapshot(
+                self._session_factory,
+                clock=self._clock,
+                metrics=self._metrics,
+            )
         return outcomes
 
 

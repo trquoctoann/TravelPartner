@@ -6,10 +6,12 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from travel_partner.api.errors import build_problem_response
 from travel_partner.core.errors import ErrorCode
+from travel_partner.platform.metrics import ApiMetrics, normalize_http_method_label
 from travel_partner.platform.observability import (
     bind_request_context,
     log_event,
@@ -17,7 +19,6 @@ from travel_partner.platform.observability import (
 )
 
 _CORRELATION_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-_STANDARD_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
 
 
 def _get_header(scope: Scope, target_name: bytes) -> str | None:
@@ -54,11 +55,7 @@ def _normalize_host(raw_host: str | None) -> str | None:
 
 
 def _normalize_method(raw_method: Any) -> str:
-    if isinstance(raw_method, str):
-        upper = raw_method.upper()
-        if upper in _STANDARD_HTTP_METHODS:
-            return upper
-    return "OTHER"
+    return normalize_http_method_label(raw_method)
 
 
 def _resolve_route_template(scope: Scope) -> str:
@@ -66,6 +63,23 @@ def _resolve_route_template(scope: Scope) -> str:
     path = getattr(route, "path", None)
     if isinstance(path, str) and path:
         return path
+    return "unmatched"
+
+
+def _prematch_route_template(scope: Scope) -> str:
+    """Resolve matched route template before request execution without mutating scope."""
+    app = scope.get("app")
+    routes = getattr(app, "routes", None)
+    if not routes:
+        return "unmatched"
+    for route in routes:
+        if not isinstance(route, BaseRoute):
+            continue
+        match, _child_scope = route.matches(scope)
+        if match == Match.FULL:
+            path = getattr(route, "path", None)
+            if isinstance(path, str) and path:
+                return path
     return "unmatched"
 
 
@@ -110,7 +124,7 @@ class UnhandledExceptionMiddleware:
 
 
 class RequestContextMiddleware:
-    """Pure ASGI middleware for server request IDs, host validation, and safe access logging."""
+    """Pure ASGI middleware for request IDs, host validation, access logging, and metrics."""
 
     def __init__(
         self,
@@ -118,10 +132,12 @@ class RequestContextMiddleware:
         *,
         trusted_hosts: tuple[str, ...],
         logger: logging.Logger | None = None,
+        metrics: ApiMetrics | None = None,
     ) -> None:
         self._app = app
         self._trusted_hosts = frozenset(host.lower() for host in trusted_hosts)
         self._logger = logger if logger is not None else logging.getLogger("travel_partner.http")
+        self._metrics = metrics
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -137,6 +153,13 @@ class RequestContextMiddleware:
 
         tokens = bind_request_context(request_id=request_id, correlation_id=correlation_id)
         started_at = time.perf_counter()
+        method_label = _normalize_method(scope.get("method"))
+        in_progress_labels: tuple[str, str] | None = None
+        if self._metrics is not None:
+            in_progress_labels = self._metrics.inc_http_in_progress(
+                method=method_label,
+                route=_prematch_route_template(scope),
+            )
         status_code = 500
         response_started = False
         exception_type: str | None = None
@@ -179,10 +202,36 @@ class RequestContextMiddleware:
             else:
                 raise
         finally:
-            duration_ms = round((time.perf_counter() - started_at) * 1000, 3)
+            duration_seconds = max(0.0, time.perf_counter() - started_at)
+            duration_ms = round(duration_seconds * 1000, 3)
+            route_template = _resolve_route_template(scope)
             error_code = state.get("error_code")
             recorded_exc = state.get("exception_type")
             effective_exc_type = recorded_exc if isinstance(recorded_exc, str) else exception_type
+
+            if self._metrics is not None:
+                if in_progress_labels is not None:
+                    self._metrics.dec_http_in_progress(
+                        method_label=in_progress_labels[0],
+                        route_label=in_progress_labels[1],
+                    )
+                self._metrics.observe_http_request(
+                    method=method_label,
+                    route=route_template,
+                    status_code=status_code,
+                    duration_seconds=duration_seconds,
+                )
+                if isinstance(error_code, str) and error_code:
+                    self._metrics.record_application_error(
+                        component="api",
+                        error_code=error_code,
+                    )
+                elif status_code >= 500:
+                    self._metrics.record_application_error(
+                        component="api",
+                        error_code=ErrorCode.INTERNAL_ERROR.value,
+                    )
+
             log_level = logging.ERROR if status_code >= 500 else logging.INFO
             log_event(
                 self._logger,
@@ -190,8 +239,8 @@ class RequestContextMiddleware:
                 "http.request_completed",
                 request_id=request_id,
                 correlation_id=correlation_id,
-                method=_normalize_method(scope.get("method")),
-                route=_resolve_route_template(scope),
+                method=method_label,
+                route=route_template,
                 status_code=status_code,
                 duration_ms=duration_ms,
                 error_code=error_code if isinstance(error_code, str) else None,

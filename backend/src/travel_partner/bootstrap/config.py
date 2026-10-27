@@ -560,6 +560,22 @@ class WorkerSettings(_RuntimeSharedSettings):
     worker_max_attempts: int = Field(default=8, ge=1)
     worker_backoff_base_seconds: float = Field(default=2.0, gt=0)
     worker_backoff_max_seconds: float = Field(default=300.0, gt=0)
+    worker_metrics_host: str = Field(default="127.0.0.1", min_length=1)
+    worker_metrics_port: int | None = Field(default=None, ge=1, le=65535)
+
+    @field_validator("worker_metrics_host", mode="before")
+    @classmethod
+    def _strip_worker_metrics_host(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
+
+    @field_validator("worker_metrics_port", mode="before")
+    @classmethod
+    def _blank_worker_metrics_port_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @model_validator(mode="after")
     def _validate_worker_backoff(self) -> WorkerSettings:
@@ -576,6 +592,8 @@ class WorkerSettings(_RuntimeSharedSettings):
             "environment": self.environment.value,
             "log_level": self.log_level.value,
             "metrics_enabled": self.metrics_enabled,
+            "worker_metrics_host": self.worker_metrics_host,
+            "worker_metrics_port": self.worker_metrics_port,
             "database_enabled": self.database_enabled,
             "database_url_configured": self.database_url is not None,
             "worker_poll_seconds": self.worker_poll_seconds,

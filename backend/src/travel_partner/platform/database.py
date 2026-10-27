@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from sqlalchemy import Connection, text
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -161,6 +162,7 @@ class DatabaseReadinessChecker:
         compatible_revisions: frozenset[str],
         timeout_seconds: float,
         logger: logging.Logger | None = None,
+        on_pool_timeout: Callable[[], None] | None = None,
     ) -> None:
         if not compatible_revisions:
             raise ValueError("compatible_revisions must not be empty.")
@@ -170,17 +172,35 @@ class DatabaseReadinessChecker:
         self._compatible_revisions = compatible_revisions
         self._timeout_seconds = timeout_seconds
         self._logger = logger if logger is not None else logging.getLogger("travel_partner.db")
+        self._on_pool_timeout = on_pool_timeout
 
     async def check(self) -> ReadinessStatus:
+        connected = False
         try:
-            async with (
-                asyncio.timeout(self._timeout_seconds),
-                self._engine.connect() as conn,
-            ):
-                rows = (
-                    await conn.execute(text("SELECT version_num FROM public.alembic_version"))
-                ).all()
+            async with asyncio.timeout(self._timeout_seconds):
+                async with self._engine.connect() as conn:
+                    connected = True
+                    rows = (
+                        await conn.execute(text("SELECT version_num FROM public.alembic_version"))
+                    ).all()
+        except SQLAlchemyTimeoutError:
+            if self._on_pool_timeout is not None:
+                self._on_pool_timeout()
+            log_event(
+                self._logger,
+                logging.WARNING,
+                "readiness.db_timeout",
+                outcome="pool_timeout",
+                error_code="DEPENDENCY_UNAVAILABLE",
+            )
+            return ReadinessStatus(
+                ready=False,
+                code="DEPENDENCY_UNAVAILABLE",
+                detail="Required runtime dependencies are unavailable.",
+            )
         except TimeoutError:
+            if not connected and self._on_pool_timeout is not None:
+                self._on_pool_timeout()
             log_event(
                 self._logger,
                 logging.WARNING,

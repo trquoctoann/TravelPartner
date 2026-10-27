@@ -13,6 +13,7 @@ CORE_FORBIDDEN_IMPORTS = {
     "fastapi",
     "httpx",
     "jwt",
+    "prometheus_client",
     "psycopg",
     "pydantic",
     "pydantic_settings",

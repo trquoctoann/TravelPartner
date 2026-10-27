@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -131,6 +132,7 @@ class JwksTokenVerifier:
         jwks_refresh_cooldown_seconds: int = 30,
         clock_skew_seconds: int = 30,
         fetch_timeout_seconds: float = 5.0,
+        metric_observer: Callable[[str, str, str, float], None] | None = None,
     ) -> None:
         if not issuer.strip():
             raise ValueError("issuer must not be empty.")
@@ -163,6 +165,7 @@ class JwksTokenVerifier:
         self._refresh_cooldown = timedelta(seconds=jwks_refresh_cooldown_seconds)
         self._clock_skew_seconds = clock_skew_seconds
         self._fetch_timeout_seconds = fetch_timeout_seconds
+        self._metric_observer = metric_observer
 
         self._lock = asyncio.Lock()
         self._keys_by_kid: dict[str, _CachedJwkEntry] = {}
@@ -287,35 +290,55 @@ class JwksTokenVerifier:
 
     async def _fetch_jwks(self, now: datetime) -> None:
         self._last_refresh_attempt_at = now
+        started = time.perf_counter()
+        outcome = "error"
         try:
-            response = await self._http_client.get(
-                self._jwks_url,
-                timeout=self._fetch_timeout_seconds,
-            )
-        except (httpx.HTTPError, TimeoutError) as exc:
-            self._last_failed_fetch_at = now
-            raise _provider_unavailable() from exc
+            try:
+                response = await self._http_client.get(
+                    self._jwks_url,
+                    timeout=self._fetch_timeout_seconds,
+                )
+            except httpx.TimeoutException, TimeoutError:
+                self._last_failed_fetch_at = now
+                outcome = "timeout"
+                raise _provider_unavailable() from None
+            except httpx.HTTPError:
+                self._last_failed_fetch_at = now
+                outcome = "transient_error"
+                raise _provider_unavailable() from None
 
-        if response.status_code != 200:
-            self._last_failed_fetch_at = now
-            raise _provider_unavailable()
+            if response.status_code != 200:
+                self._last_failed_fetch_at = now
+                outcome = "transient_error" if response.status_code >= 500 else "error"
+                raise _provider_unavailable()
 
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            self._last_failed_fetch_at = now
-            raise _provider_unavailable() from exc
+            try:
+                payload = response.json()
+            except ValueError:
+                self._last_failed_fetch_at = now
+                outcome = "error"
+                raise _provider_unavailable() from None
 
-        if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
-            self._last_failed_fetch_at = now
-            raise _provider_unavailable()
+            if not isinstance(payload, dict) or not isinstance(payload.get("keys"), list):
+                self._last_failed_fetch_at = now
+                outcome = "error"
+                raise _provider_unavailable()
 
-        parsed_keys: dict[str, _CachedJwkEntry] = {}
-        for raw_key in payload["keys"]:
-            entry = _parse_jwk_entry(raw_key)
-            if entry is not None:
-                parsed_keys[entry.kid] = entry
+            parsed_keys: dict[str, _CachedJwkEntry] = {}
+            for raw_key in payload["keys"]:
+                entry = _parse_jwk_entry(raw_key)
+                if entry is not None:
+                    parsed_keys[entry.kid] = entry
 
-        self._keys_by_kid = parsed_keys
-        self._fetched_at = now
-        self._last_failed_fetch_at = None
+            self._keys_by_kid = parsed_keys
+            self._fetched_at = now
+            self._last_failed_fetch_at = None
+            outcome = "success"
+        finally:
+            if self._metric_observer is not None:
+                self._metric_observer(
+                    "jwks",
+                    "fetch_jwks",
+                    outcome,
+                    max(0.0, time.perf_counter() - started),
+                )

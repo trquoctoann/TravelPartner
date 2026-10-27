@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
 
 from travel_partner.api.dependencies import get_current_principal
@@ -11,6 +11,7 @@ from travel_partner.api.errors import PROBLEM_MEDIA_TYPE, ProblemDetails
 from travel_partner.core.auth import Principal
 from travel_partner.core.errors import AppError, ErrorCode
 from travel_partner.core.ports import ReadinessChecker
+from travel_partner.platform.metrics import ApiMetrics
 
 
 class LivenessResponse(BaseModel):
@@ -130,6 +131,32 @@ def create_identity_router() -> APIRouter:
             issuer=principal.issuer,
             subject=principal.subject,
             scopes=sorted(principal.scopes),
+        )
+
+    return router
+
+
+def create_metrics_router() -> APIRouter:
+    """Create internal Prometheus scrape router excluded from the public OpenAPI contract."""
+    router = APIRouter(include_in_schema=False)
+
+    @router.get("/metrics", include_in_schema=False)
+    async def get_metrics(request: Request) -> Response:
+        metrics: ApiMetrics | None = getattr(request.app.state, "metrics", None)
+        if metrics is None:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND,
+                detail="Metrics endpoint is not enabled.",
+            )
+        resources = getattr(request.app.state, "resources", None)
+        db_engine = getattr(resources, "db_engine", None) if resources is not None else None
+        # Update in-memory SQLAlchemy pool gauges only; never execute SQL during /metrics scrape.
+        metrics.refresh_db_pool_snapshot(db_engine)
+        payload, content_type = metrics.render_prometheus()
+        return Response(
+            content=payload,
+            media_type=content_type,
+            headers={"Cache-Control": "no-store"},
         )
 
     return router
