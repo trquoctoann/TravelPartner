@@ -1,0 +1,14 @@
+apiVersion: 1
+
+providers:
+  - name: TravelPartner
+    orgId: 1
+    folder: TravelPartner
+    folderUid: tp-observability
+    type: file
+    disableDeletion: false
+    editable: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

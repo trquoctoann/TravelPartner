@@ -1,0 +1,288 @@
+# Grafana Unified Alerting is the sole alert evaluator in the TravelPartner baseline.
+# Every rule sets explicit evaluation windows, no-data/error policies, and separate
+# dispatcher vs runner worker health signals so an idle job queue never hides a stalled dispatcher.
+
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: TravelPartner API
+    folder: TravelPartner
+    interval: 1m
+    rules:
+      - uid: tp-api-target-down
+        title: API Prometheus target down
+        condition: C
+        for: 2m
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: critical
+          component: api
+        annotations:
+          summary: TravelPartner API /metrics scrape target has been down for at least 2 minutes.
+          description: Check API process, container logs, and local/private network reachability; do not assume PostgreSQL is down solely from target loss.
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: tp-prometheus
+            model:
+              expr: min(up{job="travel-partner-api"})
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: lt
+                    params:
+                      - 1
+              refId: C
+
+      - uid: tp-api-5xx-ratio-high
+        title: API 5xx error ratio above 5%
+        condition: C
+        for: 5m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          component: api
+        annotations:
+          summary: Product API 5xx error ratio exceeded 5% over 5 minutes with at least 20 requests.
+          description: Inspect filtered JSON logs in Loki by request_id and error_code; excludes /health/* and /metrics probes.
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: tp-prometheus
+            model:
+              expr: >-
+                (
+                  sum(rate(http_requests_total{route!~"/health/.*|/metrics",status_code=~"5.."}[5m]))
+                  /
+                  clamp_min(sum(rate(http_requests_total{route!~"/health/.*|/metrics"}[5m])), 1e-9)
+                )
+                and
+                (sum(increase(http_requests_total{route!~"/health/.*|/metrics"}[5m])) >= 20)
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params:
+                      - 0.05
+              refId: C
+
+      - uid: tp-api-p95-latency-high
+        title: API p95 latency above 1s
+        condition: C
+        for: 10m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          component: api
+        annotations:
+          summary: Aggregated product API p95 latency exceeded 1 second over 10 minutes.
+          description: Check slow route templates, DB pool saturation, and external provider latencies.
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: tp-prometheus
+            model:
+              expr: >-
+                histogram_quantile(
+                  0.95,
+                  sum by (le) (rate(http_request_duration_seconds_bucket{route!~"/health/.*|/metrics"}[10m]))
+                )
+                and
+                (sum(increase(http_request_duration_seconds_count{route!~"/health/.*|/metrics"}[10m])) >= 20)
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params:
+                      - 1
+              refId: C
+
+  - orgId: 1
+    name: TravelPartner Worker
+    folder: TravelPartner
+    interval: 1m
+    rules:
+      - uid: tp-worker-dispatcher-stale
+        title: Worker outbox dispatcher stale or undispatched backlog overdue
+        condition: C
+        for: 2m
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: critical
+          component: worker
+          stage: dispatcher
+        annotations:
+          summary: Outbox dispatcher poll timestamp is stale (>120s) or undispatched outbox age exceeded 60s.
+          description: Evaluates dispatcher independently of job runner so an idle job queue never masks a stalled dispatcher.
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: tp-prometheus
+            model:
+              expr: >-
+                (
+                  (time() - min(queue_last_successful_poll_timestamp_seconds{stage="dispatcher"})) > 120
+                )
+                or
+                (
+                  max(outbox_oldest_undispatched_age_seconds) > 60
+                )
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params:
+                      - 0
+              refId: C
+
+      - uid: tp-worker-runner-stale
+        title: Worker job runner stale or due jobs overdue
+        condition: C
+        for: 2m
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: critical
+          component: worker
+          stage: runner
+        annotations:
+          summary: Job runner poll timestamp is stale (>120s) or oldest due job age exceeded 60s.
+          description: Inspect runner leases, handler timeouts, DB pool availability, and filtered worker logs.
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: tp-prometheus
+            model:
+              expr: >-
+                (
+                  (time() - min(queue_last_successful_poll_timestamp_seconds{stage="runner"})) > 120
+                )
+                or
+                (
+                  max(job_oldest_due_age_seconds) > 60
+                )
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params:
+                      - 0
+              refId: C
+
+      - uid: tp-worker-dead-letter-new
+        title: Worker dead-lettered jobs detected
+        condition: C
+        for: 0m
+        noDataState: OK
+        execErrState: Alerting
+        labels:
+          severity: warning
+          component: worker
+        annotations:
+          summary: One or more background jobs moved to DEAD_LETTER in the last 15 minutes.
+          description: Review sanitized last_error_code/summary and handler idempotency before authorizing manual replay.
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 900
+              to: 0
+            datasourceUid: tp-prometheus
+            model:
+              expr: sum(increase(worker_jobs_total{outcome="dead_letter"}[15m]))
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: gt
+                    params:
+                      - 0
+              refId: C
+
+  - orgId: 1
+    name: TravelPartner Telemetry Health
+    folder: TravelPartner
+    interval: 1m
+    rules:
+      - uid: tp-telemetry-target-down
+        title: Telemetry stack component target down
+        condition: C
+        for: 2m
+        noDataState: Alerting
+        execErrState: Alerting
+        labels:
+          severity: warning
+          component: telemetry
+        annotations:
+          summary: Prometheus, Alloy, or Loki self-metrics target has been unreachable for 2 minutes.
+          description: Observability coverage is degraded; API request serving and transactional DB audit remain unaffected.
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: tp-prometheus
+            model:
+              expr: min(up{job=~"alloy|loki|prometheus"})
+              instant: true
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    type: lt
+                    params:
+                      - 1
+              refId: C

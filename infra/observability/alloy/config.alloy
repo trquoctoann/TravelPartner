@@ -1,0 +1,64 @@
+// Grafana Alloy configuration for TravelPartner local observability profile.
+// Single-pipeline contract: Alloy collects filtered JSON application logs ONLY and pushes
+// them to Loki. Metrics scraping belongs exclusively to Prometheus (no prometheus.scrape
+// or prometheus.remote_write blocks in this baseline).
+
+local.file_match "travel_partner_logs" {
+  path_targets = [
+    {
+      __path__ = "/var/log/travel-partner/*.jsonl",
+      job      = "travel-partner-logs",
+    },
+    {
+      __path__ = "/var/log/travel-partner/*.log",
+      job      = "travel-partner-logs",
+    },
+  ]
+  sync_period = "5s"
+}
+
+loki.source.file "travel_partner_logs" {
+  targets    = local.file_match.travel_partner_logs.targets
+  forward_to = [loki.process.travel_partner_json.receiver]
+}
+
+loki.process "travel_partner_json" {
+  // Parse allowlisted UTC JSON fields emitted by TravelPartner API and worker.
+  stage.json {
+    expressions = {
+      service     = "service",
+      environment = "environment",
+      level       = "level",
+      timestamp   = "timestamp",
+    }
+  }
+
+  stage.timestamp {
+    source = "timestamp"
+    format = "RFC3339Nano"
+  }
+
+  // Promote ONLY finite low-cardinality labels; keep request_id/operation_id in log body.
+  stage.labels {
+    values = {
+      service     = "",
+      environment = "",
+      level       = "",
+    }
+  }
+
+  forward_to = [loki.write.local_loki.receiver]
+}
+
+loki.write "local_loki" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+
+    batch_wait = "1s"
+    batch_size = "1MiB"
+
+    min_backoff_period  = "500ms"
+    max_backoff_period  = "30s"
+    max_backoff_retries = 5
+  }
+}

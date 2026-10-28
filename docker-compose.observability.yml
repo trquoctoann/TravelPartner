@@ -1,0 +1,94 @@
+# Opt-in local observability overlay for TravelPartner (Prometheus, Alloy, Loki, Grafana).
+# Core development (docker-compose.yml) remains completely independent of this stack.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+# Or standalone without restarting Postgres:
+#   docker compose -f docker-compose.observability.yml up -d
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    container_name: travel-partner-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=2GB
+    ports:
+      - "127.0.0.1:${TP_LOCAL_PROMETHEUS_PORT:-9090}:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./infra/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - tp_prometheus_data:/prometheus
+    networks:
+      - observability
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.4.2
+    container_name: travel-partner-loki
+    command:
+      - -config.file=/etc/loki/loki-config.yml
+    ports:
+      - "127.0.0.1:${TP_LOCAL_LOKI_PORT:-3100}:3100"
+    volumes:
+      - ./infra/observability/loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - tp_loki_data:/loki
+    networks:
+      - observability
+    restart: unless-stopped
+
+  alloy:
+    image: grafana/alloy:v1.7.5
+    container_name: travel-partner-alloy
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    ports:
+      - "127.0.0.1:${TP_LOCAL_ALLOY_PORT:-12345}:12345"
+    volumes:
+      # File-based log tailing avoids mounting the host Docker socket by default.
+      - ./infra/observability/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - ${TP_LOCAL_LOG_DIR:-./.data/logs}:/var/log/travel-partner:ro
+      - tp_alloy_data:/var/lib/alloy/data
+    depends_on:
+      - loki
+    networks:
+      - observability
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    container_name: travel-partner-grafana
+    environment:
+      # Keep anonymous access disabled even in local development to match security baseline.
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_SECURITY_ADMIN_USER: "${TP_GRAFANA_ADMIN_USER:-admin}"
+      GF_SECURITY_ADMIN_PASSWORD: "${TP_GRAFANA_ADMIN_PASSWORD:-local_dev_grafana_only}"
+    ports:
+      - "127.0.0.1:${TP_LOCAL_GRAFANA_PORT:-3000}:3000"
+    volumes:
+      - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - tp_grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+      - loki
+    networks:
+      - observability
+    restart: unless-stopped
+
+networks:
+  observability:
+    driver: bridge
+
+volumes:
+  tp_prometheus_data:
+  tp_loki_data:
+  tp_alloy_data:
+  tp_grafana_data:

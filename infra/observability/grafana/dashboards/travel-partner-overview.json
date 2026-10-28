@@ -1,0 +1,265 @@
+{
+  "uid": "tp-foundation-overview",
+  "title": "TravelPartner Foundation Overview",
+  "description": "API, two-stage outbox/job worker, dependencies, telemetry health, and filtered Loki logs.",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "timezone": "utc",
+  "tags": ["travel-partner", "foundation", "observability"],
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "API Overview (Excludes /health/* and /metrics)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "collapsed": false
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Product HTTP Request Rate (req/s)",
+      "datasource": { "type": "prometheus", "uid": "tp-prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (route, status_code) (rate(http_requests_total{route!~\"/health/.*|/metrics\"}[5m]))",
+          "legendFormat": "{{route}} ({{status_code}})"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Product HTTP 5xx Error Ratio",
+      "datasource": { "type": "prometheus", "uid": "tp-prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(http_requests_total{route!~\"/health/.*|/metrics\",status_code=~\"5..\"}[5m])) / clamp_min(sum(rate(http_requests_total{route!~\"/health/.*|/metrics\"}[5m])), 1e-9)",
+          "legendFormat": "5xx ratio"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Product HTTP Latency p50 / p95 / p99 (s)",
+      "datasource": { "type": "prometheus", "uid": "tp-prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 1 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(http_request_duration_seconds_bucket{route!~\"/health/.*|/metrics\"}[5m])))",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{route!~\"/health/.*|/metrics\"}[5m])))",
+          "legendFormat": "p95"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(http_request_duration_seconds_bucket{route!~\"/health/.*|/metrics\"}[5m])))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "HTTP Requests In Progress",
+      "datasource": { "type": "prometheus", "uid": "tp-prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 9 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (route) (http_requests_in_progress)",
+          "legendFormat": "{{route}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Classified Application Errors (errors/s)",
+      "datasource": { "type": "prometheus", "uid": "tp-prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 9 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (component, error_code) (rate(application_errors_total[5m]))",
+          "legendFormat": "{{component}}:{{error_code}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "row",
+      "title": "Worker Pipeline (Separated Outbox Dispatcher vs Due Job Runner)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 16 },
+      "collapsed": false
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Stage 1: Outbox Pending & Oldest Undispatched Age",
+      "datasource": { "type": "prometheus", "uid": "tp-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 17 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "outbox_pending_messages",
+          "legendFormat": "pending {{event_type}}"
+        },
+        {
+          "refId": "B",
+          "expr": "outbox_oldest_undispatched_age_seconds",
+          "legendFormat": "oldest age(s) {{event_type}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Stage 2: Due Executable Jobs Pending & Oldest Due Age",
+      "datasource": { "type": "prometheus", "uid": "tp-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 17 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "job_pending",
+          "legendFormat": "due {{job_type}}"
+        },
+        {
+          "refId": "B",
+          "expr": "job_oldest_due_age_seconds",
+          "legendFormat": "oldest due age(s) {{job_type}}"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Worker Job Outcomes & p95 Attempt Duration",
+      "datasource": { "type": "prometheus", "uid": "tp-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 25 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (job_type, outcome) (rate(worker_jobs_total[5m]))",
+          "legendFormat": "{{job_type}} ({{outcome}})"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le, job_type) (rate(worker_job_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 duration(s) {{job_type}}"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Worker Stage Heartbeat & Poll Staleness (seconds)",
+      "datasource": { "type": "prometheus", "uid": "tp-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 25 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "time() - worker_last_heartbeat_timestamp_seconds",
+          "legendFormat": "heartbeat age {{stage}}"
+        },
+        {
+          "refId": "B",
+          "expr": "time() - queue_last_successful_poll_timestamp_seconds",
+          "legendFormat": "last poll age {{stage}}"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "row",
+      "title": "Dependencies & Telemetry Health",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 33 },
+      "collapsed": false
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Database Pool Connections & Timeouts",
+      "datasource": { "type": "prometheus", "uid": "tp-prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 34 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "db_pool_connections",
+          "legendFormat": "{{service}} {{state}}"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(db_pool_timeouts_total[5m])",
+          "legendFormat": "timeouts/s ({{pool}})"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Storage & JWKS Provider Requests / p95 Latency",
+      "datasource": { "type": "prometheus", "uid": "tp-prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 34 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (provider, operation, outcome) (rate(provider_requests_total[5m]))",
+          "legendFormat": "{{provider}}.{{operation}} ({{outcome}})"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le, provider, operation) (rate(provider_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{provider}}.{{operation}}"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "stat",
+      "title": "Prometheus Scrape Targets Up",
+      "datasource": { "type": "prometheus", "uid": "tp-prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 34 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up",
+          "legendFormat": "{{job}}"
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "row",
+      "title": "Filtered Application Logs (Loki)",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 42 },
+      "collapsed": false
+    },
+    {
+      "id": 31,
+      "type": "logs",
+      "title": "TravelPartner Structured JSON Logs",
+      "datasource": { "type": "loki", "uid": "tp-loki" },
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 43 },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{service=~\"travel-partner-.*\"} | json"
+        }
+      ]
+    }
+  ]
+}
