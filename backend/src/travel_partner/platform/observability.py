@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import logging
 import re
@@ -7,6 +9,8 @@ import sys
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Any
 
 from travel_partner import __version__
@@ -196,14 +200,90 @@ class JsonLogFormatter(logging.Formatter):
         return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
+class SafeRotatingJsonFileHandler(RotatingFileHandler):
+    """Delay-opened rotating JSONL file handler resilient to disk-full or lock errors."""
+
+    def __init__(
+        self,
+        file_path: Path,
+        *,
+        max_bytes: int,
+        backup_count: int,
+    ) -> None:
+        self.file_path = file_path.expanduser().resolve()
+        super().__init__(
+            str(self.file_path),
+            mode="a",
+            maxBytes=max_bytes,
+            backupCount=backup_count,
+            encoding="utf-8",
+            delay=True,
+        )
+
+    def _open(self) -> io.TextIOWrapper:
+        self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        # Always write POSIX LF line endings so Loki/Grafana `| json` parses cleanly on Windows.
+        return open(
+            self.baseFilename,
+            "a",
+            encoding=self.encoding,
+            errors=self.errors,
+            newline="\n",
+        )
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except OSError:
+            # Never crash API requests or worker jobs when disk is full or rotation contends.
+            with contextlib.suppress(OSError):
+                if self.stream is not None:
+                    self.stream.close()
+                    self.stream = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            super().emit(record)
+            if self.stream is not None:
+                self.flush()
+        except OSError:
+            with contextlib.suppress(OSError):
+                if self.stream is not None:
+                    self.stream.close()
+                    self.stream = None
+
+
+def close_log_file_handlers(target_path: Path | None = None) -> None:
+    """Flush, close, and detach JSONL file handlers managed by configure_logging."""
+    logger = logging.getLogger("travel_partner")
+    resolved_target = target_path.expanduser().resolve() if target_path is not None else None
+    for handler in list(logger.handlers):
+        if not getattr(handler, "_travel_partner_file_handler", False):
+            continue
+        if (
+            resolved_target is not None
+            and isinstance(handler, SafeRotatingJsonFileHandler)
+            and handler.file_path != resolved_target
+        ):
+            continue
+        with contextlib.suppress(OSError):
+            handler.flush()
+        with contextlib.suppress(OSError):
+            handler.close()
+        logger.removeHandler(handler)
+
+
 def configure_logging(
     *,
     level: str,
     environment: str,
     service: str = "travel-partner-api",
     release: str = __version__,
+    log_file_path: Path | None = None,
+    log_file_max_bytes: int = 10_000_000,
+    log_file_backup_count: int = 3,
 ) -> logging.Logger:
-    """Attach a single allowlisted JSON handler and suppress noisy SDK/SQL debug loggers."""
+    """Attach allowlisted JSON stdout and optional rotating JSONL file handlers."""
     for third_party_name in _QUIET_THIRD_PARTY_LOGGERS:
         third_party_logger = logging.getLogger(third_party_name)
         if third_party_logger.level == logging.NOTSET or third_party_logger.level < logging.WARNING:
@@ -214,15 +294,51 @@ def configure_logging(
     logger.propagate = False
 
     formatter = JsonLogFormatter(service=service, environment=environment, release=release)
+
+    stdout_found = False
     for handler in list(logger.handlers):
         if getattr(handler, "_travel_partner_json_handler", False):
             handler.setFormatter(formatter)
-            return logger
+            stdout_found = True
 
-    stream_handler = logging.StreamHandler(sys.stdout)
-    stream_handler.setFormatter(formatter)
-    stream_handler._travel_partner_json_handler = True  # type: ignore[attr-defined]
-    logger.addHandler(stream_handler)
+    if not stdout_found:
+        stream_handler = logging.StreamHandler(sys.stdout)
+        stream_handler.setFormatter(formatter)
+        stream_handler._travel_partner_json_handler = True  # type: ignore[attr-defined]
+        logger.addHandler(stream_handler)
+
+    # Synchronize optional rotating JSONL file sink cleanly without leaking handles.
+    resolved_file = log_file_path.expanduser().resolve() if log_file_path is not None else None
+    existing_file_handler: SafeRotatingJsonFileHandler | None = None
+    for handler in list(logger.handlers):
+        if not getattr(handler, "_travel_partner_file_handler", False):
+            continue
+        if (
+            resolved_file is not None
+            and isinstance(handler, SafeRotatingJsonFileHandler)
+            and handler.file_path == resolved_file
+            and handler.maxBytes == log_file_max_bytes
+            and handler.backupCount == log_file_backup_count
+        ):
+            handler.setFormatter(formatter)
+            existing_file_handler = handler
+        else:
+            with contextlib.suppress(OSError):
+                handler.flush()
+            with contextlib.suppress(OSError):
+                handler.close()
+            logger.removeHandler(handler)
+
+    if resolved_file is not None and existing_file_handler is None:
+        file_handler = SafeRotatingJsonFileHandler(
+            resolved_file,
+            max_bytes=log_file_max_bytes,
+            backup_count=log_file_backup_count,
+        )
+        file_handler.setFormatter(formatter)
+        file_handler._travel_partner_file_handler = True  # type: ignore[attr-defined]
+        logger.addHandler(file_handler)
+
     return logger
 
 

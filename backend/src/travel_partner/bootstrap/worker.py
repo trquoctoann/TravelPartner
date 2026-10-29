@@ -15,7 +15,11 @@ from travel_partner.bootstrap.config import WorkerSettings, load_worker_settings
 from travel_partner.core.clock import Clock, SystemUtcClock
 from travel_partner.platform.database import create_async_db_engine, create_session_factory
 from travel_partner.platform.metrics import WorkerMetrics, WorkerMetricsServer
-from travel_partner.platform.observability import configure_logging, log_event
+from travel_partner.platform.observability import (
+    close_log_file_handlers,
+    configure_logging,
+    log_event,
+)
 from travel_partner.platform.outbox import JobHandlerRegistry, JobRunner, OutboxDispatcher
 
 
@@ -66,6 +70,9 @@ class WorkerRuntime:
             level=settings.log_level.value,
             environment=settings.environment.value,
             service="travel-partner-worker",
+            log_file_path=settings.log_file_path,
+            log_file_max_bytes=settings.log_file_max_bytes,
+            log_file_backup_count=settings.log_file_backup_count,
         )
         self._resources: WorkerResources | None = None
 
@@ -178,6 +185,8 @@ class WorkerRuntime:
                         "worker.stopped",
                         worker_id=self._worker_id,
                     )
+                    if self._settings.log_file_path is not None:
+                        close_log_file_handlers(self._settings.log_file_path)
 
     async def run_cycle(self) -> tuple[int, list[str]]:
         """Execute one dispatcher batch followed by one runner batch inside an active lifespan."""

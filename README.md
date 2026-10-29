@@ -70,27 +70,29 @@ cd backend
 uv run --no-sync python scripts/export_openapi.py
 ```
 
-To run the API locally (bind defaults to `127.0.0.1:8000`, access logging handled by structured JSON middleware):
+To run the API locally (bind defaults to `127.0.0.1:8000`, access logging handled by structured JSON middleware; set `TP_LOG_FILE_PATH` when shipping rotated JSONL logs to the local Alloy/Loki profile):
 
 ```powershell
 cd backend
+$env:TP_LOG_FILE_PATH = "../.data/logs/api.jsonl"
 uv run --no-sync travel-partner-api
 ```
 
-To run the standalone background worker process locally (requires `TP_DATABASE_ENABLED=true` and `TP_DATABASE_URL` configured for the runtime `tp_app` role; optionally set `TP_WORKER_METRICS_PORT=9101` for private loopback `/metrics`):
+To run the standalone background worker process locally (requires `TP_DATABASE_ENABLED=true` and `TP_DATABASE_URL` configured for the runtime `tp_app` role; optionally set `TP_WORKER_METRICS_PORT=9101` and `TP_LOG_FILE_PATH` for the local observability profile):
 
 ```powershell
 cd backend
 $env:TP_DATABASE_ENABLED = "true"
 $env:TP_DATABASE_URL = "postgresql+psycopg://tp_app:tp_app_local_dev@127.0.0.1:5432/travel_partner"
 $env:TP_WORKER_METRICS_PORT = "9101"
+$env:TP_LOG_FILE_PATH = "../.data/logs/worker.jsonl"
 uv run --no-sync travel-partner-worker
 ```
 
-To start the opt-in local observability stack (Prometheus `127.0.0.1:9090`, Loki `127.0.0.1:3100`, logs-only Alloy `127.0.0.1:12345`, Grafana `127.0.0.1:3000` with anonymous auth disabled):
+To start the opt-in local observability stack (Prometheus `127.0.0.1:9090`, Loki `127.0.0.1:3100`, logs-only Alloy `127.0.0.1:12345` tailing `./.data/logs/*.jsonl`, Grafana `127.0.0.1:3000` with anonymous auth disabled):
 
 ```powershell
 docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
 ```
 
-Note: core development (`docker compose up -d`) stays completely independent of the observability overlay, and local storage (`TP_STORAGE_PROVIDER=local`) runs without AWS or Supabase credentials.
+Note: core development (`docker compose up -d`) stays completely independent of the observability overlay, local default `TP_TRUSTED_HOSTS` includes `host.docker.internal` for Docker-based Prometheus scraping (rejected in staging/production), and local storage (`TP_STORAGE_PROVIDER=local`) runs without AWS or Supabase credentials.

@@ -151,12 +151,17 @@ groups:
             datasourceUid: tp-prometheus
             model:
               expr: >-
-                (
-                  (time() - min(queue_last_successful_poll_timestamp_seconds{stage="dispatcher"})) > 120
-                )
-                or
-                (
-                  max(outbox_oldest_undispatched_age_seconds) > 60
+                clamp_max(
+                  (
+                    (time() - min(queue_last_successful_poll_timestamp_seconds{stage="dispatcher"}))
+                    > bool 120
+                  )
+                  +
+                  (
+                    (max(outbox_oldest_undispatched_age_seconds) or vector(0))
+                    > bool 60
+                  ),
+                  1
                 )
               instant: true
               refId: A
@@ -193,12 +198,17 @@ groups:
             datasourceUid: tp-prometheus
             model:
               expr: >-
-                (
-                  (time() - min(queue_last_successful_poll_timestamp_seconds{stage="runner"})) > 120
-                )
-                or
-                (
-                  max(job_oldest_due_age_seconds) > 60
+                clamp_max(
+                  (
+                    (time() - min(queue_last_successful_poll_timestamp_seconds{stage="runner"}))
+                    > bool 120
+                  )
+                  +
+                  (
+                    (max(job_oldest_due_age_seconds) or vector(0))
+                    > bool 60
+                  ),
+                  1
                 )
               instant: true
               refId: A

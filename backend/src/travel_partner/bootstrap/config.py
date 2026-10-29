@@ -17,8 +17,15 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
-LOCAL_DEFAULT_TRUSTED_HOSTS: tuple[str, ...] = ("localhost", "127.0.0.1", "testserver")
-_LOCAL_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "testserver"})
+LOCAL_DEFAULT_TRUSTED_HOSTS: tuple[str, ...] = (
+    "localhost",
+    "127.0.0.1",
+    "testserver",
+    "host.docker.internal",
+)
+_LOCAL_LOOPBACK_HOSTS: frozenset[str] = frozenset(
+    {"localhost", "127.0.0.1", "::1", "testserver", "host.docker.internal"}
+)
 _PROXY_WILDCARD_NETWORKS: frozenset[ipaddress.IPv4Network | ipaddress.IPv6Network] = frozenset(
     {
         ipaddress.IPv4Network("0.0.0.0/0"),
@@ -282,6 +289,9 @@ class _RuntimeSharedSettings(_BaseTravelPartnerSettings):
     """Settings shared by API and worker processes; excludes migrator credentials."""
 
     metrics_enabled: bool = True
+    log_file_path: Path | None = None
+    log_file_max_bytes: int = Field(default=10_000_000, ge=1024)
+    log_file_backup_count: int = Field(default=3, ge=1, le=20)
 
     database_enabled: bool = False
     database_url: SecretStr | None = None
@@ -314,6 +324,14 @@ class _RuntimeSharedSettings(_BaseTravelPartnerSettings):
     def _blank_secret_to_none(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator("log_file_path", mode="before")
+    @classmethod
+    def _blank_log_file_path_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return Path(cleaned) if cleaned else None
         return value
 
     @field_validator(
@@ -350,6 +368,10 @@ class _RuntimeSharedSettings(_BaseTravelPartnerSettings):
                 "TP_STORAGE_PROVIDER cannot be 'local' in staging or production; "
                 "select 'supabase' or 's3'."
             )
+
+        if self.log_file_path is not None:
+            # Resolve without creating parent directories so config loading stays pure.
+            self.log_file_path = self.log_file_path.expanduser().resolve()
 
         if self.storage_provider == StorageProvider.LOCAL:
             # Resolve without creating directories so config load and OpenAPI export stay pure.
@@ -480,8 +502,10 @@ class AppSettings(_RuntimeSharedSettings):
         for host in self.trusted_hosts:
             if "*" in host:
                 raise ValueError("TP_TRUSTED_HOSTS must not contain wildcards.")
-            if is_deployed and host.lower() == "testserver":
-                raise ValueError("TP_TRUSTED_HOSTS must not include 'testserver' outside local.")
+            if is_deployed and host.lower() in {"testserver", "host.docker.internal"}:
+                raise ValueError(
+                    f"TP_TRUSTED_HOSTS must not include '{host.lower()}' outside local."
+                )
         if is_deployed and all(
             host.lower() in _LOCAL_LOOPBACK_HOSTS for host in self.trusted_hosts
         ):
@@ -524,6 +548,7 @@ class AppSettings(_RuntimeSharedSettings):
             "http_host": self.http_host,
             "http_port": self.http_port,
             "log_level": self.log_level.value,
+            "log_file_configured": self.log_file_path is not None,
             "metrics_enabled": self.metrics_enabled,
             "database_enabled": self.database_enabled,
             "database_url_configured": self.database_url is not None,
@@ -591,6 +616,7 @@ class WorkerSettings(_RuntimeSharedSettings):
         return {
             "environment": self.environment.value,
             "log_level": self.log_level.value,
+            "log_file_configured": self.log_file_path is not None,
             "metrics_enabled": self.metrics_enabled,
             "worker_metrics_host": self.worker_metrics_host,
             "worker_metrics_port": self.worker_metrics_port,

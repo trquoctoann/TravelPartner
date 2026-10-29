@@ -42,7 +42,11 @@ from travel_partner.platform.database import (
 )
 from travel_partner.platform.identity.jwks import JwksTokenVerifier
 from travel_partner.platform.metrics import ApiMetrics
-from travel_partner.platform.observability import configure_logging, log_event
+from travel_partner.platform.observability import (
+    close_log_file_handlers,
+    configure_logging,
+    log_event,
+)
 from travel_partner.platform.schema_manifest import SchemaManifest, load_schema_manifest
 from travel_partner.platform.storage.factory import build_object_storage
 
@@ -122,6 +126,9 @@ def create_app(
     logger = configure_logging(
         level=resolved_settings.log_level.value,
         environment=resolved_settings.environment.value,
+        log_file_path=resolved_settings.log_file_path,
+        log_file_max_bytes=resolved_settings.log_file_max_bytes,
+        log_file_backup_count=resolved_settings.log_file_backup_count,
     )
     resolved_clock = clock if clock is not None else SystemUtcClock()
     resolved_authorizer = authorizer if authorizer is not None else DenyByDefaultAuthorizer()
@@ -236,6 +243,8 @@ def create_app(
                         application.state.object_storage = None
                         application.state.session_factory = None
                         log_event(logger, logging.INFO, "app.stopped")
+                        if resolved_settings.log_file_path is not None:
+                            close_log_file_handlers(resolved_settings.log_file_path)
 
     app = FastAPI(
         title="TravelPartner API",

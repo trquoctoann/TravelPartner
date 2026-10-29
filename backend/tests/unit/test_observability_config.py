@@ -7,6 +7,7 @@ from typing import Any
 
 import yaml
 
+from travel_partner.bootstrap.config import LOCAL_DEFAULT_TRUSTED_HOSTS
 from travel_partner.platform.metrics import ApiMetrics, WorkerMetrics
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -76,6 +77,12 @@ def test_prometheus_is_sole_metrics_scraper_and_alloy_is_logs_only() -> None:
         "alloy",
         "loki",
     }
+    api_job = next(j for j in prom_cfg["scrape_configs"] if j["job_name"] == "travel-partner-api")
+    for target in api_job["static_configs"][0]["targets"]:
+        host = str(target).split(":", 1)[0].lower()
+        assert host in {h.lower() for h in LOCAL_DEFAULT_TRUSTED_HOSTS}, (
+            f"Prometheus API target host {host!r} must be accepted by local trusted_hosts"
+        )
 
     alloy_text = (OBS_DIR / "alloy" / "config.alloy").read_text(encoding="utf-8")
     alloy_code = "\n".join(
@@ -163,15 +170,27 @@ def test_grafana_provisioning_dashboards_and_alerts_match_registered_metrics() -
         )
     )
     alert_uids: set[str] = set()
+    alert_exprs_by_uid: dict[str, str] = {}
     for group in alerts_cfg["groups"]:
         for rule in group["rules"]:
-            alert_uids.add(rule["uid"])
+            uid = str(rule["uid"])
+            alert_uids.add(uid)
             assert "for" in rule
             assert rule["noDataState"] in {"Alerting", "OK", "NoData"}
             assert rule["execErrState"] in {"Alerting", "Error", "OK"}
             for item in rule["data"]:
                 if item.get("datasourceUid") == "tp-prometheus":
-                    prom_exprs.append(str(item["model"]["expr"]))
+                    expr = str(item["model"]["expr"])
+                    prom_exprs.append(expr)
+                    alert_exprs_by_uid[uid] = expr
+
+    # Worker staleness alerts must emit explicit 0 when healthy (using `> bool`), never empty
+    # vectors that would trigger false-positive No Data alerts under noDataState=Alerting.
+    for worker_uid in ("tp-worker-dispatcher-stale", "tp-worker-runner-stale"):
+        expr = alert_exprs_by_uid[worker_uid]
+        assert "> bool 120" in expr
+        assert "> bool 60" in expr
+        assert "clamp_max(" in expr
 
     assert {
         "tp-api-target-down",

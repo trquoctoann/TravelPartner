@@ -71,7 +71,13 @@ def test_local_defaults_require_no_cloud_or_database_credentials(tmp_path: Path)
     assert settings.storage_max_object_bytes == 10_000_000
     assert settings.storage_signed_url_ttl_seconds == 60
     assert settings.auth_algorithms == (AuthAlgorithm.ES256, AuthAlgorithm.RS256)
-    assert settings.trusted_hosts == ("localhost", "127.0.0.1", "testserver")
+    assert settings.trusted_hosts == (
+        "localhost",
+        "127.0.0.1",
+        "testserver",
+        "host.docker.internal",
+    )
+    assert settings.log_file_path is None
 
 
 def test_env_precedence_overrides_over_process_env_over_local_dotenv_over_defaults(
@@ -169,6 +175,7 @@ def test_valid_production_settings_supabase_and_s3() -> None:
         ({"trusted_hosts": ("localhost", "127.0.0.1")}, "TP_TRUSTED_HOSTS"),
         ({"trusted_hosts": ("*",)}, "wildcards"),
         ({"trusted_hosts": ("api.example.com", "testserver")}, "testserver"),
+        ({"trusted_hosts": ("api.example.com", "host.docker.internal")}, "host.docker.internal"),
         ({"cors_origins": ("*",)}, "wildcards"),
         ({"cors_origins": ("http://app.travelpartner.example",)}, "HTTPS"),
         ({"trusted_proxy_cidrs": ("0.0.0.0/0",)}, "wildcard"),

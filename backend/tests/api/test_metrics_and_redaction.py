@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import logging
+import logging.handlers
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,7 +18,12 @@ from travel_partner.bootstrap.app import create_app
 from travel_partner.bootstrap.config import StorageProvider, load_app_settings
 from travel_partner.platform.database import DatabaseReadinessChecker
 from travel_partner.platform.metrics import HTTP_LATENCY_BUCKETS, ApiMetrics, WorkerMetrics
-from travel_partner.platform.observability import JsonLogFormatter, log_event
+from travel_partner.platform.observability import (
+    JsonLogFormatter,
+    SafeRotatingJsonFileHandler,
+    close_log_file_handlers,
+    log_event,
+)
 
 
 def _capture_json_logs() -> tuple[io.StringIO, logging.Handler]:
@@ -427,3 +433,73 @@ def test_worker_metrics_collapses_unbounded_and_unsafe_types_preserving_sum_and_
         )
         == 95.0
     )
+
+
+async def test_metrics_accepts_prometheus_host_docker_internal_scrape_target() -> None:
+    app = create_app(load_app_settings(env_file=None, metrics_enabled=True))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://host.docker.internal:8000",
+    ) as client:
+        response = await client.get("/metrics")
+        assert response.status_code == 200
+        assert "http_requests_total" in response.text or "db_pool_connections" in response.text
+
+
+async def test_rotating_jsonl_file_sink_rotates_redacts_and_survives_disk_full(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    log_file = tmp_path / "logs" / "api.jsonl"
+    settings = load_app_settings(
+        env_file=None,
+        log_file_path=log_file,
+        log_file_max_bytes=1024,
+        log_file_backup_count=3,
+    )
+    app = create_app(settings)
+    # Pure app creation must NOT create log directories or files prematurely.
+    assert not log_file.exists()
+    assert not log_file.parent.exists()
+
+    try:
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            for idx in range(6):
+                resp = await client.get(
+                    f"/health/live?token=SECRET_QUERY_{idx}",
+                    headers={"Authorization": "Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.sig"},
+                )
+                assert resp.status_code == 200
+
+            # Simulate disk-full OSError on file handler emit: API requests must still succeed.
+            def _raise_enospc(self: SafeRotatingJsonFileHandler, record: logging.LogRecord) -> None:
+                _ = (self, record)
+                raise OSError(28, "No space left on device")
+
+            monkeypatch.setattr(logging.handlers.RotatingFileHandler, "emit", _raise_enospc)
+            resp_disk_full = await client.get("/health/live")
+            assert resp_disk_full.status_code == 200
+
+        assert log_file.exists()
+        assert b"\r\n" not in log_file.read_bytes()
+        rotated_1 = log_file.parent / "api.jsonl.1"
+        rotated_2 = log_file.parent / "api.jsonl.2"
+        assert rotated_1.exists()
+
+        combined = "\n".join(
+            p.read_text(encoding="utf-8") for p in (rotated_2, rotated_1, log_file) if p.exists()
+        )
+        assert "SECRET_QUERY_" not in combined
+        assert "eyJhbGciOiJSUzI1NiJ9" not in combined
+        parsed_events = [json.loads(line) for line in combined.splitlines() if line.strip()]
+        assert any(entry.get("event") == "app.started" for entry in parsed_events)
+        assert any(entry.get("event") == "http.request_completed" for entry in parsed_events)
+        assert all(entry.get("service") == "travel-partner-api" for entry in parsed_events)
+    finally:
+        close_log_file_handlers()
