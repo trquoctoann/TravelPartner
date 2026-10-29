@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import io
 import json
 import os
+import stat
 import sys
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Callable
@@ -38,6 +41,79 @@ type StorageMetricObserver = Callable[[str, str, str, float], None]
 
 _CHUNK_BYTES = 64 * 1024
 _DEFAULT_CONTENT_TYPE = "application/octet-stream"
+_WIN32_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def _is_link_or_reparse(path: Path) -> bool:
+    """Detect POSIX/Windows symlinks, Windows junctions, and any NTFS reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
+    is_junction_fn = getattr(path, "is_junction", None)
+    if callable(is_junction_fn):
+        try:
+            if is_junction_fn():
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if sys.platform == "win32":
+        attrs = getattr(st, "st_file_attributes", 0)
+        reparse_tag = getattr(st, "st_reparse_tag", 0)
+        if bool(attrs & _WIN32_REPARSE_ATTR) or reparse_tag != 0:
+            return True
+    return False
+
+
+def _normalize_win32_device_path(raw: str) -> str:
+    """Normalize GetFinalPathNameByHandleW output for case-folded Windows path comparison."""
+    cleaned = raw
+    if cleaned.startswith("\\\\?\\UNC\\"):
+        cleaned = "\\\\" + cleaned[8:]
+    elif cleaned.startswith("\\\\?\\"):
+        cleaned = cleaned[4:]
+    return os.path.normcase(os.path.normpath(cleaned))
+
+
+def _get_win32_final_path_for_fd(fd: int) -> str:
+    """Resolve the kernel-canonical path of an already-open Windows file descriptor."""
+    if sys.platform == "win32":
+        import ctypes
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(fd)
+        kernel32 = ctypes.windll.kernel32
+        func = kernel32.GetFinalPathNameByHandleW
+        func.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32]
+        func.restype = ctypes.c_uint32
+        buf_len = 512
+        for _ in range(4):
+            buf = ctypes.create_unicode_buffer(buf_len)
+            needed = func(ctypes.c_void_p(handle), buf, buf_len, 0)
+            if needed == 0:
+                raise OSError("GetFinalPathNameByHandleW failed for open storage handle.")
+            if needed < buf_len:
+                return _normalize_win32_device_path(buf.value)
+            buf_len = needed + 1
+        raise OSError("GetFinalPathNameByHandleW exceeded maximum path buffer size.")
+    raise RuntimeError("_get_win32_final_path_for_fd is Windows-only.")
+
+
+def _normalize_comparable_path(path: Path) -> str:
+    """Normalize a resolved path for cross-platform containment checks (handles Win32 \\\\?\\)."""
+    raw = str(path)
+    if sys.platform == "win32":
+        return _normalize_win32_device_path(raw)
+    return os.path.normpath(raw)
 
 
 def _atomic_create_if_absent(staging_path: Path, final_path: Path) -> None:
@@ -50,23 +126,22 @@ def _atomic_create_if_absent(staging_path: Path, final_path: Path) -> None:
         os.link(staging_path, final_path)
 
 
-def _hash_file_sync(path: Path, *, max_object_bytes: int) -> tuple[int, str]:
+def _hash_open_handle(handle: io.BufferedReader, *, max_object_bytes: int) -> tuple[int, str]:
     hasher = hashlib.sha256()
     total = 0
-    with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(_CHUNK_BYTES)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_object_bytes:
-                raise StorageTooLargeError("Stored object exceeds maximum byte cap.")
-            hasher.update(chunk)
+    while True:
+        chunk = handle.read(_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_object_bytes:
+            raise StorageTooLargeError("Stored object exceeds maximum byte cap.")
+        hasher.update(chunk)
     return total, hasher.hexdigest()
 
 
 class LocalObjectStorage:
-    """Private filesystem ObjectStorage adapter for local dev/test with atomic create-only."""
+    """Private filesystem ObjectStorage adapter with injective keys and strict root containment."""
 
     def __init__(
         self,
@@ -80,8 +155,9 @@ class LocalObjectStorage:
             raise ValueError("max_object_bytes must be positive.")
         if not namespace or namespace != namespace.strip():
             raise ValueError("namespace must be a non-empty canonical string.")
-        # Resolve root path lazily without creating directories during app creation/OpenAPI export.
-        self._root = root_dir.expanduser().resolve()
+        # Keep un-resolved configured root path so a root junction/symlink is detected on access.
+        self._configured_root = root_dir.expanduser()
+        self._root = self._configured_root.resolve(strict=False)
         self._objects_root = self._root / "objects"
         self._staging_root = self._root / ".staging"
         self._meta_root = self._root / ".meta"
@@ -116,56 +192,172 @@ class LocalObjectStorage:
                 max(0.0, time.perf_counter() - started),
             )
 
-    def _assert_no_symlinks_in_hierarchy(self, target: Path, *, base: Path) -> None:
-        if base.exists() and base.is_symlink():
-            raise StoragePermissionDeniedError("Private storage root cannot be a symlink.")
-        rel_parts = target.relative_to(base).parts
-        cursor = base
+    def _key_digest(self, object_key: str) -> str:
+        """Compute lowercase SHA-256 hex key digest for case-safe injective physical storage."""
+        return hashlib.sha256(object_key.encode("utf-8")).hexdigest()
+
+    def _assert_contained_and_no_links(self, target: Path, *, expected_subdir: Path) -> None:
+        """Verify root, subdir, and every component to target contain no symlinks or junctions."""
+        if _is_link_or_reparse(self._configured_root) or _is_link_or_reparse(self._root):
+            raise StoragePermissionDeniedError(
+                "Private storage root cannot be a symlink or junction."
+            )
+
+        resolved_root = self._root.resolve(strict=False)
+        try:
+            rel_parts = target.relative_to(self._root).parts
+        except ValueError:
+            raise StoragePermissionDeniedError(
+                "Target path escapes private storage root."
+            ) from None
+        if not rel_parts:
+            raise StoragePermissionDeniedError("Target path cannot equal private storage root.")
+
+        cursor = self._root
         for part in rel_parts:
             cursor = cursor / part
-            if cursor.is_symlink():
+            if _is_link_or_reparse(cursor):
                 raise StoragePermissionDeniedError(
-                    "Symlinks are not permitted inside private storage."
+                    "Symlinks and junctions are not permitted inside private storage."
                 )
+
+        # Anchor containment strictly to resolved_root (never to a potentially redirected subdir).
+        expected_resolved_subdir = resolved_root / expected_subdir.relative_to(self._root)
+        actual_resolved_subdir = expected_subdir.resolve(strict=False)
+        resolved_target = target.resolve(strict=False)
+
+        norm_expected_subdir = _normalize_comparable_path(expected_resolved_subdir)
+        norm_actual_subdir = _normalize_comparable_path(actual_resolved_subdir)
+        norm_target = _normalize_comparable_path(resolved_target)
+
+        if norm_actual_subdir != norm_expected_subdir:
+            raise StoragePermissionDeniedError(
+                "Private storage subdirectory resolved outside private storage root."
+            )
+        try:
+            common = os.path.commonpath([norm_expected_subdir, norm_target])
+        except ValueError:
+            raise StoragePermissionDeniedError(
+                "Object path escapes private storage root."
+            ) from None
+        if common != norm_expected_subdir or norm_target == norm_expected_subdir:
+            raise StoragePermissionDeniedError("Object path escapes private storage root.")
 
     def _resolve_object_path(self, object_key: str) -> Path:
         validated = validate_opaque_object_key(object_key)
-        candidate = self._objects_root.joinpath(*validated.split("/"))
-        self._assert_no_symlinks_in_hierarchy(candidate, base=self._root)
-        resolved_objects = self._objects_root.resolve(strict=False)
-        resolved_candidate = candidate.resolve(strict=False)
-        try:
-            common = os.path.commonpath([str(resolved_objects), str(resolved_candidate)])
-        except ValueError as exc:
-            raise StoragePermissionDeniedError("Object key escapes private storage root.") from exc
-        if common != str(resolved_objects) or resolved_candidate == resolved_objects:
-            raise StoragePermissionDeniedError("Object key escapes private storage root.")
+        # Injective lowercase hex sharding prevents case-insensitive aliasing (e.g. ObjectA vs
+        # objecta on Windows/macOS), reserved device names, and MAX_PATH collisions.
+        digest = self._key_digest(validated)
+        candidate = self._objects_root / digest[:2] / f"{digest}.blob"
+        self._assert_contained_and_no_links(candidate, expected_subdir=self._objects_root)
         return candidate
 
     def _meta_path(self, object_key: str) -> Path:
-        key_hash = hashlib.sha256(object_key.encode("utf-8")).hexdigest()
-        return self._meta_root / f"{key_hash}.json"
+        digest = self._key_digest(object_key)
+        candidate = self._meta_root / f"{digest}.json"
+        self._assert_contained_and_no_links(candidate, expected_subdir=self._meta_root)
+        return candidate
+
+    def _open_contained_file_sync(
+        self,
+        target: Path,
+        *,
+        expected_subdir: Path,
+    ) -> tuple[io.BufferedReader, os.stat_result]:
+        """Validate containment and open a bound regular-file handle verified against the root."""
+        self._assert_contained_and_no_links(target, expected_subdir=expected_subdir)
+        rel_parts = target.relative_to(self._root).parts
+        fd: int
+
+        if sys.platform != "win32" and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
+            # POSIX: walk every component with O_NOFOLLOW + dir_fd to block directory swaps.
+            dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            file_flags = os.O_RDONLY | os.O_NOFOLLOW
+            dir_fd = os.open(self._root, dir_flags)
+            try:
+                for dir_part in rel_parts[:-1]:
+                    next_fd = os.open(dir_part, dir_flags, dir_fd=dir_fd)
+                    os.close(dir_fd)
+                    dir_fd = next_fd
+                fd = os.open(rel_parts[-1], file_flags, dir_fd=dir_fd)
+            except OSError as exc:
+                if isinstance(exc, FileNotFoundError):
+                    raise
+                if exc.errno in {getattr(os, "ELOOP", 40), getattr(os, "ENOTDIR", 20)}:
+                    raise StoragePermissionDeniedError(
+                        "Symlinks are not permitted inside private storage."
+                    ) from None
+                raise
+            finally:
+                os.close(dir_fd)
+        else:
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(target, flags)
+            except PermissionError:
+                if target.is_dir():
+                    raise StorageNotFoundError("Stored object was not found.") from None
+                raise
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise StorageNotFoundError("Stored object was not found.")
+            if sys.platform == "win32":
+                # Verify the kernel-canonical path of the ALREADY-OPEN handle stays inside root.
+                actual_handle_path = _get_win32_final_path_for_fd(fd)
+                canonical_root = self._root.resolve(strict=True)
+                canonical_subdir = canonical_root / expected_subdir.relative_to(self._root)
+                expected_prefix = _normalize_win32_device_path(str(canonical_subdir))
+                try:
+                    common = os.path.commonpath([expected_prefix, actual_handle_path])
+                except ValueError:
+                    raise StoragePermissionDeniedError(
+                        "Opened storage handle escaped private storage root."
+                    ) from None
+                if common != expected_prefix or actual_handle_path == expected_prefix:
+                    raise StoragePermissionDeniedError(
+                        "Opened storage handle escaped private storage root."
+                    )
+            handle = os.fdopen(fd, "rb")
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        return handle, st
 
     def _read_content_type_sync(self, object_key: str) -> str:
         meta_file = self._meta_path(object_key)
-        if not meta_file.exists() or meta_file.is_symlink():
+        try:
+            handle, _ = self._open_contained_file_sync(meta_file, expected_subdir=self._meta_root)
+        except FileNotFoundError, StorageNotFoundError:
+            return _DEFAULT_CONTENT_TYPE
+        except StoragePermissionDeniedError:
+            raise
+        except OSError:
             return _DEFAULT_CONTENT_TYPE
         try:
-            data = json.loads(meta_file.read_text(encoding="utf-8"))
-            ct = data.get("content_type")
-            if isinstance(ct, str) and ct:
-                return ct
+            with handle:
+                data = json.loads(handle.read().decode("utf-8"))
+                ct = data.get("content_type")
+                if isinstance(ct, str) and ct:
+                    return ct
         except Exception:
             return _DEFAULT_CONTENT_TYPE
         return _DEFAULT_CONTENT_TYPE
 
     def _write_content_type_sync(self, object_key: str, content_type: str) -> None:
-        self._meta_root.mkdir(parents=True, exist_ok=True)
         meta_file = self._meta_path(object_key)
+        self._meta_root.mkdir(parents=True, exist_ok=True)
+        self._assert_contained_and_no_links(meta_file, expected_subdir=self._meta_root)
         tmp_meta = self._meta_root / f".{uuid4().hex}.tmp"
+        self._assert_contained_and_no_links(tmp_meta, expected_subdir=self._meta_root)
         try:
             tmp_meta.write_text(
-                json.dumps({"content_type": content_type}, separators=(",", ":")),
+                json.dumps(
+                    {"content_type": content_type, "object_key": object_key},
+                    separators=(",", ":"),
+                ),
                 encoding="utf-8",
             )
             os.replace(tmp_meta, meta_file)
@@ -204,8 +396,18 @@ class LocalObjectStorage:
             validated_ct = validate_content_type(content_type)
             final_path = self._resolve_object_path(validated_key)
 
-            await asyncio.to_thread(self._staging_root.mkdir, parents=True, exist_ok=True)
-            staging_path = self._staging_root / f"{uuid4().hex}.part"
+            def _prepare_staging_sync() -> Path:
+                candidate_staging = self._staging_root / f"{uuid4().hex}.part"
+                self._assert_contained_and_no_links(
+                    candidate_staging, expected_subdir=self._staging_root
+                )
+                self._staging_root.mkdir(parents=True, exist_ok=True)
+                self._assert_contained_and_no_links(
+                    candidate_staging, expected_subdir=self._staging_root
+                )
+                return candidate_staging
+
+            staging_path = await asyncio.to_thread(_prepare_staging_sync)
 
             hasher = hashlib.sha256()
             actual_size = 0
@@ -232,9 +434,10 @@ class LocalObjectStorage:
             staged = staging_path
 
             def _publish_sync() -> bool:
-                self._assert_no_symlinks_in_hierarchy(final_path, base=self._root)
+                self._assert_contained_and_no_links(final_path, expected_subdir=self._objects_root)
                 final_path.parent.mkdir(parents=True, exist_ok=True)
-                self._assert_no_symlinks_in_hierarchy(final_path, base=self._root)
+                self._assert_contained_and_no_links(final_path, expected_subdir=self._objects_root)
+                self._assert_contained_and_no_links(staged, expected_subdir=self._staging_root)
                 try:
                     _atomic_create_if_absent(staged, final_path)
                     return True
@@ -259,17 +462,23 @@ class LocalObjectStorage:
                     digest_state=DigestVerificationState.SERVER_VERIFIED,
                 )
 
-            # Loser path: verify the existing winner bytes on disk before returning existing.
-            try:
-                winner_size, winner_sha = await asyncio.to_thread(
-                    _hash_file_sync,
-                    final_path,
-                    max_object_bytes=self._max_object_bytes,
+            # Loser path: verify the existing winner bytes through a containment-verified handle.
+            def _verify_winner_sync() -> tuple[int, str]:
+                winner_handle, _ = self._open_contained_file_sync(
+                    final_path, expected_subdir=self._objects_root
                 )
-            except FileNotFoundError as exc:
+                with winner_handle:
+                    return _hash_open_handle(
+                        winner_handle,
+                        max_object_bytes=self._max_object_bytes,
+                    )
+
+            try:
+                winner_size, winner_sha = await asyncio.to_thread(_verify_winner_sync)
+            except FileNotFoundError, StorageNotFoundError:
                 raise StorageConflictError(
                     "Concurrent object creation state changed; retry put."
-                ) from exc
+                ) from None
 
             if winner_size != validated_size or winner_sha != validated_sha:
                 outcome = "conflict"
@@ -288,9 +497,9 @@ class LocalObjectStorage:
             )
         except StorageError:
             raise
-        except OSError as exc:
+        except OSError:
             outcome = "transient_error"
-            raise StorageTransientError("Local storage I/O operation failed.") from exc
+            raise StorageTransientError("Local storage I/O operation failed.") from None
         finally:
             if staging_path is not None:
                 # Cleanup removes only this attempt's staging file, never any committed object.
@@ -302,14 +511,20 @@ class LocalObjectStorage:
         outcome = "error"
         try:
             target = self._validate_locator(locator)
+
+            def _stat_contained_sync() -> os.stat_result:
+                handle, st = self._open_contained_file_sync(
+                    target, expected_subdir=self._objects_root
+                )
+                handle.close()
+                return st
+
             try:
-                st = await asyncio.to_thread(target.stat)
-            except FileNotFoundError as exc:
+                st = await asyncio.to_thread(_stat_contained_sync)
+            except FileNotFoundError, StorageNotFoundError:
                 outcome = "not_found"
-                raise StorageNotFoundError("Stored object was not found.") from exc
-            if not target.is_file():
-                outcome = "not_found"
-                raise StorageNotFoundError("Stored object was not found.")
+                raise StorageNotFoundError("Stored object was not found.") from None
+
             ct = await asyncio.to_thread(self._read_content_type_sync, locator.object_key)
             outcome = "success"
             return ObjectStat(
@@ -322,9 +537,9 @@ class LocalObjectStorage:
             )
         except StorageError:
             raise
-        except OSError as exc:
+        except OSError:
             outcome = "transient_error"
-            raise StorageTransientError("Local storage stat operation failed.") from exc
+            raise StorageTransientError("Local storage stat operation failed.") from None
         finally:
             self._observe("stat", outcome, started)
 
@@ -337,31 +552,42 @@ class LocalObjectStorage:
     ) -> ObjectDownload:
         started = time.perf_counter()
         outcome = "error"
+        bound_handle: io.BufferedReader | None = None
         try:
             target = self._validate_locator(locator)
             validated_sha = (
                 validate_sha256_hex(expected_sha256) if expected_sha256 is not None else None
             )
+            # Eagerly open and verify the handle before returning ObjectDownload so later
+            # directory/junction swaps cannot redirect stream reads outside private storage.
             try:
-                st = await asyncio.to_thread(target.stat)
-            except FileNotFoundError as exc:
+                opened_handle, st = await asyncio.to_thread(
+                    self._open_contained_file_sync,
+                    target,
+                    expected_subdir=self._objects_root,
+                )
+            except FileNotFoundError, StorageNotFoundError:
                 outcome = "not_found"
-                raise StorageNotFoundError("Stored object was not found.") from exc
-            if not target.is_file():
-                outcome = "not_found"
-                raise StorageNotFoundError("Stored object was not found.")
+                raise StorageNotFoundError("Stored object was not found.") from None
+
+            bound_handle = opened_handle
             ct = await asyncio.to_thread(self._read_content_type_sync, locator.object_key)
+            stream_handle = opened_handle
+            bound_handle = None
 
             async def _raw_file_chunks() -> AsyncIterator[bytes]:
-                handle = await asyncio.to_thread(target.open, "rb")
                 try:
                     while True:
-                        chunk = await asyncio.to_thread(handle.read, _CHUNK_BYTES)
+                        chunk = await asyncio.to_thread(stream_handle.read, _CHUNK_BYTES)
                         if not chunk:
                             break
                         yield chunk
+                except OSError:
+                    raise StorageTransientError(
+                        "Local storage stream read failed transiently."
+                    ) from None
                 finally:
-                    await asyncio.to_thread(handle.close)
+                    await asyncio.to_thread(stream_handle.close)
 
             verified = verified_chunk_stream(
                 _raw_file_chunks(),
@@ -378,10 +604,18 @@ class LocalObjectStorage:
                 chunks=verified,
             )
         except StorageError:
+            if bound_handle is not None:
+                await asyncio.to_thread(bound_handle.close)
             raise
-        except OSError as exc:
+        except OSError:
+            if bound_handle is not None:
+                await asyncio.to_thread(bound_handle.close)
             outcome = "transient_error"
-            raise StorageTransientError("Local storage download failed.") from exc
+            raise StorageTransientError("Local storage download failed.") from None
+        except Exception:
+            if bound_handle is not None:
+                await asyncio.to_thread(bound_handle.close)
+            raise
         finally:
             self._observe("download", outcome, started)
 
@@ -408,17 +642,29 @@ class LocalObjectStorage:
                     "Locator object_key does not match expected logical object_key."
                 )
 
-            try:
-                actual_size, actual_sha = await asyncio.to_thread(
-                    _hash_file_sync,
-                    target,
-                    max_object_bytes=self._max_object_bytes,
+            def _verify_for_delete_sync() -> tuple[int, str]:
+                handle, _ = self._open_contained_file_sync(
+                    target, expected_subdir=self._objects_root
                 )
-            except FileNotFoundError:
+                with handle:
+                    return _hash_open_handle(
+                        handle,
+                        max_object_bytes=self._max_object_bytes,
+                    )
+
+            try:
+                actual_size, actual_sha = await asyncio.to_thread(_verify_for_delete_sync)
+            except FileNotFoundError, StorageNotFoundError:
                 # Missing object delete is idempotent success.
-                await asyncio.to_thread(self._meta_path(validated_key).unlink, missing_ok=True)
+                meta_path = self._meta_path(validated_key)
+                await asyncio.to_thread(meta_path.unlink, missing_ok=True)
                 outcome = "not_found_ok"
                 return
+            except StorageTooLargeError:
+                outcome = "conflict"
+                raise StorageConflictError(
+                    "Stored object fingerprint does not match expected delete target."
+                ) from None
 
             if actual_size != validated_size or actual_sha != validated_sha:
                 outcome = "conflict"
@@ -426,14 +672,19 @@ class LocalObjectStorage:
                     "Stored object fingerprint does not match expected delete target."
                 )
 
-            await asyncio.to_thread(target.unlink, missing_ok=True)
-            await asyncio.to_thread(self._meta_path(validated_key).unlink, missing_ok=True)
+            def _unlink_contained_sync() -> None:
+                self._assert_contained_and_no_links(target, expected_subdir=self._objects_root)
+                target.unlink(missing_ok=True)
+                meta_path = self._meta_path(validated_key)
+                meta_path.unlink(missing_ok=True)
+
+            await asyncio.to_thread(_unlink_contained_sync)
             outcome = "success"
         except StorageError:
             raise
-        except OSError as exc:
+        except OSError:
             outcome = "transient_error"
-            raise StorageTransientError("Local storage delete failed.") from exc
+            raise StorageTransientError("Local storage delete failed.") from None
         finally:
             self._observe("delete", outcome, started)
 

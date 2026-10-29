@@ -195,7 +195,12 @@ class SupabaseObjectStorage:
 
         try:
             if not (200 <= response.status_code < 300):
-                await response.aread()
+                try:
+                    await response.aread()
+                except httpx.HTTPError:
+                    raise StorageTransientError(
+                        "Supabase storage verification error response interrupted transiently."
+                    ) from None
                 raise _map_supabase_http_error(response, operation="verify_remote")
             content_type = response.headers.get("content-type", _DEFAULT_CONTENT_TYPE)
             hasher = hashlib.sha256()
@@ -391,37 +396,48 @@ class SupabaseObjectStorage:
                 ) from None
 
             if not (200 <= response.status_code < 300):
-                await response.aread()
-                await response.aclose()
+                try:
+                    await response.aread()
+                except httpx.HTTPError:
+                    outcome = "transient_error"
+                    raise StorageTransientError(
+                        "Supabase storage error response stream interrupted transiently."
+                    ) from None
+                finally:
+                    await response.aclose()
                 if _is_supabase_not_found(response):
                     outcome = "not_found"
                 raise _map_supabase_http_error(response, operation="download")
 
-            raw_length = response.headers.get("content-length", "0")
             try:
-                byte_size = max(0, int(raw_length))
-            except ValueError:
-                byte_size = expected_size if expected_size is not None else 0
-            content_type = response.headers.get("content-type", _DEFAULT_CONTENT_TYPE)
-
-            async def _raw_http_chunks() -> AsyncIterator[bytes]:
+                raw_length = response.headers.get("content-length", "0")
                 try:
-                    async for chunk in response.aiter_bytes():
-                        if chunk:
-                            yield chunk
-                except httpx.HTTPError:
-                    raise StorageTransientError(
-                        "Supabase storage stream interrupted transiently."
-                    ) from None
-                finally:
-                    await response.aclose()
+                    byte_size = max(0, int(raw_length))
+                except ValueError:
+                    byte_size = expected_size if expected_size is not None else 0
+                content_type = response.headers.get("content-type", _DEFAULT_CONTENT_TYPE)
 
-            verified = verified_chunk_stream(
-                _raw_http_chunks(),
-                max_object_bytes=self._max_object_bytes,
-                expected_size=expected_size,
-                expected_sha256=validated_sha,
-            )
+                async def _raw_http_chunks() -> AsyncIterator[bytes]:
+                    try:
+                        async for chunk in response.aiter_bytes():
+                            if chunk:
+                                yield chunk
+                    except httpx.HTTPError:
+                        raise StorageTransientError(
+                            "Supabase storage stream interrupted transiently."
+                        ) from None
+                    finally:
+                        await response.aclose()
+
+                verified = verified_chunk_stream(
+                    _raw_http_chunks(),
+                    max_object_bytes=self._max_object_bytes,
+                    expected_size=expected_size,
+                    expected_sha256=validated_sha,
+                )
+            except Exception:
+                await response.aclose()
+                raise
             outcome = "success"
             return ObjectDownload(
                 locator=locator,

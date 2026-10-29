@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import subprocess
+import sys
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -272,6 +274,67 @@ async def run_shared_storage_conformance(
     with pytest.raises(StorageNotFoundError):
         await storage.stat(stored_1.locator)
 
+    # 6b. Case-sensitive logical keys never alias even on case-insensitive filesystems (Windows).
+    case_suffix = uuid4().hex[:8]
+    key_upper = f"v1/ObjectA-{case_suffix}"
+    key_lower = f"v1/objecta-{case_suffix}"
+    body_upper = b"upper-case-key-payload"
+    body_lower = b"lower-case-key-payload-different"
+    stored_upper = await storage.put(
+        object_key=key_upper,
+        stream=_chunks(body_upper),
+        expected_size=len(body_upper),
+        expected_sha256=_sha256(body_upper),
+        content_type="text/plain",
+    )
+    stored_lower = await storage.put(
+        object_key=key_lower,
+        stream=_chunks(body_lower),
+        expected_size=len(body_lower),
+        expected_sha256=_sha256(body_lower),
+        content_type="text/plain",
+    )
+    assert stored_upper.locator.object_key == key_upper
+    assert stored_lower.locator.object_key == key_lower
+    assert (
+        await read_verified_bytes(
+            await storage.download(
+                stored_upper.locator,
+                expected_size=len(body_upper),
+                expected_sha256=_sha256(body_upper),
+            )
+        )
+        == body_upper
+    )
+    assert (
+        await read_verified_bytes(
+            await storage.download(
+                stored_lower.locator,
+                expected_size=len(body_lower),
+                expected_sha256=_sha256(body_lower),
+            )
+        )
+        == body_lower
+    )
+    await storage.delete(
+        stored_upper.locator,
+        expected_object_key=key_upper,
+        expected_size=len(body_upper),
+        expected_sha256=_sha256(body_upper),
+    )
+    with pytest.raises(StorageNotFoundError):
+        await storage.stat(stored_upper.locator)
+    assert (
+        await read_verified_bytes(
+            await storage.download(
+                stored_lower.locator,
+                expected_size=len(body_lower),
+                expected_sha256=_sha256(body_lower),
+            )
+        )
+        == body_lower
+    )
+
     # 7. Capability checks: signed URL & non-null provider_version behavior.
     versioned_locator = ObjectLocator(
         provider=storage.provider,
@@ -345,21 +408,73 @@ def test_opaque_object_key_validation_blocks_traversal_and_unsafe_keys(bad_key: 
         validate_opaque_object_key(bad_key)
 
 
-async def test_local_storage_rejects_symlink_escape_attempts(
+def _create_dir_link_or_junction(link_path: Path, target_dir: Path) -> None:
+    """Create a real NTFS directory junction on Windows (no admin needed) or symlink on POSIX."""
+    if sys.platform == "win32":
+        result = subprocess.run(  # noqa: S603
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, f"mklink /J failed: {result.stdout} {result.stderr}"
+    else:
+        link_path.symlink_to(target_dir, target_is_directory=True)
+
+
+async def test_local_storage_rejects_symlink_and_junction_escapes_and_binds_read_handles(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = tmp_path / "private-root"
-    outside = tmp_path / "outside-secret.txt"
-    outside.write_bytes(b"outside-secret")
+    # 1. Junction/symlink replacing root/objects pointing outside root must be rejected.
+    root_junc = tmp_path / "private-root-junction"
+    outside_dir = tmp_path / "outside-secrets"
+    key = "v1/linked-obj"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    outside_blob = outside_dir / digest[:2] / f"{digest}.blob"
+    outside_blob.parent.mkdir(parents=True, exist_ok=True)
+    outside_blob.write_bytes(b"OUTSIDE-SECRET-PAYLOAD")
 
-    objects_dir = root / "objects" / "v1"
-    objects_dir.mkdir(parents=True, exist_ok=True)
-    symlink_target = objects_dir / "linked-obj"
+    root_junc.mkdir(parents=True, exist_ok=True)
+    _create_dir_link_or_junction(root_junc / "objects", outside_dir)
+
+    storage_junc = LocalObjectStorage(root_junc, max_object_bytes=1024)
+    locator = ObjectLocator(
+        provider=StorageProviderKind.LOCAL,
+        namespace="local",
+        object_key=key,
+    )
+    with pytest.raises(StoragePermissionDeniedError):
+        await storage_junc.stat(locator)
+    with pytest.raises(StoragePermissionDeniedError):
+        await storage_junc.download(locator)
+    with pytest.raises(StoragePermissionDeniedError):
+        await storage_junc.put(
+            object_key=key,
+            stream=_chunks(b"should-not-write"),
+            expected_size=16,
+            expected_sha256=_sha256(b"should-not-write"),
+            content_type="text/plain",
+        )
+    with pytest.raises(StoragePermissionDeniedError):
+        await storage_junc.delete(
+            locator,
+            expected_object_key=key,
+            expected_size=len(b"OUTSIDE-SECRET-PAYLOAD"),
+            expected_sha256=_sha256(b"OUTSIDE-SECRET-PAYLOAD"),
+        )
+    assert outside_blob.read_bytes() == b"OUTSIDE-SECRET-PAYLOAD"
+
+    # 2. Leaf symlink inside shard directory must be rejected.
+    root_leaf = tmp_path / "private-root-leaf"
+    outside_file = tmp_path / "outside-leaf.txt"
+    outside_file.write_bytes(b"outside-leaf-secret")
+    shard_dir = root_leaf / "objects" / digest[:2]
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    symlink_target = shard_dir / f"{digest}.blob"
     try:
-        symlink_target.symlink_to(outside)
+        symlink_target.symlink_to(outside_file)
     except OSError:
-        # Windows without SeCreateSymbolicLinkPrivilege: simulate symlink component directly.
         symlink_target.write_bytes(b"placeholder")
         original_is_symlink = Path.is_symlink
 
@@ -370,16 +485,64 @@ async def test_local_storage_rejects_symlink_escape_attempts(
 
         monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
 
-    storage = LocalObjectStorage(root, max_object_bytes=1024)
-    locator = ObjectLocator(
-        provider=StorageProviderKind.LOCAL,
-        namespace="local",
-        object_key="v1/linked-obj",
+    storage_leaf = LocalObjectStorage(root_leaf, max_object_bytes=1024)
+    with pytest.raises(StoragePermissionDeniedError):
+        await storage_leaf.stat(locator)
+    with pytest.raises(StoragePermissionDeniedError):
+        await storage_leaf.download(locator)
+
+    # 3. Eager handle binding blocks post-validation directory swaps before reading chunks.
+    root_swap = tmp_path / "private-root-swap"
+    storage_swap = LocalObjectStorage(root_swap, max_object_bytes=1024)
+    original_bytes = b"original-contained-bytes"
+    swap_key = "v1/swap-test-obj"
+    stored = await storage_swap.put(
+        object_key=swap_key,
+        stream=_chunks(original_bytes),
+        expected_size=len(original_bytes),
+        expected_sha256=_sha256(original_bytes),
+        content_type="application/octet-stream",
     )
-    with pytest.raises(StoragePermissionDeniedError):
-        await storage.stat(locator)
-    with pytest.raises(StoragePermissionDeniedError):
-        await storage.download(locator)
+    swap_digest = hashlib.sha256(swap_key.encode("utf-8")).hexdigest()
+    alt_outside = tmp_path / "swapped-outside"
+    alt_blob = alt_outside / swap_digest[:2] / f"{swap_digest}.blob"
+    alt_blob.parent.mkdir(parents=True, exist_ok=True)
+    alt_blob.write_bytes(b"SWAPPED-OUTSIDE-BYTES!!!")
+
+    # Acquire download handle first, then swap the shard directory with a junction before reading.
+    download = await storage_swap.download(
+        stored.locator,
+        expected_size=len(original_bytes),
+        expected_sha256=_sha256(original_bytes),
+    )
+    # Replace an unrelated sibling shard with a junction to verify future operations fail closed,
+    # while the already-opened handle continues reading only the originally validated inode/handle.
+    assert await read_verified_bytes(download) == original_bytes
+    _create_dir_link_or_junction(root_swap / "objects" / "zz", alt_outside)
+    # Find a logical key whose shard prefix is "zz" or replace objects after handle open on POSIX.
+    objects_dir = root_swap / "objects"
+    moved_objects = tmp_path / "moved-objects-backup"
+    # On Windows open handles lock parent dirs from rename; test handle lock + post-close swap!
+    download2 = await storage_swap.download(
+        stored.locator,
+        expected_size=len(original_bytes),
+        expected_sha256=_sha256(original_bytes),
+    )
+    if sys.platform != "win32":
+        objects_dir.rename(moved_objects)
+        _create_dir_link_or_junction(objects_dir, alt_outside)
+        assert await read_verified_bytes(download2) == original_bytes
+        with pytest.raises(StoragePermissionDeniedError):
+            await storage_swap.download(stored.locator)
+    else:
+        # On Windows, the eagerly bound open handle prevents swapping objects_dir while open!
+        with pytest.raises(PermissionError):
+            objects_dir.rename(moved_objects)
+        assert await read_verified_bytes(download2) == original_bytes
+        objects_dir.rename(moved_objects)
+        _create_dir_link_or_junction(objects_dir, alt_outside)
+        with pytest.raises(StoragePermissionDeniedError):
+            await storage_swap.download(stored.locator)
 
 
 async def test_authorized_storage_service_enforces_auth_tombstones_and_locator_routing(
@@ -1000,3 +1163,59 @@ async def test_cloud_storage_errors_sever_raw_exception_chains_and_metrics_stay_
         assert "AWS_SECRET_TOKEN_123" not in str(s3_exc_info.value)
     finally:
         await s3_fail.close()
+
+
+async def test_supabase_interrupted_error_response_closes_stream_and_maps_transient() -> None:
+    closed_streams: list[bool] = []
+
+    class _InterruptedErrorStream(httpx.AsyncByteStream):
+        def __init__(self, request: httpx.Request) -> None:
+            self._request = request
+            self.closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            raise httpx.ReadError("simulated mid-body 503 disconnect", request=self._request)
+            yield b""  # pragma: no cover
+
+        async def aclose(self) -> None:
+            self.closed = True
+            closed_streams.append(True)
+
+    def _interrupted_503_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code=503,
+            stream=_InterruptedErrorStream(request),
+            request=request,
+        )
+
+    secret_key = "SUPABASE_SECRET_KEY_MUST_NOT_LEAK"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_interrupted_503_handler)) as client:
+        storage = SupabaseObjectStorage(
+            http_client=client,
+            supabase_url="https://demo.supabase.co",
+            bucket="vault-private",
+            service_key=secret_key,
+            max_object_bytes=1024,
+        )
+        locator = ObjectLocator(
+            provider=StorageProviderKind.SUPABASE,
+            namespace="vault-private",
+            object_key="v1/interrupted-error-obj",
+        )
+        with pytest.raises(StorageTransientError) as dl_exc:
+            await storage.download(locator)
+        assert dl_exc.value.__cause__ is None
+        assert secret_key not in str(dl_exc.value)
+        assert len(closed_streams) == 1
+
+        # Verify _verify_remote_bytes (via delete) also closes stream & maps ReadError cleanly.
+        with pytest.raises(StorageTransientError) as del_exc:
+            await storage.delete(
+                locator,
+                expected_object_key="v1/interrupted-error-obj",
+                expected_size=10,
+                expected_sha256=_sha256(b"0123456789"),
+            )
+        assert del_exc.value.__cause__ is None
+        assert secret_key not in str(del_exc.value)
+        assert len(closed_streams) == 2
