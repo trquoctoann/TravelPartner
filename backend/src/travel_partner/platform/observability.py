@@ -200,6 +200,14 @@ class JsonLogFormatter(logging.Formatter):
         return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
+class SafeJsonStreamHandler(logging.StreamHandler[Any]):
+    """Stream handler that never dumps raw record messages, args, or tracebacks on stderr."""
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        # Suppress default logging.Handler.handleError which prints raw record.msg/args to stderr.
+        _ = record
+
+
 class SafeRotatingJsonFileHandler(RotatingFileHandler):
     """Delay-opened rotating JSONL file handler resilient to disk-full or lock errors."""
 
@@ -231,15 +239,24 @@ class SafeRotatingJsonFileHandler(RotatingFileHandler):
             newline="\n",
         )
 
+    def _close_stream_safely(self) -> None:
+        with contextlib.suppress(OSError):
+            if self.stream is not None:
+                self.stream.close()
+        self.stream = None
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        # Base RotatingFileHandler.emit catches I/O failures and calls handleError(); never invoke
+        # logging.Handler.handleError because it dumps raw unredacted record.msg/args to stderr.
+        _ = record
+        self._close_stream_safely()
+
     def doRollover(self) -> None:
         try:
             super().doRollover()
         except OSError:
             # Never crash API requests or worker jobs when disk is full or rotation contends.
-            with contextlib.suppress(OSError):
-                if self.stream is not None:
-                    self.stream.close()
-                    self.stream = None
+            self._close_stream_safely()
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -247,10 +264,7 @@ class SafeRotatingJsonFileHandler(RotatingFileHandler):
             if self.stream is not None:
                 self.flush()
         except OSError:
-            with contextlib.suppress(OSError):
-                if self.stream is not None:
-                    self.stream.close()
-                    self.stream = None
+            self._close_stream_safely()
 
 
 def close_log_file_handlers(target_path: Path | None = None) -> None:
@@ -302,7 +316,7 @@ def configure_logging(
             stdout_found = True
 
     if not stdout_found:
-        stream_handler = logging.StreamHandler(sys.stdout)
+        stream_handler = SafeJsonStreamHandler(sys.stdout)
         stream_handler.setFormatter(formatter)
         stream_handler._travel_partner_json_handler = True  # type: ignore[attr-defined]
         logger.addHandler(stream_handler)

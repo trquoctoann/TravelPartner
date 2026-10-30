@@ -4,7 +4,6 @@ import hashlib
 import io
 import json
 import logging
-import logging.handlers
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -20,6 +19,7 @@ from travel_partner.platform.database import DatabaseReadinessChecker
 from travel_partner.platform.metrics import HTTP_LATENCY_BUCKETS, ApiMetrics, WorkerMetrics
 from travel_partner.platform.observability import (
     JsonLogFormatter,
+    SafeJsonStreamHandler,
     SafeRotatingJsonFileHandler,
     close_log_file_handlers,
     log_event,
@@ -449,6 +449,7 @@ async def test_metrics_accepts_prometheus_host_docker_internal_scrape_target() -
 async def test_rotating_jsonl_file_sink_rotates_redacts_and_survives_disk_full(
     tmp_path: Path,
     monkeypatch: Any,
+    capsys: Any,
 ) -> None:
     log_file = tmp_path / "logs" / "api.jsonl"
     settings = load_app_settings(
@@ -462,6 +463,7 @@ async def test_rotating_jsonl_file_sink_rotates_redacts_and_survives_disk_full(
     assert not log_file.exists()
     assert not log_file.parent.exists()
 
+    monkeypatch.setattr(logging, "raiseExceptions", True)
     try:
         async with (
             app.router.lifespan_context(app),
@@ -477,14 +479,52 @@ async def test_rotating_jsonl_file_sink_rotates_redacts_and_survives_disk_full(
                 )
                 assert resp.status_code == 200
 
-            # Simulate disk-full OSError on file handler emit: API requests must still succeed.
-            def _raise_enospc(self: SafeRotatingJsonFileHandler, record: logging.LogRecord) -> None:
-                _ = (self, record)
-                raise OSError(28, "No space left on device")
+            # Fail actual underlying stream.write() on the live file handler to exercise
+            # RotatingFileHandler.emit -> handleError() with logging.raiseExceptions=True.
+            pkg_logger = logging.getLogger("travel_partner")
+            file_handlers = [
+                h for h in pkg_logger.handlers if isinstance(h, SafeRotatingJsonFileHandler)
+            ]
+            assert len(file_handlers) == 1
+            file_handler = file_handlers[0]
+            assert file_handler.stream is not None
+            original_stream = file_handler.stream
 
-            monkeypatch.setattr(logging.handlers.RotatingFileHandler, "emit", _raise_enospc)
-            resp_disk_full = await client.get("/health/live")
-            assert resp_disk_full.status_code == 200
+            class _FailingWriteStream:
+                def seek(self, _offset: int, _whence: int = 0) -> int:
+                    return 0
+
+                def tell(self) -> int:
+                    return 0
+
+                def write(self, _data: str) -> int:
+                    raise OSError(28, "No space left on device")
+
+                def flush(self) -> None:
+                    raise OSError(28, "No space left on device")
+
+                def close(self) -> None:
+                    return None
+
+            file_handler.stream = _FailingWriteStream()  # type: ignore[assignment]
+            try:
+                pkg_logger.error(
+                    "File write failure diagnostic Bearer %s",
+                    "BEARER_WRITE_FAIL_SECRET_002",
+                )
+                assert file_handler.stream is None
+            finally:
+                original_stream.close()
+
+            # Verify handler recovers cleanly on the next HTTP request after stream reset.
+            resp_recovered = await client.get("/health/live")
+            assert resp_recovered.status_code == 200
+            assert file_handler.stream is not None
+
+        captured = capsys.readouterr()
+        assert "BEARER_WRITE_FAIL_SECRET_002" not in captured.err
+        assert "BEARER_WRITE_FAIL_SECRET_002" not in captured.out
+        assert "Arguments:" not in captured.err
 
         assert log_file.exists()
         assert b"\r\n" not in log_file.read_bytes()
@@ -497,9 +537,62 @@ async def test_rotating_jsonl_file_sink_rotates_redacts_and_survives_disk_full(
         )
         assert "SECRET_QUERY_" not in combined
         assert "eyJhbGciOiJSUzI1NiJ9" not in combined
+        assert "BEARER_WRITE_FAIL_SECRET_002" not in combined
         parsed_events = [json.loads(line) for line in combined.splitlines() if line.strip()]
         assert any(entry.get("event") == "app.started" for entry in parsed_events)
         assert any(entry.get("event") == "http.request_completed" for entry in parsed_events)
         assert all(entry.get("service") == "travel-partner-api" for entry in parsed_events)
     finally:
         close_log_file_handlers()
+
+
+def test_real_file_open_and_stdout_write_failures_never_leak_raw_args_on_stderr(
+    tmp_path: Path,
+    monkeypatch: Any,
+    capsys: Any,
+) -> None:
+    monkeypatch.setattr(logging, "raiseExceptions", True)
+
+    # 1. Real OS file-open failure: target path is an existing directory (no emit monkeypatch).
+    dir_as_file = tmp_path / "already-a-directory"
+    dir_as_file.mkdir()
+    file_handler = SafeRotatingJsonFileHandler(
+        dir_as_file,
+        max_bytes=1024,
+        backup_count=2,
+    )
+    file_handler.setFormatter(JsonLogFormatter(service="travel-partner-api", environment="local"))
+
+    test_logger = logging.getLogger("travel_partner.test_open_fail")
+    test_logger.propagate = False
+    test_logger.setLevel(logging.INFO)
+    test_logger.addHandler(file_handler)
+
+    # 2. Failing stdout stream handler must also never leak raw args via handleError().
+    class _FailingStdout:
+        def write(self, _data: str) -> int:
+            raise OSError(32, "Broken pipe")
+
+        def flush(self) -> None:
+            return None
+
+    stream_handler = SafeJsonStreamHandler(_FailingStdout())
+    stream_handler.setFormatter(JsonLogFormatter(service="travel-partner-api", environment="local"))
+    test_logger.addHandler(stream_handler)
+
+    try:
+        test_logger.error(
+            "Sensitive auth failure Bearer %s",
+            "BEARER_OPEN_FAIL_SECRET_999",
+        )
+    finally:
+        test_logger.removeHandler(file_handler)
+        test_logger.removeHandler(stream_handler)
+        file_handler.close()
+        stream_handler.close()
+
+    captured = capsys.readouterr()
+    assert "BEARER_OPEN_FAIL_SECRET_999" not in captured.err
+    assert "BEARER_OPEN_FAIL_SECRET_999" not in captured.out
+    assert "Message:" not in captured.err
+    assert "Arguments:" not in captured.err
