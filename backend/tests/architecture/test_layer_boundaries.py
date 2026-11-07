@@ -1,9 +1,15 @@
 import ast
+import re
 from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "travel_partner"
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = Path(__file__).resolve().parents[3]
+
+_STATIC_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("AWS static access key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("PEM private key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+)
 
 CORE_FORBIDDEN_IMPORTS = {
     "alembic",
@@ -80,17 +86,54 @@ def test_api_layer_does_not_import_persistence_sdks_or_bootstrap() -> None:
 
 def test_no_static_aws_credential_keys_in_backend_source_or_templates() -> None:
     checked_files = list(SRC_ROOT.rglob("*.py"))
-    env_example = BACKEND_ROOT / ".env.example"
-    if env_example.exists():
-        checked_files.append(env_example)
+    for extra in (BACKEND_ROOT / ".env.example", BACKEND_ROOT / "Dockerfile"):
+        if extra.exists():
+            checked_files.append(extra)
+    checked_files.extend(sorted(REPO_ROOT.glob("docker-compose*.yml")))
 
     violations: list[str] = []
     for path in checked_files:
         content = path.read_text(encoding="utf-8")
         for forbidden_key in FORBIDDEN_AWS_STATIC_KEYS:
             if forbidden_key in content:
-                violations.append(f"{path.relative_to(BACKEND_ROOT)} contains {forbidden_key}")
+                violations.append(f"{path.relative_to(REPO_ROOT)} contains {forbidden_key}")
     assert not violations, f"Forbidden static AWS key names found: {violations}"
+
+
+def test_no_static_secrets_or_private_keys_in_tracked_repo_files() -> None:
+    roots = (
+        BACKEND_ROOT / "src",
+        BACKEND_ROOT / "scripts",
+        BACKEND_ROOT / "migrations",
+        REPO_ROOT / "infra",
+        REPO_ROOT / "contracts",
+        REPO_ROOT / ".github",
+    )
+    checked_files: list[Path] = []
+    for root in roots:
+        if not root.exists():
+            continue
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
+                continue
+            checked_files.append(path)
+
+    for single_file in (
+        BACKEND_ROOT / ".env.example",
+        BACKEND_ROOT / "Dockerfile",
+        REPO_ROOT / "README.md",
+        *sorted(REPO_ROOT.glob("docker-compose*.yml")),
+    ):
+        if single_file.exists():
+            checked_files.append(single_file)
+
+    violations: list[str] = []
+    for path in checked_files:
+        content = path.read_text(encoding="utf-8")
+        for label, pattern in _STATIC_SECRET_PATTERNS:
+            if pattern.search(content) is not None:
+                violations.append(f"{path.relative_to(REPO_ROOT)} matches {label}")
+    assert not violations, f"Potential static secret patterns found: {violations}"
 
 
 def test_ci_enforces_locked_dependencies_and_always_on_local_doc_guard() -> None:
