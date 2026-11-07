@@ -1,0 +1,28 @@
+# Allowlist-first build context for ./backend: only locked build metadata, source package,
+# and Alembic migrations may enter the Docker build context.
+*
+
+!pyproject.toml
+!uv.lock
+!.python-version
+!alembic.ini
+!migrations
+!migrations/**
+!src
+!src/**
+
+# Re-exclude caches, local secrets, and local-only folders even if present inside allowed trees.
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.venv
+**/.env
+**/.env.*
+**/.data
+**/.git
+**/docs
+**/.local
+**/.DS_Store
+**/Thumbs.db
