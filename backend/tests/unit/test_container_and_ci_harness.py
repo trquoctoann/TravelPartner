@@ -85,6 +85,10 @@ def test_docker_compose_preserves_postgres_default_and_hardens_app_profile() -> 
 
     # Default `docker compose up -d` starts only PostgreSQL for lightweight host development.
     assert "profiles" not in services["postgres"]
+    pg_hc = " ".join(str(part) for part in services["postgres"]["healthcheck"]["test"])
+    assert "-h 127.0.0.1" in pg_hc, (
+        "Postgres healthcheck must probe TCP 127.0.0.1 so initdb completes before migrate starts"
+    )
     for name in ("migrate", "api", "worker"):
         assert services[name].get("profiles") == ["app"], (
             f"{name} must belong to opt-in app profile"
@@ -139,3 +143,40 @@ def test_verify_container_stack_script_has_valid_cli_entrypoint() -> None:
     )
     assert "def verify_container_stack(" in script_text
     assert re.search(r"CONTAINER_STACK_VERIFIED_OK", script_text) is not None
+
+
+def test_backend_ci_workflow_covers_types_container_smoke_and_security_scans() -> None:
+    workflow_text = (REPO_ROOT / ".github" / "workflows" / "backend-ci.yml").read_text(
+        encoding="utf-8"
+    )
+    workflow: dict[Any, Any] = yaml.safe_load(workflow_text)
+
+    # PyYAML parses top-level `on:` as boolean True in YAML 1.1 mode.
+    triggers: dict[str, Any] = workflow.get("on") or workflow[True]
+    for event_name in ("push", "pull_request"):
+        paths = set(triggers[event_name]["paths"])
+        assert {
+            "backend/**",
+            "contracts/**",
+            "infra/**",
+            "docker-compose*.yml",
+            ".dockerignore",
+            ".github/workflows/backend-ci.yml",
+        } <= paths
+
+    jobs: dict[str, Any] = workflow["jobs"]
+    assert set(jobs.keys()) == {
+        "backend-checks",
+        "backend-db-integration",
+        "backend-container-and-security",
+    }
+
+    assert "mypy --platform linux src tests scripts" in workflow_text
+    assert "mypy --platform win32 src tests scripts" in workflow_text
+    assert "scripts/export_openapi.py --check" in workflow_text
+    assert "docker compose --profile app config --quiet" in workflow_text
+    assert "scripts/verify_container_stack.py" in workflow_text
+    assert "--no-cache" in workflow_text
+    assert "aquasec/trivy:0.62.1@sha256:" in workflow_text
+    assert "--scanners secret --severity HIGH,CRITICAL --exit-code 1" in workflow_text
+    assert "docker.sock" not in workflow_text

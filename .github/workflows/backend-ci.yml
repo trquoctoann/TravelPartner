@@ -1,19 +1,22 @@
-name: Backend Fast CI
+name: Backend CI Harness
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - "backend/**"
       - "contracts/**"
-      - "infra/postgres/**"
-      - "docker-compose.yml"
+      - "infra/**"
+      - "docker-compose*.yml"
+      - ".dockerignore"
       - ".github/workflows/backend-ci.yml"
   pull_request:
     paths:
       - "backend/**"
       - "contracts/**"
-      - "infra/postgres/**"
-      - "docker-compose.yml"
+      - "infra/**"
+      - "docker-compose*.yml"
+      - ".dockerignore"
       - ".github/workflows/backend-ci.yml"
 
 permissions:
@@ -41,20 +44,40 @@ jobs:
         run: |
           uv run --no-sync python -c "import sys; assert sys.version_info[:2] == (3, 14); assert sys._is_gil_enabled() is True"
 
-      - name: Lint with Ruff
+      - name: Lint and run static security rules with Ruff
         run: uv run --no-sync ruff check src tests scripts migrations
 
       - name: Check formatting with Ruff
         run: uv run --no-sync ruff format --check src tests scripts migrations
 
-      - name: Typecheck with mypy
-        run: uv run --no-sync mypy src tests scripts
+      - name: Typecheck with mypy (Linux target)
+        run: uv run --no-sync mypy --platform linux src tests scripts
 
-      - name: Run fast unit, API, and architecture tests
-        run: uv run --no-sync pytest -m "not integration"
+      - name: Typecheck with mypy (Windows target)
+        run: uv run --no-sync mypy --platform win32 src tests scripts
+
+      - name: Run fast unit, API, storage conformance, and architecture tests
+        run: uv run --no-sync pytest -m "not integration" -v
 
       - name: Verify OpenAPI contract has no drift
         run: uv run --no-sync python scripts/export_openapi.py --check
+
+      - name: Validate Docker Compose configurations
+        working-directory: .
+        run: |
+          docker compose config --quiet
+          docker compose --profile app config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.observability.yml --profile app config --quiet
+
+      - name: Validate pinned observability configurations
+        working-directory: .
+        run: |
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/infra/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro" \
+            prom/prometheus:v3.2.1 check config /etc/prometheus/prometheus.yml
+          docker run --rm \
+            -v "$PWD/infra/observability/alloy/config.alloy:/etc/alloy/config.alloy:ro" \
+            grafana/alloy:v1.7.5 fmt /etc/alloy/config.alloy >/dev/null
 
   backend-db-integration:
     runs-on: ubuntu-latest
@@ -68,7 +91,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -U postgres -d travel_partner"
+          --health-cmd="pg_isready -h 127.0.0.1 -p 5432 -U postgres -d travel_partner"
           --health-interval=3s
           --health-timeout=3s
           --health-retries=20
@@ -97,3 +120,50 @@ jobs:
           TP_TEST_DATABASE_URL: postgresql+psycopg://tp_app:tp_app_local_dev@127.0.0.1:5432/travel_partner_test
           TP_TEST_MIGRATOR_URL: postgresql+psycopg://tp_migrator:tp_migrator_local_dev@127.0.0.1:5432/travel_partner_test
         run: uv run --no-sync pytest -m integration -v
+
+  backend-container-and-security:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install locked harness dependencies
+        working-directory: backend
+        run: uv sync --locked
+
+      - name: Clean-build non-root backend image and verify containerized stack
+        working-directory: backend
+        run: |
+          uv run --no-sync python scripts/verify_container_stack.py \
+            --no-cache \
+            --keep-image \
+            --image travel-partner-backend:ci
+
+      - name: Scan Dockerfile misconfigurations and image secrets with pinned Trivy
+        run: |
+          TRIVY_IMAGE="aquasec/trivy:0.62.1@sha256:fc10faf341a1d8fa8256c5ff1a6662ef74dd38b65034c8ce42346cf958a02d5d"
+          mkdir -p "$RUNNER_TEMP/trivy-scan"
+          docker save -o "$RUNNER_TEMP/trivy-scan/backend-image.tar" travel-partner-backend:ci
+          docker run --rm \
+            -v "$PWD/backend/Dockerfile:/scan/backend/Dockerfile:ro" \
+            -v "$PWD/docker-compose.yml:/scan/docker-compose.yml:ro" \
+            -v "$PWD/docker-compose.observability.yml:/scan/docker-compose.observability.yml:ro" \
+            "$TRIVY_IMAGE" config /scan --severity HIGH,CRITICAL --exit-code 1
+          docker run --rm \
+            -v "$RUNNER_TEMP/trivy-scan:/scan:ro" \
+            "$TRIVY_IMAGE" image --input /scan/backend-image.tar --scanners secret --severity HIGH,CRITICAL --exit-code 1
+          # Advisory vulnerability report for OS/Python packages; upgrade pinned base/deps via tested security-patch PRs.
+          docker run --rm \
+            -v "$RUNNER_TEMP/trivy-scan:/scan:ro" \
+            "$TRIVY_IMAGE" image --input /scan/backend-image.tar --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0
+
+      - name: Clean up temporary CI container image
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/trivy-scan"
+          docker rmi travel-partner-backend:ci || true

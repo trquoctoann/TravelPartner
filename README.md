@@ -4,7 +4,7 @@ Python/FastAPI modular monolith backend for TravelPartner.
 
 ## Current Foundation Scope
 
-This repository implements foundation **Batch A + Batch B + Batch C + Batch D (`FND-01`–`FND-11`)**:
+This repository implements foundation **Batches A–D + `FND-12` (`FND-01`–`FND-12`)**:
 - `FND-01`: CPython 3.14 (standard GIL) package layout, locked `uv` dependencies, Ruff, strict `mypy`, `pytest`, layer-boundary checks, fast CI, and always-on local-path hygiene guard.
 - `FND-02`: Typed `TP_` configuration registry (`AppSettings`, `WorkerSettings`, `MigratorSettings`), precedence (`override > process env > local-only .env > defaults`), fail-fast staging/production validation, sanitized startup errors and secret redaction, application factory, and process lifespan.
 - `FND-03A` & `FND-03B` (`FND-03`): FastAPI HTTP shell, server-generated `X-Request-ID`, validated `X-Correlation-ID`, trusted-host/CORS/proxy-trust enforcement, allowlisted JSON access logging, RFC 9457 `application/problem+json` error mapping with strict validation redaction, `GET /health/live`, `GET /health/ready` wired to bounded PostgreSQL connectivity + build-packaged Alembic schema manifest checks (returning `503 READINESS_UNWIRED` when DB is disabled), and deterministic OpenAPI contract (`contracts/openapi.json`).
@@ -13,19 +13,21 @@ This repository implements foundation **Batch A + Batch B + Batch C + Batch D (`
 - `FND-06`: Transactional idempotency ledger (`UNIQUE(actor_id, operation_id)` with server-derived actor keys, >=180-day retention), RFC 8785 (JCS) canonical command fingerprinting with strict float/duplicate-key/unknown-field rejection, fenced `IN_PROGRESS -> COMPLETED` UoW commits, retryable `409 IDEMPOTENCY_IN_PROGRESS` (`Retry-After`), `409 IDEMPOTENCY_MISMATCH`, and mandatory authorization re-checks before replay.
 - `FND-07`: Transactional append-only `audit_events` writer (`AuditWriter`) committed inside the enclosing UoW with allowlisted, redacted metadata and PostgreSQL `tp_app` privilege enforcement (`SELECT, INSERT` only).
 - `FND-08`: Transactional `outbox_messages`, separate `job_records` queue, idempotent `OutboxDispatcher`, PostgreSQL `FOR UPDATE SKIP LOCKED` leased `JobRunner` with lease-token fencing, exponential backoff with bounded jitter, unknown-handler quarantine to `DEAD_LETTER`, audited manual replay, and standalone worker process (`travel-partner-worker` / `python -m travel_partner.worker`). See `engineering/reliability-contracts.md`.
-- `FND-09`: Provider-neutral `ObjectStorage` port, opaque locator/capability/error taxonomy, atomic create-only `LocalObjectStorage` (staging/partial-upload isolation, server-verified size & SHA-256, path/symlink containment), and `AuthorizedStorageService` with logical key deletion tombstones.
+- `FND-09`: Provider-neutral `ObjectStorage` port, opaque locator/capability/error taxonomy, atomic create-only `LocalObjectStorage` (staging/partial-upload isolation, server-verified size & SHA-256, path/symlink/junction containment, injective physical keys), and `AuthorizedStorageService` with logical key deletion tombstones.
 - `FND-10`: Private-bucket `SupabaseObjectStorage` (`x-upsert: false`, signed read URLs), `S3ObjectStorage` (bounded thread-pool `boto3` offload, `IfNoneMatch="*"`, `ChecksumSHA256`, SSE-S3/KMS, exact `VersionId` targeting, AWS SDK default credential chain only), config-driven factory with zero silent local fallback, and shared 3-adapter conformance suite. *(Verification status for cloud providers: **Local/contract verified; cloud provider live unverified** — no live cloud credentials or cloud provisioning in this phase.)*
 - `FND-11`: Isolated per-app and per-worker `prometheus_client` registries, internal API `GET /metrics` (excluded from public OpenAPI), private loopback worker `/metrics` server (`TP_WORKER_METRICS_PORT`), bounded indexed DB queue snapshots with stale-on-error preservation, hardened JSON log/exception redaction, and opt-in local observability overlay (`docker-compose.observability.yml` + `infra/observability/` for Prometheus, logs-only Grafana Alloy, Loki TSDB v13 with 7-day Compactor retention, and Grafana datasources/dashboards/alerts with anonymous auth disabled).
+- `FND-12`: Multi-stage digest-pinned non-root CPython 3.14 backend container image (`backend/Dockerfile` shared across API, worker, and Alembic migration CLI) with allowlist-first `.dockerignore`, opt-in hardened Compose `app` profile (`read_only`, `cap_drop: ALL`, `no-new-privileges`, loopback-only ports, strict `tp_migrator` vs `tp_app` role separation), end-to-end containerized verification script (`backend/scripts/verify_container_stack.py`), and expanded GitHub Actions backend CI harness (fast checks, cross-platform `mypy`, OpenAPI drift, import/secret boundary checks, PostgreSQL/PostGIS integration tests, clean container build/smoke, Compose/observability config validation, and pinned Trivy scans).
 
 **Not yet implemented:**
-- `FND-12`–`FND-14` (Container/deploy harness, Expo mobile shell, operational runbooks)
+- `FND-13` (Expo mobile shell & generated TypeScript contract)
+- `FND-14` (Operational handoff & runbooks)
 - `BASE-READY` and `GATE-A-PASSED` gates
 
 ## Prerequisites
 
 - [`uv`](https://docs.astral.sh/uv/)
 - CPython 3.14 standard GIL (`backend/.python-version` pins `3.14.3`)
-- Docker Desktop / Docker Compose (for local PostgreSQL 17 + PostGIS 3.5 integration tests)
+- Docker Desktop / Docker Compose (for local PostgreSQL 17 + PostGIS 3.5 integration tests and container builds)
 
 ## Local Commands
 
@@ -50,7 +52,8 @@ cd backend
 uv sync --locked
 uv run --no-sync ruff check src tests scripts migrations
 uv run --no-sync ruff format --check src tests scripts migrations
-uv run --no-sync mypy src tests scripts
+uv run --no-sync mypy --platform linux src tests scripts
+uv run --no-sync mypy --platform win32 src tests scripts
 uv run --no-sync pytest -m "not integration"
 uv run --no-sync python scripts/export_openapi.py --check
 ```
@@ -63,6 +66,25 @@ uv run --no-sync python scripts/bootstrap_test_db.py
 uv run --no-sync pytest -m integration -v
 ```
 
+Build the non-root multi-stage backend container image directly (build context must be `./backend`):
+
+```powershell
+docker build -t travel-partner-backend:local ./backend
+```
+
+Run the opt-in containerized application stack (`postgres`, one-shot `migrate` with `tp_migrator`, `api` on `127.0.0.1:8000` with `tp_app`, and `worker` with metrics on `127.0.0.1:9101` with `tp_app`):
+
+```powershell
+docker compose --profile app up --build -d
+```
+
+Run the isolated clean-build containerized verification harness (spawns an ephemeral PostGIS container on a temporary Docker network without touching the shared local development database):
+
+```powershell
+cd backend
+uv run --no-sync python scripts/verify_container_stack.py --no-cache
+```
+
 To regenerate the OpenAPI snapshot after intentional HTTP contract changes:
 
 ```powershell
@@ -70,7 +92,7 @@ cd backend
 uv run --no-sync python scripts/export_openapi.py
 ```
 
-To run the API locally (bind defaults to `127.0.0.1:8000`, access logging handled by structured JSON middleware; set `TP_LOG_FILE_PATH` when shipping rotated JSONL logs to the local Alloy/Loki profile):
+To run the API locally on the host (bind defaults to `127.0.0.1:8000`, access logging handled by structured JSON middleware; set `TP_LOG_FILE_PATH` when shipping rotated JSONL logs to the local Alloy/Loki profile):
 
 ```powershell
 cd backend
@@ -78,7 +100,7 @@ $env:TP_LOG_FILE_PATH = "../.data/logs/api.jsonl"
 uv run --no-sync travel-partner-api
 ```
 
-To run the standalone background worker process locally (requires `TP_DATABASE_ENABLED=true` and `TP_DATABASE_URL` configured for the runtime `tp_app` role; optionally set `TP_WORKER_METRICS_PORT=9101` and `TP_LOG_FILE_PATH` for the local observability profile):
+To run the standalone background worker process locally on the host (requires `TP_DATABASE_ENABLED=true` and `TP_DATABASE_URL` configured for the runtime `tp_app` role; optionally set `TP_WORKER_METRICS_PORT=9101` and `TP_LOG_FILE_PATH` for the local observability profile):
 
 ```powershell
 cd backend
@@ -95,4 +117,4 @@ To start the opt-in local observability stack (Prometheus `127.0.0.1:9090`, Loki
 docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
 ```
 
-Note: core development (`docker compose up -d`) stays completely independent of the observability overlay, local default `TP_TRUSTED_HOSTS` includes `host.docker.internal` for Docker-based Prometheus scraping (rejected in staging/production), and local storage (`TP_STORAGE_PROVIDER=local`) runs without AWS or Supabase credentials.
+Note: core development (`docker compose up -d`) stays completely independent of both the containerized `app` profile and the observability overlay, local default `TP_TRUSTED_HOSTS` includes `host.docker.internal` for Docker-based Prometheus scraping (rejected in staging/production), and local storage (`TP_STORAGE_PROVIDER=local`) runs without AWS or Supabase credentials.

@@ -13,7 +13,8 @@ services:
       - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
       - tp_postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d travel_partner"]
+      # Require TCP readiness on 127.0.0.1 so initdb scripts finish before migrate starts.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U postgres -d travel_partner"]
       interval: 3s
       timeout: 3s
       retries: 20
