@@ -1,7 +1,9 @@
 # Opt-in local observability overlay for TravelPartner (Prometheus, Alloy, Loki, Grafana).
 # Core development (docker-compose.yml) remains completely independent of this stack.
-# Usage:
+# Usage (host-run API/worker):
 #   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+# Usage (containerized app profile + observability):
+#   docker compose -f docker-compose.yml -f docker-compose.observability.yml --profile app up --build -d
 # Or standalone without restarting Postgres:
 #   docker compose -f docker-compose.observability.yml up -d
 
@@ -51,8 +53,10 @@ services:
       - "127.0.0.1:${TP_LOCAL_ALLOY_PORT:-12345}:12345"
     volumes:
       # File-based log tailing avoids mounting the host Docker socket by default.
+      # Host-run API/worker write ./.data/logs; containerized app profile writes tp_app_logs.
       - ./infra/observability/alloy/config.alloy:/etc/alloy/config.alloy:ro
       - ${TP_LOCAL_LOG_DIR:-./.data/logs}:/var/log/travel-partner:ro
+      - tp_app_logs:/var/log/travel-partner-container:ro
       - tp_alloy_data:/var/lib/alloy/data
     depends_on:
       - loki
@@ -92,3 +96,4 @@ volumes:
   tp_loki_data:
   tp_alloy_data:
   tp_grafana_data:
+  tp_app_logs:

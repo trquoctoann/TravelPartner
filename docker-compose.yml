@@ -62,12 +62,14 @@ services:
       # Least-privilege runtime role only (NOSUPERUSER, NOBYPASSRLS, no DDL).
       TP_DATABASE_URL: "postgresql+psycopg://tp_app:tp_app_local_dev@postgres:5432/travel_partner"
       TP_METRICS_ENABLED: "true"
+      TP_LOG_FILE_PATH: /var/log/travel-partner/api.jsonl
       TP_STORAGE_PROVIDER: local
       TP_STORAGE_LOCAL_ROOT: /var/lib/travel-partner/objects
     ports:
       - "127.0.0.1:${TP_LOCAL_API_PORT:-8000}:8000"
     volumes:
       - tp_objects_data:/var/lib/travel-partner/objects
+      - tp_app_logs:/var/log/travel-partner
     depends_on:
       postgres:
         condition: service_healthy
@@ -97,12 +99,14 @@ services:
       TP_METRICS_ENABLED: "true"
       TP_WORKER_METRICS_HOST: "0.0.0.0"
       TP_WORKER_METRICS_PORT: "9101"
+      TP_LOG_FILE_PATH: /var/log/travel-partner/worker.jsonl
       TP_STORAGE_PROVIDER: local
       TP_STORAGE_LOCAL_ROOT: /var/lib/travel-partner/objects
     ports:
       - "127.0.0.1:${TP_LOCAL_WORKER_METRICS_PORT:-9101}:9101"
     volumes:
       - tp_objects_data:/var/lib/travel-partner/objects
+      - tp_app_logs:/var/log/travel-partner
     depends_on:
       postgres:
         condition: service_healthy
@@ -133,3 +137,4 @@ services:
 volumes:
   tp_postgres_data:
   tp_objects_data:
+  tp_app_logs:

@@ -120,9 +120,13 @@ def test_docker_compose_preserves_postgres_default_and_hardens_app_profile() -> 
         runtime_parsed = urlparse(str(env["TP_DATABASE_URL"]))
         assert runtime_parsed.username == "tp_app"
         assert "TP_DB_MIGRATOR_URL" not in env
+        assert str(env["TP_LOG_FILE_PATH"]) == f"/var/log/travel-partner/{runtime_name}.jsonl"
+        assert "tp_app_logs:/var/log/travel-partner" in services[runtime_name]["volumes"]
         depends = services[runtime_name]["depends_on"]
         assert depends["migrate"]["condition"] == "service_completed_successfully"
         assert depends["postgres"]["condition"] == "service_healthy"
+
+    assert "tp_app_logs" in compose["volumes"]
 
     # Worker must override the API default /health/live check so it checks its own metrics server.
     worker_hc = services["worker"]["healthcheck"]
@@ -136,12 +140,28 @@ def test_docker_compose_preserves_postgres_default_and_hardens_app_profile() -> 
     }
     assert {"localhost", "127.0.0.1", "host.docker.internal", "api"} <= api_trusted
 
+    # Observability overlay must mount the shared container log volume read-only into Alloy.
+    obs_compose: dict[str, Any] = yaml.safe_load(
+        (REPO_ROOT / "docker-compose.observability.yml").read_text(encoding="utf-8")
+    )
+    alloy_volumes = [str(v) for v in obs_compose["services"]["alloy"]["volumes"]]
+    assert "tp_app_logs:/var/log/travel-partner-container:ro" in alloy_volumes
+    assert "tp_app_logs" in obs_compose["volumes"]
+    alloy_cfg = (REPO_ROOT / "infra" / "observability" / "alloy" / "config.alloy").read_text(
+        encoding="utf-8"
+    )
+    assert "/var/log/travel-partner-container/*.jsonl" in alloy_cfg
+
 
 def test_verify_container_stack_script_has_valid_cli_entrypoint() -> None:
     script_text = (BACKEND_ROOT / "scripts" / "verify_container_stack.py").read_text(
         encoding="utf-8"
     )
     assert "def verify_container_stack(" in script_text
+    assert '["rm", "-f", "-v", container]' in script_text
+    assert '["volume", "rm", "-f", volume]' in script_text
+    assert 'service_name="travel-partner-api"' in script_text
+    assert 'service_name="travel-partner-worker"' in script_text
     assert re.search(r"CONTAINER_STACK_VERIFIED_OK", script_text) is not None
 
 
@@ -161,7 +181,7 @@ def test_backend_ci_workflow_covers_types_container_smoke_and_security_scans() -
             "infra/**",
             "docker-compose*.yml",
             ".dockerignore",
-            ".github/workflows/backend-ci.yml",
+            ".github/**",
         } <= paths
 
     jobs: dict[str, Any] = workflow["jobs"]

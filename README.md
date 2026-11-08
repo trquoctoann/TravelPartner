@@ -111,10 +111,16 @@ $env:TP_LOG_FILE_PATH = "../.data/logs/worker.jsonl"
 uv run --no-sync travel-partner-worker
 ```
 
-To start the opt-in local observability stack (Prometheus `127.0.0.1:9090`, Loki `127.0.0.1:3100`, logs-only Alloy `127.0.0.1:12345` tailing `./.data/logs/*.jsonl`, Grafana `127.0.0.1:3000` with anonymous auth disabled):
+To start the opt-in local observability stack with host-run processes (Prometheus `127.0.0.1:9090`, Loki `127.0.0.1:3100`, logs-only Alloy `127.0.0.1:12345` tailing `./.data/logs/*.jsonl` and the shared `tp_app_logs` container volume, Grafana `127.0.0.1:3000` with anonymous auth disabled):
 
 ```powershell
 docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+```
+
+To run the containerized application profile together with the local observability stack (containerized `api` and `worker` write rotated JSONL logs to the shared `tp_app_logs` volume, which Alloy tails into Loki):
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.observability.yml --profile app up --build -d
 ```
 
 Note: core development (`docker compose up -d`) stays completely independent of both the containerized `app` profile and the observability overlay, local default `TP_TRUSTED_HOSTS` includes `host.docker.internal` for Docker-based Prometheus scraping (rejected in staging/production), and local storage (`TP_STORAGE_PROVIDER=local`) runs without AWS or Supabase credentials.

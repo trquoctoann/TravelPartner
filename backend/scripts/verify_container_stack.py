@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from uuid import uuid4
@@ -14,7 +15,12 @@ from uuid import uuid4
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BACKEND_DIR = REPO_ROOT / "backend"
 POSTGRES_INIT_DIR = REPO_ROOT / "infra" / "postgres" / "init"
+ALLOY_CONFIG_PATH = REPO_ROOT / "infra" / "observability" / "alloy" / "config.alloy"
+LOKI_CONFIG_PATH = REPO_ROOT / "infra" / "observability" / "loki" / "loki-config.yml"
+
 POSTGRES_IMAGE = "postgis/postgis:17-3.5-alpine"
+LOKI_IMAGE = "grafana/loki:3.4.2"
+ALLOY_IMAGE = "grafana/alloy:v1.7.5"
 
 # Local-only smoke credentials matching infra/postgres/init/01-roles.sql.
 _POSTGRES_SUPERUSER_PASSWORD = "postgres_smoke_only"  # noqa: S105
@@ -213,6 +219,26 @@ def _wait_for_postgres_roles(
     )
 
 
+def _wait_for_loki_ready(
+    docker_bin: str,
+    container: str,
+    loki_port: int,
+    *,
+    timeout_seconds: float = 45.0,
+) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        try:
+            status, _, body = _http_get(f"http://127.0.0.1:{loki_port}/ready")
+            if status == 200 and "ready" in body.decode("utf-8", errors="replace").lower():
+                return
+        except urllib.error.URLError, TimeoutError, OSError:
+            pass
+        time.sleep(1.0)
+    logs = _run_docker(docker_bin, ["logs", container], check=False)
+    raise RuntimeError(f"Loki did not become ready:\n{logs.stdout}\n{logs.stderr}")
+
+
 def _wait_for_container_healthy(
     docker_bin: str,
     container: str,
@@ -277,6 +303,62 @@ def _verify_json_logs_without_secrets(
         )
 
 
+def _wait_for_loki_events(
+    docker_bin: str,
+    *,
+    loki_port: int,
+    alloy_container: str,
+    service_name: str,
+    required_events: set[str],
+    timeout_seconds: float = 35.0,
+) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    observed_events: set[str] = set()
+    query = f'{{service="{service_name}", environment="local"}}'
+
+    while time.monotonic() < deadline:
+        now_ns = time.time_ns()
+        params = urllib.parse.urlencode(
+            {
+                "query": query,
+                "start": str(now_ns - 300_000_000_000),
+                "end": str(now_ns + 60_000_000_000),
+                "limit": "100",
+            }
+        )
+        try:
+            status, _, body = _http_get(
+                f"http://127.0.0.1:{loki_port}/loki/api/v1/query_range?{params}"
+            )
+            if status == 200:
+                payload = json.loads(body.decode("utf-8"))
+                streams = payload.get("data", {}).get("result", [])
+                for stream in streams:
+                    for _, line in stream.get("values", []):
+                        for secret in _FORBIDDEN_LOG_SECRETS:
+                            if secret in line:
+                                raise RuntimeError(
+                                    f"Secret leaked into Loki log stream for {service_name}."
+                                )
+                        if isinstance(line, str) and line.strip().startswith("{"):
+                            parsed_line = json.loads(line)
+                            event = parsed_line.get("event")
+                            if isinstance(event, str):
+                                observed_events.add(event)
+                if required_events <= observed_events:
+                    return
+        except urllib.error.URLError, TimeoutError, OSError:
+            pass
+        time.sleep(1.0)
+
+    alloy_logs = _run_docker(docker_bin, ["logs", alloy_container], check=False)
+    raise RuntimeError(
+        f"Loki did not ingest required events {sorted(required_events)} for {service_name} "
+        f"(observed={sorted(observed_events)}).\nAlloy logs:\n"
+        f"{alloy_logs.stdout}\n{alloy_logs.stderr}"
+    )
+
+
 def verify_container_stack(
     *,
     image: str,
@@ -287,7 +369,11 @@ def verify_container_stack(
     docker_bin = _docker_bin()
     suffix = uuid4().hex[:8]
     network_name = f"tp-smoke-net-{suffix}"
+    pgdata_volume = f"tp-smoke-pgdata-{suffix}"
+    logs_volume = f"tp-smoke-logs-{suffix}"
     postgres_name = f"tp-smoke-pg-{suffix}"
+    loki_name = f"tp-smoke-loki-{suffix}"
+    alloy_name = f"tp-smoke-alloy-{suffix}"
     api_name = f"tp-smoke-api-{suffix}"
     worker_name = f"tp-smoke-worker-{suffix}"
     built_image = False
@@ -297,15 +383,15 @@ def verify_container_stack(
         if no_cache:
             build_args.append("--no-cache")
         build_args.extend(["-t", image, str(BACKEND_DIR)])
-        print(f"[1/6] Building container image {image}...")
+        print(f"[1/7] Building container image {image}...")
         _run_docker(docker_bin, build_args, capture_output=False)
         built_image = True
     else:
-        print(f"[1/6] Reusing pre-built container image {image}...")
+        print(f"[1/7] Reusing pre-built container image {image}...")
 
     try:
         print(
-            "[2/6] Verifying non-root user, CPython 3.14 GIL, image hygiene, and local storage..."
+            "[2/7] Verifying non-root user, CPython 3.14 GIL, image hygiene, and local storage..."
         )
         hygiene = _run_docker(
             docker_bin,
@@ -323,8 +409,11 @@ def verify_container_stack(
         )
         print(f"      {hygiene.stdout.strip()}")
 
-        print("[3/6] Starting isolated PostgreSQL 17 / PostGIS 3.5 container...")
+        print("[3/7] Starting isolated PostgreSQL 17 / PostGIS 3.5, Loki, and Alloy...")
         _run_docker(docker_bin, ["network", "create", network_name])
+        _run_docker(docker_bin, ["volume", "create", pgdata_volume])
+        _run_docker(docker_bin, ["volume", "create", logs_volume])
+
         _run_docker(
             docker_bin,
             [
@@ -343,13 +432,58 @@ def verify_container_stack(
                 "-e",
                 f"POSTGRES_PASSWORD={_POSTGRES_SUPERUSER_PASSWORD}",
                 "-v",
+                f"{pgdata_volume}:/var/lib/postgresql/data",
+                "-v",
                 f"{POSTGRES_INIT_DIR.resolve()}:/docker-entrypoint-initdb.d:ro",
                 POSTGRES_IMAGE,
             ],
         )
-        _wait_for_postgres_roles(docker_bin, postgres_name)
+        _run_docker(
+            docker_bin,
+            [
+                "run",
+                "-d",
+                "--name",
+                loki_name,
+                "--network",
+                network_name,
+                "--network-alias",
+                "loki",
+                "-p",
+                "127.0.0.1:0:3100",
+                "-v",
+                f"{LOKI_CONFIG_PATH.resolve()}:/etc/loki/loki-config.yml:ro",
+                LOKI_IMAGE,
+                "-config.file=/etc/loki/loki-config.yml",
+            ],
+        )
+        # Start Alloy before API/worker to prove a read-only mount never breaks non-root copy-up.
+        _run_docker(
+            docker_bin,
+            [
+                "run",
+                "-d",
+                "--name",
+                alloy_name,
+                "--network",
+                network_name,
+                "-v",
+                f"{ALLOY_CONFIG_PATH.resolve()}:/etc/alloy/config.alloy:ro",
+                "-v",
+                f"{logs_volume}:/var/log/travel-partner-container:ro",
+                ALLOY_IMAGE,
+                "run",
+                "--server.http.listen-addr=0.0.0.0:12345",
+                "--storage.path=/var/lib/alloy/data",
+                "/etc/alloy/config.alloy",
+            ],
+        )
 
-        print("[4/6] Verifying role isolation and running containerized Alembic migrations...")
+        _wait_for_postgres_roles(docker_bin, postgres_name)
+        loki_port = _published_loopback_port(docker_bin, loki_name, "3100/tcp")
+        _wait_for_loki_ready(docker_bin, loki_name, loki_port)
+
+        print("[4/7] Verifying role isolation and running containerized Alembic migrations...")
         # Least-privilege runtime role tp_app must be rejected if passed as migrator URL.
         rejected_migrate = _run_docker(
             docker_bin,
@@ -397,7 +531,7 @@ def verify_container_stack(
             )
             print(f"      Alembic upgrade head pass {run_index}/2 OK")
 
-        print("[5/6] Starting hardened containerized API and probing live/ready/metrics/auth...")
+        print("[5/7] Starting hardened containerized API and probing live/ready/metrics/auth...")
         _run_docker(
             docker_bin,
             [
@@ -410,6 +544,8 @@ def verify_container_stack(
                 *_HARDENED_RUN_FLAGS,
                 "--tmpfs",
                 "/var/lib/travel-partner/objects:uid=10001,gid=10001",
+                "-v",
+                f"{logs_volume}:/var/log/travel-partner",
                 "--health-interval=2s",
                 "--health-start-period=2s",
                 "-p",
@@ -424,6 +560,8 @@ def verify_container_stack(
                 f"TP_DATABASE_URL={_APP_DSN}",
                 "-e",
                 "TP_METRICS_ENABLED=true",
+                "-e",
+                "TP_LOG_FILE_PATH=/var/log/travel-partner/api.jsonl",
                 "-e",
                 "TP_STORAGE_PROVIDER=local",
                 image,
@@ -473,7 +611,7 @@ def verify_container_stack(
         )
         print(f"      API healthy and verified on 127.0.0.1:{api_port}")
 
-        print("[6/6] Starting hardened containerized worker and verifying polls + graceful stop...")
+        print("[6/7] Starting hardened containerized worker and verifying polls + graceful stop...")
         _run_docker(
             docker_bin,
             [
@@ -486,6 +624,8 @@ def verify_container_stack(
                 *_HARDENED_RUN_FLAGS,
                 "--tmpfs",
                 "/var/lib/travel-partner/objects:uid=10001,gid=10001",
+                "-v",
+                f"{logs_volume}:/var/log/travel-partner",
                 "--no-healthcheck",
                 "-p",
                 "127.0.0.1:0:9101",
@@ -497,6 +637,8 @@ def verify_container_stack(
                 f"TP_DATABASE_URL={_APP_DSN}",
                 "-e",
                 "TP_METRICS_ENABLED=true",
+                "-e",
+                "TP_LOG_FILE_PATH=/var/log/travel-partner/worker.jsonl",
                 "-e",
                 "TP_WORKER_POLL_SECONDS=0.5",
                 "-e",
@@ -562,10 +704,30 @@ def verify_container_stack(
             label="worker",
         )
         print(f"      Worker polled DB cleanly on 127.0.0.1:{worker_port} and stopped with exit 0")
+
+        print("[7/7] Verifying containerized API and worker JSONL logs reach Loki via Alloy...")
+        _wait_for_loki_events(
+            docker_bin,
+            loki_port=loki_port,
+            alloy_container=alloy_name,
+            service_name="travel-partner-api",
+            required_events={"app.started", "http.request_completed"},
+        )
+        _wait_for_loki_events(
+            docker_bin,
+            loki_port=loki_port,
+            alloy_container=alloy_name,
+            service_name="travel-partner-worker",
+            required_events={"worker.started", "worker.stopped"},
+        )
+        print(f"      Loki ingested containerized API and worker logs on 127.0.0.1:{loki_port}")
         print("CONTAINER_STACK_VERIFIED_OK")
     finally:
-        for container in (worker_name, api_name, postgres_name):
-            _run_docker(docker_bin, ["rm", "-f", container], check=False)
+        # Remove containers with -v so any image-declared anonymous volumes are removed too.
+        for container in (alloy_name, loki_name, worker_name, api_name, postgres_name):
+            _run_docker(docker_bin, ["rm", "-f", "-v", container], check=False)
+        for volume in (logs_volume, pgdata_volume):
+            _run_docker(docker_bin, ["volume", "rm", "-f", volume], check=False)
         _run_docker(docker_bin, ["network", "rm", network_name], check=False)
         if built_image and not keep_image:
             _run_docker(docker_bin, ["rmi", image], check=False)

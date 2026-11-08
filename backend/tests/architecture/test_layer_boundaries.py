@@ -1,15 +1,12 @@
 import ast
-import re
+import subprocess
+import sys
 from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[2] / "src" / "travel_partner"
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = Path(__file__).resolve().parents[3]
-
-_STATIC_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("AWS static access key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("PEM private key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-)
+HYGIENE_SCRIPT = BACKEND_ROOT / "scripts" / "check_repo_hygiene.py"
 
 CORE_FORBIDDEN_IMPORTS = {
     "alembic",
@@ -40,9 +37,10 @@ API_FORBIDDEN_IMPORTS = {
     "travel_partner.bootstrap",
 }
 
+_TP_AWS_ENV_PREFIX = "TP_AWS_"
 FORBIDDEN_AWS_STATIC_KEYS = (
-    "TP_AWS_ACCESS_KEY_ID",
-    "TP_AWS_SECRET_ACCESS_KEY",
+    f"{_TP_AWS_ENV_PREFIX}ACCESS_KEY_ID",
+    f"{_TP_AWS_ENV_PREFIX}SECRET_ACCESS_KEY",
 )
 
 
@@ -100,40 +98,35 @@ def test_no_static_aws_credential_keys_in_backend_source_or_templates() -> None:
     assert not violations, f"Forbidden static AWS key names found: {violations}"
 
 
-def test_no_static_secrets_or_private_keys_in_tracked_repo_files() -> None:
-    roots = (
-        BACKEND_ROOT / "src",
-        BACKEND_ROOT / "scripts",
-        BACKEND_ROOT / "migrations",
-        REPO_ROOT / "infra",
-        REPO_ROOT / "contracts",
-        REPO_ROOT / ".github",
+def test_no_static_secrets_or_private_keys_in_tracked_repo_files(tmp_path: Path) -> None:
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, str(HYGIENE_SCRIPT)],
+        check=False,
+        capture_output=True,
+        text=True,
     )
-    checked_files: list[Path] = []
-    for root in roots:
-        if not root.exists():
-            continue
-        for path in sorted(root.rglob("*")):
-            if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
-                continue
-            checked_files.append(path)
+    assert result.returncode == 0, f"Repo hygiene check failed:\n{result.stdout}\n{result.stderr}"
 
-    for single_file in (
-        BACKEND_ROOT / ".env.example",
-        BACKEND_ROOT / "Dockerfile",
-        REPO_ROOT / "README.md",
-        *sorted(REPO_ROOT.glob("docker-compose*.yml")),
-    ):
-        if single_file.exists():
-            checked_files.append(single_file)
-
-    violations: list[str] = []
-    for path in checked_files:
-        content = path.read_text(encoding="utf-8")
-        for label, pattern in _STATIC_SECRET_PATTERNS:
-            if pattern.search(content) is not None:
-                violations.append(f"{path.relative_to(REPO_ROOT)} matches {label}")
-    assert not violations, f"Potential static secret patterns found: {violations}"
+    # Verify the scanner positively rejects secrets in README, workflows, and config files.
+    synthetic_cases = {
+        "README.md": "Example leaked key: " + "AKIA" + "0123456789ABCDEF",
+        ".github/workflows/example.yml": (
+            "key: |\n  -----BEGIN " + "RSA PRIVATE KEY-----\n  fake\n"
+        ),
+        "backend/.env.example": f"{_TP_AWS_ENV_PREFIX}SECRET_ACCESS_KEY=fake\n",
+    }
+    for rel_path, body in synthetic_cases.items():
+        case_root = tmp_path / rel_path.replace("/", "_").replace(".", "_")
+        target = case_root / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+        probe = subprocess.run(  # noqa: S603
+            [sys.executable, str(HYGIENE_SCRIPT), "--scan-dir", str(case_root)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert probe.returncode == 1, f"Hygiene guard failed to reject {rel_path}: {probe.stdout}"
 
 
 def test_ci_enforces_locked_dependencies_and_always_on_local_doc_guard() -> None:
@@ -151,5 +144,6 @@ def test_ci_enforces_locked_dependencies_and_always_on_local_doc_guard() -> None
         encoding="utf-8"
     )
     assert "git ls-files docs .local" in repo_guard
+    assert "backend/scripts/check_repo_hygiene.py" in repo_guard
     guard_lines = [line.strip() for line in repo_guard.splitlines()]
     assert not any(line.startswith(("paths:", "paths-ignore:")) for line in guard_lines)

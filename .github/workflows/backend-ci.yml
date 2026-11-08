@@ -9,7 +9,7 @@ on:
       - "infra/**"
       - "docker-compose*.yml"
       - ".dockerignore"
-      - ".github/workflows/backend-ci.yml"
+      - ".github/**"
   pull_request:
     paths:
       - "backend/**"
@@ -17,7 +17,7 @@ on:
       - "infra/**"
       - "docker-compose*.yml"
       - ".dockerignore"
-      - ".github/workflows/backend-ci.yml"
+      - ".github/**"
 
 permissions:
   contents: read

@@ -13,6 +13,14 @@ local.file_match "travel_partner_logs" {
       __path__ = "/var/log/travel-partner/*.log",
       job      = "travel-partner-logs",
     },
+    {
+      __path__ = "/var/log/travel-partner-container/*.jsonl",
+      job      = "travel-partner-logs",
+    },
+    {
+      __path__ = "/var/log/travel-partner-container/*.log",
+      job      = "travel-partner-logs",
+    },
   ]
   sync_period = "2s"
 }

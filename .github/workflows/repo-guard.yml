@@ -22,3 +22,6 @@ jobs:
             echo "$tracked"
             exit 1
           fi
+
+      - name: Scan all tracked files for forbidden credentials and private keys
+        run: python3 backend/scripts/check_repo_hygiene.py
