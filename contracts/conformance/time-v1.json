@@ -1,0 +1,133 @@
+{
+  "schema_version": "1.0.0",
+  "contract": "time-v1",
+  "description": "Cross-language TravelPartner temporal discriminator contract fixtures covering FIXED_INSTANT, FIXED_LOCAL, RELATIVE_DAY, DATE_ONLY, DST edge codes, and Unicode local place labels.",
+  "valid_values": [
+    {
+      "id": "fixed-instant-flight-departure",
+      "value": {
+        "time_basis": "FIXED_INSTANT",
+        "utc_instant": "2026-07-15T06:30:00Z",
+        "timezone": "Asia/Tokyo",
+        "local_datetime": "2026-07-15T15:30:00",
+        "label": "Haneda Terminal 3 — 東京"
+      },
+      "expected_has_utc_instant": true
+    },
+    {
+      "id": "fixed-local-restaurant-reservation",
+      "value": {
+        "time_basis": "FIXED_LOCAL",
+        "local_datetime": "2026-10-12T19:00:00",
+        "timezone": "Asia/Ho_Chi_Minh",
+        "offset_at_confirmation": "+07:00",
+        "disambiguation": "EARLIER",
+        "label": "Phở Hòa Pasteur, Hồ Chí Minh"
+      },
+      "expected_has_utc_instant": false
+    },
+    {
+      "id": "relative-day-unanchored-plan",
+      "value": {
+        "time_basis": "RELATIVE_DAY",
+        "day_index": 3,
+        "local_time": "09:15",
+        "timezone": "Europe/Paris",
+        "utc_instant": null,
+        "label": "Musée d'Orsay"
+      },
+      "expected_has_utc_instant": false
+    },
+    {
+      "id": "relative-day-all-day-without-wall-time",
+      "value": {
+        "time_basis": "RELATIVE_DAY",
+        "day_index": 1,
+        "local_time": null,
+        "timezone": null,
+        "utc_instant": null,
+        "label": "Arrival day"
+      },
+      "expected_has_utc_instant": false
+    },
+    {
+      "id": "date-only-passport-expiry",
+      "value": {
+        "time_basis": "DATE_ONLY",
+        "date": "2031-04-30"
+      },
+      "expected_has_utc_instant": false
+    }
+  ],
+  "invalid_values": [
+    {
+      "id": "missing-discriminator",
+      "value": {
+        "utc_instant": "2026-07-15T06:30:00Z"
+      },
+      "expected_error": "INVALID_TIME_BASIS"
+    },
+    {
+      "id": "fixed-instant-missing-z-suffix",
+      "value": {
+        "time_basis": "FIXED_INSTANT",
+        "utc_instant": "2026-07-15T06:30:00",
+        "timezone": "Asia/Tokyo",
+        "local_datetime": "2026-07-15T15:30:00"
+      },
+      "expected_error": "INVALID_UTC_INSTANT"
+    },
+    {
+      "id": "fixed-local-forbids-embedded-offset-in-local-datetime",
+      "value": {
+        "time_basis": "FIXED_LOCAL",
+        "local_datetime": "2026-10-12T19:00:00Z",
+        "timezone": "Asia/Ho_Chi_Minh",
+        "offset_at_confirmation": "+07:00"
+      },
+      "expected_error": "INVALID_LOCAL_DATETIME"
+    },
+    {
+      "id": "relative-day-forbids-utc-instant",
+      "value": {
+        "time_basis": "RELATIVE_DAY",
+        "day_index": 2,
+        "local_time": "10:00",
+        "timezone": "Asia/Tokyo",
+        "utc_instant": "2026-07-16T01:00:00Z"
+      },
+      "expected_error": "RELATIVE_DAY_MUST_NOT_HAVE_UTC_INSTANT"
+    },
+    {
+      "id": "relative-day-requires-positive-day-index",
+      "value": {
+        "time_basis": "RELATIVE_DAY",
+        "day_index": 0,
+        "local_time": "10:00",
+        "timezone": "Asia/Tokyo",
+        "utc_instant": null
+      },
+      "expected_error": "INVALID_DAY_INDEX"
+    },
+    {
+      "id": "date-only-rejects-timestamp",
+      "value": {
+        "time_basis": "DATE_ONLY",
+        "date": "2031-04-30T00:00:00Z"
+      },
+      "expected_error": "INVALID_DATE_ONLY"
+    },
+    {
+      "id": "date-only-rejects-nonexistent-calendar-date",
+      "value": {
+        "time_basis": "DATE_ONLY",
+        "date": "2026-02-30"
+      },
+      "expected_error": "INVALID_DATE_ONLY"
+    }
+  ],
+  "dst_error_codes": [
+    "AMBIGUOUS_LOCAL_TIME",
+    "NONEXISTENT_LOCAL_TIME"
+  ]
+}
