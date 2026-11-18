@@ -1,0 +1,26 @@
+{
+  "expo": {
+    "name": "TravelPartner",
+    "slug": "travel-partner",
+    "version": "0.1.0",
+    "scheme": "travelpartner",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.travelpartner.mobile"
+    },
+    "android": {
+      "package": "com.travelpartner.mobile"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-sqlite",
+      "expo-secure-store"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

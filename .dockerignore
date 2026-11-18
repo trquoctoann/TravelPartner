@@ -28,6 +28,8 @@ backend/tests
 backend/tests/**
 backend/scripts
 backend/scripts/**
+apps
+apps/**
 contracts
 contracts/**
 infra

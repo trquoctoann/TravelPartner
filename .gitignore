@@ -25,3 +25,11 @@ htmlcov/
 # OS artifacts
 .DS_Store
 Thumbs.db
+
+# Node / pnpm / Expo mobile build artifacts
+node_modules/
+.expo/
+apps/mobile/dist/
+apps/mobile/web-build/
+apps/mobile/coverage/
+apps/mobile/.expo/
