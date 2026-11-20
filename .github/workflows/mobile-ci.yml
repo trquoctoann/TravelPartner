@@ -1,0 +1,56 @@
+name: Mobile Foundation CI
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "apps/mobile/**"
+      - "contracts/**"
+      - ".github/**"
+  pull_request:
+    paths:
+      - "apps/mobile/**"
+      - "contracts/**"
+      - ".github/**"
+
+permissions:
+  contents: read
+
+jobs:
+  mobile-checks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/mobile
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: apps/mobile/pnpm-lock.yaml
+
+      - name: Install locked mobile dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate Expo app configuration
+        env:
+          EXPO_NO_TELEMETRY: "1"
+        run: pnpm exec expo config --json >/dev/null
+
+      - name: Verify generated TypeScript OpenAPI contract has no drift
+        run: pnpm run check:api-drift
+
+      - name: Typecheck mobile TypeScript project
+        run: pnpm run typecheck
+
+      - name: Run mobile unit, contract conformance, API, and shell UI tests
+        run: pnpm test

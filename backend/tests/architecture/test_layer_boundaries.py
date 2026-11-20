@@ -147,3 +147,24 @@ def test_ci_enforces_locked_dependencies_and_always_on_local_doc_guard() -> None
     assert "backend/scripts/check_repo_hygiene.py" in repo_guard
     guard_lines = [line.strip() for line in repo_guard.splitlines()]
     assert not any(line.startswith(("paths:", "paths-ignore:")) for line in guard_lines)
+
+
+def test_mobile_contract_and_ci_boundaries() -> None:
+    # Backend source must never import from the mobile workspace.
+    for py_file in sorted(SRC_ROOT.rglob("*.py")):
+        for imported in sorted(_iter_imported_modules(py_file)):
+            assert not _matches_forbidden(imported, {"apps"}), (
+                f"{py_file.relative_to(SRC_ROOT)} imports mobile package {imported}"
+            )
+
+    generated_types = REPO_ROOT / "contracts" / "generated" / "openapi.d.ts"
+    assert generated_types.exists(), "Generated TypeScript OpenAPI contract is missing"
+    header = generated_types.read_text(encoding="utf-8").splitlines()[0]
+    assert header == "// GENERATED FILE — DO NOT EDIT MANUALLY."
+
+    mobile_ci = (REPO_ROOT / ".github" / "workflows" / "mobile-ci.yml").read_text(encoding="utf-8")
+    assert "pnpm install --frozen-lockfile" in mobile_ci
+    assert "pnpm run check:api-drift" in mobile_ci
+    assert "pnpm run typecheck" in mobile_ci
+    assert "pnpm test" in mobile_ci
+    assert "version: 9.15.4" in mobile_ci

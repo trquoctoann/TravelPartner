@@ -4,7 +4,7 @@ Python/FastAPI modular monolith backend for TravelPartner.
 
 ## Current Foundation Scope
 
-This repository implements foundation **Batches A–D + `FND-12` (`FND-01`–`FND-12`)**:
+This repository implements foundation **Batches A–D + `FND-12`–`FND-13` (`FND-01`–`FND-13`)**:
 - `FND-01`: CPython 3.14 (standard GIL) package layout, locked `uv` dependencies, Ruff, strict `mypy`, `pytest`, layer-boundary checks, fast CI, and always-on local-path hygiene guard.
 - `FND-02`: Typed `TP_` configuration registry (`AppSettings`, `WorkerSettings`, `MigratorSettings`), precedence (`override > process env > local-only .env > defaults`), fail-fast staging/production validation, sanitized startup errors and secret redaction, application factory, and process lifespan.
 - `FND-03A` & `FND-03B` (`FND-03`): FastAPI HTTP shell, server-generated `X-Request-ID`, validated `X-Correlation-ID`, trusted-host/CORS/proxy-trust enforcement, allowlisted JSON access logging, RFC 9457 `application/problem+json` error mapping with strict validation redaction, `GET /health/live`, `GET /health/ready` wired to bounded PostgreSQL connectivity + build-packaged Alembic schema manifest checks (returning `503 READINESS_UNWIRED` when DB is disabled), and deterministic OpenAPI contract (`contracts/openapi.json`).
@@ -17,9 +17,9 @@ This repository implements foundation **Batches A–D + `FND-12` (`FND-01`–`FN
 - `FND-10`: Private-bucket `SupabaseObjectStorage` (`x-upsert: false`, signed read URLs), `S3ObjectStorage` (bounded thread-pool `boto3` offload, `IfNoneMatch="*"`, `ChecksumSHA256`, SSE-S3/KMS, exact `VersionId` targeting, AWS SDK default credential chain only), config-driven factory with zero silent local fallback, and shared 3-adapter conformance suite. *(Verification status for cloud providers: **Local/contract verified; cloud provider live unverified** — no live cloud credentials or cloud provisioning in this phase.)*
 - `FND-11`: Isolated per-app and per-worker `prometheus_client` registries, internal API `GET /metrics` (excluded from public OpenAPI), private loopback worker `/metrics` server (`TP_WORKER_METRICS_PORT`), bounded indexed DB queue snapshots with stale-on-error preservation, hardened JSON log/exception redaction, and opt-in local observability overlay (`docker-compose.observability.yml` + `infra/observability/` for Prometheus, logs-only Grafana Alloy, Loki TSDB v13 with 7-day Compactor retention, and Grafana datasources/dashboards/alerts with anonymous auth disabled).
 - `FND-12`: Multi-stage digest-pinned non-root CPython 3.14 backend container image (`backend/Dockerfile` shared across API, worker, and Alembic migration CLI) with allowlist-first `.dockerignore`, opt-in hardened Compose `app` profile (`read_only`, `cap_drop: ALL`, `no-new-privileges`, loopback-only ports, strict `tp_migrator` vs `tp_app` role separation), end-to-end containerized verification script (`backend/scripts/verify_container_stack.py`), and expanded GitHub Actions backend CI harness (fast checks, cross-platform `mypy`, OpenAPI drift, import/secret boundary checks, PostgreSQL/PostGIS integration tests, clean container build/smoke, Compose/observability config validation, and pinned Trivy scans).
+- `FND-13`: Expo SDK 52 / React Native / TypeScript mobile shell (`apps/mobile`) with Expo Router, React Native Paper + semantic tokens, English `i18next` resources (preserving Unicode user/place content verbatim), generated TypeScript OpenAPI types (`contracts/generated/openapi.d.ts` via `openapi-typescript` with drift verification), typed `openapi-fetch` API transport (`X-Correlation-ID`, Bearer injection via `expo-secure-store`, RFC 9457 Problem Details & transport error mapping, strict liveness-vs-readiness distinction), local `expo-sqlite` metadata lifecycle seam, shared cross-language money/time conformance fixtures (`contracts/conformance/money-v1.json`, `contracts/conformance/time-v1.json`), Jest/RNTL shell tests, and frozen-lockfile mobile CI (`.github/workflows/mobile-ci.yml`). *(Native Android emulator, iOS device builds, `OFFSEC-01` encrypted SQLite, and `SYNC-01` sync engine remain outside `FND-13` and unverified on physical devices.)*
 
 **Not yet implemented:**
-- `FND-13` (Expo mobile shell & generated TypeScript contract)
 - `FND-14` (Operational handoff & runbooks)
 - `BASE-READY` and `GATE-A-PASSED` gates
 
@@ -27,6 +27,7 @@ This repository implements foundation **Batches A–D + `FND-12` (`FND-01`–`FN
 
 - [`uv`](https://docs.astral.sh/uv/)
 - CPython 3.14 standard GIL (`backend/.python-version` pins `3.14.3`)
+- Node.js (v21/v22) with Corepack / `pnpm@9.15.4` (for `apps/mobile` and TypeScript OpenAPI contract checks)
 - Docker Desktop / Docker Compose (for local PostgreSQL 17 + PostGIS 3.5 integration tests and container builds)
 
 ## Local Commands
@@ -123,4 +124,28 @@ To run the containerized application profile together with the local observabili
 docker compose -f docker-compose.yml -f docker-compose.observability.yml --profile app up --build -d
 ```
 
-Note: core development (`docker compose up -d`) stays completely independent of both the containerized `app` profile and the observability overlay, local default `TP_TRUSTED_HOSTS` includes `host.docker.internal` for Docker-based Prometheus scraping (rejected in staging/production), and local storage (`TP_STORAGE_PROVIDER=local`) runs without AWS or Supabase credentials.
+## Mobile Shell Commands (`apps/mobile`)
+
+Install locked dependencies with `pnpm@9.15.4`:
+
+```powershell
+corepack pnpm --dir apps/mobile install --frozen-lockfile
+```
+
+Verify Expo config, generated TypeScript OpenAPI contract drift, TypeScript types, and Jest/RNTL tests (including shared money/time conformance fixtures):
+
+```powershell
+$env:EXPO_NO_TELEMETRY = "1"
+corepack pnpm --dir apps/mobile exec expo config --json | Out-Null
+corepack pnpm --dir apps/mobile run check:api-drift
+corepack pnpm --dir apps/mobile run typecheck
+corepack pnpm --dir apps/mobile test
+```
+
+Regenerate `contracts/generated/openapi.d.ts` after intentional backend OpenAPI changes (never edit the generated file manually):
+
+```powershell
+corepack pnpm --dir apps/mobile run generate:api
+```
+
+Note: core development (`docker compose up -d`) stays completely independent of both the containerized `app` profile and the observability overlay, local default `TP_TRUSTED_HOSTS` includes `host.docker.internal` for Docker-based Prometheus scraping (rejected in staging/production), and local storage (`TP_STORAGE_PROVIDER=local`) runs without AWS or Supabase credentials. Mobile Jest/RNTL checks do not substitute for Android emulator or iOS native device verification required before Gate A.
