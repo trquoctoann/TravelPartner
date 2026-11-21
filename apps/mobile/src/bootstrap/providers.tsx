@@ -33,6 +33,7 @@ const AppRuntimeContext = createContext<AppRuntimeContextValue | null>(null);
 export interface AppProvidersProps {
   readonly children: React.ReactNode;
   readonly config?: MobileConfig;
+  readonly queryClient?: QueryClient;
   readonly apiClient?: TravelPartnerApiClient;
   readonly tokenStore?: TokenStore;
   readonly localDb?: LocalShellDatabase;
@@ -43,13 +44,14 @@ export interface AppProvidersProps {
 export function AppProviders({
   children,
   config: configOverride,
+  queryClient: queryClientOverride,
   apiClient: apiClientOverride,
   tokenStore: tokenStoreOverride,
   localDb: localDbOverride,
   connectivityMonitor: connectivityMonitorOverride,
   initialOffline = false,
 }: AppProvidersProps): React.JSX.Element {
-  const [queryClient] = useState(
+  const [defaultQueryClient] = useState(
     () =>
       new QueryClient({
         defaultOptions: {
@@ -60,6 +62,7 @@ export function AppProviders({
         },
       })
   );
+  const queryClient = queryClientOverride ?? defaultQueryClient;
 
   const config = useMemo(() => configOverride ?? loadMobileConfig(), [configOverride]);
   const tokenStore = useMemo(() => tokenStoreOverride ?? new SecureTokenStore(), [tokenStoreOverride]);
@@ -91,22 +94,26 @@ export function AppProviders({
 
   useEffect(() => {
     let active = true;
+    let hasSubscriptionEvent = false;
+
+    const unsubscribe = connectivityMonitor.subscribe((nextOffline) => {
+      if (active) {
+        hasSubscriptionEvent = true;
+        setIsOffline(nextOffline);
+      }
+    });
+
     connectivityMonitor
       .isCurrentlyOffline()
       .then((offlineNow) => {
-        if (active) {
+        // Ignore a delayed initial snapshot if a newer live connectivity event already arrived.
+        if (active && !hasSubscriptionEvent) {
           setIsOffline(offlineNow);
         }
       })
       .catch(() => {
         // Keep current connectivity state if initial native query fails transiently.
       });
-
-    const unsubscribe = connectivityMonitor.subscribe((nextOffline) => {
-      if (active) {
-        setIsOffline(nextOffline);
-      }
-    });
 
     return () => {
       active = false;

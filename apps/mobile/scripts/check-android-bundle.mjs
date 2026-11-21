@@ -30,7 +30,8 @@ async function main() {
       throw result.error;
     }
     if (result.status !== 0) {
-      process.exit(result.status ?? 1);
+      // Throw instead of calling process.exit() inside try so finally always cleans up outputDir.
+      throw new Error(`Expo Android export failed with exit code ${result.status ?? 1}.`);
     }
 
     const metadataPath = path.join(outputDir, "metadata.json");
@@ -54,5 +55,5 @@ async function main() {
 
 main().catch((error) => {
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });

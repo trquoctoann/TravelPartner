@@ -23,21 +23,27 @@ export interface DerivedAuthResult {
 }
 
 /**
- * Fetches /api/v1/me and immediately invalidates any cached principal when authentication is
- * rejected (401/503) so an expired or revoked session can never remain displayed as signed in.
+ * Fetches /api/v1/me and synchronously overwrites cached principal data with null on auth
+ * rejection (401/503) before kicking off async keystore deletion so an expired or revoked
+ * session can neither stay cached nor remain displayed while token deletion is still pending.
  */
 export async function fetchVerifiedPrincipalWithInvalidation(
   apiClient: TravelPartnerApiClient,
   tokenStore: TokenStore,
   queryClient: QueryClient
-): Promise<VerifiedPrincipal> {
+): Promise<VerifiedPrincipal | null> {
   try {
     return await apiClient.getCurrentPrincipal();
   } catch (error) {
     if (error instanceof ApiProblemError && (error.status === 401 || error.status === 503)) {
-      queryClient.setQueryData(PRINCIPAL_QUERY_KEY, undefined);
+      // TanStack Query treats setQueryData(key, undefined) as a no-op; null overwrites and
+      // clears the cached principal synchronously before throwing the rejection to observers.
+      queryClient.setQueryData<VerifiedPrincipal | null>(PRINCIPAL_QUERY_KEY, null);
       if (error.status === 401) {
-        await tokenStore.clearAccessToken();
+        // Trigger keystore cleanup immediately without delaying the rejected UI/query state.
+        void tokenStore.clearAccessToken().catch(() => {
+          // Keystore cleanup failure must never suppress or delay publishing the 401 rejection.
+        });
       }
     }
     throw error;
@@ -49,7 +55,7 @@ export async function fetchVerifiedPrincipalWithInvalidation(
  * data after a failed refetch cannot keep an expired or revoked principal on screen.
  */
 export function deriveAuthShellState(input: {
-  readonly data: VerifiedPrincipal | undefined;
+  readonly data: VerifiedPrincipal | null | undefined;
   readonly error: unknown;
   readonly isError: boolean;
 }): DerivedAuthResult {

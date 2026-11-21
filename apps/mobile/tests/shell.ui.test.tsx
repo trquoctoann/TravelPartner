@@ -1,21 +1,31 @@
 import React from "react";
+import { notifyManager, QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 import { I18nextProvider } from "react-i18next";
 import { PaperProvider } from "react-native-paper";
 
 import HomeRoute from "../app/index";
 import { AppProviders } from "@/bootstrap/providers";
+import { PRINCIPAL_QUERY_KEY } from "@/features/shell/authState";
 import { DiagnosticsScreen } from "@/features/shell/screens/DiagnosticsScreen";
 import {
   FoundationShellView,
   type FoundationShellViewProps,
 } from "@/features/shell/screens/FoundationShellScreen";
 import { mobileI18n } from "@/i18n";
-import type { BackendStatusSnapshot, TravelPartnerApiClient, VerifiedPrincipal } from "@/platform/api/client";
+import type {
+  BackendStatusSnapshot,
+  TravelPartnerApiClient,
+  VerifiedPrincipal,
+} from "@/platform/api/client";
 import { ApiProblemError } from "@/platform/api/errors";
 import { LocalShellDatabase, type SqliteAdapter } from "@/platform/database/sqlite";
-import { ControllableConnectivityMonitor } from "@/platform/network/connectivity";
-import { InMemoryTokenStore } from "@/platform/security/tokenStore";
+import {
+  ControllableConnectivityMonitor,
+  type ConnectivityMonitor,
+  type OfflineListener,
+} from "@/platform/network/connectivity";
+import { InMemoryTokenStore, type TokenStore } from "@/platform/security/tokenStore";
 import { SyncStatusBadge } from "@/shared/ui/SyncStatusBadge";
 import { travelPartnerTheme } from "@/shared/ui/theme";
 
@@ -26,6 +36,20 @@ jest.mock("expo-router", () => ({
   }),
 }));
 
+beforeAll(() => {
+  notifyManager.setNotifyFunction((callback) => {
+    act(() => {
+      callback();
+    });
+  });
+});
+
+afterAll(() => {
+  notifyManager.setNotifyFunction((callback) => {
+    callback();
+  });
+});
+
 function makeFakeLocalDb(): LocalShellDatabase {
   const adapter: SqliteAdapter = {
     execAsync: async () => undefined,
@@ -34,6 +58,68 @@ function makeFakeLocalDb(): LocalShellDatabase {
     closeAsync: async () => undefined,
   };
   return new LocalShellDatabase(async () => adapter);
+}
+
+class DeferredClearTokenStore implements TokenStore {
+  private token: string | null;
+  clearStarted = false;
+  clearCompleted = false;
+  private resolveClear: (() => void) | null = null;
+
+  constructor(initialToken: string) {
+    this.token = initialToken;
+  }
+
+  async getAccessToken(): Promise<string | null> {
+    return this.token;
+  }
+
+  async setAccessToken(token: string): Promise<void> {
+    this.token = token;
+  }
+
+  async clearAccessToken(): Promise<void> {
+    this.clearStarted = true;
+    await new Promise<void>((resolve) => {
+      this.resolveClear = () => {
+        this.token = null;
+        this.clearCompleted = true;
+        resolve();
+      };
+    });
+  }
+
+  finishClear(): void {
+    this.resolveClear?.();
+  }
+}
+
+class DelayedInitialConnectivityMonitor implements ConnectivityMonitor {
+  private readonly listeners = new Set<OfflineListener>();
+  private resolveInitial: ((offline: boolean) => void) | null = null;
+
+  isCurrentlyOffline(): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      this.resolveInitial = resolve;
+    });
+  }
+
+  subscribe(listener: OfflineListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  emitLiveEvent(offline: boolean): void {
+    for (const listener of this.listeners) {
+      listener(offline);
+    }
+  }
+
+  finishInitialSnapshot(offline: boolean): void {
+    this.resolveInitial?.(offline);
+  }
 }
 
 function renderWithShellProviders(ui: React.ReactElement): ReturnType<typeof render> {
@@ -65,12 +151,13 @@ function makeBaseProps(overrides: Partial<FoundationShellViewProps> = {}): Found
 
 describe("FoundationShellView English shell states", () => {
   it("renders loading and empty foundation states cleanly in English", () => {
-    renderWithShellProviders(<FoundationShellView {...makeBaseProps({ loading: true })} />);
+    const view = renderWithShellProviders(<FoundationShellView {...makeBaseProps({ loading: true })} />);
     expect(screen.getByTestId("shell-loading-card")).toBeTruthy();
     expect(
       screen.getByText("Checking backend liveness, readiness, and local database...")
     ).toBeTruthy();
     expect(screen.getByText("No trips on this device yet")).toBeTruthy();
+    view.unmount();
   });
 
   it("renders offline mode and preserves pending local drafts when session expires offline", () => {
@@ -222,6 +309,17 @@ describe("FoundationShellView English shell states", () => {
 });
 
 describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
+  function makeTestQueryClient(): QueryClient {
+    return new QueryClient({
+      defaultOptions: {
+        queries: {
+          retry: false,
+          staleTime: 0,
+        },
+      },
+    });
+  }
+
   function makeMockClient(opts: {
     status: () => Promise<BackendStatusSnapshot>;
     me: () => Promise<VerifiedPrincipal>;
@@ -234,9 +332,10 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
     };
   }
 
-  it("clears stale principal on HomeRoute after 200 -> 401 refetch and never marks readiness as Synced", async () => {
+  it("clears cached principal and publishes 401 rejection before deferred token deletion completes", async () => {
     let shouldRejectAuth = false;
-    const tokenStore = new InMemoryTokenStore("eyJ.live.token");
+    const queryClient = makeTestQueryClient();
+    const tokenStore = new DeferredClearTokenStore("eyJ.live.token");
     const apiClient = makeMockClient({
       status: async () => ({
         live: true,
@@ -264,13 +363,14 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
       },
     });
 
-    render(
+    const view = render(
       <AppProviders
         config={{
           environment: "local",
           apiBaseUrl: "http://127.0.0.1:8000",
           requestTimeoutMs: 2000,
         }}
+        queryClient={queryClient}
         apiClient={apiClient}
         tokenStore={tokenStore}
         localDb={makeFakeLocalDb()}
@@ -285,12 +385,13 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
       expect(screen.getByText("Subject: acct-live-1")).toBeTruthy();
       expect(screen.getByTestId("shell-readiness-ready")).toBeTruthy();
     });
+    expect(queryClient.getQueryData(PRINCIPAL_QUERY_KEY)).toMatchObject({ subject: "acct-live-1" });
 
     // Backend readiness must remain separate from synchronization status.
     expect(screen.getByText("[--] Sync unavailable")).toBeTruthy();
     expect(screen.queryByText("[OK] Synced")).toBeNull();
 
-    // Simulate expired/revoked session on refetch: stale identity must vanish immediately.
+    // Trigger 401 rejection while async token deletion remains pending.
     shouldRejectAuth = true;
     fireEvent.press(screen.getByLabelText("Refresh status"));
 
@@ -298,13 +399,28 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
       expect(screen.getByText("Session rejected — sign in required")).toBeTruthy();
       expect(screen.getByText("Error code: UNAUTHENTICATED")).toBeTruthy();
     });
+
+    // Cached identity must ALREADY be cleared (null) while deferred deletion is still in flight.
+    expect(tokenStore.clearStarted).toBe(true);
+    expect(tokenStore.clearCompleted).toBe(false);
+    expect(queryClient.getQueryData(PRINCIPAL_QUERY_KEY)).toBeNull();
     expect(screen.queryByText("Verified identity")).toBeNull();
     expect(screen.queryByText("Subject: acct-live-1")).toBeNull();
+
+    // Complete deferred token deletion and verify token + cache stay cleared.
+    await act(async () => {
+      tokenStore.finishClear();
+      await Promise.resolve();
+    });
+    expect(tokenStore.clearCompleted).toBe(true);
     expect(await tokenStore.getAccessToken()).toBeNull();
+    expect(queryClient.getQueryData(PRINCIPAL_QUERY_KEY)).toBeNull();
+    view.unmount();
   });
 
-  it("clears stale principal on DiagnosticsScreen after 200 -> 401 refetch", async () => {
+  it("clears cached principal on DiagnosticsScreen after 200 -> 401 refetch", async () => {
     let shouldRejectAuth = false;
+    const queryClient = makeTestQueryClient();
     const tokenStore = new InMemoryTokenStore("eyJ.diag.token");
     const apiClient = makeMockClient({
       status: async () => ({ live: true, dataReady: true }),
@@ -328,13 +444,14 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
       },
     });
 
-    render(
+    const view = render(
       <AppProviders
         config={{
           environment: "local",
           apiBaseUrl: "http://127.0.0.1:8000",
           requestTimeoutMs: 2000,
         }}
+        queryClient={queryClient}
         apiClient={apiClient}
         tokenStore={tokenStore}
         localDb={makeFakeLocalDb()}
@@ -356,8 +473,10 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
       expect(screen.getByTestId("diagnostics-auth-rejected")).toBeTruthy();
       expect(screen.getByText("Error code: UNAUTHENTICATED")).toBeTruthy();
     });
+    expect(queryClient.getQueryData(PRINCIPAL_QUERY_KEY)).toBeNull();
     expect(screen.queryByTestId("diagnostics-auth-authenticated")).toBeNull();
     expect(screen.queryByText("acct-diag-9")).toBeNull();
+    view.unmount();
   });
 
   it("transitions HomeRoute live between Connected and Offline mode on connectivity changes", async () => {
@@ -377,7 +496,7 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
       },
     });
 
-    render(
+    const view = render(
       <AppProviders
         config={{
           environment: "local",
@@ -395,6 +514,7 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("shell-online-banner")).toBeTruthy();
+      expect(screen.getByTestId("shell-auth-unavailable")).toBeTruthy();
     });
 
     act(() => {
@@ -414,5 +534,65 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
       expect(screen.getByTestId("shell-online-banner")).toBeTruthy();
       expect(screen.getByText("Connected")).toBeTruthy();
     });
+    view.unmount();
+  });
+
+  it("ignores a delayed initial Connected snapshot once a newer Offline event has arrived", async () => {
+    const monitor = new DelayedInitialConnectivityMonitor();
+    const apiClient = makeMockClient({
+      status: async () => ({ live: true, dataReady: true }),
+      me: async () => {
+        throw new ApiProblemError({
+          type: "urn:travel-partner:problem:auth-not-configured",
+          title: "Authentication Not Configured",
+          status: 503,
+          detail: "Auth disabled.",
+          instance: "urn:travel-partner:occurrence:req-delay-503",
+          code: "AUTH_NOT_CONFIGURED",
+          request_id: "req-delay-503",
+        });
+      },
+    });
+
+    const view = render(
+      <AppProviders
+        config={{
+          environment: "local",
+          apiBaseUrl: "http://127.0.0.1:8000",
+          requestTimeoutMs: 2000,
+        }}
+        apiClient={apiClient}
+        tokenStore={new InMemoryTokenStore()}
+        localDb={makeFakeLocalDb()}
+        connectivityMonitor={monitor}
+      >
+        <HomeRoute />
+      </AppProviders>
+    );
+
+    // Wait for initial mount queries to settle before firing the out-of-order connectivity race.
+    await waitFor(() => {
+      expect(screen.getByTestId("shell-online-banner")).toBeTruthy();
+      expect(screen.getByTestId("shell-auth-unavailable")).toBeTruthy();
+    });
+
+    // Live subscription event reports offline BEFORE the initial snapshot promise resolves.
+    act(() => {
+      monitor.emitLiveEvent(true);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("shell-offline-banner")).toBeTruthy();
+    });
+
+    // Now the stale initial snapshot resolves as online (false); it must be ignored.
+    await act(async () => {
+      monitor.finishInitialSnapshot(false);
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("shell-offline-banner")).toBeTruthy();
+    expect(screen.queryByTestId("shell-online-banner")).toBeNull();
+    view.unmount();
   });
 });
