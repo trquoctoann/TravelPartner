@@ -1,3 +1,7 @@
+import path from "node:path";
+import vm from "node:vm";
+import { transformFileSync } from "@babel/core";
+
 import { loadMobileConfig } from "@/bootstrap/config";
 import { createTravelPartnerApiClient } from "@/platform/api/client";
 import { ApiProblemError, ApiTransportError } from "@/platform/api/errors";
@@ -43,6 +47,57 @@ describe("loadMobileConfig", () => {
       EXPO_PUBLIC_API_BASE_URL: "https://api.travelpartner.example/",
     });
     expect(prodCfg.apiBaseUrl).toBe("https://api.travelpartner.example");
+  });
+
+  it("inlines EXPO_PUBLIC_* values under Expo production Babel transform", () => {
+    const prevEnv = {
+      NODE_ENV: process.env.NODE_ENV,
+      EXPO_PUBLIC_ENVIRONMENT: process.env.EXPO_PUBLIC_ENVIRONMENT,
+      EXPO_PUBLIC_API_BASE_URL: process.env.EXPO_PUBLIC_API_BASE_URL,
+      EXPO_PUBLIC_HTTP_TIMEOUT_MS: process.env.EXPO_PUBLIC_HTTP_TIMEOUT_MS,
+    };
+
+    try {
+      process.env.NODE_ENV = "production";
+      process.env.EXPO_PUBLIC_ENVIRONMENT = "production";
+      process.env.EXPO_PUBLIC_API_BASE_URL = "https://api.travelpartner.example";
+      process.env.EXPO_PUBLIC_HTTP_TIMEOUT_MS = "8500";
+
+      const configPath = path.resolve(__dirname, "..", "src", "bootstrap", "config.ts");
+      const transformed = transformFileSync(configPath, {
+        cwd: path.resolve(__dirname, ".."),
+        presets: [["babel-preset-expo", { jsxRuntime: "automatic" }]],
+        babelrc: false,
+        configFile: false,
+      });
+
+      expect(transformed?.code).toBeTruthy();
+      // Execute transformed code with an empty process.env so values can only come from inlining.
+      const moduleExports: Record<string, unknown> = {};
+      const sandbox = {
+        exports: moduleExports,
+        module: { exports: moduleExports },
+        process: { env: {} },
+        URL,
+      };
+      vm.runInNewContext(transformed?.code ?? "", sandbox);
+      const loadConfig = (sandbox.module.exports as { loadMobileConfig: () => unknown })
+        .loadMobileConfig;
+
+      expect(loadConfig()).toEqual({
+        environment: "production",
+        apiBaseUrl: "https://api.travelpartner.example",
+        requestTimeoutMs: 8500,
+      });
+    } finally {
+      for (const [key, value] of Object.entries(prevEnv)) {
+        if (value === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = value;
+        }
+      }
+    }
   });
 });
 
@@ -270,5 +325,60 @@ describe("TravelPartner generated OpenAPI client", () => {
       kind: "UNEXPECTED_RESPONSE",
       status: 502,
     });
+  });
+
+  it("maps HTTP 200 HTML bodies and invalid JSON shapes to UNEXPECTED_RESPONSE", async () => {
+    const html200Fetch = jest.fn(
+      async () =>
+        new Response("<html><body>Captive portal</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        })
+    ) as unknown as typeof fetch;
+
+    const htmlClient = createTravelPartnerApiClient({
+      baseUrl: "http://127.0.0.1:8000",
+      tokenStore: new InMemoryTokenStore("token"),
+      fetchImpl: html200Fetch,
+    });
+
+    await expect(htmlClient.getCurrentPrincipal()).rejects.toMatchObject({
+      name: "ApiTransportError",
+      kind: "UNEXPECTED_RESPONSE",
+    });
+
+    const htmlStatus = await htmlClient.checkBackendStatus();
+    expect(htmlStatus.live).toBe(false);
+    expect(htmlStatus.dataReady).toBe(false);
+    expect(htmlStatus.transportError).toBeInstanceOf(ApiTransportError);
+    expect(htmlStatus.transportError?.kind).toBe("UNEXPECTED_RESPONSE");
+
+    const invalidShapeFetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/health/live")) {
+        return jsonResponse(200, { status: "alive" });
+      }
+      if (url.endsWith("/health/ready")) {
+        return jsonResponse(200, { status: "not-ready-string" });
+      }
+      return jsonResponse(200, { issuer: 123, subject: null, scopes: "not-an-array" });
+    }) as unknown as typeof fetch;
+
+    const shapeClient = createTravelPartnerApiClient({
+      baseUrl: "http://127.0.0.1:8000",
+      tokenStore: new InMemoryTokenStore("token"),
+      fetchImpl: invalidShapeFetch,
+    });
+
+    await expect(shapeClient.getCurrentPrincipal()).rejects.toMatchObject({
+      name: "ApiTransportError",
+      kind: "UNEXPECTED_RESPONSE",
+      status: 200,
+    });
+
+    const badReadyStatus = await shapeClient.checkBackendStatus();
+    expect(badReadyStatus.live).toBe(true);
+    expect(badReadyStatus.dataReady).toBe(false);
+    expect(badReadyStatus.transportError?.kind).toBe("UNEXPECTED_RESPONSE");
   });
 });

@@ -9,6 +9,10 @@ import {
   type TravelPartnerApiClient,
 } from "../platform/api/client";
 import { LocalShellDatabase } from "../platform/database/sqlite";
+import {
+  ExpoConnectivityMonitor,
+  type ConnectivityMonitor,
+} from "../platform/network/connectivity";
 import { SecureTokenStore, type TokenStore } from "../platform/security/tokenStore";
 import { travelPartnerTheme } from "../shared/ui/theme";
 import { loadMobileConfig, type MobileConfig } from "./config";
@@ -32,6 +36,7 @@ export interface AppProvidersProps {
   readonly apiClient?: TravelPartnerApiClient;
   readonly tokenStore?: TokenStore;
   readonly localDb?: LocalShellDatabase;
+  readonly connectivityMonitor?: ConnectivityMonitor;
   readonly initialOffline?: boolean;
 }
 
@@ -41,6 +46,7 @@ export function AppProviders({
   apiClient: apiClientOverride,
   tokenStore: tokenStoreOverride,
   localDb: localDbOverride,
+  connectivityMonitor: connectivityMonitorOverride,
   initialOffline = false,
 }: AppProvidersProps): React.JSX.Element {
   const [queryClient] = useState(
@@ -58,6 +64,10 @@ export function AppProviders({
   const config = useMemo(() => configOverride ?? loadMobileConfig(), [configOverride]);
   const tokenStore = useMemo(() => tokenStoreOverride ?? new SecureTokenStore(), [tokenStoreOverride]);
   const localDb = useMemo(() => localDbOverride ?? new LocalShellDatabase(), [localDbOverride]);
+  const connectivityMonitor = useMemo(
+    () => connectivityMonitorOverride ?? new ExpoConnectivityMonitor(),
+    [connectivityMonitorOverride]
+  );
   const apiClient = useMemo(
     () =>
       apiClientOverride ??
@@ -72,6 +82,37 @@ export function AppProviders({
   const [isOffline, setIsOffline] = useState<boolean>(initialOffline);
   const [sqliteVersion, setSqliteVersion] = useState<number | null>(null);
   const [sqliteError, setSqliteError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      queryClient.clear();
+    };
+  }, [queryClient]);
+
+  useEffect(() => {
+    let active = true;
+    connectivityMonitor
+      .isCurrentlyOffline()
+      .then((offlineNow) => {
+        if (active) {
+          setIsOffline(offlineNow);
+        }
+      })
+      .catch(() => {
+        // Keep current connectivity state if initial native query fails transiently.
+      });
+
+    const unsubscribe = connectivityMonitor.subscribe((nextOffline) => {
+      if (active) {
+        setIsOffline(nextOffline);
+      }
+    });
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [connectivityMonitor]);
 
   useEffect(() => {
     let active = true;

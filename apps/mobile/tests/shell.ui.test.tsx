@@ -1,16 +1,40 @@
 import React from "react";
-import { fireEvent, render, screen } from "@testing-library/react-native";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 import { I18nextProvider } from "react-i18next";
 import { PaperProvider } from "react-native-paper";
 
+import HomeRoute from "../app/index";
+import { AppProviders } from "@/bootstrap/providers";
+import { DiagnosticsScreen } from "@/features/shell/screens/DiagnosticsScreen";
 import {
   FoundationShellView,
   type FoundationShellViewProps,
 } from "@/features/shell/screens/FoundationShellScreen";
 import { mobileI18n } from "@/i18n";
+import type { BackendStatusSnapshot, TravelPartnerApiClient, VerifiedPrincipal } from "@/platform/api/client";
 import { ApiProblemError } from "@/platform/api/errors";
+import { LocalShellDatabase, type SqliteAdapter } from "@/platform/database/sqlite";
+import { ControllableConnectivityMonitor } from "@/platform/network/connectivity";
+import { InMemoryTokenStore } from "@/platform/security/tokenStore";
 import { SyncStatusBadge } from "@/shared/ui/SyncStatusBadge";
 import { travelPartnerTheme } from "@/shared/ui/theme";
+
+jest.mock("expo-router", () => ({
+  useRouter: () => ({
+    push: jest.fn(),
+    back: jest.fn(),
+  }),
+}));
+
+function makeFakeLocalDb(): LocalShellDatabase {
+  const adapter: SqliteAdapter = {
+    execAsync: async () => undefined,
+    getFirstAsync: async <T,>() => ({ user_version: 1 }) as T,
+    runAsync: async () => ({ changes: 1 }),
+    closeAsync: async () => undefined,
+  };
+  return new LocalShellDatabase(async () => adapter);
+}
 
 function renderWithShellProviders(ui: React.ReactElement): ReturnType<typeof render> {
   return render(
@@ -24,7 +48,7 @@ function makeBaseProps(overrides: Partial<FoundationShellViewProps> = {}): Found
   return {
     loading: false,
     isOffline: false,
-    syncStatus: "synced",
+    syncStatus: "unavailable",
     backendStatus: {
       live: true,
       dataReady: true,
@@ -43,7 +67,9 @@ describe("FoundationShellView English shell states", () => {
   it("renders loading and empty foundation states cleanly in English", () => {
     renderWithShellProviders(<FoundationShellView {...makeBaseProps({ loading: true })} />);
     expect(screen.getByTestId("shell-loading-card")).toBeTruthy();
-    expect(screen.getByText("Checking backend liveness, readiness, and local database...")).toBeTruthy();
+    expect(
+      screen.getByText("Checking backend liveness, readiness, and local database...")
+    ).toBeTruthy();
     expect(screen.getByText("No trips on this device yet")).toBeTruthy();
   });
 
@@ -80,7 +106,7 @@ describe("FoundationShellView English shell states", () => {
     renderWithShellProviders(
       <FoundationShellView
         {...makeBaseProps({
-          syncStatus: "pending",
+          syncStatus: "unavailable",
           backendStatus: {
             live: true,
             dataReady: false,
@@ -100,7 +126,7 @@ describe("FoundationShellView English shell states", () => {
     expect(screen.getByText("Error code: READINESS_UNWIRED")).toBeTruthy();
   });
 
-  it("renders fail-closed auth 503 and RFC 9457 error details with retry callback", () => {
+  it("renders fail-closed auth 503, exposes metadata in banner a11y summary, and keeps Retry independent", () => {
     const onRetry = jest.fn();
     const authProblem = new ApiProblemError({
       type: "urn:travel-partner:problem:auth-not-configured",
@@ -135,11 +161,21 @@ describe("FoundationShellView English shell states", () => {
     expect(screen.getByText("Authentication not configured")).toBeTruthy();
     expect(screen.getByText("Error code: AUTH_NOT_CONFIGURED")).toBeTruthy();
     expect(screen.getByText("Request could not be completed")).toBeTruthy();
-    expect(screen.getByText("Error code: VALIDATION_ERROR")).toBeTruthy();
-    expect(screen.getByText("Request ID: req-422")).toBeTruthy();
-    expect(screen.getByText("amount_minor: Input should be a string. (string_type)")).toBeTruthy();
 
-    fireEvent.press(screen.getByLabelText("Retry"));
+    // Outer error banner must not trap the sibling Retry button inside an accessible group.
+    const outerBanner = screen.getByTestId("shell-error-banner");
+    expect(outerBanner.props.accessible).toBeFalsy();
+
+    // Non-interactive summary group must include diagnostic metadata in its accessibilityLabel.
+    const summaryGroup = screen.getByTestId("shell-error-banner-summary");
+    expect(summaryGroup.props.accessible).toBe(true);
+    expect(String(summaryGroup.props.accessibilityLabel)).toContain("Error code: VALIDATION_ERROR");
+    expect(String(summaryGroup.props.accessibilityLabel)).toContain("Request ID: req-422");
+    expect(String(summaryGroup.props.accessibilityLabel)).toContain("amount_minor");
+
+    const retryButton = screen.getByLabelText("Retry");
+    expect(retryButton).toBeTruthy();
+    fireEvent.press(retryButton);
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
@@ -166,9 +202,10 @@ describe("FoundationShellView English shell states", () => {
     expect(screen.getByText("Subject: acct-789")).toBeTruthy();
   });
 
-  it("renders all four accessible SyncStatusBadge labels without relying on color alone", () => {
+  it("renders all five accessible SyncStatusBadge labels without relying on color alone", () => {
     renderWithShellProviders(
       <>
+        <SyncStatusBadge status="unavailable" />
         <SyncStatusBadge status="pending" />
         <SyncStatusBadge status="synced" />
         <SyncStatusBadge status="conflict" />
@@ -176,9 +213,206 @@ describe("FoundationShellView English shell states", () => {
       </>
     );
 
+    expect(screen.getByText("[--] Sync unavailable")).toBeTruthy();
     expect(screen.getByText("[...] Pending sync")).toBeTruthy();
     expect(screen.getByText("[OK] Synced")).toBeTruthy();
     expect(screen.getByText("[!] Conflict")).toBeTruthy();
     expect(screen.getByText("[X] Sync failed")).toBeTruthy();
+  });
+});
+
+describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
+  function makeMockClient(opts: {
+    status: () => Promise<BackendStatusSnapshot>;
+    me: () => Promise<VerifiedPrincipal>;
+  }): TravelPartnerApiClient {
+    return {
+      checkLiveness: async () => ({ status: "alive" }),
+      checkReadiness: async () => ({ status: "ready" }),
+      checkBackendStatus: jest.fn(opts.status),
+      getCurrentPrincipal: jest.fn(opts.me),
+    };
+  }
+
+  it("clears stale principal on HomeRoute after 200 -> 401 refetch and never marks readiness as Synced", async () => {
+    let shouldRejectAuth = false;
+    const tokenStore = new InMemoryTokenStore("eyJ.live.token");
+    const apiClient = makeMockClient({
+      status: async () => ({
+        live: true,
+        dataReady: true,
+        livenessRequestId: "req-l",
+        readinessRequestId: "req-r",
+      }),
+      me: async () => {
+        if (shouldRejectAuth) {
+          throw new ApiProblemError({
+            type: "urn:travel-partner:problem:unauthenticated",
+            title: "Unauthenticated",
+            status: 401,
+            detail: "Access token expired or revoked.",
+            instance: "urn:travel-partner:occurrence:req-401",
+            code: "UNAUTHENTICATED",
+            request_id: "req-401",
+          });
+        }
+        return {
+          issuer: "https://auth.travelpartner.example",
+          subject: "acct-live-1",
+          scopes: ["trips:read"],
+        };
+      },
+    });
+
+    render(
+      <AppProviders
+        config={{
+          environment: "local",
+          apiBaseUrl: "http://127.0.0.1:8000",
+          requestTimeoutMs: 2000,
+        }}
+        apiClient={apiClient}
+        tokenStore={tokenStore}
+        localDb={makeFakeLocalDb()}
+        connectivityMonitor={new ControllableConnectivityMonitor(false)}
+      >
+        <HomeRoute />
+      </AppProviders>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Verified identity")).toBeTruthy();
+      expect(screen.getByText("Subject: acct-live-1")).toBeTruthy();
+      expect(screen.getByTestId("shell-readiness-ready")).toBeTruthy();
+    });
+
+    // Backend readiness must remain separate from synchronization status.
+    expect(screen.getByText("[--] Sync unavailable")).toBeTruthy();
+    expect(screen.queryByText("[OK] Synced")).toBeNull();
+
+    // Simulate expired/revoked session on refetch: stale identity must vanish immediately.
+    shouldRejectAuth = true;
+    fireEvent.press(screen.getByLabelText("Refresh status"));
+
+    await waitFor(() => {
+      expect(screen.getByText("Session rejected — sign in required")).toBeTruthy();
+      expect(screen.getByText("Error code: UNAUTHENTICATED")).toBeTruthy();
+    });
+    expect(screen.queryByText("Verified identity")).toBeNull();
+    expect(screen.queryByText("Subject: acct-live-1")).toBeNull();
+    expect(await tokenStore.getAccessToken()).toBeNull();
+  });
+
+  it("clears stale principal on DiagnosticsScreen after 200 -> 401 refetch", async () => {
+    let shouldRejectAuth = false;
+    const tokenStore = new InMemoryTokenStore("eyJ.diag.token");
+    const apiClient = makeMockClient({
+      status: async () => ({ live: true, dataReady: true }),
+      me: async () => {
+        if (shouldRejectAuth) {
+          throw new ApiProblemError({
+            type: "urn:travel-partner:problem:unauthenticated",
+            title: "Unauthenticated",
+            status: 401,
+            detail: "Bearer token revoked.",
+            instance: "urn:travel-partner:occurrence:req-diag-401",
+            code: "UNAUTHENTICATED",
+            request_id: "req-diag-401",
+          });
+        }
+        return {
+          issuer: "https://auth.travelpartner.example",
+          subject: "acct-diag-9",
+          scopes: ["trips:write"],
+        };
+      },
+    });
+
+    render(
+      <AppProviders
+        config={{
+          environment: "local",
+          apiBaseUrl: "http://127.0.0.1:8000",
+          requestTimeoutMs: 2000,
+        }}
+        apiClient={apiClient}
+        tokenStore={tokenStore}
+        localDb={makeFakeLocalDb()}
+        connectivityMonitor={new ControllableConnectivityMonitor(false)}
+      >
+        <DiagnosticsScreen />
+      </AppProviders>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("diagnostics-auth-authenticated")).toBeTruthy();
+      expect(screen.getByText("acct-diag-9")).toBeTruthy();
+    });
+
+    shouldRejectAuth = true;
+    fireEvent.press(screen.getByLabelText("Refresh status"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("diagnostics-auth-rejected")).toBeTruthy();
+      expect(screen.getByText("Error code: UNAUTHENTICATED")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("diagnostics-auth-authenticated")).toBeNull();
+    expect(screen.queryByText("acct-diag-9")).toBeNull();
+  });
+
+  it("transitions HomeRoute live between Connected and Offline mode on connectivity changes", async () => {
+    const monitor = new ControllableConnectivityMonitor(false);
+    const apiClient = makeMockClient({
+      status: async () => ({ live: true, dataReady: true }),
+      me: async () => {
+        throw new ApiProblemError({
+          type: "urn:travel-partner:problem:auth-not-configured",
+          title: "Authentication Not Configured",
+          status: 503,
+          detail: "Auth disabled.",
+          instance: "urn:travel-partner:occurrence:req-503",
+          code: "AUTH_NOT_CONFIGURED",
+          request_id: "req-503",
+        });
+      },
+    });
+
+    render(
+      <AppProviders
+        config={{
+          environment: "local",
+          apiBaseUrl: "http://127.0.0.1:8000",
+          requestTimeoutMs: 2000,
+        }}
+        apiClient={apiClient}
+        tokenStore={new InMemoryTokenStore()}
+        localDb={makeFakeLocalDb()}
+        connectivityMonitor={monitor}
+      >
+        <HomeRoute />
+      </AppProviders>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("shell-online-banner")).toBeTruthy();
+    });
+
+    act(() => {
+      monitor.setOffline(true);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("shell-offline-banner")).toBeTruthy();
+      expect(screen.getByText("Offline mode")).toBeTruthy();
+    });
+
+    act(() => {
+      monitor.setOffline(false);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("shell-online-banner")).toBeTruthy();
+      expect(screen.getByText("Connected")).toBeTruthy();
+    });
   });
 });

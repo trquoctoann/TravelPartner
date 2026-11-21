@@ -13,6 +13,7 @@ export const en = {
     diagnosticsTitle: "Foundation Diagnostics",
   },
   sync: {
+    unavailable: "Sync unavailable",
     pending: "Pending sync",
     synced: "Synced",
     conflict: "Conflict",
@@ -39,6 +40,7 @@ export const en = {
     sectionTitle: "Identity boundary (/api/v1/me)",
     signedOutTitle: "Signed out",
     signedOutBody: "No access token is stored on this device. Sign in when OIDC auth is configured.",
+    rejectedTitle: "Session rejected — sign in required",
     unavailableTitle: "Authentication not configured",
     unavailableBody:
       "The backend rejected protected access fail-closed (503 AUTH_NOT_CONFIGURED). No fake actor was created.",

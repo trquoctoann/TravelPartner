@@ -1,11 +1,17 @@
 import React from "react";
 import { ScrollView, StyleSheet } from "react-native";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Button, Card, Text } from "react-native-paper";
 
 import { useAppRuntime } from "@/bootstrap/providers";
-import { ApiProblemError, ApiTransportError } from "@/platform/api/errors";
+import {
+  BACKEND_STATUS_QUERY_KEY,
+  deriveAuthShellState,
+  fetchVerifiedPrincipalWithInvalidation,
+  PRINCIPAL_QUERY_KEY,
+} from "@/features/shell/authState";
+import { ApiProblemError } from "@/platform/api/errors";
 import { StateBanner } from "@/shared/ui/StateBanner";
 import { colors, spacing, typography } from "@/shared/ui/tokens";
 
@@ -15,16 +21,25 @@ export interface DiagnosticsScreenProps {
 
 export function DiagnosticsScreen({ onBack }: DiagnosticsScreenProps): React.JSX.Element {
   const { t } = useTranslation();
-  const { config, apiClient, sqliteVersion, sqliteError } = useAppRuntime();
+  const queryClient = useQueryClient();
+  const { config, apiClient, tokenStore, sqliteVersion, sqliteError, isOffline } = useAppRuntime();
 
   const statusQuery = useQuery({
-    queryKey: ["foundation-diagnostics-backend-status"],
+    queryKey: BACKEND_STATUS_QUERY_KEY,
     queryFn: () => apiClient.checkBackendStatus(),
+    enabled: !isOffline,
   });
 
   const meQuery = useQuery({
-    queryKey: ["foundation-diagnostics-me"],
-    queryFn: () => apiClient.getCurrentPrincipal(),
+    queryKey: PRINCIPAL_QUERY_KEY,
+    queryFn: () => fetchVerifiedPrincipalWithInvalidation(apiClient, tokenStore, queryClient),
+    enabled: !isOffline,
+  });
+
+  const { authState, unexpectedError } = deriveAuthShellState({
+    data: meQuery.data,
+    error: meQuery.error,
+    isError: meQuery.isError,
   });
 
   const refreshAll = (): void => {
@@ -43,11 +58,11 @@ export function DiagnosticsScreen({ onBack }: DiagnosticsScreenProps): React.JSX
           <Text style={styles.body} maxFontSizeMultiplier={2}>
             {`${t("diagnostics.apiBaseUrlLabel")}: ${config.apiBaseUrl}`}
           </Text>
-          <Button mode="contained" onPress={refreshAll}>
+          <Button mode="contained" onPress={refreshAll} accessibilityLabel={t("common.refresh")}>
             {t("common.refresh")}
           </Button>
           {onBack ? (
-            <Button mode="outlined" onPress={onBack}>
+            <Button mode="outlined" onPress={onBack} accessibilityLabel={t("common.backToShell")}>
               {t("common.backToShell")}
             </Button>
           ) : null}
@@ -69,35 +84,68 @@ export function DiagnosticsScreen({ onBack }: DiagnosticsScreenProps): React.JSX
         </Card.Content>
       </Card>
 
-      <Card style={styles.card}>
+      <Card style={styles.card} testID="diagnostics-auth-card">
         <Card.Title title={t("auth.sectionTitle")} />
         <Card.Content style={styles.section}>
-          {meQuery.data ? (
-            <StateBanner
-              tone="success"
-              title={t("auth.signedInTitle")}
-              message={meQuery.data.subject}
-              metadataLines={[
-                `${t("auth.issuerLabel")}: ${meQuery.data.issuer}`,
-                `${t("auth.scopesLabel")}: ${meQuery.data.scopes.join(", ") || "none"}`,
-              ]}
-            />
-          ) : meQuery.error instanceof ApiProblemError ? (
-            <StateBanner
-              tone="warning"
-              title={meQuery.error.title}
-              message={meQuery.error.detail}
-              metadataLines={[
-                `${t("common.errorCodeLabel")}: ${meQuery.error.code}`,
-                `${t("common.requestIdLabel")}: ${meQuery.error.requestId}`,
-              ]}
-            />
-          ) : meQuery.error instanceof ApiTransportError ? (
-            <StateBanner tone="error" title={meQuery.error.kind} message={meQuery.error.message} />
-          ) : (
+          {meQuery.isLoading ? (
             <Text style={styles.body} maxFontSizeMultiplier={2}>
               {t("backend.loading")}
             </Text>
+          ) : authState.kind === "authenticated" ? (
+            <StateBanner
+              testID="diagnostics-auth-authenticated"
+              tone="success"
+              title={t("auth.signedInTitle")}
+              message={authState.principal.subject}
+              metadataLines={[
+                `${t("auth.issuerLabel")}: ${authState.principal.issuer}`,
+                `${t("auth.scopesLabel")}: ${authState.principal.scopes.join(", ") || "none"}`,
+              ]}
+            />
+          ) : authState.kind === "unavailable" ? (
+            <StateBanner
+              testID="diagnostics-auth-unavailable"
+              tone="warning"
+              title={authState.problem.title}
+              message={authState.problem.detail}
+              metadataLines={[
+                `${t("common.errorCodeLabel")}: ${authState.problem.code}`,
+                `${t("common.requestIdLabel")}: ${authState.problem.requestId}`,
+              ]}
+            />
+          ) : authState.kind === "signed_out" && authState.rejectionProblem ? (
+            <StateBanner
+              testID="diagnostics-auth-rejected"
+              tone="warning"
+              title={t("auth.rejectedTitle")}
+              message={authState.rejectionProblem.detail}
+              metadataLines={[
+                `${t("common.errorCodeLabel")}: ${authState.rejectionProblem.code}`,
+                `${t("common.requestIdLabel")}: ${authState.rejectionProblem.requestId}`,
+              ]}
+            />
+          ) : unexpectedError ? (
+            <StateBanner
+              testID="diagnostics-auth-error"
+              tone="error"
+              title={
+                unexpectedError instanceof ApiProblemError
+                  ? unexpectedError.title
+                  : unexpectedError.kind
+              }
+              message={
+                unexpectedError instanceof ApiProblemError
+                  ? unexpectedError.detail
+                  : unexpectedError.message
+              }
+            />
+          ) : (
+            <StateBanner
+              testID="diagnostics-auth-signed-out"
+              tone="info"
+              title={t("auth.signedOutTitle")}
+              message={t("auth.signedOutBody")}
+            />
           )}
         </Card.Content>
       </Card>

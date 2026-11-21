@@ -3,17 +3,14 @@ import { ScrollView, StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 import { ActivityIndicator, Button, Card, Text } from "react-native-paper";
 
-import type { BackendStatusSnapshot, VerifiedPrincipal } from "@/platform/api/client";
+import type { BackendStatusSnapshot } from "@/platform/api/client";
 import { ApiProblemError, ApiTransportError } from "@/platform/api/errors";
+import type { AuthShellState } from "@/features/shell/authState";
 import { StateBanner } from "@/shared/ui/StateBanner";
 import { SyncStatusBadge, type SyncStatus } from "@/shared/ui/SyncStatusBadge";
 import { colors, spacing, typography } from "@/shared/ui/tokens";
 
-export type AuthShellState =
-  | { readonly kind: "signed_out" }
-  | { readonly kind: "unavailable"; readonly problem: ApiProblemError }
-  | { readonly kind: "expired_offline"; readonly pendingDraftCount: number }
-  | { readonly kind: "authenticated"; readonly principal: VerifiedPrincipal; readonly displayLabel?: string };
+export type { AuthShellState } from "@/features/shell/authState";
 
 export interface FoundationShellViewProps {
   readonly loading: boolean;
@@ -156,9 +153,19 @@ export function FoundationShellView({
           {authState.kind === "signed_out" ? (
             <StateBanner
               testID="shell-auth-signed-out"
-              tone="info"
-              title={t("auth.signedOutTitle")}
-              message={t("auth.signedOutBody")}
+              tone={authState.rejectionProblem ? "warning" : "info"}
+              title={
+                authState.rejectionProblem ? t("auth.rejectedTitle") : t("auth.signedOutTitle")
+              }
+              message={authState.rejectionProblem?.detail ?? t("auth.signedOutBody")}
+              metadataLines={
+                authState.rejectionProblem
+                  ? [
+                      `${t("common.errorCodeLabel")}: ${authState.rejectionProblem.code}`,
+                      `${t("common.requestIdLabel")}: ${authState.rejectionProblem.requestId}`,
+                    ]
+                  : undefined
+              }
             />
           ) : null}
 

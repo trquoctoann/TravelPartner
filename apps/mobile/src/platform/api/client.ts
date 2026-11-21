@@ -3,7 +3,14 @@ import createClient from "openapi-fetch";
 import type { components, paths } from "@contracts/generated/openapi";
 
 import type { TokenStore } from "../security/tokenStore";
-import { ApiProblemError, ApiTransportError, mapErrorResponseToApiError } from "./errors";
+import {
+  ApiProblemError,
+  ApiTransportError,
+  isCurrentPrincipalPayload,
+  isLivenessPayload,
+  isReadinessPayload,
+  mapErrorResponseToApiError,
+} from "./errors";
 
 export interface VerifiedPrincipal {
   readonly issuer: string;
@@ -48,6 +55,48 @@ function mapPrincipalDto(dto: components["schemas"]["CurrentPrincipalResponse"])
     subject: dto.subject,
     scopes: [...dto.scopes],
   };
+}
+
+interface RawOpenApiResult {
+  readonly data?: unknown;
+  readonly error?: unknown;
+  readonly response: Response;
+}
+
+async function executeValidatedCall<T>(
+  operation: () => Promise<RawOpenApiResult>,
+  validator: (value: unknown) => value is T,
+  endpointLabel: string
+): Promise<{ readonly data: T; readonly response: Response }> {
+  let result: RawOpenApiResult;
+  try {
+    result = await operation();
+  } catch (error) {
+    if (error instanceof ApiTransportError || error instanceof ApiProblemError) {
+      throw error;
+    }
+    // Malformed bodies (e.g., HTML returned with HTTP 200) cause openapi-fetch JSON parsing to throw.
+    throw new ApiTransportError(
+      "UNEXPECTED_RESPONSE",
+      `Backend returned a malformed or non-JSON response for ${endpointLabel}.`
+    );
+  }
+
+  const { data, error, response } = result;
+  if (!response.ok) {
+    throw mapErrorResponseToApiError(error, response);
+  }
+  if (!validator(data)) {
+    throw new ApiTransportError(
+      "UNEXPECTED_RESPONSE",
+      `Backend returned HTTP ${response.status} with an invalid payload shape for ${endpointLabel}.`,
+      {
+        status: response.status,
+        requestId: response.headers.get("x-request-id") ?? undefined,
+      }
+    );
+  }
+  return { data, response };
 }
 
 export function createTravelPartnerApiClient(
@@ -96,25 +145,27 @@ export function createTravelPartnerApiClient(
   });
 
   async function checkLiveness(): Promise<{ status: "alive"; requestId?: string }> {
-    const { data, error, response } = await client.GET("/health/live");
-    if (data) {
-      return {
-        status: data.status,
-        requestId: response.headers.get("x-request-id") ?? undefined,
-      };
-    }
-    throw mapErrorResponseToApiError(error, response);
+    const { data, response } = await executeValidatedCall(
+      () => client.GET("/health/live"),
+      isLivenessPayload,
+      "/health/live"
+    );
+    return {
+      status: data.status,
+      requestId: response.headers.get("x-request-id") ?? undefined,
+    };
   }
 
   async function checkReadiness(): Promise<{ status: "ready"; requestId?: string }> {
-    const { data, error, response } = await client.GET("/health/ready");
-    if (data) {
-      return {
-        status: data.status,
-        requestId: response.headers.get("x-request-id") ?? undefined,
-      };
-    }
-    throw mapErrorResponseToApiError(error, response);
+    const { data, response } = await executeValidatedCall(
+      () => client.GET("/health/ready"),
+      isReadinessPayload,
+      "/health/ready"
+    );
+    return {
+      status: data.status,
+      requestId: response.headers.get("x-request-id") ?? undefined,
+    };
   }
 
   async function checkBackendStatus(): Promise<BackendStatusSnapshot> {
@@ -172,13 +223,12 @@ export function createTravelPartnerApiClient(
       headers.Authorization = `Bearer ${accessToken}`;
     }
 
-    const { data, error, response } = await client.GET("/api/v1/me", {
-      headers,
-    });
-    if (data) {
-      return mapPrincipalDto(data);
-    }
-    throw mapErrorResponseToApiError(error, response);
+    const { data } = await executeValidatedCall(
+      () => client.GET("/api/v1/me", { headers }),
+      isCurrentPrincipalPayload,
+      "/api/v1/me"
+    );
+    return mapPrincipalDto(data);
   }
 
   return {

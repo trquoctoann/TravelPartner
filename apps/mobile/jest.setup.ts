@@ -1,4 +1,4 @@
-// Keep React Native Paper vector icons and Expo modules deterministic in Jest unit/UI runs.
+// Keep Expo native modules deterministic in Jest unit/UI runs.
 jest.mock("expo-secure-store", () => {
   const store = new Map<string, string>();
   return {
@@ -11,3 +11,13 @@ jest.mock("expo-secure-store", () => {
     }),
   };
 });
+
+jest.mock("expo-network", () => ({
+  getNetworkStateAsync: jest.fn(async () => ({
+    isConnected: true,
+    isInternetReachable: true,
+  })),
+  addNetworkStateListener: jest.fn(() => ({
+    remove: jest.fn(),
+  })),
+}));

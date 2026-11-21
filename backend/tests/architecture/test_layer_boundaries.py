@@ -167,4 +167,5 @@ def test_mobile_contract_and_ci_boundaries() -> None:
     assert "pnpm run check:api-drift" in mobile_ci
     assert "pnpm run typecheck" in mobile_ci
     assert "pnpm test" in mobile_ci
+    assert "pnpm run check:bundle:android" in mobile_ci
     assert "version: 9.15.4" in mobile_ci

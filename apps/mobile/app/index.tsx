@@ -1,55 +1,51 @@
 import React from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "expo-router";
 
 import { useAppRuntime } from "@/bootstrap/providers";
 import {
-  FoundationShellView,
-  type AuthShellState,
-} from "@/features/shell/screens/FoundationShellScreen";
-import { ApiProblemError, ApiTransportError } from "@/platform/api/errors";
+  BACKEND_STATUS_QUERY_KEY,
+  deriveAuthShellState,
+  fetchVerifiedPrincipalWithInvalidation,
+  PRINCIPAL_QUERY_KEY,
+} from "@/features/shell/authState";
+import { FoundationShellView } from "@/features/shell/screens/FoundationShellScreen";
 
 export default function HomeRoute(): React.JSX.Element {
   const router = useRouter();
-  const { apiClient, isOffline } = useAppRuntime();
+  const queryClient = useQueryClient();
+  const { apiClient, tokenStore, isOffline } = useAppRuntime();
 
   const statusQuery = useQuery({
-    queryKey: ["foundation-home-backend-status"],
+    queryKey: BACKEND_STATUS_QUERY_KEY,
     queryFn: () => apiClient.checkBackendStatus(),
     enabled: !isOffline,
   });
 
   const meQuery = useQuery({
-    queryKey: ["foundation-home-me"],
-    queryFn: () => apiClient.getCurrentPrincipal(),
+    queryKey: PRINCIPAL_QUERY_KEY,
+    queryFn: () => fetchVerifiedPrincipalWithInvalidation(apiClient, tokenStore, queryClient),
     enabled: !isOffline,
   });
 
-  let authState: AuthShellState = { kind: "signed_out" };
-  let unexpectedAuthProblem: ApiProblemError | null = null;
-  if (meQuery.data) {
-    authState = { kind: "authenticated", principal: meQuery.data };
-  } else if (meQuery.error instanceof ApiProblemError) {
-    if (meQuery.error.status === 503) {
-      authState = { kind: "unavailable", problem: meQuery.error };
-    } else if (meQuery.error.status !== 401) {
-      unexpectedAuthProblem = meQuery.error;
-    }
-  }
+  const { authState, unexpectedError } = deriveAuthShellState({
+    data: meQuery.data,
+    error: meQuery.error,
+    isError: meQuery.isError,
+  });
 
-  const topError =
-    statusQuery.data?.transportError ??
-    unexpectedAuthProblem ??
-    (meQuery.error instanceof ApiTransportError ? meQuery.error : null);
+  const topError = statusQuery.data?.transportError ?? unexpectedError;
 
   return (
     <FoundationShellView
       loading={!isOffline && (statusQuery.isLoading || meQuery.isLoading)}
       isOffline={isOffline}
-      syncStatus={isOffline ? "pending" : statusQuery.data?.dataReady ? "synced" : "pending"}
-      backendStatus={statusQuery.data ?? null}
+      // Sync engine (SYNC-01) is not implemented in the foundation shell; never infer Synced
+      // from /health/ready.
+      syncStatus="unavailable"
+      backendStatus={isOffline ? null : (statusQuery.data ?? null)}
       authState={authState}
-      error={topError}
+      error={isOffline ? null : topError}
       onRetry={() => {
         void statusQuery.refetch();
         void meQuery.refetch();

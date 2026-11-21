@@ -54,3 +54,6 @@ jobs:
 
       - name: Run mobile unit, contract conformance, API, and shell UI tests
         run: pnpm test
+
+      - name: Verify Android Metro JS bundle export
+        run: pnpm run check:bundle:android

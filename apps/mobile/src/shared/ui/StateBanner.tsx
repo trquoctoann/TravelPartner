@@ -60,13 +60,11 @@ export function StateBanner({
   testID,
 }: StateBannerProps): React.JSX.Element {
   const palette = TONE_PALETTES[tone];
+  const summaryLabel = [palette.prefix, title, message, ...(metadataLines ?? [])].join(". ");
 
   return (
     <View
       testID={testID}
-      accessible
-      accessibilityRole={tone === "error" ? "alert" : "summary"}
-      accessibilityLabel={`${palette.prefix}: ${title}. ${message}`}
       style={[
         styles.container,
         {
@@ -75,23 +73,38 @@ export function StateBanner({
         },
       ]}
     >
-      <Text style={[styles.tag, { color: palette.text }]} maxFontSizeMultiplier={2}>
-        {palette.prefix}
-      </Text>
-      <Text style={[styles.title, { color: palette.text }]} maxFontSizeMultiplier={2}>
-        {title}
-      </Text>
-      <Text style={styles.message} maxFontSizeMultiplier={2}>
-        {message}
-      </Text>
-      {metadataLines?.map((line) => (
-        <Text key={line} style={styles.meta} maxFontSizeMultiplier={2}>
-          {line}
+      {/* Keep non-interactive summary text in its own accessible group so VoiceOver/TalkBack reads
+          diagnostic metadata while still navigating independently to sibling action buttons. */}
+      <View
+        testID={testID ? `${testID}-summary` : undefined}
+        accessible
+        accessibilityRole={tone === "error" ? "alert" : "summary"}
+        accessibilityLabel={summaryLabel}
+        style={styles.summary}
+      >
+        <Text style={[styles.tag, { color: palette.text }]} maxFontSizeMultiplier={2}>
+          {palette.prefix}
         </Text>
-      ))}
+        <Text style={[styles.title, { color: palette.text }]} maxFontSizeMultiplier={2}>
+          {title}
+        </Text>
+        <Text style={styles.message} maxFontSizeMultiplier={2}>
+          {message}
+        </Text>
+        {metadataLines?.map((line) => (
+          <Text key={line} style={styles.meta} maxFontSizeMultiplier={2}>
+            {line}
+          </Text>
+        ))}
+      </View>
       {actionLabel && onAction ? (
         <View style={styles.actionRow}>
-          <Button mode="outlined" onPress={onAction} accessibilityLabel={actionLabel}>
+          <Button
+            mode="outlined"
+            onPress={onAction}
+            accessibilityRole="button"
+            accessibilityLabel={actionLabel}
+          >
             {actionLabel}
           </Button>
         </View>
@@ -105,6 +118,9 @@ const styles = StyleSheet.create({
     borderRadius: radii.md,
     borderWidth: 1,
     padding: spacing.md,
+    gap: spacing.xs,
+  },
+  summary: {
     gap: spacing.xs,
   },
   tag: {

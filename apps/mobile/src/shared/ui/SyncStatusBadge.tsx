@@ -5,17 +5,29 @@ import { Text } from "react-native-paper";
 
 import { colors, radii, spacing, typography } from "./tokens";
 
-export type SyncStatus = "pending" | "synced" | "conflict" | "failed";
+export type SyncStatus = "unavailable" | "pending" | "synced" | "conflict" | "failed";
 
 interface BadgeVisual {
   readonly symbol: string;
   readonly bg: string;
   readonly border: string;
   readonly text: string;
-  readonly labelKey: "sync.pending" | "sync.synced" | "sync.conflict" | "sync.failed";
+  readonly labelKey:
+    | "sync.unavailable"
+    | "sync.pending"
+    | "sync.synced"
+    | "sync.conflict"
+    | "sync.failed";
 }
 
 const BADGE_VISUALS: Readonly<Record<SyncStatus, BadgeVisual>> = {
+  unavailable: {
+    symbol: "[--]",
+    bg: colors.surfaceMuted,
+    border: colors.border,
+    text: colors.textSecondary,
+    labelKey: "sync.unavailable",
+  },
   pending: {
     symbol: "[...]",
     bg: colors.infoBg,

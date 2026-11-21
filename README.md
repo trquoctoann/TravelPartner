@@ -140,6 +140,7 @@ corepack pnpm --dir apps/mobile exec expo config --json | Out-Null
 corepack pnpm --dir apps/mobile run check:api-drift
 corepack pnpm --dir apps/mobile run typecheck
 corepack pnpm --dir apps/mobile test
+corepack pnpm --dir apps/mobile run check:bundle:android
 ```
 
 Regenerate `contracts/generated/openapi.d.ts` after intentional backend OpenAPI changes (never edit the generated file manually):
