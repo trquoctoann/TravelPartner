@@ -38,7 +38,7 @@ describe("shared money-v1 conformance fixtures", () => {
     }
   });
 
-  it("enforces same-currency addition and rejects currency mismatch", () => {
+  it("enforces same-currency addition, rejects currency mismatch, and guards INT64 overflow", () => {
     for (const item of moneyFixture.same_currency_additions) {
       const left = parseMoneyWire(item.left.amount_minor, item.left.currency);
       const right = parseMoneyWire(item.right.amount_minor, item.right.currency);
@@ -53,6 +53,15 @@ describe("shared money-v1 conformance fixtures", () => {
         const sum = addSameCurrency(left, right);
         expect(serializeMoneyMinor(sum)).toBe(item.expected_amount_minor);
       }
+    }
+
+    const maxInt64 = parseMoneyWire(moneyFixture.int64_bounds.max, "USD");
+    const oneCent = parseMoneyWire("1", "USD");
+    expect(() => addSameCurrency(maxInt64, oneCent)).toThrow(MoneyContractError);
+    try {
+      addSameCurrency(maxInt64, oneCent);
+    } catch (error) {
+      expect((error as MoneyContractError).code).toBe("AMOUNT_OUT_OF_RANGE");
     }
   });
 

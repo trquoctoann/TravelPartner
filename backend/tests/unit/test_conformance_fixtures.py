@@ -7,6 +7,8 @@ from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 from typing import Any
 
+from travel_partner.platform.idempotency import _INT64_MAX, _INT64_MIN, _validate_minor_amount_str
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFORMANCE_DIR = REPO_ROOT / "contracts" / "conformance"
 
@@ -25,7 +27,12 @@ def _parse_minor_units(raw: Any, currency: str, currencies: dict[str, dict[str, 
         raise ValueError("NON_STRING_AMOUNT")
     if _MINOR_INT_RE.fullmatch(raw) is None:
         raise ValueError("INVALID_MINOR_INTEGER")
-    return int(raw)
+    parsed = int(raw)
+    if parsed < _INT64_MIN or parsed > _INT64_MAX:
+        raise ValueError("AMOUNT_OUT_OF_RANGE")
+    # Cross-check against the production backend wire validator so bounds never diverge.
+    _validate_minor_amount_str(raw)
+    return parsed
 
 
 def _format_canonical_decimal(amount_minor: int, minor_units: int) -> str:
@@ -53,8 +60,12 @@ def _convert_fx_half_even(
 
 
 def _deterministic_split(total_minor: int, participant_count: int) -> list[str]:
-    base, remainder = divmod(total_minor, participant_count)
-    return [str(base + (1 if index < remainder else 0)) for index in range(participant_count)]
+    # SIGN_PRESERVING_FIRST_N: split magnitude evenly so refund splits mirror expense splits.
+    sign = -1 if total_minor < 0 else 1
+    base, remainder = divmod(abs(total_minor), participant_count)
+    return [
+        str(sign * (base + (1 if index < remainder else 0))) for index in range(participant_count)
+    ]
 
 
 def _validate_temporal_value(value: dict[str, Any]) -> bool:
@@ -118,6 +129,8 @@ def test_shared_money_conformance_fixtures_v1() -> None:
     fixture: dict[str, Any] = json.loads(
         (CONFORMANCE_DIR / "money-v1.json").read_text(encoding="utf-8")
     )
+    assert fixture["int64_bounds"] == {"min": str(_INT64_MIN), "max": str(_INT64_MAX)}
+    assert fixture["split_remainder_policy"] == "SIGN_PRESERVING_FIRST_N"
     currencies: dict[str, dict[str, Any]] = fixture["currencies"]
 
     for case in fixture["valid_amounts"]:
@@ -132,6 +145,15 @@ def test_shared_money_conformance_fixtures_v1() -> None:
             assert str(exc) == case["expected_error"], case["id"]
         else:
             raise AssertionError(f"Expected failure for invalid money case: {case['id']}")
+        if case["expected_error"] != "UNKNOWN_CURRENCY":
+            try:
+                _validate_minor_amount_str(case["raw_amount_minor"])
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(
+                    f"Backend validator unexpectedly accepted invalid money case: {case['id']}"
+                )
 
     for case in fixture["same_currency_additions"]:
         left_cur = case["left"]["currency"]

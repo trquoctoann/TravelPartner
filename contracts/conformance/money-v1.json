@@ -1,7 +1,12 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
   "contract": "money-v1",
-  "description": "Cross-language TravelPartner money wire-format, FX snapshot, and deterministic split conformance fixtures shared by Python backend and TypeScript mobile.",
+  "description": "Cross-language TravelPartner money wire-format, signed 64-bit bounds, FX snapshot, and deterministic split conformance fixtures shared by Python backend and TypeScript mobile.",
+  "int64_bounds": {
+    "min": "-9223372036854775808",
+    "max": "9223372036854775807"
+  },
+  "split_remainder_policy": "SIGN_PRESERVING_FIRST_N",
   "currencies": {
     "JPY": { "code": "JPY", "minor_units": 0 },
     "VND": { "code": "VND", "minor_units": 0 },
@@ -79,6 +84,20 @@
       "amount_minor": "9007199254740995",
       "canonical_decimal": "90071992547409.95",
       "description": "High-magnitude 2-decimal amounts preserve exact cents via arbitrary-precision integers."
+    },
+    {
+      "id": "int64-max-boundary",
+      "currency": "USD",
+      "amount_minor": "9223372036854775807",
+      "canonical_decimal": "92233720368547758.07",
+      "description": "Maximum signed 64-bit wire boundary (PostgreSQL BIGINT max) is accepted."
+    },
+    {
+      "id": "int64-min-boundary",
+      "currency": "USD",
+      "amount_minor": "-9223372036854775808",
+      "canonical_decimal": "-92233720368547758.08",
+      "description": "Minimum signed 64-bit wire boundary (PostgreSQL BIGINT min) is accepted."
     }
   ],
   "invalid_amounts": [
@@ -129,6 +148,18 @@
       "currency": "ZZZ",
       "raw_amount_minor": "100",
       "expected_error": "UNKNOWN_CURRENCY"
+    },
+    {
+      "id": "reject-int64-max-overflow",
+      "currency": "USD",
+      "raw_amount_minor": "9223372036854775808",
+      "expected_error": "AMOUNT_OUT_OF_RANGE"
+    },
+    {
+      "id": "reject-int64-min-underflow",
+      "currency": "USD",
+      "raw_amount_minor": "-9223372036854775809",
+      "expected_error": "AMOUNT_OUT_OF_RANGE"
     }
   ],
   "same_currency_additions": [
@@ -191,16 +222,34 @@
       "expected_shares_minor": ["334", "333", "333"]
     },
     {
+      "id": "usd-neg-1000-across-3",
+      "total": { "currency": "USD", "amount_minor": "-1000" },
+      "participant_count": 3,
+      "expected_shares_minor": ["-334", "-333", "-333"]
+    },
+    {
       "id": "jpy-100-across-3",
       "total": { "currency": "JPY", "amount_minor": "100" },
       "participant_count": 3,
       "expected_shares_minor": ["34", "33", "33"]
     },
     {
+      "id": "jpy-neg-100-across-3",
+      "total": { "currency": "JPY", "amount_minor": "-100" },
+      "participant_count": 3,
+      "expected_shares_minor": ["-34", "-33", "-33"]
+    },
+    {
       "id": "kwd-1000-across-6",
       "total": { "currency": "KWD", "amount_minor": "1000" },
       "participant_count": 6,
       "expected_shares_minor": ["167", "167", "167", "167", "166", "166"]
+    },
+    {
+      "id": "kwd-neg-1000-across-6",
+      "total": { "currency": "KWD", "amount_minor": "-1000" },
+      "participant_count": 6,
+      "expected_shares_minor": ["-167", "-167", "-167", "-167", "-166", "-166"]
     },
     {
       "id": "zero-total-across-4",

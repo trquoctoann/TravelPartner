@@ -13,10 +13,15 @@ export const CURRENCY_SPECS: Readonly<Record<CurrencyCode, CurrencySpec>> = {
   KWD: { code: "KWD", minorUnits: 3 },
 };
 
+// Matches backend signed 64-bit integer wire/PostgreSQL BIGINT bounds.
+export const INT64_MIN = -9223372036854775808n;
+export const INT64_MAX = 9223372036854775807n;
+
 export type MoneyErrorCode =
   | "UNKNOWN_CURRENCY"
   | "NON_STRING_AMOUNT"
   | "INVALID_MINOR_INTEGER"
+  | "AMOUNT_OUT_OF_RANGE"
   | "CURRENCY_MISMATCH"
   | "INVALID_FX_RATE"
   | "INVALID_PARTICIPANT_COUNT";
@@ -46,6 +51,16 @@ function getCurrencySpec(currency: string): CurrencySpec {
   return CURRENCY_SPECS[currency as CurrencyCode];
 }
 
+function assertInt64Bounds(amountMinor: bigint): bigint {
+  if (amountMinor < INT64_MIN || amountMinor > INT64_MAX) {
+    throw new MoneyContractError(
+      "AMOUNT_OUT_OF_RANGE",
+      "Monetary minor units exceed signed 64-bit wire bounds."
+    );
+  }
+  return amountMinor;
+}
+
 export function parseMoneyWire(rawAmountMinor: unknown, currency: string): MoneyValue {
   const spec = getCurrencySpec(currency);
   if (typeof rawAmountMinor !== "string") {
@@ -62,7 +77,7 @@ export function parseMoneyWire(rawAmountMinor: unknown, currency: string): Money
   }
   return {
     currency: spec.code,
-    amountMinor: BigInt(rawAmountMinor),
+    amountMinor: assertInt64Bounds(BigInt(rawAmountMinor)),
   };
 }
 
@@ -91,7 +106,7 @@ export function addSameCurrency(left: MoneyValue, right: MoneyValue): MoneyValue
   }
   return {
     currency: left.currency,
-    amountMinor: left.amountMinor + right.amountMinor,
+    amountMinor: assertInt64Bounds(left.amountMinor + right.amountMinor),
   };
 }
 
@@ -131,10 +146,15 @@ export function convertFxHalfEven(
   const denominator = 10n ** BigInt(sourceSpec.minorUnits + rateScale);
   return {
     currency: targetSpec.code,
-    amountMinor: divideHalfEven(numerator, denominator),
+    amountMinor: assertInt64Bounds(divideHalfEven(numerator, denominator)),
   };
 }
 
+/**
+ * Splits minor units using SIGN_PRESERVING_FIRST_N: distributes magnitude evenly and assigns the
+ * extra 1 minor unit (with original sign) to the first `remainder` participants so refunds mirror
+ * positive expense splits and share sums always equal the exact total.
+ */
 export function splitDeterministically(total: MoneyValue, participantCount: number): MoneyValue[] {
   if (!Number.isInteger(participantCount) || participantCount <= 0) {
     throw new MoneyContractError(
@@ -142,18 +162,18 @@ export function splitDeterministically(total: MoneyValue, participantCount: numb
       "Participant count must be a positive integer."
     );
   }
+  const sign = total.amountMinor < 0n ? -1n : 1n;
+  const absTotal = total.amountMinor < 0n ? -total.amountMinor : total.amountMinor;
   const count = BigInt(participantCount);
-  const base = total.amountMinor / count;
-  const remainder = total.amountMinor % count;
-  const step = remainder >= 0n ? 1n : -1n;
-  const absRem = remainder >= 0n ? remainder : -remainder;
+  const base = absTotal / count;
+  const remainder = absTotal % count;
 
   const shares: MoneyValue[] = [];
   for (let i = 0; i < participantCount; i += 1) {
-    const shareAmount = base + (BigInt(i) < absRem ? step : 0n);
+    const magnitude = base + (BigInt(i) < remainder ? 1n : 0n);
     shares.push({
       currency: total.currency,
-      amountMinor: shareAmount,
+      amountMinor: sign * magnitude,
     });
   }
   return shares;
