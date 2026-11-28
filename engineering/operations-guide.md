@@ -199,3 +199,5 @@ Rotate credentials with zero downtime and zero secrets in Git, logs, or containe
 Related operational documents:
 
 - [Reliability Primitives Contracts](reliability-contracts.md)
+- [Monitoring and Alerts Runbook](runbooks/monitoring-and-alerts.md)
+- [Failure Modes and Recovery Runbook](runbooks/failure-recovery.md)

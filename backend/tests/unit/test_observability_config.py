@@ -178,6 +178,27 @@ def test_grafana_provisioning_dashboards_and_alerts_match_registered_metrics() -
             assert "for" in rule
             assert rule["noDataState"] in {"Alerting", "OK", "NoData"}
             assert rule["execErrState"] in {"Alerting", "Error", "OK"}
+            runbook_ref = str(rule.get("annotations", {}).get("runbook", "")).strip()
+            assert runbook_ref and "#" in runbook_ref, (
+                f"Alert rule {uid!r} must declare annotations.runbook with file#anchor"
+            )
+            rel_doc, anchor = runbook_ref.split("#", 1)
+            doc_path = (REPO_ROOT / rel_doc).resolve()
+            assert doc_path.is_file(), f"Alert {uid!r} runbook file missing: {rel_doc}"
+            headings = {
+                re.sub(
+                    r"[^a-z0-9 -]",
+                    "",
+                    line.lstrip("#").strip().lower(),
+                )
+                .strip()
+                .replace(" ", "-")
+                for line in doc_path.read_text(encoding="utf-8").splitlines()
+                if line.startswith("#")
+            }
+            assert anchor in headings, (
+                f"Alert {uid!r} runbook anchor #{anchor} missing in {rel_doc}"
+            )
             for item in rule["data"]:
                 if item.get("datasourceUid") == "tp-prometheus":
                     expr = str(item["model"]["expr"])
