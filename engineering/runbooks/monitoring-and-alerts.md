@@ -29,14 +29,14 @@ Each telemetry signal has exactly one collection path:
 
 ### 3.1. Prometheus (PromQL)
 
-Check target health and active series count:
+Check target health and active TSDB head series count (against the `< 10,000` active-series budget; prefer `prometheus_tsdb_head_series` over `scrape_samples_scraped` so target outages or series churn do not understate cardinality):
 
 ```promql
 up{job=~"travel-partner-api|travel-partner-worker|prometheus|alloy|loki"}
 ```
 
 ```promql
-sum(scrape_samples_scraped)
+prometheus_tsdb_head_series
 ```
 
 Check product API request rate, 5xx ratio, and aggregated p95 latency (always aggregate buckets with `sum by (le)` before `histogram_quantile`, excluding `/health/*` and `/metrics`):
@@ -84,7 +84,7 @@ Keep indexed stream labels limited to `{service, environment, level}`. Search co
 
 ## 4. Alert Response Runbooks
 
-Each section below matches the `runbook` annotation configured in `infra/observability/grafana/provisioning/alerting/alerts.yml`.
+Each section below matches the `runbook_url` annotation configured in `infra/observability/grafana/provisioning/alerting/alerts.yml`.
 
 ### API Target Down
 
@@ -166,7 +166,7 @@ Each section below matches the `runbook` annotation configured in `infra/observa
 - **Hard rule**: **Never delete domain PostgreSQL data or object storage files** to reclaim telemetry disk space.
 - **Triage & Mitigation**:
   1. Check volume usage for `tp_prometheus_data` (7d / 2 GB target cap, plus WAL headroom) and `tp_loki_data` (Compactor `retention_period: 168h`, `retention_delete_delay: 2h`).
-  2. Verify active series cardinality in Prometheus (`sum(scrape_samples_scraped) < 10000`) and active streams in Loki (`max_streams_per_user: 500`) to catch accidental label explosion.
+  2. Verify active series cardinality in Prometheus (`prometheus_tsdb_head_series < 10000`) and active streams in Loki (`max_streams_per_user: 500`) to catch accidental label explosion.
   3. Verify Loki Compactor is healthy (`compactor.retention_enabled: true`, `delete_request_store: filesystem`) and not blocked by permissions or disk-full errors.
   4. In local development, telemetry volumes can be safely reset without affecting domain data by stopping the observability overlay and removing only `tp_prometheus_data`, `tp_loki_data`, and `tp_alloy_data`.
 

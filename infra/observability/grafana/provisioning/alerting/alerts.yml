@@ -22,7 +22,7 @@ groups:
         annotations:
           summary: TravelPartner API /metrics scrape target has been down for at least 2 minutes.
           description: Check API process, container logs, and local/private network reachability; do not assume PostgreSQL is down solely from target loss.
-          runbook: engineering/runbooks/monitoring-and-alerts.md#api-target-down
+          runbook_url: https://github.com/trquoctoann/TravelPartner/blob/main/engineering/runbooks/monitoring-and-alerts.md#api-target-down
         data:
           - refId: A
             relativeTimeRange:
@@ -57,7 +57,7 @@ groups:
         annotations:
           summary: Product API 5xx error ratio exceeded 5% over 5 minutes with at least 20 requests.
           description: Inspect filtered JSON logs in Loki by request_id and error_code; excludes /health/* and /metrics probes.
-          runbook: engineering/runbooks/monitoring-and-alerts.md#api-5xx-ratio-high
+          runbook_url: https://github.com/trquoctoann/TravelPartner/blob/main/engineering/runbooks/monitoring-and-alerts.md#api-5xx-ratio-high
         data:
           - refId: A
             relativeTimeRange:
@@ -99,7 +99,7 @@ groups:
         annotations:
           summary: Aggregated product API p95 latency exceeded 1 second over 10 minutes.
           description: Check slow route templates, DB pool saturation, and external provider latencies.
-          runbook: engineering/runbooks/monitoring-and-alerts.md#api-p95-latency-high
+          runbook_url: https://github.com/trquoctoann/TravelPartner/blob/main/engineering/runbooks/monitoring-and-alerts.md#api-p95-latency-high
         data:
           - refId: A
             relativeTimeRange:
@@ -146,7 +146,7 @@ groups:
         annotations:
           summary: Outbox dispatcher poll timestamp is stale (>120s) or undispatched outbox age exceeded 60s.
           description: Evaluates dispatcher independently of job runner so an idle job queue never masks a stalled dispatcher.
-          runbook: engineering/runbooks/monitoring-and-alerts.md#worker-dispatcher-stale
+          runbook_url: https://github.com/trquoctoann/TravelPartner/blob/main/engineering/runbooks/monitoring-and-alerts.md#worker-dispatcher-stale
         data:
           - refId: A
             relativeTimeRange:
@@ -194,7 +194,7 @@ groups:
         annotations:
           summary: Job runner poll timestamp is stale (>120s) or oldest due job age exceeded 60s.
           description: Inspect runner leases, handler timeouts, DB pool availability, and filtered worker logs.
-          runbook: engineering/runbooks/monitoring-and-alerts.md#worker-runner-stale
+          runbook_url: https://github.com/trquoctoann/TravelPartner/blob/main/engineering/runbooks/monitoring-and-alerts.md#worker-runner-stale
         data:
           - refId: A
             relativeTimeRange:
@@ -241,7 +241,7 @@ groups:
         annotations:
           summary: One or more background jobs moved to DEAD_LETTER in the last 15 minutes.
           description: Review sanitized last_error_code/summary and handler idempotency before authorizing manual replay.
-          runbook: engineering/runbooks/monitoring-and-alerts.md#worker-dead-letter-new
+          runbook_url: https://github.com/trquoctoann/TravelPartner/blob/main/engineering/runbooks/monitoring-and-alerts.md#worker-dead-letter-new
         data:
           - refId: A
             relativeTimeRange:
@@ -281,7 +281,7 @@ groups:
         annotations:
           summary: Prometheus, Alloy, or Loki self-metrics target has been unreachable for 2 minutes.
           description: Observability coverage is degraded; API request serving and transactional DB audit remain unaffected.
-          runbook: engineering/runbooks/monitoring-and-alerts.md#telemetry-target-down
+          runbook_url: https://github.com/trquoctoann/TravelPartner/blob/main/engineering/runbooks/monitoring-and-alerts.md#telemetry-target-down
         data:
           - refId: A
             relativeTimeRange:

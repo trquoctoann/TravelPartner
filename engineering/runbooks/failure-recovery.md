@@ -35,15 +35,15 @@ uv run --no-sync alembic current
 
 ### Symptoms
 
-- `GET /health/live` returns `200`, while `GET /health/ready` returns `503` (`READINESS_UNWIRED` or generic `SERVICE_UNAVAILABLE` without exposing internal DSN/SQL details).
+- `GET /health/live` returns `200`, while `GET /health/ready` returns `503` (`READINESS_UNWIRED` or `DEPENDENCY_UNAVAILABLE` without exposing internal DSN/SQL details).
 - `db_pool_timeouts_total` increases or `db_pool_connections{state="checked_out"}` stays pinned at `TP_DB_POOL_SIZE + TP_DB_MAX_OVERFLOW`.
 
 ### Diagnosis
 
 1. Distinguish configuration vs runtime failure:
    - `code="READINESS_UNWIRED"`: `TP_DATABASE_ENABLED=false` (expected only in local shell without DB).
-   - `503` with `TP_DATABASE_ENABLED=true`: PostgreSQL unreachable, exceeded `TP_READY_TIMEOUT_SECONDS` (default `2.0s`), `tp_app` auth failure, or schema revision mismatch.
-2. Inspect sanitized API logs (`{service="travel-partner-api"} | json | event=~"health.*|db.*"`) and Prometheus `db_pool_connections` / `db_pool_timeouts_total`.
+   - `503 DEPENDENCY_UNAVAILABLE` with `TP_DATABASE_ENABLED=true`: PostgreSQL unreachable, exceeded `TP_READY_TIMEOUT_SECONDS` (default `2.0s`), `tp_app` auth failure, or schema revision mismatch.
+2. Inspect sanitized API readiness logs (`{service="travel-partner-api"} | json | event=~"readiness\\..*"`, covering `readiness.db_timeout`, `readiness.db_failed`, `readiness.schema_missing`, and `readiness.schema_mismatch`) and Prometheus `db_pool_connections` / `db_pool_timeouts_total`.
 3. Confirm no external HTTP/storage I/O is held inside an open `SqlAlchemyUnitOfWork` transaction.
 
 ### Recovery
@@ -55,17 +55,18 @@ uv run --no-sync alembic current
 
 ### Symptoms
 
-- `GET /api/v1/me` (or protected endpoints) returns `503 AUTH_NOT_CONFIGURED` or widespread `401 UNAUTHORIZED` / `503` failures.
-- `provider_requests_total{provider="jwks",outcome="error"}` increases.
+- `GET /api/v1/me` (or protected endpoints) returns `503 AUTH_NOT_CONFIGURED`, `401 UNAUTHENTICATED`, or `503 DEPENDENCY_UNAVAILABLE`.
+- `provider_requests_total{provider="jwks",outcome=~"timeout|transient_error|error"}` increases (`timeout` for request timeouts, `transient_error` for network/HTTP 5xx errors, `error` for non-200 HTTP 4xx or malformed JWKS payloads).
 
 ### Diagnosis
 
 1. `503 AUTH_NOT_CONFIGURED`: `TP_AUTH_ENABLED=false` (local shell default; rejected at startup in `staging`/`production`).
-2. `401` across valid tokens after an IdP signing-key rotation:
+2. `503 DEPENDENCY_UNAVAILABLE`: JWKS fetch failed or is currently inside the failed-fetch backoff cooldown (`TP_AUTH_JWKS_REFRESH_COOLDOWN_SECONDS`, default `30s`).
+3. `401 UNAUTHENTICATED` across valid tokens after an IdP signing-key rotation:
    - Verify the IdP JWKS endpoint publishes the new `kid` with an allowed asymmetric algorithm (`TP_AUTH_ALGORITHMS`, default `ES256,RS256`; symmetric `HS*` and `none` are always rejected).
    - Check `TP_AUTH_ISSUER`, `TP_AUTH_AUDIENCE`, and `TP_AUTH_CLOCK_SKEW_SECONDS` (default `30s`, max `60s`).
    - Note that unknown-`kid` forced refreshes are rate-limited by `TP_AUTH_JWKS_REFRESH_COOLDOWN_SECONDS` (default `30s`) to prevent JWKS hammering on forged tokens, while normal cache expiry is `TP_AUTH_JWKS_TTL_SECONDS` (default `300s`).
-3. Confirm tokens and `Authorization` headers do not appear anywhere in logs or Problem Details responses.
+4. Confirm tokens and `Authorization` headers do not appear anywhere in logs or Problem Details responses.
 
 ### Recovery
 
@@ -120,12 +121,12 @@ Do not manually delete `COMPLETED` `idempotency_records` rows before their 180-d
 
 ### Symptoms
 
-- Upload/head/download/signed-URL calls fail with provider errors (`STORAGE_UNAVAILABLE`, `STORAGE_CONFLICT`, `STORAGE_CHECKSUM_MISMATCH`, `STORAGE_OBJECT_TOO_LARGE`).
+- Upload/head/download/signed-URL calls fail with `ObjectStorage` errors (`StorageTransientError`, `StorageConflictError`, `StorageIntegrityError`, `StorageTooLargeError`, `StoragePermissionDeniedError`, `StorageNotFoundError`, or `StorageUnsupportedCapabilityError`).
 - Suspected accidental exposure of a private object or signed download URL.
 
 ### Outage Triage and Recovery
 
-1. Check `provider_requests_total{provider=~"local|supabase|s3"}` and Loki logs for `provider` + `error_code` (response bodies and signed URLs are redacted).
+1. Check `provider_requests_total{provider=~"local|supabase|s3",outcome=~"transient_error|error|conflict|not_found"}` and Loki logs for `provider` + `outcome` / `exception_type` (response bodies and signed URLs are redacted).
 2. **Never silently fall back** from `supabase` or `s3` to `local`. Keep errors explicit so clients retry cleanly.
 3. For `local` storage only: verify disk space and write permissions on `TP_STORAGE_LOCAL_ROOT` (`tp_objects_data` in Compose). Failed uploads write into isolated staging temp files and are never promoted until byte size and SHA-256 match.
 4. For `supabase` / `s3`: verify bucket existence, IAM role / service key validity, KMS key policy (if `TP_S3_SSE=aws:kms`), and private bucket policy.

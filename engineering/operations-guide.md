@@ -180,9 +180,9 @@ corepack pnpm --dir apps/mobile run check:bundle:android
 
 Expo only inlines `EXPO_PUBLIC_*` environment variables when read via **direct property access** (`process.env.EXPO_PUBLIC_*`), as implemented in `apps/mobile/src/bootstrap/config.ts`:
 
-- `EXPO_PUBLIC_APP_ENV` (`local` | `staging` | `production`, defaults to `local`)
-- `EXPO_PUBLIC_API_BASE_URL` (defaults to `http://127.0.0.1:8000` in `local`; HTTPS required outside local)
-- `EXPO_PUBLIC_API_TIMEOUT_MS` (positive integer milliseconds, defaults to `10000`)
+- `EXPO_PUBLIC_ENVIRONMENT` (`local` | `staging` | `production`, defaults to `local`)
+- `EXPO_PUBLIC_API_BASE_URL` (defaults to `http://127.0.0.1:8000` in `local`; HTTPS required outside local loopback hosts `localhost`, `127.0.0.1`, `::1`, `10.0.2.2`)
+- `EXPO_PUBLIC_HTTP_TIMEOUT_MS` (positive integer milliseconds, defaults to `5000`)
 
 Never place backend secrets, Supabase service keys, or AWS credentials in `EXPO_PUBLIC_*` variables or the mobile bundle.
 
@@ -194,7 +194,15 @@ Rotate credentials with zero downtime and zero secrets in Git, logs, or containe
 2. **OIDC / JWT Signing Keys (JWKS)**: Publish new public key (`kid`) in IdP JWKS endpoint -> sign new tokens with new `kid` -> API `JwksTokenVerifier` automatically refreshes on unknown `kid` within `TP_AUTH_JWKS_REFRESH_COOLDOWN_SECONDS` (default 30s) and refreshes periodically via `TP_AUTH_JWKS_TTL_SECONDS` (default 300s) -> retire old public key only after maximum access-token lifetime + `TP_AUTH_CLOCK_SKEW_SECONDS` (default 30s).
 3. **Supabase Storage Key**: Rotate secret in Supabase / secret store -> update `TP_SUPABASE_STORAGE_KEY` on API and worker -> verify upload/head/signed-URL smoke -> revoke previous key.
 4. **AWS S3 Access**: Short-lived credentials rotate automatically through IAM role / SSO sessions via the AWS SDK default credential provider chain.
-5. **Grafana Admin Credentials**: Override `TP_GRAFANA_ADMIN_USER` and `TP_GRAFANA_ADMIN_PASSWORD` via environment/secret store outside local defaults; keep `GF_AUTH_ANONYMOUS_ENABLED=false` and `GF_USERS_ALLOW_SIGN_UP=false`.
+5. **Grafana Admin Credentials**: `TP_GRAFANA_ADMIN_USER` / `TP_GRAFANA_ADMIN_PASSWORD` (`GF_SECURITY_ADMIN_USER` / `GF_SECURITY_ADMIN_PASSWORD`) are **first-run bootstrap settings only** — changing `TP_GRAFANA_ADMIN_PASSWORD` and recreating the container against an existing `tp_grafana_data` volume leaves the previous password active in Grafana's persisted database. To rotate an existing Grafana admin password:
+   - **UI**: Sign in as admin -> Administration -> Users and access -> Users -> select the admin account -> Change password; OR
+   - **HTTP API**: Call `PUT /api/user/password` as the authenticated admin with `{"oldPassword": "<current>", "newPassword": "<new>", "confirmNew": "<new>"}` (or `PUT /api/admin/users/<id>/password`); OR
+   - **Grafana CLI** (against the running container and persisted volume, passing the password via stdin so it stays out of shell arguments):
+     ```bash
+     docker compose -f docker-compose.yml -f docker-compose.observability.yml exec -T grafana \
+       grafana cli admin reset-admin-password --password-from-stdin
+     ```
+   - After rotating in Grafana's database, verify the old password returns `401` and the new password returns `200` on `GET /api/user`, then update `TP_GRAFANA_ADMIN_PASSWORD` in your secret store so fresh rebuilds also bootstrap with the rotated credential. Keep `GF_AUTH_ANONYMOUS_ENABLED=false` and `GF_USERS_ALLOW_SIGN_UP=false`.
 
 Related operational documents:
 

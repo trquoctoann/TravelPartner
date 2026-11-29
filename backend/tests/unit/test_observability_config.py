@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import yaml
 
@@ -12,6 +13,7 @@ from travel_partner.platform.metrics import ApiMetrics, WorkerMetrics
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 OBS_DIR = REPO_ROOT / "infra" / "observability"
+RUNBOOK_BASE_URL = "https://github.com/trquoctoann/TravelPartner/blob/main/"
 
 _METRIC_NAME_RE = re.compile(
     r"\b(http_[a-z0-9_]+|application_[a-z0-9_]+|db_pool_[a-z0-9_]+|"
@@ -178,11 +180,20 @@ def test_grafana_provisioning_dashboards_and_alerts_match_registered_metrics() -
             assert "for" in rule
             assert rule["noDataState"] in {"Alerting", "OK", "NoData"}
             assert rule["execErrState"] in {"Alerting", "Error", "OK"}
-            runbook_ref = str(rule.get("annotations", {}).get("runbook", "")).strip()
-            assert runbook_ref and "#" in runbook_ref, (
-                f"Alert rule {uid!r} must declare annotations.runbook with file#anchor"
+            annotations = rule.get("annotations", {})
+            assert "runbook" not in annotations, (
+                f"Alert rule {uid!r} must use Grafana's standard runbook_url annotation"
             )
-            rel_doc, anchor = runbook_ref.split("#", 1)
+            runbook_url = str(annotations.get("runbook_url", "")).strip()
+            parsed_url = urlparse(runbook_url)
+            assert parsed_url.scheme == "https" and parsed_url.netloc, (
+                f"Alert rule {uid!r} runbook_url must be an accessible HTTPS URL: {runbook_url!r}"
+            )
+            assert runbook_url.startswith(RUNBOOK_BASE_URL) and parsed_url.fragment, (
+                f"Alert rule {uid!r} runbook_url must target {RUNBOOK_BASE_URL}<path>#<anchor>"
+            )
+            rel_doc = runbook_url.removeprefix(RUNBOOK_BASE_URL).split("#", 1)[0]
+            anchor = parsed_url.fragment
             doc_path = (REPO_ROOT / rel_doc).resolve()
             assert doc_path.is_file(), f"Alert {uid!r} runbook file missing: {rel_doc}"
             headings = {
@@ -197,7 +208,7 @@ def test_grafana_provisioning_dashboards_and_alerts_match_registered_metrics() -
                 if line.startswith("#")
             }
             assert anchor in headings, (
-                f"Alert {uid!r} runbook anchor #{anchor} missing in {rel_doc}"
+                f"Alert {uid!r} runbook_url anchor #{anchor} missing in {rel_doc}"
             )
             for item in rule["data"]:
                 if item.get("datasourceUid") == "tp-prometheus":

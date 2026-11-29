@@ -109,3 +109,43 @@ def test_backend_ci_watches_engineering_docs_for_runbook_drift() -> None:
     triggers: dict[str, Any] = workflow.get("on") or workflow[True]
     for event_name in ("push", "pull_request"):
         assert "engineering/**" in set(triggers[event_name]["paths"])
+
+
+def test_operational_guides_stay_aligned_with_code_symbols_and_metrics() -> None:
+    mobile_config = (REPO_ROOT / "apps" / "mobile" / "src" / "bootstrap" / "config.ts").read_text(
+        encoding="utf-8"
+    )
+    ops_guide = (ENGINEERING_DIR / "operations-guide.md").read_text(encoding="utf-8")
+    monitoring_runbook = (ENGINEERING_DIR / "runbooks" / "monitoring-and-alerts.md").read_text(
+        encoding="utf-8"
+    )
+    failure_runbook = (ENGINEERING_DIR / "runbooks" / "failure-recovery.md").read_text(
+        encoding="utf-8"
+    )
+
+    # Mobile EXPO_PUBLIC_* variables documented in operations-guide.md must match config.ts.
+    code_mobile_vars = set(re.findall(r"\bEXPO_PUBLIC_[A-Z0-9_]+\b", mobile_config))
+    doc_mobile_vars = set(re.findall(r"\bEXPO_PUBLIC_[A-Z0-9_]+\b", ops_guide))
+    assert code_mobile_vars == {
+        "EXPO_PUBLIC_ENVIRONMENT",
+        "EXPO_PUBLIC_API_BASE_URL",
+        "EXPO_PUBLIC_HTTP_TIMEOUT_MS",
+    }
+    assert doc_mobile_vars == code_mobile_vars
+    assert "defaults to `5000`" in ops_guide
+
+    # Grafana password rotation must document real persisted-DB rotation (not bootstrap env only).
+    assert "grafana cli admin reset-admin-password" in ops_guide
+    assert "/api/user/password" in ops_guide
+
+    # Readiness and JWKS failure queries and error codes must match actual backend instrumentation.
+    assert 'event=~"readiness\\\\..*"' in failure_runbook
+    assert 'provider="jwks",outcome=~"timeout|transient_error|error"' in failure_runbook
+    assert "UNAUTHENTICATED" in failure_runbook
+    assert "DEPENDENCY_UNAVAILABLE" in failure_runbook
+    assert "UNAUTHORIZED" not in failure_runbook
+    assert "SERVICE_UNAVAILABLE" not in failure_runbook
+
+    # Prometheus cardinality guidance must use TSDB head series rather than scraped samples.
+    assert "prometheus_tsdb_head_series" in monitoring_runbook
+    assert "sum(scrape_samples_scraped)" not in monitoring_runbook
