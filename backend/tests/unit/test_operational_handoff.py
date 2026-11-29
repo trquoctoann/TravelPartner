@@ -51,6 +51,7 @@ def test_required_operational_documents_exist_and_avoid_local_only_links() -> No
         REPO_ROOT / "README.md",
         ENGINEERING_DIR / "reliability-contracts.md",
         ENGINEERING_DIR / "operations-guide.md",
+        ENGINEERING_DIR / "base-ready-evidence.md",
         ENGINEERING_DIR / "runbooks" / "monitoring-and-alerts.md",
         ENGINEERING_DIR / "runbooks" / "failure-recovery.md",
     )

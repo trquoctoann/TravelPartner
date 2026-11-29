@@ -181,3 +181,4 @@ Related operational documents:
 - [Operational Guide](../operations-guide.md)
 - [Failure Modes and Recovery Runbook](failure-recovery.md)
 - [Reliability Primitives Contracts](../reliability-contracts.md)
+- [BASE-READY Evidence and Gate A Handoff](../base-ready-evidence.md)

@@ -162,3 +162,4 @@ Related operational documents:
 - [Operational Guide](../operations-guide.md)
 - [Monitoring and Alerts Runbook](monitoring-and-alerts.md)
 - [Reliability Primitives Contracts](../reliability-contracts.md)
+- [BASE-READY Evidence and Gate A Handoff](../base-ready-evidence.md)

@@ -1,10 +1,10 @@
-# TravelPartner Backend
+# TravelPartner Foundation
 
-Python/FastAPI modular monolith backend for TravelPartner.
+Python/FastAPI modular monolith backend and Expo/React Native mobile shell for TravelPartner.
 
 ## Current Foundation Scope
 
-This repository implements foundation **Batches A–D + `FND-12`–`FND-13` (`FND-01`–`FND-13`)**:
+This repository implements the complete technical foundation (**Batches A–D + `FND-12`–`FND-14` (`FND-01`–`FND-14`)**):
 - `FND-01`: CPython 3.14 (standard GIL) package layout, locked `uv` dependencies, Ruff, strict `mypy`, `pytest`, layer-boundary checks, fast CI, and always-on local-path hygiene guard.
 - `FND-02`: Typed `TP_` configuration registry (`AppSettings`, `WorkerSettings`, `MigratorSettings`), precedence (`override > process env > local-only .env > defaults`), fail-fast staging/production validation, sanitized startup errors and secret redaction, application factory, and process lifespan.
 - `FND-03A` & `FND-03B` (`FND-03`): FastAPI HTTP shell, server-generated `X-Request-ID`, validated `X-Correlation-ID`, trusted-host/CORS/proxy-trust enforcement, allowlisted JSON access logging, RFC 9457 `application/problem+json` error mapping with strict validation redaction, `GET /health/live`, `GET /health/ready` wired to bounded PostgreSQL connectivity + build-packaged Alembic schema manifest checks (returning `503 READINESS_UNWIRED` when DB is disabled), and deterministic OpenAPI contract (`contracts/openapi.json`).
@@ -18,10 +18,19 @@ This repository implements foundation **Batches A–D + `FND-12`–`FND-13` (`FN
 - `FND-11`: Isolated per-app and per-worker `prometheus_client` registries, internal API `GET /metrics` (excluded from public OpenAPI), private loopback worker `/metrics` server (`TP_WORKER_METRICS_PORT`), bounded indexed DB queue snapshots with stale-on-error preservation, hardened JSON log/exception redaction, and opt-in local observability overlay (`docker-compose.observability.yml` + `infra/observability/` for Prometheus, logs-only Grafana Alloy, Loki TSDB v13 with 7-day Compactor retention, and Grafana datasources/dashboards/alerts with anonymous auth disabled).
 - `FND-12`: Multi-stage digest-pinned non-root CPython 3.14 backend container image (`backend/Dockerfile` shared across API, worker, and Alembic migration CLI) with allowlist-first `.dockerignore`, opt-in hardened Compose `app` profile (`read_only`, `cap_drop: ALL`, `no-new-privileges`, loopback-only ports, strict `tp_migrator` vs `tp_app` role separation), end-to-end containerized verification script (`backend/scripts/verify_container_stack.py`), and expanded GitHub Actions backend CI harness (fast checks, cross-platform `mypy`, OpenAPI drift, import/secret boundary checks, PostgreSQL/PostGIS integration tests, clean container build/smoke, Compose/observability config validation, and pinned Trivy scans).
 - `FND-13`: Expo SDK 52 / React Native / TypeScript mobile shell (`apps/mobile`) with Expo Router, React Native Paper + semantic tokens, English `i18next` resources (preserving Unicode user/place content verbatim), generated TypeScript OpenAPI types (`contracts/generated/openapi.d.ts` via `openapi-typescript` with drift verification), typed `openapi-fetch` API transport (`X-Correlation-ID`, Bearer injection via `expo-secure-store`, RFC 9457 Problem Details & transport error mapping, strict liveness-vs-readiness distinction), local `expo-sqlite` metadata lifecycle seam, shared cross-language money/time conformance fixtures (`contracts/conformance/money-v1.json`, `contracts/conformance/time-v1.json`), Jest/RNTL shell tests, and frozen-lockfile mobile CI (`.github/workflows/mobile-ci.yml`). *(Native Android emulator, iOS device builds, `OFFSEC-01` encrypted SQLite, and `SYNC-01` sync engine remain outside `FND-13` and unverified on physical devices.)*
+- `FND-14`: Operational handoff documentation, runbooks, wired Grafana alert runbook links with automated CI drift checks, and `BASE-READY` gate evidence review.
 
-**Not yet implemented:**
-- `FND-14` (Operational handoff & runbooks)
-- `BASE-READY` and `GATE-A-PASSED` gates
+**Gate Status:**
+- `FND-01`–`FND-13`: accepted locally; `FND-14` implemented and verified locally (`BASE-READY` ready for owner sign-off; live Supabase/AWS S3 cloud tests and remote GitHub Actions CI run confirmation remain explicitly tracked in [`engineering/base-ready-evidence.md`](engineering/base-ready-evidence.md)).
+- **Not yet passed / pending:** `GATE-A-PASSED` (P0 discovery spikes & physical device evidence) and `R1.0 Walking Skeleton` / business feature slices.
+
+## Operational Handoff and Runbooks
+
+- [Operational Guide](engineering/operations-guide.md) — zero-AWS clean-clone setup, runtime profiles, role-isolated Alembic migrations, `Local`/`Supabase`/`S3` adapter switching, AWS exit procedure, mobile contract regeneration, and secret rotation.
+- [Monitoring and Alerts Runbook](engineering/runbooks/monitoring-and-alerts.md) — single-pipeline observability topology, resource guidance, PromQL/LogQL queries, maintenance silencing, and alert response procedures linked from `infra/observability/grafana/provisioning/alerting/alerts.yml`.
+- [Failure Modes and Recovery Runbook](engineering/runbooks/failure-recovery.md) — triage and recovery for migration/manifest mismatch, readiness/DB pool saturation, JWKS rotation/outage, worker crash recovery & audited DLQ replay, idempotency conflicts, storage exposure, and telemetry failures.
+- [Reliability Primitives Contracts](engineering/reliability-contracts.md) — authoritative actor-key derivation, RFC 8785 fingerprinting, idempotency/audit/outbox/job state machines.
+- [BASE-READY Evidence and Gate A Handoff](engineering/base-ready-evidence.md) — `FND-01`–`FND-14` commit traceability, actual wall-clock verification evidence, known gaps / `NOT RUN` register, and Sprint 0 Gate A handoff.
 
 ## Prerequisites
 
