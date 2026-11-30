@@ -1,7 +1,7 @@
 # TravelPartner `BASE-READY` Evidence Review and Gate A Handoff (`FND-14`)
 
 - **Actual verification wall-clock window**: `2026-12-01 15:28–15:53 +07:00` (Windows host `win32`, CPython `3.14.3` standard GIL, Node.js `v22` / `pnpm@9.15.4`, Docker Desktop Linux containers)
-- **Verified baseline commits**: `6430cd5` (full DB/container/Trivy/mobile verification) and `f87492d` + this review-fix commit (re-verified fast suite, static/hygiene checks, and live Grafana 11.5.2 `runbook_url` + password-rotation checks)
+- **Verified baseline commits**: `6430cd5` (full DB/container/Trivy/mobile verification) and `a384cc6` (owner-accepted local `BASE-READY` baseline)
 - **Timestamp policy note**: Git commit timestamps follow the project owner's historical schedule (`2026-09-20` onward, `+07:00`). All verification evidence below records **actual wall-clock execution timestamps** and was never backdated.
 
 ## 1. Milestone and Gate Verdict
@@ -9,9 +9,9 @@
 | Milestone / Gate | Status | Basis |
 | --- | --- | --- |
 | `FND-01` – `FND-13` | **Accepted locally** | All backend, persistence, reliability, storage, observability, container/CI, and mobile shell work packages implemented, reviewed, and re-verified on `2026-12-01`. |
-| `FND-14` | **Implemented & verified locally** | Operational guide, monitoring/alerting runbook, failure-recovery runbook, wired Grafana alert runbook links, CI drift tests, and this `BASE-READY` evidence review are complete. |
-| `BASE-READY` | **Ready for owner sign-off** | All local `BASE-READY` criteria are satisfied with actual execution evidence; remote GitHub Actions CI run confirmation and live cloud provider tests remain explicitly tracked as `NOT RUN` (non-blocking for local zero-AWS baseline). |
-| `GATE-A-PASSED` | **NOT PASSED** | Requires P0 discovery spikes (`ARCH-01`, `SYNC-01`, `OFFSEC-01`, `AUTH-01`, `ROUTE-01`, `TIME-01`, `MONEY-01`, `DATA-01`, `DOC-00`), real Android/iOS native device evidence, encrypted local storage, sync fault/recovery proof, and domain RLS proof. |
+| `FND-14` | **Accepted locally** | Operational guide, monitoring/alerting runbook, failure-recovery runbook, wired Grafana `runbook_url` links, CI drift tests, and this `BASE-READY` evidence review were accepted locally at `a384cc6`. |
+| `BASE-READY` | **Accepted (local development baseline at `a384cc6`)** | Owner accepted local development `BASE-READY` at `a384cc6` on `2026-12-01`; all documented `NOT RUN` items (live Supabase/AWS S3 cloud tests, remote GitHub Actions CI, physical mobile devices, TalkBack/VoiceOver) and advisory CVE risks remain retained and tracked below. |
+| `GATE-A-PASSED` | **NOT PASSED** | Sprint 0 started with `AUTH-01` and `DATA-01` (max WIP 2); `ARCH-01` queued next; requires remaining P0 spikes, physical-device evidence, encrypted local storage, sync fault/recovery proof, and domain route/time/money/RLS proof. |
 | `R1.0 Walking Skeleton` | **PENDING** | Extends `BASE-READY` with the first end-to-end business slice (sign in -> create Trip -> server/local save -> offline read) and P0 ADRs. |
 
 ## 2. Work Package Status and Commit Traceability (`FND-01`–`FND-14`)
@@ -32,7 +32,7 @@
 | `FND-11` | Isolated API & worker Prometheus registries, hardened JSONL logging + `handleError` redaction, opt-in Prometheus + logs-only Alloy + Loki TSDB v13 + Grafana overlay | Done (accepted) | `88da3c4`, `b5c36d4`, `24b138c`, `c0f3171` |
 | `FND-12` | Digest-pinned non-root backend container image (`10001:10001`), hardened Compose `app` profile, 7-step container/Loki verification harness, backend CI + Trivy | Done (accepted) | `1aeafbf`, `ea148ff`, `a9035c7`, `c642a95` |
 | `FND-13` | Shared money/time JSON conformance fixtures, Expo SDK 52 English mobile shell, generated TypeScript OpenAPI types (`openapi-typescript`), `openapi-fetch` transport, SQLite seam, Jest/RNTL tests, mobile CI | Done (accepted locally) | `2e8feff`, `0d84334`, `81ee2fc`, `3ff36ce`, `894222e`, `b69966f`, `3bf4717` |
-| `FND-14` | Operational guide, monitoring & failure-recovery runbooks, Grafana alert `runbook_url` annotations + drift tests, `BASE-READY` evidence review & Gate A handoff | Implemented & verified locally | `e86ed28`, `6430cd5`, `f87492d`, plus this review-fix commit |
+| `FND-14` | Operational guide, monitoring & failure-recovery runbooks, Grafana alert `runbook_url` annotations + drift tests, `BASE-READY` evidence review & Gate A handoff | Done (accepted locally) | `e86ed28`, `6430cd5`, `f87492d`, `a384cc6` |
 
 ## 3. `BASE-READY` Gate Criteria Review
 
