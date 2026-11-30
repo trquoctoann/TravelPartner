@@ -39,6 +39,19 @@ def _validate_canonical_identity_part(
     return value
 
 
+def derive_external_identity_hash(issuer: str, subject: str) -> str:
+    """Derive a collision-free `ext:sha256:<hex>` key from verified `(issuer, subject)`."""
+    clean_issuer = _validate_canonical_identity_part(issuer, field_name="issuer", max_length=None)
+    clean_subject = _validate_canonical_identity_part(
+        subject, field_name="subject", max_length=None
+    )
+    encoded = json.dumps(
+        [clean_issuer, clean_subject], separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    return f"ext:sha256:{digest}"
+
+
 def derive_actor_identity(principal: Principal) -> tuple[str, ActorType]:
     """Derive a collision-free canonical `(actor_id, actor_type)` pair from a verified Principal.
 
@@ -54,17 +67,7 @@ def derive_actor_identity(principal: Principal) -> tuple[str, ActorType]:
         )
         return f"acct:{account_id}", ActorType.ACCOUNT
 
-    issuer = _validate_canonical_identity_part(
-        principal.issuer, field_name="issuer", max_length=None
-    )
-    subject = _validate_canonical_identity_part(
-        principal.subject, field_name="subject", max_length=None
-    )
-    encoded = json.dumps([issuer, subject], separators=(",", ":"), ensure_ascii=False).encode(
-        "utf-8"
-    )
-    digest = hashlib.sha256(encoded).hexdigest()
-    return f"ext:sha256:{digest}", ActorType.EXTERNAL
+    return derive_external_identity_hash(principal.issuer, principal.subject), ActorType.EXTERNAL
 
 
 def derive_actor_key(principal: Principal) -> str:
@@ -129,6 +132,7 @@ class AuthorizationRequest:
     action: str
     resource_type: str
     resource_id: str | None = None
+    owner_account_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
