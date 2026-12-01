@@ -21,16 +21,18 @@ This repository implements the complete technical foundation (**Batches A–D + 
 - `FND-14`: Operational handoff documentation, runbooks, wired Grafana alert runbook links with automated CI drift checks, and `BASE-READY` gate evidence review.
 
 **Gate Status:**
-- `FND-01`–`FND-13`: accepted locally; `FND-14` implemented and verified locally (`BASE-READY` ready for owner sign-off; live Supabase/AWS S3 cloud tests and remote GitHub Actions CI run confirmation remain explicitly tracked in [`engineering/base-ready-evidence.md`](engineering/base-ready-evidence.md)).
-- **Not yet passed / pending:** `GATE-A-PASSED` (P0 discovery spikes & physical device evidence) and `R1.0 Walking Skeleton` / business feature slices.
+- `FND-01`–`FND-14`: implemented and accepted locally; **`BASE-READY`** accepted for local development baseline at `a384cc6` (all documented `NOT RUN` items and Trivy advisories retained in [`engineering/base-ready-evidence.md`](engineering/base-ready-evidence.md)).
+- **Sprint 0 Gate A Discovery (in progress, max WIP 2):** `AUTH-01` & `DATA-01` completed ([ADR-003](engineering/adr/003-postgres-rls-and-data-access.md), [evidence](engineering/spikes/auth-01-data-01-evidence.md)); `ARCH-01` queued next (physical-device prerequisites tracked in the evidence report).
+- **Not yet passed / pending:** `GATE-A-PASSED` and `R1.0 Walking Skeleton` / business feature slices.
 
-## Operational Handoff and Runbooks
+## Operational Handoff, ADRs, and Runbooks
 
 - [Operational Guide](engineering/operations-guide.md) — zero-AWS clean-clone setup, runtime profiles, role-isolated Alembic migrations, `Local`/`Supabase`/`S3` adapter switching, AWS exit procedure, mobile contract regeneration, and secret rotation.
 - [Monitoring and Alerts Runbook](engineering/runbooks/monitoring-and-alerts.md) — single-pipeline observability topology, resource guidance, PromQL/LogQL queries, maintenance silencing, and alert response procedures linked from `infra/observability/grafana/provisioning/alerting/alerts.yml`.
 - [Failure Modes and Recovery Runbook](engineering/runbooks/failure-recovery.md) — triage and recovery for migration/manifest mismatch, readiness/DB pool saturation, JWKS rotation/outage, worker crash recovery & audited DLQ replay, idempotency conflicts, storage exposure, and telemetry failures.
 - [Reliability Primitives Contracts](engineering/reliability-contracts.md) — authoritative actor-key derivation, RFC 8785 fingerprinting, idempotency/audit/outbox/job state machines.
 - [BASE-READY Evidence and Gate A Handoff](engineering/base-ready-evidence.md) — `FND-01`–`FND-14` commit traceability, actual wall-clock verification evidence, known gaps / `NOT RUN` register, and Sprint 0 Gate A handoff.
+- [ADR-003: PostgreSQL/PostGIS Data Access and RLS](engineering/adr/003-postgres-rls-and-data-access.md) & [AUTH-01 / DATA-01 Evidence](engineering/spikes/auth-01-data-01-evidence.md) — Sprint 0 RLS under `tp_app`, transaction-local `DbActorContext` UoW seam, constraints/migrations/PostGIS proof, and queued `ARCH-01` prerequisites.
 
 ## Prerequisites
 
