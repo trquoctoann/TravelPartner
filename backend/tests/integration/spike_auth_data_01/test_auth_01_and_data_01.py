@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import struct
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Iterator
@@ -431,6 +432,68 @@ async def test_data_01_constraints_postgis_repository_flush_and_uow_rollback(
         )
         await uow.commit()
 
+    # 6. Near-zero and boundary WGS-84 coordinates (where PostGIS EWKT emits scientific notation)
+    # must round-trip losslessly across fresh UoW sessions via structural EWKB and EWKT parsing.
+    edge_points = (
+        GeoPoint(1e-10, 10.0),
+        GeoPoint(10.0, -1e-9),
+        GeoPoint(-1e-12, 1e-12),
+        GeoPoint(0.0, 0.0),
+        GeoPoint(-180.0, -90.0),
+        GeoPoint(180.0, 90.0),
+    )
+    edge_ids: list[tuple[UUID, GeoPoint]] = []
+    async with SqlAlchemyUnitOfWork(session_factory, actor_context=ctx_a) as uow:
+        for idx, pt in enumerate(edge_points):
+            edge_id = uuid4()
+            edge_ids.append((edge_id, pt))
+            await repo.add(
+                uow.session,
+                SpikePrivateResourceModel(
+                    id=edge_id,
+                    owner_account_id=account_a_id,
+                    visibility="private",
+                    title=f"Edge Point {idx}",
+                    secret_note="edge-coord-check",
+                    location=pt,
+                    version=1,
+                    created_at=now,
+                    updated_at=now,
+                ),
+            )
+        await uow.commit()
+
+    # Fresh UoW (empty SQLAlchemy identity map) forces real PostGIS -> result_processor decoding.
+    async with SqlAlchemyUnitOfWork(session_factory, actor_context=ctx_a) as uow:
+        for edge_id, expected_pt in edge_ids:
+            reloaded = await repo.get_by_id(uow.session, resource_id=edge_id)
+            assert reloaded is not None
+            assert reloaded.location == expected_pt
+
+            raw_ewkt = await uow.session.scalar(
+                text(
+                    "SELECT ST_AsEWKT(location) FROM public.spike_private_resources WHERE id = :rid"
+                ),
+                {"rid": edge_id},
+            )
+            assert isinstance(raw_ewkt, str)
+            if expected_pt in {GeoPoint(1e-10, 10.0), GeoPoint(10.0, -1e-9)}:
+                assert "e" in raw_ewkt.lower()
+            assert GeoPoint.from_ewkt(raw_ewkt) == expected_pt
+
+    # Codec negative/endianness checks (finite guard, big-endian EWKB, wrong SRID).
+    with pytest.raises(ValueError, match="finite"):
+        GeoPoint(float("nan"), 10.0)
+    with pytest.raises(ValueError, match="finite"):
+        GeoPoint(10.0, float("inf"))
+    big_endian_ewkb = b"\x00" + (0x20000001).to_bytes(4, "big") + (4326).to_bytes(4, "big")
+    big_endian_ewkb += struct.pack(">2d", 1e-10, -1e-9)
+    assert GeoPoint.from_ewkb(big_endian_ewkb) == GeoPoint(1e-10, -1e-9)
+    wrong_srid_ewkb = b"\x01" + (0x20000001).to_bytes(4, "little") + (3857).to_bytes(4, "little")
+    wrong_srid_ewkb += struct.pack("<2d", 10.0, 10.0)
+    with pytest.raises(ValueError, match="SRID"):
+        GeoPoint.from_ewkb(wrong_srid_ewkb)
+
     async with SqlAlchemyUnitOfWork(session_factory, actor_context=ctx_a) as uow:
         loaded = await repo.get_by_id(uow.session, resource_id=saved_id)
         assert loaded is not None
@@ -653,6 +716,30 @@ async def test_auth_01_api_two_accounts_ownership_deny_by_default_and_idor_negat
             headers={"Authorization": f"Bearer {token_b}"},
         )
         assert idor_delete.status_code == 404
+
+        # Near-zero coordinate API round-trip (where PostGIS EWKT emits scientific notation).
+        near_zero_create = await client.post(
+            "/_spike/private-resources",
+            headers={"Authorization": f"Bearer {token_a}"},
+            json={
+                "title": "Near-Zero Meridian",
+                "secret_note": "ALPHA-NEAR-ZERO",
+                "location": {"longitude": 1e-10, "latitude": -1e-9},
+            },
+        )
+        assert near_zero_create.status_code == 201
+        near_zero_id = near_zero_create.json()["id"]
+        near_zero_get = await client.get(
+            f"/_spike/private-resources/{near_zero_id}",
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        assert near_zero_get.status_code == 200
+        assert near_zero_get.json()["location"] == {"longitude": 1e-10, "latitude": -1e-9}
+        near_zero_del = await client.delete(
+            f"/_spike/private-resources/{near_zero_id}",
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        assert near_zero_del.status_code == 204
 
         # Account A confirms its row is untouched and updates with optimistic version checks.
         stale_patch = await client.patch(

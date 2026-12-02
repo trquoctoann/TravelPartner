@@ -72,7 +72,7 @@ Authenticated HTTP requests resolve `(issuer, subject)` to an internal `account_
 
 - **Unit of Work & Repositories**: Each concurrent task receives an independent `AsyncSession` via `SqlAlchemyUnitOfWork` (never shared across `asyncio.gather`). Repositories call `flush()` only and never `commit()`. Domain mutations, `AuditWriter`, `Idempotency`, and `OutboxWriter` commit atomically in one UoW.
 - **Constraints & Optimistic Concurrency**: Database constraints (`UNIQUE`, `FOREIGN KEY ... ON DELETE RESTRICT`, `CHECK` for visibility/non-empty strings/version/WGS-84 bounds) guard structural invariants alongside domain rules; concurrent updates use `WHERE id = :id AND owner_account_id = :owner AND version = :expected_version`, mapping zero-row updates to `409 VERSION_CONFLICT`.
-- **Alembic & PostGIS on CPython 3.14**: `build_alembic_include_filters` + `load_extension_owned_relations` (`pg_depend`) excludes PostGIS system tables cleanly while preserving ordinary `public` tables. For `geometry(Point, 4326)` columns, a thin custom SQLAlchemy `UserDefinedType` (`ST_GeomFromEWKT` on bind, `ST_AsEWKT(col, type_=self)` on column select) paired with an Alembic `compare_type` guard for reflected `NullType` works cleanly on CPython 3.14 without adding `GeoAlchemy2` immediately. Re-evaluate `GeoAlchemy2` in `R1.1` (`ROUTE-01` / `MAP-01`) only if multi-geometry types or complex GiST spatial queries justify the additional dependency.
+- **Alembic & PostGIS on CPython 3.14**: `build_alembic_include_filters` + `load_extension_owned_relations` (`pg_depend`) excludes PostGIS system tables cleanly while preserving ordinary `public` tables. For `geometry(Point, 4326)` columns, a thin custom SQLAlchemy `UserDefinedType` using structural binary EWKB (`ST_GeomFromEWKB` on bind, `ST_AsEWKB(col, type_=self)` on column select, verifying the 2D Point + SRID `4326` header and finite IEEE-754 `float64` coordinates) paired with an Alembic `compare_type` guard for reflected `NullType` works cleanly on CPython 3.14 without adding `GeoAlchemy2` immediately — avoiding text EWKT scientific-notation parsing fragility (e.g., PostGIS 3.5 emits `SRID=4326;POINT(1e-10 10)` for near-zero values) and preserving lossless `float64` precision. Re-evaluate `GeoAlchemy2` in `R1.1` (`ROUTE-01` / `MAP-01`) only if multi-geometry types or complex GiST spatial queries justify the additional dependency.
 
 ## 4. Consequences
 
@@ -90,7 +90,7 @@ Authenticated HTTP requests resolve `(issuer, subject)` to an internal `account_
 
 ## 5. Evidence and Prototype Disposition
 
-Verified on **`2026-12-01`** against real PostgreSQL 17 / PostGIS 3.5 (`travel_partner_test`, leaving shared `travel_partner` dev DB untouched) — full reproducible details in [AUTH-01 & DATA-01 Evidence Report](../spikes/auth-01-data-01-evidence.md) (`7f64694`):
+Verified on **`2026-12-01`–`2026-12-02`** against real PostgreSQL 17 / PostGIS 3.5 (`travel_partner_test`, leaving shared `travel_partner` dev DB untouched) — full reproducible details in [AUTH-01 & DATA-01 Evidence Report](../spikes/auth-01-data-01-evidence.md) (`7f64694` + near-zero EWKB/EWKT fix):
 
 - **180** backend fast tests + **27** PostgreSQL/PostGIS integration tests (**5** new `AUTH-01`/`DATA-01` proof tests + **22** foundation DB tests) passed.
 - Proved 7 consecutive transactions on a `pool_size=1, max_overflow=0` pool (identical `pg_backend_pid()`) across commit, rollback, exception, and task cancellation had zero GUC bleed, and 18 concurrent `asyncio.gather` tasks on `pool_size=2` stayed 100% isolated.

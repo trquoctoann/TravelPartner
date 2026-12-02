@@ -4,8 +4,8 @@
 | --- | --- |
 | Spikes Covered | `AUTH-01` (P0, timebox 1.0 day) & `DATA-01` (P0, timebox 0.5 day), Max WIP 2 |
 | Baseline | `BASE-READY` locally accepted at `a384cc6` |
-| Prototype Commit | `7f64694` (plan commit `1992294`; ADR & report added in this Stage 3 commit) |
-| Actual Verification Window | `2026-12-01 16:18–16:25 +07:00` (Windows host `win32`, CPython `3.14.3` standard GIL, PostgreSQL 17 / PostGIS 3.5 in Docker) |
+| Prototype Commit | `7f64694` (plan `1992294`, initial ADR/report `586f577`, plus this near-zero EWKB/EWKT review fix) |
+| Actual Verification Window | `2026-12-01 16:18–16:25 +07:00` & `2026-12-02 08:18–08:24 +07:00` (Windows host `win32`, CPython `3.14.3` standard GIL, PostgreSQL 17 / PostGIS 3.5 in Docker) |
 | Spike Outcome | **`AUTH-01` PASS (R1 single-owner scope)** · **`DATA-01` PASS** · **`GATE-A-PASSED` STILL NOT PASSED** |
 | Authoritative Decision | [ADR-003: PostgreSQL/PostGIS Data Access and Transaction-Local RLS](../adr/003-postgres-rls-and-data-access.md) |
 
@@ -15,12 +15,12 @@ All commands were executed against the isolated `travel_partner_test` database; 
 
 | Check | Exact Command | Working Directory | Actual Time (`+07:00`) | Observed Result | Status |
 | --- | --- | --- | --- | --- | --- |
-| Backend lint & format | `uv run --no-sync ruff check src tests scripts migrations` & `ruff format --check src tests scripts migrations` | `backend/` | `2026-12-01 16:24` | `All checks passed!`, `83 files already formatted` | **PASS** |
-| Cross-platform `mypy` | `uv run --no-sync mypy --platform linux src tests scripts` & `mypy --platform win32 src tests scripts` | `backend/` | `2026-12-01 16:24` | `Success: no issues found in 80 source files` (both Linux & Windows targets) | **PASS** |
-| OpenAPI drift & repo hygiene | `uv run --no-sync python scripts/export_openapi.py --check` & `python scripts/check_repo_hygiene.py` | `backend/` | `2026-12-01 16:24` | `OpenAPI contract is up to date` (zero production API drift), `Repository hygiene guard passed.` | **PASS** |
-| Fast backend suite (incl. `DbActorContext` unit tests) | `uv run --no-sync pytest -m "not integration" -q` | `backend/` | `2026-12-01 16:23` | `180 passed, 27 deselected in 7.89s` (includes 3 new `test_db_actor_context.py` tests) | **PASS** |
-| Full PostgreSQL 17 / PostGIS 3.5 integration suite (`AUTH-01` + `DATA-01` + foundation) | `uv run --no-sync python scripts/bootstrap_test_db.py` & `uv run --no-sync pytest -m integration -v` | `backend/` | `2026-12-01 16:23` | `27 passed, 180 deselected in 29.61s` (all 5 `AUTH-01`/`DATA-01` integration proofs + all 22 foundation DB tests) | **PASS** |
-| Shared `travel_partner` dev DB invariance | Query `pg_tables` (`schemaname='public'`) on `travel_partner` before and after `pytest -m integration` | `backend/` | `2026-12-01 16:23` | `['alembic_version', 'spatial_ref_sys']` before and after (`DEV_DB_UNTOUCHED_OK`; zero spike tables leaked) | **PASS** |
+| Backend lint & format | `uv run --no-sync ruff check src tests scripts migrations` & `ruff format --check src tests scripts migrations` | `backend/` | `2026-12-02 08:18` | `All checks passed!`, `83 files already formatted` | **PASS** |
+| Cross-platform `mypy` | `uv run --no-sync mypy --platform linux src tests scripts` & `mypy --platform win32 src tests scripts` | `backend/` | `2026-12-02 08:18` | `Success: no issues found in 80 source files` (both Linux & Windows targets) | **PASS** |
+| OpenAPI drift & repo hygiene | `uv run --no-sync python scripts/export_openapi.py --check` & `python scripts/check_repo_hygiene.py` | `backend/` | `2026-12-02 08:18` | `OpenAPI contract is up to date` (zero production API drift), `Repository hygiene guard passed.` | **PASS** |
+| Fast backend suite (incl. `DbActorContext` unit tests) | `uv run --no-sync pytest -m "not integration" -q` | `backend/` | `2026-12-02 08:23` | `180 passed, 27 deselected in 9.09s` (includes 3 `test_db_actor_context.py` tests) | **PASS** |
+| Full PostgreSQL 17 / PostGIS 3.5 integration suite (`AUTH-01` + `DATA-01` + foundation) | `uv run --no-sync python scripts/bootstrap_test_db.py` & `uv run --no-sync pytest -m integration -v` | `backend/` | `2026-12-02 08:23–08:24` | `27 passed, 180 deselected in 37.31s` (all 5 `AUTH-01`/`DATA-01` proofs including near-zero `(1e-10, 10.0)` / `(10.0, -1e-9)` / `(-1e-12, 1e-12)` cold-session EWKB + scientific-notation EWKT + API round-trips + all 22 foundation DB tests) | **PASS** |
+| Shared `travel_partner` dev DB invariance | Query `pg_tables` (`schemaname='public'`) on `travel_partner` before and after `pytest -m integration` | `backend/` | `2026-12-02 08:24` | `['alembic_version', 'spatial_ref_sys']` before and after (`DEV_DB_UNTOUCHED_OK`; zero spike tables leaked; Docker restored stopped) | **PASS** |
 
 To reproduce solely the `AUTH-01` / `DATA-01` proofs on a clean local checkout (with `docker compose up -d --wait` running):
 
@@ -45,7 +45,7 @@ uv run --no-sync pytest tests/unit/test_db_actor_context.py tests/integration/sp
 
 ## 3. Notable Implementation Findings from Real Execution
 
-1. **SQLAlchemy `UserDefinedType.column_expression` requires explicit `type_=self`**: Returning bare `func.ST_AsEWKT(col)` caused SQLAlchemy 2.x to treat the selected column as untyped text and skip `GeometryPoint4326.result_processor()`. Returning `func.ST_AsEWKT(col, type_=self)` cleanly invokes `result_processor` and round-trips `GeoPoint` instances without adding `GeoAlchemy2`.
+1. **Prefer structural EWKB (`ST_AsEWKB` / `ST_GeomFromEWKB`) with explicit `type_=self` over text EWKT**: Returning bare `func.ST_AsEWKB(col)` without `type_=self` skips `UserDefinedType.result_processor()`, and PostGIS 3.5 emits scientific notation in text EWKT for near-zero coordinates (e.g., `SRID=4326;POINT(1e-10 10)`). Using `func.ST_GeomFromEWKB` + `func.ST_AsEWKB(col, type_=self)` decodes lossless IEEE-754 `float64` coordinates directly while validating the 2D Point + SRID `4326` header; `GeoPoint.from_ewkt()` also accepts exponent notation (`[eE][+-]?\d+`) for text diagnostics.
 2. **Alembic reflection of PostGIS `geometry` without `GeoAlchemy2`**: PostgreSQL dialect reflection maps unrecognized `geometry` columns to `NullType`; a 3-line `compare_type` check in Alembic's `env.py` suppresses false-positive diffs while keeping strict type comparison active on all non-PostGIS columns.
 3. **`psycopg` 3 nullable EWKT SQL parameters**: Passing `None` into `CASE WHEN :loc IS NULL ... ST_GeomFromEWKT(:loc)` raises `AmbiguousParameter`; casting explicitly (`ST_GeomFromEWKT(CAST(:loc AS text))`) resolves server-side parameter typing cleanly and returns `NULL` on null input.
 4. **PostgreSQL default grants vs least-privilege `tp_app` tables**: Because `01-roles.sql` sets `ALTER DEFAULT PRIVILEGES FOR ROLE tp_migrator ... GRANT SELECT, INSERT, UPDATE, DELETE ... TO tp_app`, migrations restricting a table to fewer verbs (such as `spike_accounts` `SELECT, INSERT` only or `audit_events`) must explicitly `REVOKE ALL ... FROM PUBLIC, tp_app` before granting exact privileges.

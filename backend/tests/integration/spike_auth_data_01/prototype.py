@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import math
 import re
+import struct
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any
@@ -43,7 +45,12 @@ from travel_partner.platform.audit import AuditWriter, build_audit_event_for_pri
 from travel_partner.platform.models import NAMING_CONVENTION
 from travel_partner.platform.uow import DbActorContext, SqlAlchemyUnitOfWork
 
-_EWKT_POINT_RE = re.compile(r"^SRID=4326;POINT\(([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\)$")
+_EWKT_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_EWKT_POINT_RE = re.compile(rf"^SRID=4326;POINT\(\s*({_EWKT_NUMBER})\s+({_EWKT_NUMBER})\s*\)$")
+# PostGIS EWKB 2D Point type flag with embedded SRID bit (wkbPoint | wkbSRID = 0x20000001).
+_EWKB_POINT_WITH_SRID = 0x20000001
+_EWKB_POINT_SRID_LENGTH = 25
+_WGS84_SRID = 4326
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +60,12 @@ class GeoPoint:
     longitude: float
     latitude: float
 
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.longitude) and math.isfinite(self.latitude)):
+            raise ValueError("GeoPoint coordinates must be finite floating-point numbers.")
+
     def to_ewkt(self) -> str:
-        return f"SRID=4326;POINT({self.longitude} {self.latitude})"
+        return f"SRID=4326;POINT({self.longitude!r} {self.latitude!r})"
 
     @classmethod
     def from_ewkt(cls, raw: str) -> GeoPoint:
@@ -63,9 +74,42 @@ class GeoPoint:
             raise ValueError(f"Unsupported EWKT point format: {raw!r}")
         return cls(longitude=float(match.group(1)), latitude=float(match.group(2)))
 
+    def to_ewkb(self) -> bytes:
+        """Encode as little-endian PostGIS EWKB 2D Point (SRID 4326) with lossless float64."""
+        return struct.pack(
+            "<BII2d",
+            1,
+            _EWKB_POINT_WITH_SRID,
+            _WGS84_SRID,
+            self.longitude,
+            self.latitude,
+        )
+
+    @classmethod
+    def from_ewkb(cls, raw: bytes | bytearray | memoryview) -> GeoPoint:
+        """Decode little- or big-endian PostGIS EWKB 2D Point and verify SRID 4326."""
+        data = bytes(raw)
+        if len(data) != _EWKB_POINT_SRID_LENGTH:
+            raise ValueError(
+                f"Expected {_EWKB_POINT_SRID_LENGTH}-byte EWKB point, got {len(data)} bytes."
+            )
+        byte_order = data[0]
+        if byte_order == 1:
+            endian = "<"
+        elif byte_order == 0:
+            endian = ">"
+        else:
+            raise ValueError(f"Unsupported EWKB byte order marker: {byte_order!r}")
+        geom_type, srid, lon, lat = struct.unpack(f"{endian}II2d", data[1:])
+        if geom_type != _EWKB_POINT_WITH_SRID or srid != _WGS84_SRID:
+            raise ValueError(
+                f"Unsupported EWKB geometry type/SRID: type=0x{geom_type:08x}, srid={srid}"
+            )
+        return cls(longitude=lon, latitude=lat)
+
 
 class GeometryPoint4326(UserDefinedType[GeoPoint]):
-    """Thin SQLAlchemy PostGIS geometry(Point, 4326) type avoiding extra CPython 3.14 deps."""
+    """Thin SQLAlchemy PostGIS geometry(Point, 4326) type using structural EWKB round-trip."""
 
     cache_ok = True
 
@@ -74,30 +118,32 @@ class GeometryPoint4326(UserDefinedType[GeoPoint]):
         return "geometry(Point, 4326)"
 
     def bind_expression(self, bindvalue: Any) -> ColumnElement[Any]:
-        return func.ST_GeomFromEWKT(bindvalue)
+        return func.ST_GeomFromEWKB(bindvalue)
 
     def column_expression(self, col: Any) -> ColumnElement[Any]:
-        return func.ST_AsEWKT(col, type_=self)
+        return func.ST_AsEWKB(col, type_=self)
 
     def bind_processor(self, dialect: Any) -> Any:
         _ = dialect
 
-        def _process(value: GeoPoint | str | None) -> str | None:
+        def _process(value: GeoPoint | bytes | bytearray | memoryview | None) -> bytes | None:
             if value is None:
                 return None
             if isinstance(value, GeoPoint):
-                return value.to_ewkt()
-            return value
+                return value.to_ewkb()
+            return bytes(value)
 
         return _process
 
     def result_processor(self, dialect: Any, coltype: Any) -> Any:
         _ = (dialect, coltype)
 
-        def _process(value: str | None) -> GeoPoint | None:
+        def _process(value: bytes | bytearray | memoryview | str | None) -> GeoPoint | None:
             if value is None:
                 return None
-            return GeoPoint.from_ewkt(value)
+            if isinstance(value, str):
+                return GeoPoint.from_ewkt(value)
+            return GeoPoint.from_ewkb(value)
 
         return _process
 
