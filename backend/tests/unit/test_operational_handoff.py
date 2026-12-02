@@ -53,8 +53,11 @@ def test_required_operational_documents_exist_and_avoid_local_only_links() -> No
         ENGINEERING_DIR / "operations-guide.md",
         ENGINEERING_DIR / "base-ready-evidence.md",
         ENGINEERING_DIR / "adr" / "003-postgres-rls-and-data-access.md",
+        ENGINEERING_DIR / "adr" / "004-sync-protocol-and-offline-engine.md",
         ENGINEERING_DIR / "spikes" / "auth-01-data-01-plan.md",
         ENGINEERING_DIR / "spikes" / "auth-01-data-01-evidence.md",
+        ENGINEERING_DIR / "spikes" / "arch-01-sync-01-plan.md",
+        ENGINEERING_DIR / "spikes" / "arch-01-sync-01-evidence.md",
         ENGINEERING_DIR / "runbooks" / "monitoring-and-alerts.md",
         ENGINEERING_DIR / "runbooks" / "failure-recovery.md",
     )

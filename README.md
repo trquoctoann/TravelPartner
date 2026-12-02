@@ -22,7 +22,10 @@ This repository implements the complete technical foundation (**Batches A–D + 
 
 **Gate Status:**
 - `FND-01`–`FND-14`: implemented and accepted locally; **`BASE-READY`** accepted for local development baseline at `a384cc6` (all documented `NOT RUN` items and Trivy advisories retained in [`engineering/base-ready-evidence.md`](engineering/base-ready-evidence.md)).
-- **Sprint 0 Gate A Discovery (in progress, max WIP 2):** `AUTH-01` & `DATA-01` completed ([ADR-003](engineering/adr/003-postgres-rls-and-data-access.md), [evidence](engineering/spikes/auth-01-data-01-evidence.md)); `ARCH-01` queued next (physical-device prerequisites tracked in the evidence report).
+- **Sprint 0 Gate A Discovery (in progress, max WIP 2):**
+  - `AUTH-01` & `DATA-01`: accepted locally at `bdd1e3d` ([ADR-003](engineering/adr/003-postgres-rls-and-data-access.md), [evidence](engineering/spikes/auth-01-data-01-evidence.md)).
+  - `SYNC-01`: verified locally — ready for owner sign-off ([ADR-004](engineering/adr/004-sync-protocol-and-offline-engine.md), [evidence](engineering/spikes/arch-01-sync-01-evidence.md)).
+  - `ARCH-01`: host Walking Skeleton & Android JS bundle verified; **physical-device exit criterion remains `NOT RUN / BLOCKED ON DEVICE PREREQUISITES`** ([replan & unblock checklist](engineering/spikes/arch-01-sync-01-evidence.md#4-arch-01-physical-device-gap-and-actionable-unblock-replan)).
 - **Not yet passed / pending:** `GATE-A-PASSED` and `R1.0 Walking Skeleton` / business feature slices.
 
 ## Operational Handoff, ADRs, and Runbooks
@@ -33,6 +36,7 @@ This repository implements the complete technical foundation (**Batches A–D + 
 - [Reliability Primitives Contracts](engineering/reliability-contracts.md) — authoritative actor-key derivation, RFC 8785 fingerprinting, idempotency/audit/outbox/job state machines.
 - [BASE-READY Evidence and Gate A Handoff](engineering/base-ready-evidence.md) — `FND-01`–`FND-14` commit traceability, actual wall-clock verification evidence, known gaps / `NOT RUN` register, and Sprint 0 Gate A handoff.
 - [ADR-003: PostgreSQL/PostGIS Data Access and RLS](engineering/adr/003-postgres-rls-and-data-access.md) & [AUTH-01 / DATA-01 Evidence](engineering/spikes/auth-01-data-01-evidence.md) — Sprint 0 RLS under `tp_app`, transaction-local `DbActorContext` UoW seam, constraints/migrations/PostGIS proof, and queued `ARCH-01` prerequisites.
+- [ADR-004: R1 Offline Sync Protocol and Engine](engineering/adr/004-sync-protocol-and-offline-engine.md) & [ARCH-01 / SYNC-01 Evidence](engineering/spikes/arch-01-sync-01-evidence.md) — Custom minimal sync vs PowerSync (`DEC-01`), R1 per-command offline capability matrix, real SQLite 3 + PostgreSQL 17 fault suite, host Walking Skeleton E2E, and physical-device unblock plan.
 
 ## Prerequisites
 
