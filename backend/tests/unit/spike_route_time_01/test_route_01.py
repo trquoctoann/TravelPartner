@@ -2615,3 +2615,145 @@ def test_preview_surfaces_competing_and_partial_overnight_transit_reuse_impacts(
     by_item = {it.item_id: it for it in applied_multi.schedule_items}
     assert by_item["it-multi-d8"].status == "NEEDS_REVIEW"
     assert by_item["it-multi-d12"].status == "SCHEDULED"  # Day 12 stays inside 10..15!
+
+
+def test_promoted_day_trip_booking_reattaches_when_selected_timeline_keeps_day_valid() -> None:
+    """Regression for P2 (re-review of 0f82db2): resolve promoted leg target before reattach."""
+    opt_tk_night = TransitOption(
+        "opt-tk-night",
+        "Overnight Train TYO->KYO (1n)",
+        "TRAIN",
+        segments=(TransitSegment("s-tk-n", "TYO", "KYO", "TRAIN", 420),),
+        overnight_kind="ON_TRANSPORT",
+        overnight_nights=1,
+        estimated_minor=15000,
+    )
+    # Promoting Kyoto Day-Trip (Day 3) splits leg-tyo -> leg-tyo (1..3), leg-kyo-promo,
+    # leg-tyo-ret, leg-kyo-end. Broken transit ilt-tk (TYO->KYO, 1n) is reusable on slot 0
+    # (leg-tyo -> leg-kyo-promo):
+    # - KEEP_IN_NEEDS_REVIEW -> leg-kyo-promo covers Days 3..4 (Day 3 VALID!).
+    # - REUSE                -> leg-kyo-promo shifts to Days 4..5 (Day 3 INVALID!).
+    plan = TripPlan(
+        plan_id="plan-promo-reattach",
+        plan_revision=1,
+        plan_revision_id="plan-promo-reattach-rev-1",
+        trip_state="PLANNING",
+        total_days=8,
+        expected_travelers=1,
+        legs=(
+            TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", start_day=1, end_day=5, nights=4),
+            TripLeg("leg-kyo-end", "KYO", "JP", "Asia/Tokyo", start_day=6, end_day=8, nights=2),
+        ),
+        inter_leg_transits=(
+            InterLegTransit(
+                "ilt-tk",
+                "leg-tyo",
+                "leg-kyo-end",
+                status="SPECIFIED",
+                options=(opt_tk_night,),
+                selected_option_id="opt-tk-night",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=1,
+                departure_day=5,
+                estimated_minor=15000,
+            ),
+        ),
+        day_trips=(DayTripDestination("dt-kyo", "leg-tyo", "KYO", "JP", scheduled_day=3),),
+        bookings=(
+            BookingRecord("hb-kyo-d3", "Kyoto Tea Pass", True, "DAY_TRIP", "dt-kyo", 3),
+            BookingRecord("bk-kyo-soft", "Kyoto Lunch Hold", False, "DAY_TRIP", "dt-kyo", 3),
+        ),
+        schedule_items=(
+            ScheduleItemRecord(
+                "it-kyo-hb",
+                "leg-tyo",
+                "dt-kyo",
+                "Kyoto Tea Ceremony",
+                3,
+                600,
+                720,
+                "HARD_BOOKING",
+                booking_id="hb-kyo-d3",
+            ),
+        ),
+    )
+
+    promo = PromoteDayTripToTripLegCommand(
+        day_trip_id="dt-kyo",
+        new_leg_id="leg-kyo-promo",
+        new_leg_timezone="Asia/Tokyo",
+        nights=1,
+        split_base_leg=True,
+        return_leg_id="leg-tyo-ret",
+    )
+    prev = preview_structure_change(plan, promo, now_utc=NOW_UTC)
+    assert prev.can_proceed_with_decisions
+    assert prev.reusable_broken_transit_ids == ("ilt-tk",)
+    # Expanded preview coverage MUST still surface both Day 3 bookings (since REUSE shifts to 4..5).
+    assert "hb-kyo-d3" in prev.affected_hard_booking_ids
+    assert "bk-kyo-soft" in prev.affected_soft_booking_ids
+
+    # 1. Keeping old transit in review places leg-kyo-promo on Days 3..4:
+    #    REATTACH_IF_VALID MUST succeed and reattach both bookings onto leg-kyo-promo!
+    reattached = apply_structure_change(
+        plan,
+        promo,
+        prev,
+        decisions=StructureChangeDecisions(
+            transit_data_actions=(("ilt-tk", "KEEP_IN_NEEDS_REVIEW"),),
+            hard_booking_actions=(("hb-kyo-d3", "REATTACH_IF_VALID"),),
+        ),
+        now_utc=NOW_UTC,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day) for leg in reattached.legs] == [
+        ("leg-tyo", 1, 3),
+        ("leg-kyo-promo", 3, 4),
+        ("leg-tyo-ret", 4, 5),
+        ("leg-kyo-end", 5, 7),
+    ]
+    bks = {bk.booking_id: bk for bk in reattached.bookings}
+    assert bks["hb-kyo-d3"].status == "ACTIVE"
+    assert (bks["hb-kyo-d3"].target_kind, bks["hb-kyo-d3"].target_id) == ("LEG", "leg-kyo-promo")
+    assert bks["bk-kyo-soft"].status == "ACTIVE"
+    assert (bks["bk-kyo-soft"].target_kind, bks["bk-kyo-soft"].target_id) == (
+        "LEG",
+        "leg-kyo-promo",
+    )
+    assert reattached.schedule_items[0].status == "SCHEDULED"
+    assert reattached.schedule_items[0].leg_id == "leg-kyo-promo"
+
+    # 2. Reusing overnight transit shifts leg-kyo-promo to Days 4..5 (Day 3 outside 4..5):
+    #    REATTACH_IF_VALID MUST fail closed, while KEEP_IN_NEEDS_REVIEW succeeds!
+    with pytest.raises(HardBookingProtectionError) as reuse_reattach_exc:
+        apply_structure_change(
+            plan,
+            promo,
+            prev,
+            decisions=StructureChangeDecisions(
+                transit_data_actions=(("ilt-tk", "REUSE"),),
+                hard_booking_actions=(("hb-kyo-d3", "REATTACH_IF_VALID"),),
+            ),
+            now_utc=NOW_UTC,
+        )
+    assert reuse_reattach_exc.value.code == "HARD_BOOKING_REATTACH_INVALID"
+
+    reviewed = apply_structure_change(
+        plan,
+        promo,
+        prev,
+        decisions=StructureChangeDecisions(
+            transit_data_actions=(("ilt-tk", "REUSE"),),
+            hard_booking_actions=(("hb-kyo-d3", "KEEP_IN_NEEDS_REVIEW"),),
+        ),
+        now_utc=NOW_UTC,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day) for leg in reviewed.legs] == [
+        ("leg-tyo", 1, 3),
+        ("leg-kyo-promo", 4, 5),
+        ("leg-tyo-ret", 5, 6),
+        ("leg-kyo-end", 6, 8),
+    ]
+    rev_bks = {bk.booking_id: bk for bk in reviewed.bookings}
+    assert rev_bks["hb-kyo-d3"].status == "NEEDS_REVIEW"
+    assert rev_bks["bk-kyo-soft"].status == "NEEDS_REVIEW"
+    assert reviewed.schedule_items[0].status == "NEEDS_REVIEW"

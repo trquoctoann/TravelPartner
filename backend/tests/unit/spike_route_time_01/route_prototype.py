@@ -3241,41 +3241,34 @@ def _apply_booking_decisions(
     valid_day_trips_by_id: dict[str, DayTripDestination] | None = None,
     schedule_items: tuple[ScheduleItemRecord, ...] = (),
     reattach_day_trip_to_leg: tuple[str, str] | None = None,
+    promoted_day_trip_targets: dict[str, str] | None = None,
     merged_leg_redirects: dict[str, str] | None = None,
     total_days: int | None = None,
 ) -> tuple[BookingRecord, ...]:
     affected_hard_set = set(affected_hard_ids)
     affected_soft_set = set(affected_soft_ids)
     redirects = merged_leg_redirects or {}
+    dt_to_leg: dict[str, str] = dict(promoted_day_trip_targets or {})
+    if reattach_day_trip_to_leg is not None:
+        dt_to_leg[reattach_day_trip_to_leg[0]] = reattach_day_trip_to_leg[1]
     legs_map = valid_legs_by_id or {}
     transits_map = valid_transits_by_id or {}
     boundaries_map = valid_boundaries_by_id or {}
     day_trips_map = valid_day_trips_by_id or {}
     updated: list[BookingRecord] = []
     for bk in bookings:
-        if (
-            reattach_day_trip_to_leg is not None
-            and bk.status == "ACTIVE"
-            and bk.target_kind == "DAY_TRIP"
-            and bk.target_id == reattach_day_trip_to_leg[0]
-        ):
-            promo_leg = legs_map.get(reattach_day_trip_to_leg[1])
-            promo_day_ok = promo_leg is not None and (
-                bk.scheduled_day is None
-                or promo_leg.start_day <= bk.scheduled_day <= promo_leg.end_day
-            )
-            if promo_day_ok and bk.booking_id not in affected_hard_set:
-                updated.append(
-                    replace(bk, target_kind="LEG", target_id=reattach_day_trip_to_leg[1])
-                )
-                continue
+        effective_kind: BookingTargetKind = bk.target_kind
+        effective_id = bk.target_id
+        if bk.status == "ACTIVE" and bk.target_kind == "DAY_TRIP" and bk.target_id in dt_to_leg:
+            effective_kind = "LEG"
+            promoted_leg_id = dt_to_leg[bk.target_id]
+            effective_id = redirects.get(promoted_leg_id, promoted_leg_id)
+        elif bk.target_kind == "LEG":
+            effective_id = redirects.get(bk.target_id, bk.target_id)
 
-        resolved_leg_id = (
-            redirects.get(bk.target_id, bk.target_id) if bk.target_kind == "LEG" else bk.target_id
-        )
         leg_window_ok = True
-        if bk.target_kind == "LEG" and resolved_leg_id in legs_map:
-            target_leg = legs_map[resolved_leg_id]
+        if effective_kind == "LEG" and effective_id in legs_map:
+            target_leg = legs_map[effective_id]
             if bk.scheduled_day is not None:
                 leg_window_ok = target_leg.start_day <= bk.scheduled_day <= target_leg.end_day
             if leg_window_ok:
@@ -3291,21 +3284,21 @@ def _apply_booking_decisions(
 
         transit_day_ok = True
         if (
-            bk.target_kind == "TRANSIT"
-            and bk.target_id in transits_map
+            effective_kind == "TRANSIT"
+            and effective_id in transits_map
             and bk.scheduled_day is not None
         ):
-            target_tr = transits_map[bk.target_id]
+            target_tr = transits_map[effective_id]
             if target_tr.departure_day is not None:
                 transit_day_ok = bk.scheduled_day == target_tr.departure_day
 
         boundary_day_ok = True
         if (
-            bk.target_kind == "BOUNDARY_TRANSIT"
-            and bk.target_id in boundaries_map
+            effective_kind == "BOUNDARY_TRANSIT"
+            and effective_id in boundaries_map
             and bk.scheduled_day is not None
         ):
-            target_bt = boundaries_map[bk.target_id]
+            target_bt = boundaries_map[effective_id]
             bt_leg = legs_map.get(target_bt.leg_id)
             if bt_leg is not None:
                 eff_total_days = (
@@ -3319,11 +3312,11 @@ def _apply_booking_decisions(
 
         day_trip_day_ok = True
         if (
-            bk.target_kind == "DAY_TRIP"
-            and bk.target_id in day_trips_map
+            effective_kind == "DAY_TRIP"
+            and effective_id in day_trips_map
             and bk.scheduled_day is not None
         ):
-            target_dt = day_trips_map[bk.target_id]
+            target_dt = day_trips_map[effective_id]
             base_leg = legs_map.get(target_dt.base_leg_id)
             if (
                 base_leg is None
@@ -3336,21 +3329,22 @@ def _apply_booking_decisions(
                 day_trip_day_ok = False
 
         target_still_valid = (
-            (bk.target_kind == "LEG" and resolved_leg_id in valid_leg_ids and leg_window_ok)
+            (effective_kind == "LEG" and effective_id in valid_leg_ids and leg_window_ok)
             or (
-                bk.target_kind == "TRANSIT" and bk.target_id in valid_transit_ids and transit_day_ok
+                effective_kind == "TRANSIT" and effective_id in valid_transit_ids and transit_day_ok
             )
             or (
-                bk.target_kind == "BOUNDARY_TRANSIT"
-                and bk.target_id in valid_boundary_ids
+                effective_kind == "BOUNDARY_TRANSIT"
+                and effective_id in valid_boundary_ids
                 and boundary_day_ok
             )
             or (
-                bk.target_kind == "DAY_TRIP"
-                and bk.target_id in valid_day_trip_ids
+                effective_kind == "DAY_TRIP"
+                and effective_id in valid_day_trip_ids
                 and day_trip_day_ok
             )
         )
+        target_changed = (effective_kind, effective_id) != (bk.target_kind, bk.target_id)
 
         if bk.booking_id in affected_hard_set:
             action = decisions.booking_action(bk.booking_id)
@@ -3371,8 +3365,8 @@ def _apply_booking_decisions(
                         f"HardBooking {bk.booking_id} target {bk.target_id} is no longer valid "
                         "for its booked day or target.",
                     )
-                if bk.target_kind == "LEG" and resolved_leg_id != bk.target_id:
-                    updated.append(replace(bk, target_id=resolved_leg_id))
+                if target_changed:
+                    updated.append(replace(bk, target_kind=effective_kind, target_id=effective_id))
                 else:
                     updated.append(bk)
             else:
@@ -3387,14 +3381,7 @@ def _apply_booking_decisions(
                     )
                 )
         elif bk.booking_id in affected_soft_set:
-            if (
-                bk.target_kind == "LEG"
-                and resolved_leg_id != bk.target_id
-                and resolved_leg_id in valid_leg_ids
-                and leg_window_ok
-            ):
-                updated.append(replace(bk, target_id=resolved_leg_id))
-            elif not target_still_valid:
+            if not target_still_valid:
                 updated.append(replace(bk, status="NEEDS_REVIEW"))
                 review_entries.append(
                     NeedsReviewEntry(
@@ -3405,10 +3392,15 @@ def _apply_booking_decisions(
                         original_target_id=bk.target_id,
                     )
                 )
+            elif target_changed:
+                updated.append(replace(bk, target_kind=effective_kind, target_id=effective_id))
             else:
                 updated.append(bk)
         else:
-            updated.append(bk)
+            if target_changed and target_still_valid:
+                updated.append(replace(bk, target_kind=effective_kind, target_id=effective_id))
+            else:
+                updated.append(bk)
     return tuple(updated)
 
 
@@ -3502,6 +3494,7 @@ def apply_structure_change(
     new_wishlist = list(plan.wishlist_place_ids)
     new_total_days = fresh_preview.resulting_total_days
     merged_leg_redirects: dict[str, str] = {}
+    promoted_day_trip_targets: dict[str, str] = {}
     removed_leg_ids: set[str] = set()
     removed_day_trip_hard_items: list[ScheduleItemRecord] = []
     leg_structure_changed = False
@@ -3559,6 +3552,7 @@ def apply_structure_change(
                 )
             elif dt_decision.action == "PROMOTE_TO_LEG":
                 promo_id = dt_decision.promoted_leg_id or f"leg-from-{dt.day_trip_id}"
+                promoted_day_trip_targets[dt.day_trip_id] = promo_id
                 promoted_from_removed.append(
                     TripLeg(
                         leg_id=promo_id,
@@ -3955,6 +3949,7 @@ def apply_structure_change(
         valid_day_trips_by_id={dt.day_trip_id: dt for dt in new_day_trips},
         schedule_items=tuple(it for it in plan.schedule_items if it.status == "SCHEDULED"),
         reattach_day_trip_to_leg=reattach_dt_to_leg,
+        promoted_day_trip_targets=promoted_day_trip_targets,
         merged_leg_redirects=merged_leg_redirects,
         total_days=new_total_days,
     )
