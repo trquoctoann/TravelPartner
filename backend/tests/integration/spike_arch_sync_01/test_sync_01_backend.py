@@ -632,13 +632,20 @@ async def test_optimistic_concurrency_conflict_and_tombstone_lifecycle(
         assert post_del.status_code == 409
         assert post_del.json()["server_snapshot"]["deleted_at"] is not None
 
-        # Change feed includes explicit TOMBSTONE; snapshot omits tombstoned trip.
+        # Change feed includes explicit TOMBSTONE; snapshot omits active item but preserves
+        # non-sensitive deletion version in tombstones to prevent resurrection on stale replay.
         feed = (await client.get("/_spike/sync/changes", headers=h)).json()
         assert feed["changes"][-1]["change_type"] == "TOMBSTONE"
         assert feed["changes"][-1]["origin_operation_id"] == del_op
 
         snap = (await client.get("/_spike/sync/snapshot", headers=h)).json()
         assert snap["items"] == []
+        assert len(snap["tombstones"]) == 1
+        tombstone = snap["tombstones"][0]
+        assert tombstone["id"] == str(trip_id)
+        assert tombstone["version"] == 3
+        assert tombstone["deleted_at"] is not None
+        assert set(tombstone.keys()) == {"id", "scope_id", "version", "deleted_at", "updated_at"}
 
 
 async def test_120_day_offline_cutoff_protocol_version_and_180_day_replay(
@@ -817,6 +824,7 @@ async def test_cursor_pagination_compaction_410_and_snapshot_checksum(
             snapshot_cursor=snap["snapshot_cursor"],
             authorized_scopes=snap["authorized_scopes"],
             items=snap["items"],
+            tombstones=snap["tombstones"],
         )
 
         catchup = await client.get(
@@ -1520,3 +1528,170 @@ async def test_reversed_concurrent_commits_never_skip_after_snapshot_catchup(
             ev["scope_id"] for ev in catchup["entitlement_events"] if ev["status"] == "REVOKED"
         ]
         assert scope_0 in revoked_scopes
+
+
+async def test_snapshot_preserves_tombstone_version_across_paginated_catchup(
+    spike_sync_engines: tuple[AsyncEngine, AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Snapshot taken behind committed history preserves deletion version against older UPSERTs."""
+    _, migrator_engine, session_factory = spike_sync_engines
+    now = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=2)
+    clock = FixedClock(now)
+    account_a_id, _, sub_a, _ = await _seed_two_accounts(migrator_engine, now=now)
+    private_key, jwk_dict = _make_rsa_keypair()
+    token_a = _sign_token(private_key, subject=sub_a, now=now)
+    app = _build_spike_app(
+        session_factory=session_factory,
+        clock=clock,
+        jwk_dict=jwk_dict,
+    )
+
+    principal_a = Principal(
+        issuer=SPIKE_ISSUER,
+        subject=sub_a,
+        scopes=frozenset({"trips:read", "trips:write"}),
+        internal_account_id=str(account_a_id),
+    )
+    ctx_a = DbActorContext.from_principal(principal_a)
+    hold_trip_id = uuid4()
+    deleted_trip_id = uuid4()
+    active_trip_id = uuid4()
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        h_a = {"Authorization": f"Bearer {token_a}"}
+
+        # Hold open an earlier uncommitted Tx A so /snapshot anchors snapshot_cursor BEFORE Tx B/C.
+        async with SqlAlchemyUnitOfWork(session_factory, actor_context=ctx_a) as uow_hold:
+            hold_scope = trip_scope_id(hold_trip_id)
+            uow_hold.session.add(
+                SpikeSyncMembershipModel(
+                    scope_id=hold_scope,
+                    account_id=account_a_id,
+                    role="OWNER",
+                    status="ACTIVE",
+                    scope_version=1,
+                    key_epoch=1,
+                    updated_at=now,
+                )
+            )
+            await uow_hold.session.flush()
+            uow_hold.session.add(
+                SpikeSyncTripModel(
+                    id=hold_trip_id,
+                    owner_account_id=account_a_id,
+                    scope_id=hold_scope,
+                    title="Earlier Uncommitted Trip",
+                    destination="Dalat",
+                    notes="",
+                    version=1,
+                    deleted_at=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await uow_hold.session.flush()
+
+            # Create deleted_trip (v1), active_trip (v1), then delete deleted_trip (v2).
+            assert (
+                await client.post(
+                    "/_spike/sync/commands",
+                    headers=h_a,
+                    json={
+                        "operation_id": f"spike-sync-del-create-{uuid4().hex[:8]}",
+                        "device_id": "dev-a",
+                        "sync_protocol_version": 1,
+                        "command_type": "trip.create",
+                        "entity_id": str(deleted_trip_id),
+                        "base_version": None,
+                        "client_created_at": now.isoformat(),
+                        "payload": {
+                            "title": "Soon Deleted Trip",
+                            "destination": "Can Tho",
+                            "notes": "SENSITIVE_DELETED_NOTE",
+                        },
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await client.post(
+                    "/_spike/sync/commands",
+                    headers=h_a,
+                    json={
+                        "operation_id": f"spike-sync-act-create-{uuid4().hex[:8]}",
+                        "device_id": "dev-a",
+                        "sync_protocol_version": 1,
+                        "command_type": "trip.create",
+                        "entity_id": str(active_trip_id),
+                        "base_version": None,
+                        "client_created_at": now.isoformat(),
+                        "payload": {
+                            "title": "Active Trip",
+                            "destination": "Hanoi",
+                            "notes": "Visible",
+                        },
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await client.post(
+                    "/_spike/sync/commands",
+                    headers=h_a,
+                    json={
+                        "operation_id": f"spike-sync-del-rm-{uuid4().hex[:8]}",
+                        "device_id": "dev-a",
+                        "sync_protocol_version": 1,
+                        "command_type": "trip.delete",
+                        "entity_id": str(deleted_trip_id),
+                        "base_version": 1,
+                        "client_created_at": now.isoformat(),
+                        "payload": {},
+                    },
+                )
+            ).status_code == 200
+
+            # Snapshot while uow_hold is open -> snapshot_cursor is "0:0" (before all 3),
+            # yet snapshot MUST carry deletion version (2) in tombstones without deleted text.
+            snap_resp = await client.get("/_spike/sync/snapshot", headers=h_a)
+            assert snap_resp.status_code == 200
+            assert "SENSITIVE_DELETED_NOTE" not in snap_resp.text
+            snap = snap_resp.json()
+            assert snap["snapshot_cursor"] == "0:0"
+            assert [item["id"] for item in snap["items"]] == [str(active_trip_id)]
+            assert len(snap["tombstones"]) == 1
+            assert snap["tombstones"][0]["id"] == str(deleted_trip_id)
+            assert snap["tombstones"][0]["version"] == 2
+            assert snap["checksum_sha256"] == compute_snapshot_checksum(
+                snapshot_cursor=snap["snapshot_cursor"],
+                authorized_scopes=snap["authorized_scopes"],
+                items=snap["items"],
+                tombstones=snap["tombstones"],
+            )
+            # Tampering with tombstones invalidates the snapshot checksum.
+            assert snap["checksum_sha256"] != compute_snapshot_checksum(
+                snapshot_cursor=snap["snapshot_cursor"],
+                authorized_scopes=snap["authorized_scopes"],
+                items=snap["items"],
+                tombstones=[],
+            )
+
+            await uow_hold.rollback()
+
+        # Paginated catch-up (limit=1) replays UPSERT v1 on page 1 before TOMBSTONE v2 on page 3;
+        # the snapshot's tombstone version (2 > 1) prevents resurrection.
+        page1 = (
+            await client.get(
+                f"/_spike/sync/changes?cursor={snap['snapshot_cursor']}&limit=1",
+                headers=h_a,
+            )
+        ).json()
+        assert page1["has_more"] is True
+        assert page1["changes"][0]["entity_id"] == str(deleted_trip_id)
+        assert page1["changes"][0]["change_type"] == "UPSERT"
+        assert page1["changes"][0]["entity_version"] == 1
+        assert page1["changes"][0]["entity_version"] < snap["tombstones"][0]["version"]

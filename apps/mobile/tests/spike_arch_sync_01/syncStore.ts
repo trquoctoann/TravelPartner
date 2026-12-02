@@ -83,12 +83,21 @@ export interface AuthorizedScopeDto {
   readonly key_epoch: number;
 }
 
+export interface SnapshotTombstoneDto {
+  readonly id: string;
+  readonly scope_id: string;
+  readonly version: number;
+  readonly deleted_at: string;
+  readonly updated_at: string;
+}
+
 export interface SnapshotResponseDto {
   readonly protocol_version: number;
   readonly snapshot_cursor: string;
   readonly latest_control_cursor: string;
   readonly authorized_scopes: readonly AuthorizedScopeDto[];
   readonly items: readonly TripRecord[];
+  readonly tombstones: readonly SnapshotTombstoneDto[];
   readonly checksum_sha256: string;
   readonly generated_at: string;
 }
@@ -163,6 +172,7 @@ export function computeSnapshotChecksum(snapshot: {
   snapshot_cursor: string;
   authorized_scopes: readonly AuthorizedScopeDto[];
   items: readonly TripRecord[];
+  tombstones?: readonly SnapshotTombstoneDto[];
 }): string {
   const canonical = canonicalizeJson({
     authorized_scopes: snapshot.authorized_scopes.map((scope) => ({
@@ -181,6 +191,13 @@ export function computeSnapshotChecksum(snapshot: {
       version: item.version,
     })),
     snapshot_cursor: snapshot.snapshot_cursor,
+    tombstones: (snapshot.tombstones ?? []).map((tombstone) => ({
+      deleted_at: tombstone.deleted_at,
+      id: tombstone.id,
+      scope_id: tombstone.scope_id,
+      updated_at: tombstone.updated_at,
+      version: tombstone.version,
+    })),
   });
   return crypto.createHash("sha256").update(canonical, "utf-8").digest("hex");
 }
@@ -524,12 +541,18 @@ export class SyncStore {
   }
 
   private async upsertServerTripInTx(trip: TripRecord): Promise<void> {
-    const existing = await this.db.getFirstAsync<{ version: number }>(
-      "SELECT version FROM server_trips WHERE id = ?",
+    const existing = await this.db.getFirstAsync<{ version: number; deleted_at: string | null }>(
+      "SELECT version, deleted_at FROM server_trips WHERE id = ?",
       trip.id
     );
-    if (existing && existing.version > trip.version) {
-      return;
+    if (existing) {
+      if (existing.version > trip.version) {
+        return;
+      }
+      // Never resurrect a tombstoned trip from an equal-or-older non-tombstone replay.
+      if (existing.deleted_at !== null && trip.deleted_at === null && existing.version >= trip.version) {
+        return;
+      }
     }
     await this.db.runAsync(
       "INSERT INTO server_trips (id, scope_id, title, destination, notes, version, deleted_at, updated_at) " +
@@ -863,6 +886,29 @@ export class SyncStore {
           item.version,
           item.deleted_at,
           item.updated_at
+        );
+      }
+      // Stage minimal tombstone deletion versions so replayed older UPSERTs during catch-up
+      // cannot resurrect deleted trips even across paginated or interrupted pulls.
+      for (const tombstone of snapshot.tombstones ?? []) {
+        await this.db.runAsync(
+          "INSERT INTO staging_snapshot_trips " +
+            "(id, scope_id, title, destination, notes, version, deleted_at, updated_at) " +
+            "VALUES (?, ?, '[deleted]', '[deleted]', '', ?, ?, ?) " +
+            "ON CONFLICT(id) DO UPDATE SET " +
+            "scope_id = excluded.scope_id, " +
+            "title = '[deleted]', " +
+            "destination = '[deleted]', " +
+            "notes = '', " +
+            "version = excluded.version, " +
+            "deleted_at = excluded.deleted_at, " +
+            "updated_at = excluded.updated_at " +
+            "WHERE excluded.version >= staging_snapshot_trips.version",
+          tombstone.id,
+          tombstone.scope_id,
+          tombstone.version,
+          tombstone.deleted_at,
+          tombstone.updated_at
         );
       }
 

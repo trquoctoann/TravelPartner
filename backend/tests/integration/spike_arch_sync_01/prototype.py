@@ -315,6 +315,19 @@ def serialize_trip_dto(trip: SpikeSyncTripModel) -> dict[str, Any]:
     }
 
 
+def serialize_tombstone_dto(trip: SpikeSyncTripModel) -> dict[str, Any]:
+    """Minimal non-sensitive deletion marker preserving deletion version against stale replay."""
+    if trip.deleted_at is None:
+        raise ValueError("Cannot serialize an active trip as a tombstone.")
+    return {
+        "id": str(trip.id),
+        "scope_id": trip.scope_id,
+        "version": int(trip.version),
+        "deleted_at": trip.deleted_at.astimezone(UTC).isoformat(),
+        "updated_at": trip.updated_at.astimezone(UTC).isoformat(),
+    }
+
+
 def serialize_entitlement_event(event: SpikeEntitlementEventModel) -> dict[str, Any]:
     return {
         "control_seq": int(event.control_seq),
@@ -347,12 +360,14 @@ def compute_snapshot_checksum(
     snapshot_cursor: str,
     authorized_scopes: list[dict[str, Any]],
     items: list[dict[str, Any]],
+    tombstones: list[dict[str, Any]] | None = None,
 ) -> str:
     canonical = canonicalize_jcs(
         {
             "authorized_scopes": authorized_scopes,
             "items": items,
             "snapshot_cursor": snapshot_cursor,
+            "tombstones": tombstones if tombstones is not None else [],
         }
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -1173,19 +1188,21 @@ def create_spike_sync_router(
                 for m in memberships
             ]
 
-            trips = (
+            all_trips = (
                 await uow.session.scalars(
-                    select(SpikeSyncTripModel)
-                    .where(SpikeSyncTripModel.deleted_at.is_(None))
-                    .order_by(SpikeSyncTripModel.id.asc())
+                    select(SpikeSyncTripModel).order_by(SpikeSyncTripModel.id.asc())
                 )
             ).all()
-            items = [serialize_trip_dto(trip) for trip in trips]
+            items = [serialize_trip_dto(trip) for trip in all_trips if trip.deleted_at is None]
+            tombstones = [
+                serialize_tombstone_dto(trip) for trip in all_trips if trip.deleted_at is not None
+            ]
 
         checksum = compute_snapshot_checksum(
             snapshot_cursor=snapshot_cursor,
             authorized_scopes=authorized_scopes,
             items=items,
+            tombstones=tombstones,
         )
         return JSONResponse(
             status_code=status.HTTP_200_OK,
@@ -1195,6 +1212,7 @@ def create_spike_sync_router(
                 "latest_control_cursor": latest_control_cursor,
                 "authorized_scopes": authorized_scopes,
                 "items": items,
+                "tombstones": tombstones,
                 "checksum_sha256": checksum,
                 "generated_at": clock.now().astimezone(UTC).isoformat(),
             },

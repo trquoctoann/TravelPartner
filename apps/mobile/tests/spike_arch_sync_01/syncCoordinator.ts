@@ -4,6 +4,7 @@ import {
   type SnapshotResponseDto,
   type SyncStore,
   type TripRecord,
+  compareCursor,
 } from "./syncStore";
 
 export interface SyncCoordinatorOptions {
@@ -15,10 +16,17 @@ export interface SyncCoordinatorOptions {
   readonly protocolVersion?: number;
   readonly correlationIdPrefix?: string;
   readonly nowIso?: () => string;
+  readonly maxPullPages?: number;
 }
 
 export interface SyncCycleOutcome {
-  readonly status: "OK" | "RETRY_LATER" | "REAUTH_REQUIRED" | "UPGRADE_REQUIRED" | "OFFLINE";
+  readonly status:
+    | "OK"
+    | "PARTIAL_PULL"
+    | "RETRY_LATER"
+    | "REAUTH_REQUIRED"
+    | "UPGRADE_REQUIRED"
+    | "OFFLINE";
   readonly pushedCount: number;
   readonly replayedCount: number;
   readonly conflictCount: number;
@@ -26,6 +34,7 @@ export interface SyncCycleOutcome {
   readonly pulledChangeCount: number;
   readonly controlEventCount: number;
   readonly resyncedFromSnapshot: boolean;
+  readonly hasMore?: boolean;
   readonly retryAfterSeconds?: number;
 }
 
@@ -86,6 +95,7 @@ export class SyncCoordinator {
   private readonly protocolVersion: number;
   private readonly correlationIdPrefix: string;
   private readonly nowIso: () => string;
+  private readonly maxPullPages: number;
   private reqCounter = 0;
 
   constructor(private readonly options: SyncCoordinatorOptions) {
@@ -94,6 +104,7 @@ export class SyncCoordinator {
     this.protocolVersion = options.protocolVersion ?? 1;
     this.correlationIdPrefix = options.correlationIdPrefix ?? "mob-sync";
     this.nowIso = options.nowIso ?? (() => new Date().toISOString());
+    this.maxPullPages = Math.max(1, options.maxPullPages ?? 200);
   }
 
   private nextCorrelationId(): string {
@@ -115,10 +126,11 @@ export class SyncCoordinator {
   }
 
   async pullOnce(): Promise<{
-    status: "OK" | "REAUTH_REQUIRED" | "UPGRADE_REQUIRED" | "OFFLINE";
+    status: "OK" | "PARTIAL_PULL" | "REAUTH_REQUIRED" | "UPGRADE_REQUIRED" | "OFFLINE";
     pulledChangeCount: number;
     controlEventCount: number;
     resyncedFromSnapshot: boolean;
+    hasMore: boolean;
   }> {
     const headers = await this.buildAuthHeaders();
     if (!headers) {
@@ -127,14 +139,17 @@ export class SyncCoordinator {
         pulledChangeCount: 0,
         controlEventCount: 0,
         resyncedFromSnapshot: false,
+        hasMore: false,
       };
     }
 
     let pulledChangeCount = 0;
     let controlEventCount = 0;
     let resyncedFromSnapshot = false;
+    let hasMore = false;
+    let fetchedPages = 0;
 
-    for (let page = 0; page < 20; page += 1) {
+    while (fetchedPages < this.maxPullPages) {
       const cursor = await this.options.store.getCursor();
       const controlCursor = await this.options.store.getControlCursor();
       const url =
@@ -154,6 +169,7 @@ export class SyncCoordinator {
           pulledChangeCount,
           controlEventCount,
           resyncedFromSnapshot,
+          hasMore,
         };
       }
 
@@ -164,6 +180,7 @@ export class SyncCoordinator {
           pulledChangeCount,
           controlEventCount,
           resyncedFromSnapshot,
+          hasMore,
         };
       }
       if (response.status === 426) {
@@ -173,9 +190,13 @@ export class SyncCoordinator {
           pulledChangeCount,
           controlEventCount,
           resyncedFromSnapshot,
+          hasMore,
         };
       }
       if (response.status === 410) {
+        if (resyncedFromSnapshot) {
+          throw new Error("Server returned repeated 410 SYNC_CURSOR_EXPIRED after snapshot resync.");
+        }
         const problem = (await response.json()) as ProblemJson;
         if (problem.entitlement_events && problem.entitlement_events.length > 0) {
           await this.options.store.applyEntitlementControlEvents(
@@ -191,10 +212,11 @@ export class SyncCoordinator {
             pulledChangeCount,
             controlEventCount,
             resyncedFromSnapshot,
+            hasMore,
           };
         }
         resyncedFromSnapshot = true;
-        // Continue loop to perform incremental catch-up from snapshot_cursor.
+        // Continue loop to perform incremental catch-up from snapshot_cursor without spending a page.
         continue;
       }
       if (!response.ok) {
@@ -202,6 +224,9 @@ export class SyncCoordinator {
       }
 
       const body = (await response.json()) as PullChangesDto;
+      if (body.has_more && compareCursor(body.next_cursor, cursor) <= 0) {
+        throw new Error("Sync pull reported has_more=true without advancing cursor.");
+      }
       await this.options.store.applyPullBatch({
         entitlementEvents: body.entitlement_events,
         nextControlCursor: body.next_control_cursor,
@@ -211,16 +236,19 @@ export class SyncCoordinator {
       await this.options.store.setMeta("auth_state", "AUTHENTICATED");
       controlEventCount += body.entitlement_events.length;
       pulledChangeCount += body.changes.length;
-      if (!body.has_more) {
+      fetchedPages += 1;
+      hasMore = body.has_more;
+      if (!hasMore) {
         break;
       }
     }
 
     return {
-      status: "OK",
+      status: hasMore ? "PARTIAL_PULL" : "OK",
       pulledChangeCount,
       controlEventCount,
       resyncedFromSnapshot,
+      hasMore,
     };
   }
 
@@ -448,6 +476,7 @@ export class SyncCoordinator {
         pulledChangeCount: firstPull.pulledChangeCount,
         controlEventCount: firstPull.controlEventCount,
         resyncedFromSnapshot: firstPull.resyncedFromSnapshot,
+        hasMore: firstPull.hasMore,
       };
     }
 
@@ -462,6 +491,7 @@ export class SyncCoordinator {
         pulledChangeCount: firstPull.pulledChangeCount,
         controlEventCount: firstPull.controlEventCount,
         resyncedFromSnapshot: firstPull.resyncedFromSnapshot,
+        hasMore: false,
         retryAfterSeconds: push.retryAfterSeconds,
       };
     }
@@ -476,6 +506,7 @@ export class SyncCoordinator {
       pulledChangeCount: firstPull.pulledChangeCount + secondPull.pulledChangeCount,
       controlEventCount: firstPull.controlEventCount + secondPull.controlEventCount,
       resyncedFromSnapshot: firstPull.resyncedFromSnapshot || secondPull.resyncedFromSnapshot,
+      hasMore: secondPull.hasMore,
     };
   }
 }

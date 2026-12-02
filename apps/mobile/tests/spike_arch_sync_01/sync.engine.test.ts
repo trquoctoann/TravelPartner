@@ -46,6 +46,7 @@ class FaultInjectableSyncServer {
   rejectWith401 = false;
   nextCommandInProgressRetryAfter: number | null = null;
   nextCommandIdempotencyMismatch = false;
+  forcedSnapshotCursor: string | null = null;
   nowIso = "2026-12-02T02:00:00.000Z";
   pushedCommands: MockCommandPayload[] = [];
 
@@ -115,6 +116,40 @@ class FaultInjectableSyncServer {
       occurred_at: this.nowIso,
     });
     return updated;
+  }
+
+  deleteTripOnServer(tripId: string, opId: string): TripRecord {
+    const existing = this.trips.get(tripId);
+    if (!existing) {
+      throw new Error(`Trip ${tripId} not found`);
+    }
+    const xid = this.allocXid();
+    const deleted: TripRecord = {
+      ...existing,
+      version: existing.version + 1,
+      deleted_at: this.nowIso,
+      updated_at: this.nowIso,
+    };
+    this.trips.set(tripId, deleted);
+    this.nextChangeSeq += 1;
+    this.changes.push({
+      change_seq: this.nextChangeSeq,
+      cursor: `${xid}:${this.nextChangeSeq}`,
+      scope_id: deleted.scope_id,
+      entity_type: "trip",
+      entity_id: deleted.id,
+      change_type: "TOMBSTONE",
+      entity_version: deleted.version,
+      origin_operation_id: opId,
+      payload: {
+        id: deleted.id,
+        scope_id: deleted.scope_id,
+        version: deleted.version,
+        deleted_at: deleted.deleted_at,
+      },
+      occurred_at: this.nowIso,
+    });
+    return deleted;
   }
 
   revokeScopeOnServer(scopeId: string): void {
@@ -357,6 +392,7 @@ class FaultInjectableSyncServer {
         }
 
         // Domain RLS filters out changes for REVOKED scopes while still returning control events.
+        const limit = Math.max(1, Number(url.searchParams.get("limit") ?? "50"));
         const visibleChanges = this.changes.filter((ch) => {
           if (compareCursor(ch.cursor, cursor) <= 0) {
             return false;
@@ -364,16 +400,17 @@ class FaultInjectableSyncServer {
           const scope = this.scopes.get(ch.scope_id);
           return scope?.status === "ACTIVE";
         });
-        const nextCursor =
-          visibleChanges.length > 0 ? visibleChanges[visibleChanges.length - 1]!.cursor : cursor;
+        const page = visibleChanges.slice(0, limit);
+        const hasMore = visibleChanges.length > limit;
+        const nextCursor = page.length > 0 ? page[page.length - 1]!.cursor : cursor;
         return new Response(
           JSON.stringify({
             protocol_version: 1,
             entitlement_events: pendingControl,
             next_control_cursor: nextControlCursor,
-            changes: visibleChanges,
+            changes: page,
             next_cursor: nextCursor,
-            has_more: false,
+            has_more: hasMore,
             server_time: this.nowIso,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } }
@@ -393,12 +430,23 @@ class FaultInjectableSyncServer {
         const items = Array.from(this.trips.values())
           .filter((t) => t.deleted_at === null && activeScopeSet.has(t.scope_id))
           .sort((a, b) => a.id.localeCompare(b.id));
+        const tombstones = Array.from(this.trips.values())
+          .filter((t) => t.deleted_at !== null && activeScopeSet.has(t.scope_id))
+          .sort((a, b) => a.id.localeCompare(b.id))
+          .map((t) => ({
+            id: t.id,
+            scope_id: t.scope_id,
+            version: t.version,
+            deleted_at: t.deleted_at!,
+            updated_at: t.updated_at,
+          }));
         const latestChangeCursor =
           this.changes.length > 0 ? this.changes[this.changes.length - 1]!.cursor : ZERO_CURSOR;
-        const snapshotCursor =
+        const defaultSnapshotCursor =
           compareCursor(latestChangeCursor, this.minRetainedCursor) >= 0
             ? latestChangeCursor
             : this.minRetainedCursor;
+        const snapshotCursor = this.forcedSnapshotCursor ?? defaultSnapshotCursor;
         const latestControlCursor =
           this.entitlements.length > 0
             ? this.entitlements[this.entitlements.length - 1]!.control_cursor
@@ -407,6 +455,7 @@ class FaultInjectableSyncServer {
           snapshot_cursor: snapshotCursor,
           authorized_scopes: authorizedScopes,
           items,
+          tombstones,
         });
         const body: SnapshotResponseDto = {
           protocol_version: 1,
@@ -414,6 +463,7 @@ class FaultInjectableSyncServer {
           latest_control_cursor: latestControlCursor,
           authorized_scopes: authorizedScopes,
           items,
+          tombstones,
           checksum_sha256: this.corruptNextSnapshotChecksum ? "0".repeat(64) : checksum,
           generated_at: this.nowIso,
         };
@@ -1070,4 +1120,99 @@ describe("SYNC-01 client engine against real on-disk SQLite 3", () => {
       }),
     ]);
   });
+
+  it("does not resurrect deleted trips during paginated snapshot catch-up across 2,002 historical events", async () => {
+    const server = new FaultInjectableSyncServer();
+    const deletedTripId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const activeTripId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+
+    // Event #1: UPSERT v1 of deletedTripId.
+    server.seedServerTrip({
+      id: deletedTripId,
+      scope_id: tripScopeId(deletedTripId),
+      title: "Deleted Trip That Must Never Resurrect",
+      destination: "Phu Quoc",
+      notes: "v1 created before 2,000 events",
+      version: 1,
+      deleted_at: null,
+      updated_at: "2026-12-02T01:00:00.000Z",
+    });
+
+    // Event #2: UPSERT v1 of activeTripId, followed by 1,999 updates (2,001 events total so far).
+    server.seedServerTrip({
+      id: activeTripId,
+      scope_id: tripScopeId(activeTripId),
+      title: "Active Long-History Trip",
+      destination: "Da Lat",
+      notes: "v1",
+      version: 1,
+      deleted_at: null,
+      updated_at: "2026-12-02T01:01:00.000Z",
+    });
+    for (let i = 1; i <= 1999; i += 1) {
+      server.mutateTripOnServer(activeTripId, {
+        title: `Active Long-History Trip rev ${i + 1}`,
+        notes: `Update ${i}`,
+        opId: `hist-op-${i}`,
+      });
+    }
+
+    // Event #2,002: TOMBSTONE v2 of deletedTripId at the tail of paginated history.
+    server.deleteTripOnServer(deletedTripId, "hist-op-delete-tail");
+    expect(server.changes).toHaveLength(2002);
+
+    // Simulate cursor expiration (410) where snapshot_cursor is anchored BEFORE all 2,002 events
+    // (mirroring safe_xmin held back by an earlier concurrent transaction).
+    server.minRetainedCursor = "50:0";
+    server.forcedSnapshotCursor = "50:0";
+
+    const { store } = await openStore("snapshot-tombstone-2002.db");
+
+    // 1. Bounded partial catch-up (5 pages = 250 events): replays Event #1 (UPSERT v1 of deletedTripId)
+    //    and stops long before reaching Event #2,002 (TOMBSTONE v2).
+    const boundedCoord = new SyncCoordinator({
+      baseUrl: "http://sync.test",
+      store,
+      deviceId: "dev-1",
+      getAccessToken: async () => "valid-token",
+      fetchImpl: server.createFetch(),
+      nowIso: () => server.nowIso,
+      maxPullPages: 5,
+    });
+    const partialOutcome = await boundedCoord.syncOnce();
+    expect(partialOutcome.status).toBe("PARTIAL_PULL");
+    expect(partialOutcome.hasMore).toBe(true);
+    expect(partialOutcome.resyncedFromSnapshot).toBe(true);
+    expect(partialOutcome.pulledChangeCount).toBe(250);
+
+    // Deleted trip MUST NOT be resurrected even mid-catch-up before reaching the tombstone page!
+    const midVisible = await store.listVisibleTrips();
+    expect(midVisible.map((t) => t.id)).toEqual([activeTripId]);
+    const midDeletedRaw = (await store.listRawServerTrips()).find((t) => t.id === deletedTripId);
+    expect(midDeletedRaw?.version).toBe(2);
+    expect(midDeletedRaw?.deleted_at).not.toBeNull();
+
+    // 2. Drain the remaining 1,752 events through Event #2,002 with default page budget.
+    const fullCoord = new SyncCoordinator({
+      baseUrl: "http://sync.test",
+      store,
+      deviceId: "dev-1",
+      getAccessToken: async () => "valid-token",
+      fetchImpl: server.createFetch(),
+      nowIso: () => server.nowIso,
+    });
+    const drainedOutcome = await fullCoord.syncOnce();
+    expect(drainedOutcome.status).toBe("OK");
+    expect(drainedOutcome.hasMore).toBe(false);
+    expect(drainedOutcome.pulledChangeCount).toBe(1752);
+
+    const finalVisible = await store.listVisibleTrips();
+    expect(finalVisible).toEqual([
+      expect.objectContaining({
+        id: activeTripId,
+        version: 2000,
+        syncBadge: "Synced",
+      }),
+    ]);
+  }, 20000);
 });
