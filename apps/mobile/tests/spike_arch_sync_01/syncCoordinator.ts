@@ -18,7 +18,7 @@ export interface SyncCoordinatorOptions {
 }
 
 export interface SyncCycleOutcome {
-  readonly status: "OK" | "REAUTH_REQUIRED" | "UPGRADE_REQUIRED" | "OFFLINE";
+  readonly status: "OK" | "RETRY_LATER" | "REAUTH_REQUIRED" | "UPGRADE_REQUIRED" | "OFFLINE";
   readonly pushedCount: number;
   readonly replayedCount: number;
   readonly conflictCount: number;
@@ -26,6 +26,7 @@ export interface SyncCycleOutcome {
   readonly pulledChangeCount: number;
   readonly controlEventCount: number;
   readonly resyncedFromSnapshot: boolean;
+  readonly retryAfterSeconds?: number;
 }
 
 interface CommandAckDto {
@@ -43,9 +44,9 @@ interface CommandAckDto {
 interface PullChangesDto {
   readonly protocol_version: number;
   readonly entitlement_events: readonly EntitlementEventDto[];
-  readonly next_control_cursor: number;
+  readonly next_control_cursor: string;
   readonly changes: readonly ChangeEventDto[];
-  readonly next_cursor: number;
+  readonly next_cursor: string;
   readonly has_more: boolean;
   readonly server_time: string;
 }
@@ -56,7 +57,23 @@ interface ProblemJson {
   readonly server_version?: number | null;
   readonly server_snapshot?: TripRecord | null;
   readonly entitlement_events?: readonly EntitlementEventDto[];
-  readonly next_control_cursor?: number;
+  readonly next_control_cursor?: string;
+}
+
+function parseRetryAfterSeconds(headerValue: string | null, nowIso: string): number {
+  if (!headerValue) {
+    return 1;
+  }
+  const trimmed = headerValue.trim();
+  if (/^\d+$/.test(trimmed)) {
+    return Math.max(1, Number.parseInt(trimmed, 10));
+  }
+  const parsedDateMs = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDateMs)) {
+    const deltaSeconds = Math.ceil((parsedDateMs - Date.parse(nowIso)) / 1000);
+    return Math.max(1, deltaSeconds);
+  }
+  return 1;
 }
 
 /**
@@ -121,8 +138,9 @@ export class SyncCoordinator {
       const cursor = await this.options.store.getCursor();
       const controlCursor = await this.options.store.getControlCursor();
       const url =
-        `${this.baseUrl}/_spike/sync/changes?cursor=${cursor}` +
-        `&control_cursor=${controlCursor}&limit=50&protocol_version=${this.protocolVersion}`;
+        `${this.baseUrl}/_spike/sync/changes?cursor=${encodeURIComponent(cursor)}` +
+        `&control_cursor=${encodeURIComponent(controlCursor)}` +
+        `&limit=50&protocol_version=${this.protocolVersion}`;
 
       let response: Response;
       try {
@@ -236,11 +254,12 @@ export class SyncCoordinator {
   }
 
   async pushPending(): Promise<{
-    status: "OK" | "REAUTH_REQUIRED" | "UPGRADE_REQUIRED" | "OFFLINE";
+    status: "OK" | "RETRY_LATER" | "REAUTH_REQUIRED" | "UPGRADE_REQUIRED" | "OFFLINE";
     pushedCount: number;
     replayedCount: number;
     conflictCount: number;
     expiredOpCount: number;
+    retryAfterSeconds?: number;
   }> {
     const headers = await this.buildAuthHeaders();
     if (!headers) {
@@ -329,24 +348,64 @@ export class SyncCoordinator {
       }
       if (response.status === 409) {
         const problem = (await response.json()) as ProblemJson;
-        if (problem.code === "SYNC_OPERATION_EXPIRED") {
-          await this.options.store.markOperationFailedTerminal({
-            operationId: nextOp.operationId,
-            errorCode: "SYNC_OPERATION_EXPIRED",
-            errorDetail: problem.detail ?? "Operation exceeded 120-day offline age limit.",
-          });
-          expiredOpCount += 1;
-          continue;
+        switch (problem.code) {
+          case "IDEMPOTENCY_IN_PROGRESS": {
+            // Temporary contention: keep operation PENDING and stop this push cycle so caller
+            // respects Retry-After rather than turning contention into a permanent conflict.
+            const retryAfterSeconds = parseRetryAfterSeconds(
+              response.headers.get("retry-after"),
+              this.nowIso()
+            );
+            await this.options.store.incrementRetryCount(nextOp.operationId);
+            return {
+              status: "RETRY_LATER",
+              retryAfterSeconds,
+              pushedCount,
+              replayedCount,
+              conflictCount,
+              expiredOpCount,
+            };
+          }
+          case "SYNC_OPERATION_EXPIRED": {
+            await this.options.store.markOperationFailedTerminal({
+              operationId: nextOp.operationId,
+              errorCode: "SYNC_OPERATION_EXPIRED",
+              errorDetail: problem.detail ?? "Operation exceeded 120-day offline age limit.",
+            });
+            expiredOpCount += 1;
+            continue;
+          }
+          case "VERSION_CONFLICT":
+          case "REPREVIEW_REQUIRED": {
+            await this.options.store.recordConflict({
+              operationId: nextOp.operationId,
+              serverVersion: problem.server_version ?? null,
+              serverSnapshot: problem.server_snapshot ?? null,
+              detail: problem.detail ?? "Version conflict with current server state.",
+              recordedAtIso: this.nowIso(),
+            });
+            conflictCount += 1;
+            continue;
+          }
+          case "IDEMPOTENCY_MISMATCH": {
+            await this.options.store.markOperationFailedTerminal({
+              operationId: nextOp.operationId,
+              errorCode: "IDEMPOTENCY_MISMATCH",
+              errorDetail:
+                problem.detail ??
+                "Operation ID was already committed with a different payload or version.",
+            });
+            continue;
+          }
+          default: {
+            await this.options.store.markOperationFailedTerminal({
+              operationId: nextOp.operationId,
+              errorCode: problem.code ?? "HTTP_409",
+              errorDetail: problem.detail ?? "Server rejected command with HTTP 409.",
+            });
+            continue;
+          }
         }
-        await this.options.store.recordConflict({
-          operationId: nextOp.operationId,
-          serverVersion: problem.server_version ?? null,
-          serverSnapshot: problem.server_snapshot ?? null,
-          detail: problem.detail ?? "Version conflict with current server state.",
-          recordedAtIso: this.nowIso(),
-        });
-        conflictCount += 1;
-        continue;
       }
       if (!response.ok) {
         throw new Error(`Sync command push failed with HTTP ${response.status}`);
@@ -403,6 +462,7 @@ export class SyncCoordinator {
         pulledChangeCount: firstPull.pulledChangeCount,
         controlEventCount: firstPull.controlEventCount,
         resyncedFromSnapshot: firstPull.resyncedFromSnapshot,
+        retryAfterSeconds: push.retryAfterSeconds,
       };
     }
 

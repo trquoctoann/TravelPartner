@@ -28,8 +28,10 @@ from tests.integration.spike_arch_sync_01.prototype import (
     SpikeSyncTripModel,
     SpikeSyncWatermarkModel,
     SyncCommandAuthorizer,
+    SyncCursor,
     compute_snapshot_checksum,
     create_spike_sync_router,
+    serialize_trip_dto,
     trip_scope_id,
 )
 from travel_partner.bootstrap.app import create_app
@@ -125,7 +127,7 @@ async def spike_sync_engines(
             await conn.execute(
                 update(SpikeSyncWatermarkModel)
                 .where(SpikeSyncWatermarkModel.id == 1)
-                .values(min_retained_cursor=0, updated_at=datetime.now(UTC))
+                .values(min_retained_xid=0, min_retained_seq=0, updated_at=datetime.now(UTC))
             )
             await conn.execute(
                 delete(IdempotencyRecordModel).where(
@@ -317,7 +319,7 @@ async def test_spike_sync_rls_enabled_and_tp_app_least_privilege(
     async with SqlAlchemyUnitOfWork(session_factory) as uow:
         with pytest.raises(ProgrammingError):
             await uow.session.execute(
-                text("UPDATE public.spike_sync_watermarks SET min_retained_cursor = 999")
+                text("UPDATE public.spike_sync_watermarks SET min_retained_seq = 999")
             )
 
 
@@ -773,7 +775,7 @@ async def test_cursor_pagination_compaction_410_and_snapshot_checksum(
             assert resp.status_code == 201
 
         # Paginate 2 at a time.
-        page1 = (await client.get("/_spike/sync/changes?cursor=0&limit=2", headers=h)).json()
+        page1 = (await client.get("/_spike/sync/changes?cursor=0:0&limit=2", headers=h)).json()
         assert len(page1["changes"]) == 2
         assert page1["has_more"] is True
         page2 = (
@@ -785,15 +787,20 @@ async def test_cursor_pagination_compaction_410_and_snapshot_checksum(
         assert len(page2["changes"]) == 1
         assert page2["has_more"] is False
 
-        # Simulate retention compaction advancing min_retained_cursor past client cursor 0.
+        # Simulate retention compaction advancing min_retained_cursor past client cursor 0:0.
+        compacted_cursor = SyncCursor.parse(page2["next_cursor"])
         async with migrator_engine.begin() as conn:
             await conn.execute(
                 update(SpikeSyncWatermarkModel)
                 .where(SpikeSyncWatermarkModel.id == 1)
-                .values(min_retained_cursor=page2["next_cursor"], updated_at=now)
+                .values(
+                    min_retained_xid=compacted_cursor.xid,
+                    min_retained_seq=compacted_cursor.seq,
+                    updated_at=now,
+                )
             )
 
-        expired = await client.get("/_spike/sync/changes?cursor=0", headers=h)
+        expired = await client.get("/_spike/sync/changes?cursor=0:0", headers=h)
         assert expired.status_code == 410
         expired_body = expired.json()
         assert expired_body["code"] == "SYNC_CURSOR_EXPIRED"
@@ -805,7 +812,7 @@ async def test_cursor_pagination_compaction_410_and_snapshot_checksum(
         assert snap_resp.status_code == 200
         snap = snap_resp.json()
         assert len(snap["items"]) == 3
-        assert snap["snapshot_cursor"] >= page2["next_cursor"]
+        assert SyncCursor.parse(snap["snapshot_cursor"]) >= compacted_cursor
         assert snap["checksum_sha256"] == compute_snapshot_checksum(
             snapshot_cursor=snap["snapshot_cursor"],
             authorized_scopes=snap["authorized_scopes"],
@@ -979,6 +986,7 @@ async def test_revoke_while_offline_delivers_control_stream_and_hides_domain_dat
         assert rev_ev["key_epoch"] == 2
         assert set(rev_ev.keys()) == {
             "control_seq",
+            "control_cursor",
             "scope_id",
             "scope_version",
             "key_epoch",
@@ -987,11 +995,16 @@ async def test_revoke_while_offline_delivers_control_stream_and_hides_domain_dat
         }
 
         # Even if cursor is ALSO expired (410), REVOKED control event is still delivered.
+        parsed_b_cursor = SyncCursor.parse(b_cursor)
         async with migrator_engine.begin() as conn:
             await conn.execute(
                 update(SpikeSyncWatermarkModel)
                 .where(SpikeSyncWatermarkModel.id == 1)
-                .values(min_retained_cursor=b_cursor + 100, updated_at=now)
+                .values(
+                    min_retained_xid=parsed_b_cursor.xid,
+                    min_retained_seq=parsed_b_cursor.seq + 100,
+                    updated_at=now,
+                )
             )
         b_410 = await client.get(
             f"/_spike/sync/changes?cursor={b_cursor}&control_cursor={b_ctrl_cursor}",
@@ -1005,3 +1018,505 @@ async def test_revoke_while_offline_delivers_control_stream_and_hides_domain_dat
         b_snap = (await client.get("/_spike/sync/snapshot", headers=h_b)).json()
         assert b_snap["authorized_scopes"] == []
         assert b_snap["items"] == []
+
+
+async def test_reversed_concurrent_commits_never_skip_domain_changes(
+    spike_sync_engines: tuple[AsyncEngine, AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Tx A allocates earlier xid/seq and commits after Tx B; pull must not skip Tx A."""
+    _, migrator_engine, session_factory = spike_sync_engines
+    now = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=2)
+    clock = FixedClock(now)
+    account_a_id, _, sub_a, _ = await _seed_two_accounts(migrator_engine, now=now)
+    private_key, jwk_dict = _make_rsa_keypair()
+    token_a = _sign_token(private_key, subject=sub_a, now=now)
+    app = _build_spike_app(
+        session_factory=session_factory,
+        clock=clock,
+        jwk_dict=jwk_dict,
+    )
+
+    principal_a = Principal(
+        issuer=SPIKE_ISSUER,
+        subject=sub_a,
+        scopes=frozenset({"trips:read", "trips:write"}),
+        internal_account_id=str(account_a_id),
+    )
+    ctx_a = DbActorContext.from_principal(principal_a)
+    trip_1_id = uuid4()
+    trip_2_id = uuid4()
+    scope_1 = trip_scope_id(trip_1_id)
+    scope_2 = trip_scope_id(trip_2_id)
+
+    async def _stage_trip_in_uow(
+        uow: SqlAlchemyUnitOfWork,
+        *,
+        trip_id: UUID,
+        scope_id: str,
+        title: str,
+        op_id: str,
+    ) -> tuple[int, int]:
+        uow.session.add(
+            SpikeSyncMembershipModel(
+                scope_id=scope_id,
+                account_id=account_a_id,
+                role="OWNER",
+                status="ACTIVE",
+                scope_version=1,
+                key_epoch=1,
+                updated_at=now,
+            )
+        )
+        uow.session.add(
+            SpikeEntitlementEventModel(
+                target_account_id=account_a_id,
+                scope_id=scope_id,
+                scope_version=1,
+                key_epoch=1,
+                status="ACTIVE",
+                occurred_at=now,
+            )
+        )
+        await uow.session.flush()
+        trip = SpikeSyncTripModel(
+            id=trip_id,
+            owner_account_id=account_a_id,
+            scope_id=scope_id,
+            title=title,
+            destination="Da Lat",
+            notes="",
+            version=1,
+            deleted_at=None,
+            created_at=now,
+            updated_at=now,
+        )
+        uow.session.add(trip)
+        await uow.session.flush()
+        change = SpikeSyncChangeModel(
+            scope_id=scope_id,
+            entity_type="trip",
+            entity_id=trip_id,
+            change_type="UPSERT",
+            entity_version=1,
+            origin_operation_id=op_id,
+            payload_json=serialize_trip_dto(trip),
+            occurred_at=now,
+        )
+        uow.session.add(change)
+        await uow.session.flush()
+        return int(change.commit_xid), int(change.change_seq)
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        h_a = {"Authorization": f"Bearer {token_a}"}
+
+        # Tx A allocates earlier xid/seq under tp_app RLS and stays UNCOMMITTED.
+        async with SqlAlchemyUnitOfWork(session_factory, actor_context=ctx_a) as uow_a:
+            xid_a, seq_a = await _stage_trip_in_uow(
+                uow_a,
+                trip_id=trip_1_id,
+                scope_id=scope_1,
+                title="Tx A Earlier Allocated Trip",
+                op_id="spike-sync-rev-dom-a",
+            )
+
+            # Tx B allocates later xid/seq under tp_app RLS and COMMITS FIRST.
+            async with SqlAlchemyUnitOfWork(session_factory, actor_context=ctx_a) as uow_b:
+                xid_b, seq_b = await _stage_trip_in_uow(
+                    uow_b,
+                    trip_id=trip_2_id,
+                    scope_id=scope_2,
+                    title="Tx B Faster Committed Trip",
+                    op_id="spike-sync-rev-dom-b",
+                )
+                await uow_b.commit()
+
+            assert xid_a < xid_b
+            assert seq_a < seq_b
+
+            # Pull while Tx A is still open: must hold back Tx B so cursor never skips Tx A.
+            mid_pull = (await client.get("/_spike/sync/changes?cursor=0:0", headers=h_a)).json()
+            assert mid_pull["changes"] == []
+            assert mid_pull["next_cursor"] == "0:0"
+
+            # Now commit Tx A (reversed commit order: B committed before A).
+            await uow_a.commit()
+
+        # Follow-up pull from saved cursor "0:0" must receive BOTH Tx A and Tx B in order.
+        after_pull = (await client.get("/_spike/sync/changes?cursor=0:0", headers=h_a)).json()
+        entity_ids = [item["entity_id"] for item in after_pull["changes"]]
+        assert entity_ids == [str(trip_1_id), str(trip_2_id)]
+
+        # Next pull from advanced cursor has converged cleanly.
+        final_pull = (
+            await client.get(
+                f"/_spike/sync/changes?cursor={after_pull['next_cursor']}",
+                headers=h_a,
+            )
+        ).json()
+        assert final_pull["changes"] == []
+
+
+async def test_reversed_concurrent_commits_never_skip_revocation_control_events(
+    spike_sync_engines: tuple[AsyncEngine, AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Uncommitted REVOKED event A must never be skipped when later event B commits first."""
+    _, migrator_engine, session_factory = spike_sync_engines
+    now = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=2)
+    clock = FixedClock(now)
+    account_a_id, account_b_id, _, sub_b = await _seed_two_accounts(migrator_engine, now=now)
+    private_key, jwk_dict = _make_rsa_keypair()
+    token_b = _sign_token(private_key, subject=sub_b, now=now)
+    app = _build_spike_app(
+        session_factory=session_factory,
+        clock=clock,
+        jwk_dict=jwk_dict,
+    )
+
+    trip_1_id = uuid4()
+    trip_2_id = uuid4()
+    scope_1 = trip_scope_id(trip_1_id)
+    scope_2 = trip_scope_id(trip_2_id)
+
+    async with migrator_engine.begin() as conn:
+        for tid, sid, title in (
+            (trip_1_id, scope_1, "Shared Trip 1"),
+            (trip_2_id, scope_2, "Shared Trip 2"),
+        ):
+            await conn.execute(
+                insert(SpikeSyncMembershipModel),
+                [
+                    {
+                        "scope_id": sid,
+                        "account_id": account_a_id,
+                        "role": "OWNER",
+                        "status": "ACTIVE",
+                        "scope_version": 1,
+                        "key_epoch": 1,
+                        "updated_at": now,
+                    },
+                    {
+                        "scope_id": sid,
+                        "account_id": account_b_id,
+                        "role": "EDITOR",
+                        "status": "ACTIVE",
+                        "scope_version": 1,
+                        "key_epoch": 1,
+                        "updated_at": now,
+                    },
+                ],
+            )
+            await conn.execute(
+                insert(SpikeEntitlementEventModel).values(
+                    target_account_id=account_b_id,
+                    scope_id=sid,
+                    scope_version=1,
+                    key_epoch=1,
+                    status="ACTIVE",
+                    occurred_at=now,
+                )
+            )
+            trip = SpikeSyncTripModel(
+                id=tid,
+                owner_account_id=account_a_id,
+                scope_id=sid,
+                title=title,
+                destination="Hoi An",
+                notes="",
+                version=1,
+                deleted_at=None,
+                created_at=now,
+                updated_at=now,
+            )
+            await conn.execute(
+                insert(SpikeSyncTripModel).values(
+                    id=tid,
+                    owner_account_id=account_a_id,
+                    scope_id=sid,
+                    title=title,
+                    destination="Hoi An",
+                    notes="",
+                    version=1,
+                    deleted_at=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            await conn.execute(
+                insert(SpikeSyncChangeModel).values(
+                    scope_id=sid,
+                    entity_type="trip",
+                    entity_id=tid,
+                    change_type="UPSERT",
+                    entity_version=1,
+                    origin_operation_id=f"spike-sync-seed-{tid.hex[:8]}",
+                    payload_json=serialize_trip_dto(trip),
+                    occurred_at=now,
+                )
+            )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        h_b = {"Authorization": f"Bearer {token_b}"}
+        initial = (await client.get("/_spike/sync/changes", headers=h_b)).json()
+        assert len(initial["entitlement_events"]) == 2
+        b_cursor = initial["next_cursor"]
+        b_ctrl_cursor = initial["next_control_cursor"]
+
+        # Tx A revokes Account B on Trip 1 (allocates earlier control xid/seq) and stays OPEN.
+        async with migrator_engine.connect() as conn_a:
+            tx_a = await conn_a.begin()
+            await conn_a.execute(
+                update(SpikeSyncMembershipModel)
+                .where(
+                    SpikeSyncMembershipModel.scope_id == scope_1,
+                    SpikeSyncMembershipModel.account_id == account_b_id,
+                )
+                .values(status="REVOKED", scope_version=2, key_epoch=2, updated_at=now)
+            )
+            await conn_a.execute(
+                insert(SpikeEntitlementEventModel).values(
+                    target_account_id=account_b_id,
+                    scope_id=scope_1,
+                    scope_version=2,
+                    key_epoch=2,
+                    status="REVOKED",
+                    occurred_at=now,
+                )
+            )
+
+            # Tx B emits a later entitlement event on Trip 2 and COMMITS FIRST.
+            async with migrator_engine.begin() as conn_b:
+                await conn_b.execute(
+                    insert(SpikeEntitlementEventModel).values(
+                        target_account_id=account_b_id,
+                        scope_id=scope_2,
+                        scope_version=2,
+                        key_epoch=2,
+                        status="ACTIVE",
+                        occurred_at=now,
+                    )
+                )
+
+            # Account B pulls while Tx A is still uncommitted: control cursor must NOT skip Tx A.
+            mid = (
+                await client.get(
+                    f"/_spike/sync/changes?cursor={b_cursor}&control_cursor={b_ctrl_cursor}",
+                    headers=h_b,
+                )
+            ).json()
+            assert mid["entitlement_events"] == []
+            assert mid["next_control_cursor"] == b_ctrl_cursor
+
+            await tx_a.commit()
+
+        # After Tx A commits, Account B MUST receive REVOKED (Trip 1) followed by ACTIVE (Trip 2).
+        after = (
+            await client.get(
+                f"/_spike/sync/changes?cursor={b_cursor}&control_cursor={b_ctrl_cursor}",
+                headers=h_b,
+            )
+        ).json()
+        assert [(ev["scope_id"], ev["status"]) for ev in after["entitlement_events"]] == [
+            (scope_1, "REVOKED"),
+            (scope_2, "ACTIVE"),
+        ]
+
+
+async def test_reversed_concurrent_commits_never_skip_after_snapshot_catchup(
+    spike_sync_engines: tuple[AsyncEngine, AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    """Snapshot taken while earlier Tx A is open anchors below xmin so catch-up never skips A."""
+    _, migrator_engine, session_factory = spike_sync_engines
+    now = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=2)
+    clock = FixedClock(now)
+    account_a_id, account_b_id, _, sub_b = await _seed_two_accounts(migrator_engine, now=now)
+    private_key, jwk_dict = _make_rsa_keypair()
+    token_b = _sign_token(private_key, subject=sub_b, now=now)
+    app = _build_spike_app(
+        session_factory=session_factory,
+        clock=clock,
+        jwk_dict=jwk_dict,
+    )
+
+    trip_0_id = uuid4()
+    trip_1_id = uuid4()
+    trip_2_id = uuid4()
+    scope_0 = trip_scope_id(trip_0_id)
+    scope_1 = trip_scope_id(trip_1_id)
+    scope_2 = trip_scope_id(trip_2_id)
+
+    async def _insert_shared_trip(
+        conn: Any,
+        *,
+        trip_id: UUID,
+        scope_id: str,
+        title: str,
+        op_id: str,
+    ) -> None:
+        await conn.execute(
+            insert(SpikeSyncMembershipModel),
+            [
+                {
+                    "scope_id": scope_id,
+                    "account_id": account_a_id,
+                    "role": "OWNER",
+                    "status": "ACTIVE",
+                    "scope_version": 1,
+                    "key_epoch": 1,
+                    "updated_at": now,
+                },
+                {
+                    "scope_id": scope_id,
+                    "account_id": account_b_id,
+                    "role": "EDITOR",
+                    "status": "ACTIVE",
+                    "scope_version": 1,
+                    "key_epoch": 1,
+                    "updated_at": now,
+                },
+            ],
+        )
+        await conn.execute(
+            insert(SpikeEntitlementEventModel).values(
+                target_account_id=account_b_id,
+                scope_id=scope_id,
+                scope_version=1,
+                key_epoch=1,
+                status="ACTIVE",
+                occurred_at=now,
+            )
+        )
+        trip = SpikeSyncTripModel(
+            id=trip_id,
+            owner_account_id=account_a_id,
+            scope_id=scope_id,
+            title=title,
+            destination="Hue",
+            notes="",
+            version=1,
+            deleted_at=None,
+            created_at=now,
+            updated_at=now,
+        )
+        await conn.execute(
+            insert(SpikeSyncTripModel).values(
+                id=trip_id,
+                owner_account_id=account_a_id,
+                scope_id=scope_id,
+                title=title,
+                destination="Hue",
+                notes="",
+                version=1,
+                deleted_at=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await conn.execute(
+            insert(SpikeSyncChangeModel).values(
+                scope_id=scope_id,
+                entity_type="trip",
+                entity_id=trip_id,
+                change_type="UPSERT",
+                entity_version=1,
+                origin_operation_id=op_id,
+                payload_json=serialize_trip_dto(trip),
+                occurred_at=now,
+            )
+        )
+
+    # Seed baseline Trip 0 committed before the concurrent race.
+    async with migrator_engine.begin() as conn:
+        await _insert_shared_trip(
+            conn,
+            trip_id=trip_0_id,
+            scope_id=scope_0,
+            title="Baseline Trip 0",
+            op_id="spike-sync-snap-seed-0",
+        )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client,
+    ):
+        h_b = {"Authorization": f"Bearer {token_b}"}
+
+        # Tx A starts, inserts Trip 1 AND revokes Trip 0 for Account B, and stays UNCOMMITTED.
+        async with migrator_engine.connect() as conn_a:
+            tx_a = await conn_a.begin()
+            await _insert_shared_trip(
+                conn_a,
+                trip_id=trip_1_id,
+                scope_id=scope_1,
+                title="Tx A Concurrent Trip 1",
+                op_id="spike-sync-snap-tx-a",
+            )
+            await conn_a.execute(
+                update(SpikeSyncMembershipModel)
+                .where(
+                    SpikeSyncMembershipModel.scope_id == scope_0,
+                    SpikeSyncMembershipModel.account_id == account_b_id,
+                )
+                .values(status="REVOKED", scope_version=2, key_epoch=2, updated_at=now)
+            )
+            await conn_a.execute(
+                insert(SpikeEntitlementEventModel).values(
+                    target_account_id=account_b_id,
+                    scope_id=scope_0,
+                    scope_version=2,
+                    key_epoch=2,
+                    status="REVOKED",
+                    occurred_at=now,
+                )
+            )
+
+            # Tx B starts later, inserts Trip 2, and COMMITS FIRST.
+            async with migrator_engine.begin() as conn_b:
+                await _insert_shared_trip(
+                    conn_b,
+                    trip_id=trip_2_id,
+                    scope_id=scope_2,
+                    title="Tx B Committed Trip 2",
+                    op_id="spike-sync-snap-tx-b",
+                )
+
+            # Account B fetches /snapshot while Tx A is STILL uncommitted.
+            snap_resp = await client.get("/_spike/sync/snapshot", headers=h_b)
+            assert snap_resp.status_code == 200
+            snap = snap_resp.json()
+            snap_item_ids = {item["id"] for item in snap["items"]}
+            # Snapshot sees committed Trip 0 and Trip 2, not yet uncommitted Trip 1.
+            assert snap_item_ids == {str(trip_0_id), str(trip_2_id)}
+
+            # Now Tx A commits AFTER the snapshot completed.
+            await tx_a.commit()
+
+        # Incremental catch-up from snapshot's safe cursors MUST deliver Tx A's Trip 1 AND Trip 0
+        # REVOKED control event without skipping either stream!
+        catchup_resp = await client.get(
+            f"/_spike/sync/changes?cursor={snap['snapshot_cursor']}"
+            f"&control_cursor={snap['latest_control_cursor']}",
+            headers=h_b,
+        )
+        assert catchup_resp.status_code == 200
+        catchup = catchup_resp.json()
+        caught_up_entity_ids = {ch["entity_id"] for ch in catchup["changes"]}
+        assert str(trip_1_id) in caught_up_entity_ids
+        revoked_scopes = [
+            ev["scope_id"] for ev in catchup["entitlement_events"] if ev["status"] == "REVOKED"
+        ]
+        assert scope_0 in revoked_scopes

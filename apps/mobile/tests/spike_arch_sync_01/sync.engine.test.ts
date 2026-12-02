@@ -11,6 +11,8 @@ import {
   SyncChecksumError,
   SyncStore,
   type TripRecord,
+  ZERO_CURSOR,
+  compareCursor,
   computeSnapshotChecksum,
   tripScopeId,
 } from "./syncStore";
@@ -34,26 +36,36 @@ interface MockCommandPayload {
  */
 class FaultInjectableSyncServer {
   trips = new Map<string, TripRecord>();
-  changes: ChangeEventDto[] = [];
-  entitlements: EntitlementEventDto[] = [];
+  changes: (ChangeEventDto & { cursor: string })[] = [];
+  entitlements: (EntitlementEventDto & { control_cursor: string })[] = [];
   scopes = new Map<string, { scope_version: number; key_epoch: number; status: "ACTIVE" | "REVOKED" }>();
   idempotency = new Map<string, { status: number; body: Record<string, unknown> }>();
-  minRetainedCursor = 0;
+  minRetainedCursor = ZERO_CURSOR;
   dropNextCommandAck = false;
   corruptNextSnapshotChecksum = false;
   rejectWith401 = false;
+  nextCommandInProgressRetryAfter: number | null = null;
+  nextCommandIdempotencyMismatch = false;
   nowIso = "2026-12-02T02:00:00.000Z";
   pushedCommands: MockCommandPayload[] = [];
 
+  private nextXid = 100;
   private nextChangeSeq = 0;
   private nextControlSeq = 0;
 
+  private allocXid(): number {
+    this.nextXid += 1;
+    return this.nextXid;
+  }
+
   seedServerTrip(trip: TripRecord): void {
+    const xid = this.allocXid();
     this.trips.set(trip.id, trip);
     this.scopes.set(trip.scope_id, { scope_version: 1, key_epoch: 1, status: "ACTIVE" });
     this.nextControlSeq += 1;
     this.entitlements.push({
       control_seq: this.nextControlSeq,
+      control_cursor: `${xid}:${this.nextControlSeq}`,
       scope_id: trip.scope_id,
       scope_version: 1,
       key_epoch: 1,
@@ -63,6 +75,7 @@ class FaultInjectableSyncServer {
     this.nextChangeSeq += 1;
     this.changes.push({
       change_seq: this.nextChangeSeq,
+      cursor: `${xid}:${this.nextChangeSeq}`,
       scope_id: trip.scope_id,
       entity_type: "trip",
       entity_id: trip.id,
@@ -79,6 +92,7 @@ class FaultInjectableSyncServer {
     if (!existing) {
       throw new Error(`Trip ${tripId} not found`);
     }
+    const xid = this.allocXid();
     const updated: TripRecord = {
       ...existing,
       title: patch.title,
@@ -90,6 +104,7 @@ class FaultInjectableSyncServer {
     this.nextChangeSeq += 1;
     this.changes.push({
       change_seq: this.nextChangeSeq,
+      cursor: `${xid}:${this.nextChangeSeq}`,
       scope_id: updated.scope_id,
       entity_type: "trip",
       entity_id: updated.id,
@@ -103,6 +118,7 @@ class FaultInjectableSyncServer {
   }
 
   revokeScopeOnServer(scopeId: string): void {
+    const xid = this.allocXid();
     const prev = this.scopes.get(scopeId) ?? { scope_version: 1, key_epoch: 1, status: "ACTIVE" as const };
     const nextVersion = prev.scope_version + 1;
     const nextEpoch = prev.key_epoch + 1;
@@ -110,6 +126,7 @@ class FaultInjectableSyncServer {
     this.nextControlSeq += 1;
     this.entitlements.push({
       control_seq: this.nextControlSeq,
+      control_cursor: `${xid}:${this.nextControlSeq}`,
       scope_id: scopeId,
       scope_version: nextVersion,
       key_epoch: nextEpoch,
@@ -136,6 +153,35 @@ class FaultInjectableSyncServer {
           return new Response(
             JSON.stringify({ code: "SYNC_PROTOCOL_UNSUPPORTED", supported_versions: [1] }),
             { status: 426, headers: { "Content-Type": "application/problem+json" } }
+          );
+        }
+
+        if (this.nextCommandInProgressRetryAfter !== null) {
+          const retryAfter = this.nextCommandInProgressRetryAfter;
+          this.nextCommandInProgressRetryAfter = null;
+          return new Response(
+            JSON.stringify({
+              code: "IDEMPOTENCY_IN_PROGRESS",
+              detail: "This operation is currently being processed; retry shortly.",
+            }),
+            {
+              status: 409,
+              headers: {
+                "Content-Type": "application/problem+json",
+                "Retry-After": String(retryAfter),
+              },
+            }
+          );
+        }
+
+        if (this.nextCommandIdempotencyMismatch) {
+          this.nextCommandIdempotencyMismatch = false;
+          return new Response(
+            JSON.stringify({
+              code: "IDEMPOTENCY_MISMATCH",
+              detail: "Operation ID was already used with a different command or payload.",
+            }),
+            { status: 409, headers: { "Content-Type": "application/problem+json" } }
           );
         }
 
@@ -168,6 +214,7 @@ class FaultInjectableSyncServer {
           );
         }
 
+        const xid = this.allocXid();
         let committedTrip: TripRecord;
         let statusCode = 200;
         let changeType: "UPSERT" | "TOMBSTONE" = "UPSERT";
@@ -188,6 +235,7 @@ class FaultInjectableSyncServer {
           this.nextControlSeq += 1;
           this.entitlements.push({
             control_seq: this.nextControlSeq,
+            control_cursor: `${xid}:${this.nextControlSeq}`,
             scope_id: scopeId,
             scope_version: 1,
             key_epoch: 1,
@@ -235,6 +283,7 @@ class FaultInjectableSyncServer {
         this.nextChangeSeq += 1;
         this.changes.push({
           change_seq: this.nextChangeSeq,
+          cursor: `${xid}:${this.nextChangeSeq}`,
           scope_id: scopeId,
           entity_type: "trip",
           entity_id: committedTrip.id,
@@ -284,15 +333,17 @@ class FaultInjectableSyncServer {
             status: 426,
           });
         }
-        const cursor = Number(url.searchParams.get("cursor") ?? "0");
-        const controlCursor = Number(url.searchParams.get("control_cursor") ?? "0");
-        const pendingControl = this.entitlements.filter((ev) => ev.control_seq > controlCursor);
+        const cursor = url.searchParams.get("cursor") ?? ZERO_CURSOR;
+        const controlCursor = url.searchParams.get("control_cursor") ?? ZERO_CURSOR;
+        const pendingControl = this.entitlements.filter(
+          (ev) => compareCursor(ev.control_cursor, controlCursor) > 0
+        );
         const nextControlCursor =
           pendingControl.length > 0
-            ? pendingControl[pendingControl.length - 1]!.control_seq
+            ? pendingControl[pendingControl.length - 1]!.control_cursor
             : controlCursor;
 
-        if (cursor < this.minRetainedCursor) {
+        if (compareCursor(cursor, this.minRetainedCursor) < 0) {
           return new Response(
             JSON.stringify({
               code: "SYNC_CURSOR_EXPIRED",
@@ -307,16 +358,14 @@ class FaultInjectableSyncServer {
 
         // Domain RLS filters out changes for REVOKED scopes while still returning control events.
         const visibleChanges = this.changes.filter((ch) => {
-          if (ch.change_seq <= cursor) {
+          if (compareCursor(ch.cursor, cursor) <= 0) {
             return false;
           }
           const scope = this.scopes.get(ch.scope_id);
           return scope?.status === "ACTIVE";
         });
         const nextCursor =
-          visibleChanges.length > 0
-            ? visibleChanges[visibleChanges.length - 1]!.change_seq
-            : cursor;
+          visibleChanges.length > 0 ? visibleChanges[visibleChanges.length - 1]!.cursor : cursor;
         return new Response(
           JSON.stringify({
             protocol_version: 1,
@@ -344,7 +393,16 @@ class FaultInjectableSyncServer {
         const items = Array.from(this.trips.values())
           .filter((t) => t.deleted_at === null && activeScopeSet.has(t.scope_id))
           .sort((a, b) => a.id.localeCompare(b.id));
-        const snapshotCursor = Math.max(this.nextChangeSeq, this.minRetainedCursor);
+        const latestChangeCursor =
+          this.changes.length > 0 ? this.changes[this.changes.length - 1]!.cursor : ZERO_CURSOR;
+        const snapshotCursor =
+          compareCursor(latestChangeCursor, this.minRetainedCursor) >= 0
+            ? latestChangeCursor
+            : this.minRetainedCursor;
+        const latestControlCursor =
+          this.entitlements.length > 0
+            ? this.entitlements[this.entitlements.length - 1]!.control_cursor
+            : ZERO_CURSOR;
         const checksum = computeSnapshotChecksum({
           snapshot_cursor: snapshotCursor,
           authorized_scopes: authorizedScopes,
@@ -353,12 +411,10 @@ class FaultInjectableSyncServer {
         const body: SnapshotResponseDto = {
           protocol_version: 1,
           snapshot_cursor: snapshotCursor,
-          latest_control_seq: this.nextControlSeq,
+          latest_control_cursor: latestControlCursor,
           authorized_scopes: authorizedScopes,
           items,
-          checksum_sha256: this.corruptNextSnapshotChecksum
-            ? "0".repeat(64)
-            : checksum,
+          checksum_sha256: this.corruptNextSnapshotChecksum ? "0".repeat(64) : checksum,
           generated_at: this.nowIso,
         };
         this.corruptNextSnapshotChecksum = false;
@@ -691,7 +747,8 @@ describe("SYNC-01 client engine against real on-disk SQLite 3", () => {
       notes: "Updated while client offline",
       opId: "remote-op-compact",
     });
-    server.minRetainedCursor = 5;
+    const cursorBeforeCompaction = await store.getCursor();
+    server.minRetainedCursor = "200:5";
 
     // Meanwhile client creates a brand-new trip offline before resyncing.
     await store.queueCreateTrip({
@@ -706,7 +763,7 @@ describe("SYNC-01 client engine against real on-disk SQLite 3", () => {
     // 1. Corrupt snapshot checksum MUST abort without modifying live server_trips, cursor, or pending_operations.
     server.corruptNextSnapshotChecksum = true;
     await expect(coord.pullOnce()).rejects.toThrow(SyncChecksumError);
-    expect(await store.getCursor()).toBe(1);
+    expect(await store.getCursor()).toBe(cursorBeforeCompaction);
     expect((await store.listRawServerTrips())[0]!.title).toBe("Mekong Delta v1");
     expect(await store.listAllPendingOperations()).toHaveLength(1);
 
@@ -714,7 +771,7 @@ describe("SYNC-01 client engine against real on-disk SQLite 3", () => {
     const pullRes = await coord.pullOnce();
     expect(pullRes.status).toBe("OK");
     expect(pullRes.resyncedFromSnapshot).toBe(true);
-    expect(await store.getCursor()).toBeGreaterThanOrEqual(5);
+    expect(compareCursor(await store.getCursor(), "200:5")).toBeGreaterThanOrEqual(0);
     expect((await store.listRawServerTrips())[0]!.title).toBe("Mekong Delta v2");
     expect(await store.listAllPendingOperations()).toHaveLength(1);
     expect((await store.listVisibleTrips()).map((t) => t.title)).toEqual([
@@ -875,6 +932,141 @@ describe("SYNC-01 client engine against real on-disk SQLite 3", () => {
       expect.objectContaining({
         title: "Old Offline Draft",
         syncBadge: "Sync failed",
+        hasTerminalFailure: true,
+      }),
+    ]);
+  });
+
+  it("keeps 409 IDEMPOTENCY_IN_PROGRESS pending with Retry-After and marks 409 IDEMPOTENCY_MISMATCH terminal", async () => {
+    const server = new FaultInjectableSyncServer();
+    const { store } = await openStore();
+    const coord = new SyncCoordinator({
+      baseUrl: "http://sync.test",
+      store,
+      deviceId: "dev-1",
+      getAccessToken: async () => "valid-token",
+      fetchImpl: server.createFetch(),
+      nowIso: () => server.nowIso,
+    });
+
+    const tripId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    await store.queueCreateTrip({
+      operationId: "op-in-progress-contention",
+      tripId,
+      title: "Contended Create",
+      destination: "Nha Trang",
+      notes: "Must remain pending and retry cleanly",
+      clientCreatedAtIso: "2026-12-02T01:55:00.000Z",
+    });
+
+    // 1. Temporary 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: 3 must NOT record a conflict.
+    server.nextCommandInProgressRetryAfter = 3;
+    const contended = await coord.syncOnce();
+    expect(contended.status).toBe("RETRY_LATER");
+    expect(contended.retryAfterSeconds).toBe(3);
+    expect(contended.conflictCount).toBe(0);
+    expect(await store.listConflicts()).toEqual([]);
+
+    const pendingAfterContention = await store.listAllPendingOperations();
+    expect(pendingAfterContention).toHaveLength(1);
+    expect(pendingAfterContention[0]!.status).toBe("PENDING");
+    expect(pendingAfterContention[0]!.retryCount).toBe(1);
+    expect((await store.listVisibleTrips())[0]!.syncBadge).toBe("Pending sync");
+
+    // 2. Subsequent retry succeeds cleanly once server contention clears.
+    const retried = await coord.syncOnce();
+    expect(retried.status).toBe("OK");
+    expect(retried.pushedCount).toBe(1);
+    expect(await store.listAllPendingOperations()).toEqual([]);
+    expect((await store.listVisibleTrips())[0]!.syncBadge).toBe("Synced");
+
+    // 3. 409 IDEMPOTENCY_MISMATCH marks FAILED_TERMINAL ("Sync failed") without creating a version conflict.
+    await store.queueUpdateTrip({
+      operationId: "op-mismatch-terminal",
+      tripId,
+      title: "Tampered Replay",
+      destination: "Nha Trang",
+      notes: "Mismatch test",
+      clientCreatedAtIso: "2026-12-02T01:58:00.000Z",
+    });
+    server.nextCommandIdempotencyMismatch = true;
+    const mismatchRes = await coord.pushPending();
+    expect(mismatchRes.status).toBe("OK");
+    expect(mismatchRes.conflictCount).toBe(0);
+    expect(await store.listConflicts()).toEqual([]);
+    const opsAfterMismatch = await store.listAllPendingOperations();
+    expect(opsAfterMismatch[0]!.status).toBe("FAILED_TERMINAL");
+    expect(opsAfterMismatch[0]!.errorCode).toBe("IDEMPOTENCY_MISMATCH");
+    expect((await store.listVisibleTrips())[0]!.syncBadge).toBe("Sync failed");
+  });
+
+  it("preserves blocking Sync failed badge across subsequent dependent pending edits and deletes", async () => {
+    const server = new FaultInjectableSyncServer();
+    const { store } = await openStore();
+    const coord = new SyncCoordinator({
+      baseUrl: "http://sync.test",
+      store,
+      deviceId: "dev-1",
+      getAccessToken: async () => "valid-token",
+      fetchImpl: server.createFetch(),
+      nowIso: () => server.nowIso,
+    });
+
+    const tripId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    await store.queueCreateTrip({
+      operationId: "op-failed-create-head",
+      tripId,
+      title: "Expired Offline Create",
+      destination: "Quy Nhon",
+      notes: "Fails terminally (>120d)",
+      clientCreatedAtIso: "2026-07-20T00:00:00.000Z",
+    });
+
+    const firstPush = await coord.pushPending();
+    expect(firstPush.expiredOpCount).toBe(1);
+    expect(await store.listVisibleTrips()).toEqual([
+      expect.objectContaining({
+        id: tripId,
+        title: "Expired Offline Create",
+        syncBadge: "Sync failed",
+        hasTerminalFailure: true,
+      }),
+    ]);
+
+    // Queue a later PENDING update on the same entity: upload stays blocked and badge MUST stay "Sync failed".
+    await store.queueUpdateTrip({
+      operationId: "op-pending-update-after-failed-create",
+      tripId,
+      title: "Edited After Failed Create",
+      destination: "Quy Nhon",
+      notes: "Still blocked behind failed create",
+      clientCreatedAtIso: "2026-12-02T01:58:00.000Z",
+    });
+
+    expect(await store.listVisibleTrips()).toEqual([
+      expect.objectContaining({
+        id: tripId,
+        title: "Edited After Failed Create",
+        syncBadge: "Sync failed",
+        hasTerminalFailure: true,
+      }),
+    ]);
+
+    const blockedPush = await coord.pushPending();
+    expect(blockedPush.pushedCount).toBe(0);
+    expect(server.pushedCommands.map((c) => c.operation_id)).toEqual(["op-failed-create-head"]);
+
+    // Even a subsequent PENDING delete must not silently hide the blocking Sync failed entity.
+    await store.queueDeleteTrip({
+      operationId: "op-pending-delete-after-failed-create",
+      tripId,
+      clientCreatedAtIso: "2026-12-02T01:59:00.000Z",
+    });
+    expect(await store.listVisibleTrips()).toEqual([
+      expect.objectContaining({
+        id: tripId,
+        syncBadge: "Sync failed",
+        hasTerminalFailure: true,
       }),
     ]);
   });

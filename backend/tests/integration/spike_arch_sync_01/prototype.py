@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -21,15 +22,19 @@ from sqlalchemy import (
     SmallInteger,
     String,
     UniqueConstraint,
-    func,
+    bindparam,
+    cast,
     select,
     text,
+    tuple_,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.types import UserDefinedType
 
 from travel_partner.api.dependencies import get_authorizer, get_current_principal
 from travel_partner.api.errors import (
@@ -57,6 +62,79 @@ from travel_partner.platform.uow import DbActorContext, SqlAlchemyUnitOfWork
 
 SUPPORTED_SYNC_PROTOCOL_VERSIONS: frozenset[int] = frozenset({1})
 MAX_OFFLINE_COMMAND_AGE_DAYS = 120
+_CURSOR_RE = re.compile(r"^(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})$")
+_MAX_XID8 = (2**64) - 1
+_MAX_INT64 = (2**63) - 1
+
+
+@dataclass(frozen=True, order=True, slots=True)
+class SyncCursor:
+    """Commit-safe opaque composite cursor `(xid8, identity_seq)` formatted as `'<xid>:<seq>'`."""
+
+    xid: int
+    seq: int
+
+    def format(self) -> str:
+        return f"{self.xid}:{self.seq}"
+
+    @classmethod
+    def parse(cls, raw: str, *, field_name: str = "cursor") -> SyncCursor:
+        match = _CURSOR_RE.fullmatch(raw.strip())
+        if match is None:
+            raise AppError(
+                code=ErrorCode.VALIDATION_ERROR,
+                detail=f"{field_name} must be a canonical '<xid>:<seq>' cursor token.",
+            )
+        xid = int(match.group(1))
+        seq = int(match.group(2))
+        if xid > _MAX_XID8 or seq > _MAX_INT64:
+            raise AppError(
+                code=ErrorCode.VALIDATION_ERROR,
+                detail=f"{field_name} exceeds supported cursor bounds.",
+            )
+        return cls(xid=xid, seq=seq)
+
+
+ZERO_CURSOR = SyncCursor(xid=0, seq=0)
+
+
+class Xid8Type(UserDefinedType[int]):
+    """PostgreSQL 64-bit monotonic transaction ID (`xid8`) mapped cleanly to Python int."""
+
+    cache_ok = True
+
+    def get_col_spec(self, **kw: Any) -> str:
+        _ = kw
+        return "xid8"
+
+    def bind_expression(self, bindvalue: Any) -> ColumnElement[Any]:
+        return cast(bindvalue, self)
+
+    def column_expression(self, col: Any) -> ColumnElement[Any]:
+        return cast(col, String)
+
+    def bind_processor(self, dialect: Any) -> Any:
+        _ = dialect
+
+        def _process(value: int | str | None) -> str | None:
+            if value is None:
+                return None
+            parsed = int(value)
+            if parsed < 0 or parsed > _MAX_XID8:
+                raise ValueError("xid8 value out of 64-bit unsigned range.")
+            return str(parsed)
+
+        return _process
+
+    def result_processor(self, dialect: Any, coltype: Any) -> Any:
+        _ = (dialect, coltype)
+
+        def _process(value: int | str | None) -> int | None:
+            if value is None:
+                return None
+            return int(value)
+
+        return _process
 
 
 def trip_scope_id(trip_id: UUID) -> str:
@@ -139,12 +217,18 @@ class SpikeSyncChangeModel(SpikeSyncBase):
         CheckConstraint("change_type IN ('UPSERT', 'TOMBSTONE')", name="change_type_valid"),
         CheckConstraint("entity_version >= 1", name="entity_version_positive"),
         Index("ix_spike_sync_changes_scope_seq", "scope_id", "change_seq"),
+        Index("ix_spike_sync_changes_xid_seq", "commit_xid", "change_seq"),
     )
 
     change_seq: Mapped[int] = mapped_column(
         BigInteger,
         Identity(always=True),
         primary_key=True,
+    )
+    commit_xid: Mapped[int] = mapped_column(
+        Xid8Type(),
+        nullable=False,
+        server_default=text("pg_current_xact_id()"),
     )
     scope_id: Mapped[str] = mapped_column(String(96), nullable=False)
     entity_type: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -163,12 +247,23 @@ class SpikeEntitlementEventModel(SpikeSyncBase):
         CheckConstraint("scope_version >= 1", name="scope_version_positive"),
         CheckConstraint("key_epoch >= 1", name="key_epoch_positive"),
         Index("ix_spike_entitlement_events_target_seq", "target_account_id", "control_seq"),
+        Index(
+            "ix_spike_entitlement_events_target_xid_seq",
+            "target_account_id",
+            "commit_xid",
+            "control_seq",
+        ),
     )
 
     control_seq: Mapped[int] = mapped_column(
         BigInteger,
         Identity(always=True),
         primary_key=True,
+    )
+    commit_xid: Mapped[int] = mapped_column(
+        Xid8Type(),
+        nullable=False,
+        server_default=text("pg_current_xact_id()"),
     )
     target_account_id: Mapped[UUID] = mapped_column(
         PG_UUID(as_uuid=True),
@@ -190,11 +285,16 @@ class SpikeSyncWatermarkModel(SpikeSyncBase):
     __tablename__ = "spike_sync_watermarks"
     __table_args__ = (
         CheckConstraint("id = 1", name="singleton"),
-        CheckConstraint("min_retained_cursor >= 0", name="non_negative"),
+        CheckConstraint("min_retained_seq >= 0", name="non_negative"),
     )
 
     id: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
-    min_retained_cursor: Mapped[int] = mapped_column(
+    min_retained_xid: Mapped[int] = mapped_column(
+        Xid8Type(),
+        nullable=False,
+        server_default=text("'0'::xid8"),
+    )
+    min_retained_seq: Mapped[int] = mapped_column(
         BigInteger,
         nullable=False,
         server_default="0",
@@ -218,6 +318,7 @@ def serialize_trip_dto(trip: SpikeSyncTripModel) -> dict[str, Any]:
 def serialize_entitlement_event(event: SpikeEntitlementEventModel) -> dict[str, Any]:
     return {
         "control_seq": int(event.control_seq),
+        "control_cursor": SyncCursor(int(event.commit_xid), int(event.control_seq)).format(),
         "scope_id": event.scope_id,
         "scope_version": int(event.scope_version),
         "key_epoch": int(event.key_epoch),
@@ -229,6 +330,7 @@ def serialize_entitlement_event(event: SpikeEntitlementEventModel) -> dict[str, 
 def serialize_change_event(change: SpikeSyncChangeModel) -> dict[str, Any]:
     return {
         "change_seq": int(change.change_seq),
+        "cursor": SyncCursor(int(change.commit_xid), int(change.change_seq)).format(),
         "scope_id": change.scope_id,
         "entity_type": change.entity_type,
         "entity_id": str(change.entity_id),
@@ -242,7 +344,7 @@ def serialize_change_event(change: SpikeSyncChangeModel) -> dict[str, Any]:
 
 def compute_snapshot_checksum(
     *,
-    snapshot_cursor: int,
+    snapshot_cursor: str,
     authorized_scopes: list[dict[str, Any]],
     items: list[dict[str, Any]],
 ) -> str:
@@ -395,15 +497,24 @@ class SpikeSyncRepository:
             )
         ).one_or_none()
 
-    async def get_min_retained_cursor(self, session: AsyncSession) -> int:
-        value = (
+    async def get_min_retained_cursor(self, session: AsyncSession) -> SyncCursor:
+        row = (
             await session.execute(
-                select(SpikeSyncWatermarkModel.min_retained_cursor).where(
-                    SpikeSyncWatermarkModel.id == 1
-                )
+                select(
+                    SpikeSyncWatermarkModel.min_retained_xid,
+                    SpikeSyncWatermarkModel.min_retained_seq,
+                ).where(SpikeSyncWatermarkModel.id == 1)
             )
-        ).scalar_one_or_none()
-        return int(value or 0)
+        ).one_or_none()
+        if row is None:
+            return ZERO_CURSOR
+        return SyncCursor(xid=int(row[0]), seq=int(row[1]))
+
+    async def get_snapshot_xmin(self, session: AsyncSession) -> int:
+        raw = await session.scalar(text("SELECT pg_snapshot_xmin(pg_current_snapshot())::text"))
+        if raw is None:
+            raise RuntimeError("PostgreSQL did not return a snapshot xmin.")
+        return int(raw)
 
 
 def _custom_problem_response(
@@ -838,14 +949,17 @@ def create_spike_sync_router(
         request: Request,
         principal: Annotated[Principal, Depends(get_current_principal)],
         authorizer: Annotated[Authorizer, Depends(get_authorizer)],
-        cursor: int = Query(default=0, ge=0),
-        control_cursor: int = Query(default=0, ge=0),
+        cursor: str = Query(default="0:0"),
+        control_cursor: str = Query(default="0:0"),
         limit: int = Query(default=50, ge=1, le=200),
         protocol_version: int = Query(default=1, ge=0),
     ) -> JSONResponse:
         unsupported = _validate_protocol_version(request, protocol_version)
         if unsupported is not None:
             return unsupported
+
+        req_cursor = SyncCursor.parse(cursor, field_name="cursor")
+        req_control_cursor = SyncCursor.parse(control_cursor, field_name="control_cursor")
 
         resolved_principal, actor_ctx, _ = await _resolve_account_principal(principal)
         await require_authorized(
@@ -864,20 +978,47 @@ def create_spike_sync_router(
             )
             await uow.bind_actor_context(actor_ctx)
 
+            # Publish strictly below PostgreSQL's MVCC snapshot xmin so an in-flight earlier
+            # transaction can never be permanently skipped by a faster concurrent commit.
+            safe_xmin = await repo.get_snapshot_xmin(uow.session)
+            safe_xmin_param = bindparam("safe_xmin", value=safe_xmin, type_=Xid8Type())
+
             control_rows = (
                 await uow.session.scalars(
                     select(SpikeEntitlementEventModel)
-                    .where(SpikeEntitlementEventModel.control_seq > control_cursor)
-                    .order_by(SpikeEntitlementEventModel.control_seq.asc())
+                    .where(
+                        SpikeEntitlementEventModel.commit_xid < safe_xmin_param,
+                        tuple_(
+                            SpikeEntitlementEventModel.commit_xid,
+                            SpikeEntitlementEventModel.control_seq,
+                        )
+                        > tuple_(
+                            bindparam(
+                                "ctrl_xid",
+                                value=req_control_cursor.xid,
+                                type_=Xid8Type(),
+                            ),
+                            req_control_cursor.seq,
+                        ),
+                    )
+                    .order_by(
+                        SpikeEntitlementEventModel.commit_xid.asc(),
+                        SpikeEntitlementEventModel.control_seq.asc(),
+                    )
                 )
             ).all()
             entitlement_events = [serialize_entitlement_event(row) for row in control_rows]
             next_control_cursor = (
-                int(control_rows[-1].control_seq) if control_rows else control_cursor
+                SyncCursor(
+                    xid=int(control_rows[-1].commit_xid),
+                    seq=int(control_rows[-1].control_seq),
+                ).format()
+                if control_rows
+                else req_control_cursor.format()
             )
 
             min_retained_cursor = await repo.get_min_retained_cursor(uow.session)
-            if cursor < min_retained_cursor:
+            if req_cursor < min_retained_cursor:
                 return _custom_problem_response(
                     request,
                     status_code=status.HTTP_410_GONE,
@@ -888,7 +1029,7 @@ def create_spike_sync_router(
                         "fetch a consistent snapshot before resuming incremental sync."
                     ),
                     extensions={
-                        "min_retained_cursor": min_retained_cursor,
+                        "min_retained_cursor": min_retained_cursor.format(),
                         "resync_required": True,
                         "entitlement_events": entitlement_events,
                         "next_control_cursor": next_control_cursor,
@@ -898,14 +1039,34 @@ def create_spike_sync_router(
             change_rows = (
                 await uow.session.scalars(
                     select(SpikeSyncChangeModel)
-                    .where(SpikeSyncChangeModel.change_seq > cursor)
-                    .order_by(SpikeSyncChangeModel.change_seq.asc())
+                    .where(
+                        SpikeSyncChangeModel.commit_xid < safe_xmin_param,
+                        tuple_(
+                            SpikeSyncChangeModel.commit_xid,
+                            SpikeSyncChangeModel.change_seq,
+                        )
+                        > tuple_(
+                            bindparam("cur_xid", value=req_cursor.xid, type_=Xid8Type()),
+                            req_cursor.seq,
+                        ),
+                    )
+                    .order_by(
+                        SpikeSyncChangeModel.commit_xid.asc(),
+                        SpikeSyncChangeModel.change_seq.asc(),
+                    )
                     .limit(limit + 1)
                 )
             ).all()
             has_more = len(change_rows) > limit
             page = change_rows[:limit]
-            next_cursor = int(page[-1].change_seq) if page else cursor
+            next_cursor = (
+                SyncCursor(
+                    xid=int(page[-1].commit_xid),
+                    seq=int(page[-1].change_seq),
+                ).format()
+                if page
+                else req_cursor.format()
+            )
             serialized_changes = [serialize_change_event(row) for row in page]
 
         return JSONResponse(
@@ -949,20 +1110,51 @@ def create_spike_sync_router(
             )
             await uow.bind_actor_context(actor_ctx)
 
+            safe_xmin = await repo.get_snapshot_xmin(uow.session)
+            safe_xmin_param = bindparam("safe_xmin", value=safe_xmin, type_=Xid8Type())
             min_retained_cursor = await repo.get_min_retained_cursor(uow.session)
-            visible_max_cursor = (
-                await uow.session.execute(
-                    select(func.coalesce(func.max(SpikeSyncChangeModel.change_seq), 0))
-                )
-            ).scalar_one()
-            snapshot_cursor = max(int(visible_max_cursor), min_retained_cursor)
 
-            latest_control_seq = int(
-                (
-                    await uow.session.execute(
-                        select(func.coalesce(func.max(SpikeEntitlementEventModel.control_seq), 0))
+            # Anchor both snapshot cursors strictly below snapshot xmin so any earlier in-flight
+            # transaction committing later is guaranteed to arrive during incremental catch-up.
+            safe_change_row = (
+                await uow.session.execute(
+                    select(SpikeSyncChangeModel.commit_xid, SpikeSyncChangeModel.change_seq)
+                    .where(SpikeSyncChangeModel.commit_xid < safe_xmin_param)
+                    .order_by(
+                        SpikeSyncChangeModel.commit_xid.desc(),
+                        SpikeSyncChangeModel.change_seq.desc(),
                     )
-                ).scalar_one()
+                    .limit(1)
+                )
+            ).one_or_none()
+            visible_safe_cursor = (
+                SyncCursor(xid=int(safe_change_row[0]), seq=int(safe_change_row[1]))
+                if safe_change_row is not None
+                else ZERO_CURSOR
+            )
+            effective_min_cursor = (
+                min_retained_cursor if min_retained_cursor.xid < safe_xmin else ZERO_CURSOR
+            )
+            snapshot_cursor = max(visible_safe_cursor, effective_min_cursor).format()
+
+            safe_ctrl_row = (
+                await uow.session.execute(
+                    select(
+                        SpikeEntitlementEventModel.commit_xid,
+                        SpikeEntitlementEventModel.control_seq,
+                    )
+                    .where(SpikeEntitlementEventModel.commit_xid < safe_xmin_param)
+                    .order_by(
+                        SpikeEntitlementEventModel.commit_xid.desc(),
+                        SpikeEntitlementEventModel.control_seq.desc(),
+                    )
+                    .limit(1)
+                )
+            ).one_or_none()
+            latest_control_cursor = (
+                SyncCursor(xid=int(safe_ctrl_row[0]), seq=int(safe_ctrl_row[1])).format()
+                if safe_ctrl_row is not None
+                else ZERO_CURSOR.format()
             )
 
             memberships = (
@@ -1000,7 +1192,7 @@ def create_spike_sync_router(
             content={
                 "protocol_version": protocol_version,
                 "snapshot_cursor": snapshot_cursor,
-                "latest_control_seq": latest_control_seq,
+                "latest_control_cursor": latest_control_cursor,
                 "authorized_scopes": authorized_scopes,
                 "items": items,
                 "checksum_sha256": checksum,

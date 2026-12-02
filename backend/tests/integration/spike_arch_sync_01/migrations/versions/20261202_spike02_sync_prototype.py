@@ -10,6 +10,7 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
+from tests.integration.spike_arch_sync_01.prototype import Xid8Type
 
 revision: str = "20261202_spike02"
 down_revision: str | None = None
@@ -131,6 +132,12 @@ def upgrade() -> None:
             primary_key=True,
             nullable=False,
         ),
+        sa.Column(
+            "commit_xid",
+            Xid8Type(),
+            nullable=False,
+            server_default=sa.text("pg_current_xact_id()"),
+        ),
         sa.Column("scope_id", sa.String(length=96), nullable=False),
         sa.Column("entity_type", sa.String(length=32), nullable=False),
         sa.Column("entity_id", postgresql.UUID(as_uuid=True), nullable=False),
@@ -158,6 +165,12 @@ def upgrade() -> None:
         ["scope_id", "change_seq"],
         unique=False,
     )
+    op.create_index(
+        "ix_spike_sync_changes_xid_seq",
+        "spike_sync_changes",
+        ["commit_xid", "change_seq"],
+        unique=False,
+    )
 
     op.create_table(
         "spike_entitlement_events",
@@ -167,6 +180,12 @@ def upgrade() -> None:
             sa.Identity(always=True),
             primary_key=True,
             nullable=False,
+        ),
+        sa.Column(
+            "commit_xid",
+            Xid8Type(),
+            nullable=False,
+            server_default=sa.text("pg_current_xact_id()"),
         ),
         sa.Column(
             "target_account_id",
@@ -202,12 +221,24 @@ def upgrade() -> None:
         ["target_account_id", "control_seq"],
         unique=False,
     )
+    op.create_index(
+        "ix_spike_entitlement_events_target_xid_seq",
+        "spike_entitlement_events",
+        ["target_account_id", "commit_xid", "control_seq"],
+        unique=False,
+    )
 
     op.create_table(
         "spike_sync_watermarks",
         sa.Column("id", sa.SmallInteger(), primary_key=True, nullable=False),
         sa.Column(
-            "min_retained_cursor",
+            "min_retained_xid",
+            Xid8Type(),
+            nullable=False,
+            server_default=sa.text("'0'::xid8"),
+        ),
+        sa.Column(
+            "min_retained_seq",
             sa.BigInteger(),
             nullable=False,
             server_default=sa.text("0"),
@@ -215,13 +246,14 @@ def upgrade() -> None:
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint("id = 1", name="ck_spike_sync_watermarks_singleton"),
         sa.CheckConstraint(
-            "min_retained_cursor >= 0",
+            "min_retained_seq >= 0",
             name="ck_spike_sync_watermarks_non_negative",
         ),
     )
     op.execute(
-        "INSERT INTO public.spike_sync_watermarks (id, min_retained_cursor, updated_at) "
-        "VALUES (1, 0, NOW());"
+        "INSERT INTO public.spike_sync_watermarks "
+        "(id, min_retained_xid, min_retained_seq, updated_at) "
+        "VALUES (1, '0'::xid8, 0, NOW());"
     )
 
     # Strict tp_app privileges: no DELETE on trips/changes/entitlements and no watermark writes.
@@ -360,8 +392,13 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_table("spike_sync_watermarks")
+    op.drop_index(
+        "ix_spike_entitlement_events_target_xid_seq",
+        table_name="spike_entitlement_events",
+    )
     op.drop_index("ix_spike_entitlement_events_target_seq", table_name="spike_entitlement_events")
     op.drop_table("spike_entitlement_events")
+    op.drop_index("ix_spike_sync_changes_xid_seq", table_name="spike_sync_changes")
     op.drop_index("ix_spike_sync_changes_scope_seq", table_name="spike_sync_changes")
     op.drop_table("spike_sync_changes")
     op.drop_index("ix_spike_sync_trips_owner_id", table_name="spike_sync_trips")

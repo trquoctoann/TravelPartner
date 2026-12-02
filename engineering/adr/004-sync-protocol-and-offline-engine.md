@@ -51,36 +51,40 @@ PowerSync (or another dedicated replication engine) is **explicitly deferred** a
      - *Implementation obligation for R1.0*: Because foundation `IdempotencyService.execute` defaults `response_retention_days=30` while retaining the fingerprint key for `180` days, R1 sync command endpoints must either pass `response_retention_days=180` for minimal sync ACK payloads or define deterministic pull-by-`origin_operation_id` replay fallback once response payloads exceed 30 days.
    - **Protocol version negotiation**: Every command, change-feed, and snapshot request includes `sync_protocol_version` / `protocol_version`. Production APIs must support current (`N`) and previous (`N-1`) protocol versions via expand/contract; unsupported versions return HTTP `426` (`code: "SYNC_PROTOCOL_UNSUPPORTED"`, `supported_versions`).
 
-2. **Cursor change feed + dedicated entitlement control stream (`GET /api/v1/sync/changes`)**:
-   - Executes inside a single `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY` transaction under `tp_app` + `DbActorContext`.
-   - Reads the **entitlement control stream** (`control_seq > control_cursor`, scoped by RLS `target_account_id = app.account_id`) containing strictly non-sensitive metadata: `{control_seq, scope_id, scope_version, key_epoch, status ('ACTIVE' | 'REVOKED'), occurred_at}`.
-   - Checks `cursor < min_retained_cursor` (server compaction watermark, read-only for `tp_app`). If expired, returns HTTP `410 GONE` (`code: "SYNC_CURSOR_EXPIRED"`, `resync_required: true`, `min_retained_cursor`) **while still attaching pending `entitlement_events` and `next_control_cursor`** so revocation is never delayed by cursor expiry.
-   - Otherwise returns paginated `changes` (`change_seq > cursor`, `limit` + `has_more`), each carrying `origin_operation_id`, `entity_version`, `change_type` (`UPSERT` or `TOMBSTONE`), and `payload`. Domain RLS ensures revoked scopes return zero domain rows.
+2. **Commit-safe cursor change feed + dedicated entitlement control stream (`GET /api/v1/sync/changes`)**:
+   - **Why raw identity sequence cursors are unsafe**: PostgreSQL `IDENTITY` / `SERIAL` values are allocated at `INSERT` time, not commit time. If Transaction A allocates `seq = 1` while Transaction B allocates and commits `seq = 2` first, a client advancing a raw integer cursor to `2` permanently skips `seq = 1` once A commits — risking lost domain edits or missed revocations.
+   - **MVCC commit-safe `xid8` publication horizon**: Both `sync_changes` and `entitlement_events` store `commit_xid xid8 NOT NULL DEFAULT pg_current_xact_id()` indexed by `(commit_xid, seq)` and expose opaque composite cursors formatted as `"<xid>:<seq>"` (initial `"0:0"`).
+   - Pulls execute inside a single `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY` transaction under `tp_app` + `DbActorContext`, read `safe_xmin = pg_snapshot_xmin(pg_current_snapshot())`, and filter **strictly** `commit_xid < safe_xmin` AND `(commit_xid, seq) > (cursor_xid, cursor_seq)` ordered by `(commit_xid ASC, seq ASC)`. Because PostgreSQL guarantees no future transaction can commit with `xid8 < safe_xmin`, reversed concurrent commits are held back until earlier in-flight transactions finish and are never skipped.
+   - Reads the **entitlement control stream** (scoped by RLS `target_account_id = app.account_id`) containing strictly non-sensitive metadata: `{control_seq, control_cursor, scope_id, scope_version, key_epoch, status ('ACTIVE' | 'REVOKED'), occurred_at}`.
+   - Checks `cursor < min_retained_cursor` (server compaction watermark `(min_retained_xid, min_retained_seq)`, read-only for `tp_app`; compaction jobs MUST only advance strictly below `pg_snapshot_xmin(pg_current_snapshot())`). If expired, returns HTTP `410 GONE` (`code: "SYNC_CURSOR_EXPIRED"`, `resync_required: true`, `min_retained_cursor`) **while still attaching safe pending `entitlement_events` and `next_control_cursor`** so revocation is never delayed by cursor expiry.
+   - Otherwise returns paginated `changes` (`limit` + `has_more`), each carrying `cursor`, `origin_operation_id`, `entity_version`, `change_type` (`UPSERT` or `TOMBSTONE`), and `payload`. Domain RLS ensures revoked scopes return zero domain rows.
 
 3. **Consistent snapshot (`GET /api/v1/sync/snapshot`)**:
    - Executes inside a single `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY` transaction under `tp_app` + `DbActorContext`.
-   - Returns `snapshot_cursor = max(visible_max_change_seq, min_retained_cursor)`, `latest_control_seq`, sorted `authorized_scopes` (`{scope_id, scope_version, key_epoch}`), active non-tombstoned `items`, and a deterministic `checksum_sha256` computed over RFC 8785 (JCS) canonical JSON of `{authorized_scopes, items, snapshot_cursor}`.
+   - Anchors both `snapshot_cursor` (highest visible `(commit_xid, change_seq)` strictly below `safe_xmin`, bounded below by `min_retained_cursor` when `min_retained_xid < safe_xmin`) and `latest_control_cursor` (highest visible `(commit_xid, control_seq)` strictly below `safe_xmin`). Any earlier in-flight transaction that commits after the snapshot starts is guaranteed to arrive during incremental catch-up (`idempotent upsert` on already-present committed items, zero skipped changes or revocations).
+   - Returns `snapshot_cursor`, `latest_control_cursor`, sorted `authorized_scopes` (`{scope_id, scope_version, key_epoch}`), active non-tombstoned `items`, and a deterministic `checksum_sha256` computed over RFC 8785 (JCS) canonical JSON of `{authorized_scopes, items, snapshot_cursor}`.
 
 ### 3.2. Client SQLite Engine and Atomic Reconciliation Rules
 
 1. **Storage separation (`WAL` + `synchronous = FULL` + `foreign_keys = ON`)**:
-   - `sync_meta`: `cursor`, `control_cursor`, `schema_version`, `auth_state`, `protocol_state`.
+   - `sync_meta`: opaque `<xid>:<seq>` `cursor` and `control_cursor` (compared as 64-bit `BigInt` tuples), `schema_version`, `auth_state`, `protocol_state`.
    - `entitlement_scopes`: `scope_id`, `scope_version`, `key_epoch`, `status`, `key_locked`.
    - `server_trips` (and future R1 domain base tables): authoritative last-confirmed server state.
    - `pending_operations`: FIFO device queue (`seq`, `operation_id`, `entity_id`, `scope_id`, `command_type`, `base_version`, `payload_json`, `client_created_at`, `status`, `error_code`, `error_detail`, `retry_count`).
    - `sync_conflicts`: preserves both `local_draft_json` and `server_snapshot_json` (`server_version`, timestamps, resolution state).
    - `staging_snapshot_trips`: isolated staging table used only during full snapshot resync.
-2. **Overlay read model**: UI always reads `server_base` overlaid with ordered `pending_operations` (excluding tombstones and revoked/locked scopes) and renders explicit English sync states: `Pending sync`, `Synced`, `Conflict`, and `Sync failed`.
+2. **Overlay read model & blocking badge precedence**: UI always reads `server_base` overlaid with ordered `pending_operations` (excluding tombstones and revoked/locked scopes) and renders explicit English sync states with strict blocking precedence **`Conflict` > `Sync failed` > `Pending sync` > `Synced`**: a later dependent `PENDING` edit or delete must never hide an earlier blocking `Conflict` or `Sync failed` head operation on the same entity.
 3. **Atomic `ACK-before-pull` and `pull-before-ACK`**:
    - **ACK**: Inside one SQLite transaction, upsert `server_base` only if `ack.version >= existing.version` (preventing stale ACKs from regressing pulled state and never re-populating a revoked scope), delete `operation_id` from `pending_operations`, and rebase the next dependent `PENDING` op on `entity_id` to `base_version = ack.version`.
    - **Pull**: Inside one SQLite transaction:
      1. Apply `entitlement_events` **FIRST**. Any `REVOKED` event marks `status='REVOKED', key_locked=1` and purges `server_base`, `staging_snapshot_*`, `sync_conflicts`, and unauthorized `pending_operations` for that `scope_id` (zero retention of private server-origin data after access loss).
      2. Apply domain `UPSERT` / `TOMBSTONE` changes for non-revoked scopes. Whenever `change.origin_operation_id` matches a row in `pending_operations` (`pull-before-ACK`), delete that op and rebase the next dependent `PENDING` op in the same transaction so optimistic follow-up edits are preserved intact.
-     3. Advance `sync_meta.cursor` and `sync_meta.control_cursor`.
-4. **Dependent ordering and non-destructive conflicts**:
+     3. Advance `sync_meta.cursor` and `sync_meta.control_cursor` monotonically using 64-bit `(xid, seq)` tuple comparison.
+4. **Dependent ordering and explicit HTTP `409` handling**:
    - At most one head `PENDING` op per entity is uploaded at a time in `seq ASC` order.
-   - If an op hits `409 VERSION_CONFLICT`, it transitions to `CONFLICT`, saves both local draft and server snapshot in `sync_conflicts`, updates `server_base` to `server_snapshot`, and blocks downstream ops on that entity from uploading out of order (zero silent LWW, zero infinite retry).
-   - If an op hits `409 SYNC_OPERATION_EXPIRED` (> 120 days) or unrevoked `403 FORBIDDEN`, it transitions to `FAILED_TERMINAL` (`Sync failed`), blocks downstream ops on that entity, and preserves the user-authored draft for review/copy/resubmit.
+   - **`409 IDEMPOTENCY_IN_PROGRESS` (retryable contention)**: Keep the operation `PENDING` (never create a conflict record), increment `retry_count`, parse the `Retry-After` HTTP header, and exit the current push cycle with `RETRY_LATER` so the client backs off cleanly and retries the same `operation_id`.
+   - **`409 VERSION_CONFLICT` / `409 REPREVIEW_REQUIRED`**: Transition to `CONFLICT`, save both local draft and server snapshot in `sync_conflicts`, update `server_base` to `server_snapshot`, and block downstream ops on that entity from uploading out of order (zero silent LWW, zero infinite retry).
+   - **`409 SYNC_OPERATION_EXPIRED` (> 120 days), `409 IDEMPOTENCY_MISMATCH`, unrevoked `403 FORBIDDEN`, or unrecognized `409`**: Transition to `FAILED_TERMINAL` (`Sync failed`), block downstream ops on that entity, and preserve the user-authored draft for review/copy/resubmit.
 5. **Expired-cursor atomic staging resync**:
    - Client verifies RFC 8785 canonical JSON SHA-256 `checksum_sha256` BEFORE mutating live tables; any checksum mismatch clears staging and aborts leaving live tables, `pending_operations`, and `cursor` intact.
    - On checksum pass, inside one SQLite transaction: populate staging, purge any previously server-authorized scope absent from `authorized_scopes` (while preserving brand-new offline-created `trip.create` scopes not yet on the server!), swap `server_base` from staging, clear staging, advance `cursor` + `control_cursor`, then run incremental `pullOnce()` catch-up.
@@ -127,17 +131,17 @@ PowerSync (or another dedicated replication engine) is **explicitly deferred** a
 
 ### Trade-offs and Operational Obligations
 
-- **Server change-feed compaction & retention**: R1 must implement a scheduled compaction job advancing `min_retained_cursor` while keeping enough history (e.g., 30–120 days based on storage budget) so normal active devices rarely trigger full snapshot resyncs.
+- **Server change-feed compaction & short transactions**: R1 must implement a scheduled compaction job advancing `(min_retained_xid, min_retained_seq)` strictly below `pg_snapshot_xmin(pg_current_snapshot())` while keeping enough history (e.g., 30–120 days based on storage budget) so normal active devices rarely trigger full snapshot resyncs. Because `commit_xid < pg_snapshot_xmin(pg_current_snapshot())` holds back newer commits while any earlier write transaction remains open, API and worker write transactions must remain short (never holding PostgreSQL transactions open across external HTTP/storage calls, matching `FND-08`).
 - **Local encrypted storage prerequisite (`OFFSEC-01`)**: `ADR-004` proves the SQLite sync schema and WAL crash recovery, NOT at-rest SQLite encryption. No production Trip/Vault data may be persisted to unencrypted SQLite on physical devices until `OFFSEC-01` (`ADR-006`) wires encrypted SQLite and protected cache key wrapping beneath `SqliteAdapter`.
 - **Conflict UX obligation**: Mobile R1 slices must implement clear English conflict inspection and resolution screens (`Keep mine`, `Keep server`, `Copy/Export draft`) backed by `sync_conflicts` rather than silently dismissing failed operations.
 - **Idempotency response payload retention**: Sync command endpoints must align `response_retention_days` (or pull-by-`origin_operation_id` replay fallback) with the 120-day offline queue horizon.
 
 ## 5. Evidence and Prototype Disposition
 
-Verified on **`2026-12-02`** (`b7fa5ea`) against real PostgreSQL 17 / PostGIS 3.5 (`travel_partner_test`), live Uvicorn FastAPI + `JwksTokenVerifier`, and real on-disk SQLite 3 (`WAL`, `synchronous=FULL`, `foreign_keys=ON`, OS `SIGKILL` recovery) — full reproducible details in [ARCH-01 & SYNC-01 Evidence Report](../spikes/arch-01-sync-01-evidence.md):
+Verified on **`2026-12-02`** against real PostgreSQL 17 / PostGIS 3.5 (`travel_partner_test`), live Uvicorn FastAPI + `JwksTokenVerifier`, and real on-disk SQLite 3 (`WAL`, `synchronous=FULL`, `foreign_keys=ON`, OS `SIGKILL` recovery) — full reproducible details in [ARCH-01 & SYNC-01 Evidence Report](../spikes/arch-01-sync-01-evidence.md):
 
-- **181** backend fast tests + **35** real PostgreSQL 17 integration tests (**8** new `SYNC-01` server tests + **5** `AUTH-01`/`DATA-01` tests + **22** foundation DB tests) passed.
-- **35** mobile Jest tests (**8** new real on-disk SQLite 3 fault-injection tests + **27** foundation mobile tests) + **1** live cross-process `ARCH-01` host Walking Skeleton E2E passed.
+- **182** backend fast tests + **38** real PostgreSQL 17 integration tests (**11** `SYNC-01` server tests including reversed-commit concurrency proofs for domain changes, revocation control events, and snapshot catch-up + **5** `AUTH-01`/`DATA-01` tests + **22** foundation DB tests) passed.
+- **37** mobile Jest tests (**10** real on-disk SQLite 3 fault-injection tests including `409 IDEMPOTENCY_IN_PROGRESS`/`Retry-After`, `IDEMPOTENCY_MISMATCH`, and `Sync failed` precedence across dependent edits/deletes + **27** foundation mobile tests) + **1** live cross-process `ARCH-01` host Walking Skeleton E2E passed.
 
 | Artifact | Location | Disposition | Rationale |
 | --- | --- | --- | --- |

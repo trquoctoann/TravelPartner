@@ -25,6 +25,7 @@ from sqlalchemy import delete, insert, text, update
 from tests.integration.conftest import (
     DEFAULT_LOCAL_APP_DB_URL,
     DEFAULT_LOCAL_MIGRATOR_DB_URL,
+    assert_no_unsafe_pg_env_overrides,
     assert_safe_test_database_url,
 )
 from tests.integration.spike_arch_sync_01.prototype import (
@@ -79,9 +80,15 @@ def _start_jwks_server(jwk_dict: dict[str, Any]) -> tuple[HTTPServer, str]:
     return server, f"http://127.0.0.1:{port}/.well-known/jwks.json"
 
 
+def validate_runtime_database_targets(app_db_url: str, migrator_db_url: str) -> None:
+    """Refuse unsafe libpq env redirects and non-test DB URLs before any DB access."""
+    assert_no_unsafe_pg_env_overrides()
+    assert_safe_test_database_url(app_db_url)
+    assert_safe_test_database_url(migrator_db_url)
+
+
 async def _run_server(args: argparse.Namespace) -> None:
-    assert_safe_test_database_url(args.app_db_url)
-    assert_safe_test_database_url(args.migrator_db_url)
+    validate_runtime_database_targets(args.app_db_url, args.migrator_db_url)
 
     configure_logging(
         level="INFO",
@@ -137,7 +144,7 @@ async def _run_server(args: argparse.Namespace) -> None:
         await conn.execute(
             update(SpikeSyncWatermarkModel)
             .where(SpikeSyncWatermarkModel.id == 1)
-            .values(min_retained_cursor=0, updated_at=now)
+            .values(min_retained_xid=0, min_retained_seq=0, updated_at=now)
         )
         await conn.execute(
             delete(IdempotencyRecordModel).where(

@@ -131,3 +131,28 @@ async def test_idempotency_service_rejects_mismatched_actor_context() -> None:
             actor_context=DbActorContext.from_principal(principal_b),
             handler=_never_called,
         )
+
+
+def test_server_runner_rejects_unsafe_pg_env_overrides_before_db_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.integration.conftest import (
+        DEFAULT_LOCAL_APP_DB_URL,
+        DEFAULT_LOCAL_MIGRATOR_DB_URL,
+    )
+    from tests.integration.spike_arch_sync_01.server_runner import (
+        validate_runtime_database_targets,
+    )
+
+    for env_key, env_val in (
+        ("PGHOSTADDR", "10.0.0.5"),
+        ("PGSERVICE", "production"),
+        ("PGSERVICEFILE", "pg_service.conf"),
+    ):
+        monkeypatch.setenv(env_key, env_val)
+        with pytest.raises(ValueError, match=env_key):
+            validate_runtime_database_targets(
+                DEFAULT_LOCAL_APP_DB_URL,
+                DEFAULT_LOCAL_MIGRATOR_DB_URL,
+            )
+        monkeypatch.delenv(env_key)

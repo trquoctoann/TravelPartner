@@ -26,6 +26,7 @@ export interface VisibleTripView {
   readonly version: number;
   readonly syncBadge: SyncBadge;
   readonly hasConflict: boolean;
+  readonly hasTerminalFailure: boolean;
 }
 
 export interface PendingOperationRecord {
@@ -55,6 +56,7 @@ export interface SyncConflictRecord {
 
 export interface EntitlementEventDto {
   readonly control_seq: number;
+  readonly control_cursor?: string;
   readonly scope_id: string;
   readonly scope_version: number;
   readonly key_epoch: number;
@@ -64,6 +66,7 @@ export interface EntitlementEventDto {
 
 export interface ChangeEventDto {
   readonly change_seq: number;
+  readonly cursor?: string;
   readonly scope_id: string;
   readonly entity_type: "trip";
   readonly entity_id: string;
@@ -82,12 +85,35 @@ export interface AuthorizedScopeDto {
 
 export interface SnapshotResponseDto {
   readonly protocol_version: number;
-  readonly snapshot_cursor: number;
-  readonly latest_control_seq: number;
+  readonly snapshot_cursor: string;
+  readonly latest_control_cursor: string;
   readonly authorized_scopes: readonly AuthorizedScopeDto[];
   readonly items: readonly TripRecord[];
   readonly checksum_sha256: string;
   readonly generated_at: string;
+}
+
+export const ZERO_CURSOR = "0:0";
+const CURSOR_RE = /^(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})$/;
+
+export function parseCursorTuple(cursor: string): readonly [bigint, bigint] {
+  const match = CURSOR_RE.exec(cursor.trim());
+  if (!match) {
+    throw new Error(`Invalid sync cursor token: ${cursor}`);
+  }
+  return [BigInt(match[1]!), BigInt(match[2]!)];
+}
+
+export function compareCursor(a: string, b: string): -1 | 0 | 1 {
+  const [aXid, aSeq] = parseCursorTuple(a);
+  const [bXid, bSeq] = parseCursorTuple(b);
+  if (aXid !== bXid) {
+    return aXid < bXid ? -1 : 1;
+  }
+  if (aSeq !== bSeq) {
+    return aSeq < bSeq ? -1 : 1;
+  }
+  return 0;
 }
 
 export class SyncChecksumError extends Error {
@@ -134,7 +160,7 @@ export function canonicalizeJson(value: unknown): string {
 }
 
 export function computeSnapshotChecksum(snapshot: {
-  snapshot_cursor: number;
+  snapshot_cursor: string;
   authorized_scopes: readonly AuthorizedScopeDto[];
   items: readonly TripRecord[];
 }): string {
@@ -303,14 +329,14 @@ export class SyncStore {
     );
   }
 
-  async getCursor(): Promise<number> {
+  async getCursor(): Promise<string> {
     const raw = await this.getMeta("cursor");
-    return raw ? Number.parseInt(raw, 10) : 0;
+    return raw && CURSOR_RE.test(raw) ? raw : ZERO_CURSOR;
   }
 
-  async getControlCursor(): Promise<number> {
+  async getControlCursor(): Promise<string> {
     const raw = await this.getMeta("control_cursor");
-    return raw ? Number.parseInt(raw, 10) : 0;
+    return raw && CURSOR_RE.test(raw) ? raw : ZERO_CURSOR;
   }
 
   async queueCreateTrip(params: {
@@ -573,7 +599,7 @@ export class SyncStore {
 
   private async applyEntitlementEventsInTx(
     events: readonly EntitlementEventDto[],
-    nextControlCursor: number
+    nextControlCursor: string
   ): Promise<void> {
     for (const ev of events) {
       if (ev.status === "REVOKED") {
@@ -602,8 +628,8 @@ export class SyncStore {
       }
     }
     const current = await this.getControlCursor();
-    if (nextControlCursor > current) {
-      await this.setMeta("control_cursor", String(nextControlCursor));
+    if (compareCursor(nextControlCursor, current) > 0) {
+      await this.setMeta("control_cursor", nextControlCursor);
     }
   }
 
@@ -652,9 +678,9 @@ export class SyncStore {
    */
   async applyEntitlementControlEvents(
     events: readonly EntitlementEventDto[],
-    nextControlCursor: number
+    nextControlCursor: string
   ): Promise<void> {
-    if (events.length === 0 && nextControlCursor <= (await this.getControlCursor())) {
+    if (events.length === 0 && compareCursor(nextControlCursor, await this.getControlCursor()) <= 0) {
       return;
     }
     await this.db.withTransactionAsync(async () => {
@@ -668,9 +694,9 @@ export class SyncStore {
    */
   async applyPullBatch(params: {
     entitlementEvents: readonly EntitlementEventDto[];
-    nextControlCursor: number;
+    nextControlCursor: string;
     changes: readonly ChangeEventDto[];
-    nextCursor: number;
+    nextCursor: string;
   }): Promise<void> {
     await this.db.withTransactionAsync(async () => {
       // 1. Entitlement / revocation control stream ALWAYS executes before domain changes.
@@ -739,8 +765,8 @@ export class SyncStore {
 
       // 3. Advance domain cursor atomically with all applied changes.
       const currentCursor = await this.getCursor();
-      if (params.nextCursor > currentCursor) {
-        await this.setMeta("cursor", String(params.nextCursor));
+      if (compareCursor(params.nextCursor, currentCursor) > 0) {
+        await this.setMeta("cursor", params.nextCursor);
       }
     });
   }
@@ -891,18 +917,19 @@ export class SyncStore {
       );
       await this.db.runAsync("DELETE FROM staging_snapshot_trips");
 
-      // Advance cursors atomically.
-      await this.setMeta("cursor", String(snapshot.snapshot_cursor));
+      // Advance cursors atomically (strictly anchored below snapshot xmin by server).
+      await this.setMeta("cursor", snapshot.snapshot_cursor);
       const currentControl = await this.getControlCursor();
-      if (snapshot.latest_control_seq > currentControl) {
-        await this.setMeta("control_cursor", String(snapshot.latest_control_seq));
+      if (compareCursor(snapshot.latest_control_cursor, currentControl) > 0) {
+        await this.setMeta("control_cursor", snapshot.latest_control_cursor);
       }
     });
   }
 
   /**
    * Compute visible UI trips strictly from `server_trips` overlaid with `pending_operations`,
-   * filtering out tombstones and revoked scopes.
+   * filtering out tombstones and revoked scopes while preserving blocking Conflict / Sync failed
+   * status across dependent follow-up edits.
    */
   async listVisibleTrips(): Promise<VisibleTripView[]> {
     const scopes = await this.listScopes();
@@ -924,6 +951,7 @@ export class SyncStore {
         deleted: boolean;
         syncBadge: SyncBadge;
         hasConflict: boolean;
+        hasTerminalFailure: boolean;
       }
     >();
 
@@ -941,6 +969,7 @@ export class SyncStore {
         deleted: trip.deleted_at !== null,
         syncBadge: "Synced",
         hasConflict: false,
+        hasTerminalFailure: false,
       });
     }
 
@@ -954,12 +983,14 @@ export class SyncStore {
         notes?: string;
       };
       const existing = stateById.get(op.entityId);
-      const badgeForOp: SyncBadge =
-        op.status === "CONFLICT"
-          ? "Conflict"
-          : op.status === "FAILED_TERMINAL"
-            ? "Sync failed"
-            : "Pending sync";
+      const nextHasConflict = (existing?.hasConflict ?? false) || op.status === "CONFLICT";
+      const nextHasTerminalFailure =
+        (existing?.hasTerminalFailure ?? false) || op.status === "FAILED_TERMINAL";
+      const mergedBadge: SyncBadge = nextHasConflict
+        ? "Conflict"
+        : nextHasTerminalFailure
+          ? "Sync failed"
+          : "Pending sync";
 
       if (op.commandType === "trip.create") {
         stateById.set(op.entityId, {
@@ -970,8 +1001,9 @@ export class SyncStore {
           notes: parsed.notes ?? "",
           version: existing?.version ?? 0,
           deleted: false,
-          syncBadge: badgeForOp,
-          hasConflict: op.status === "CONFLICT",
+          syncBadge: mergedBadge,
+          hasConflict: nextHasConflict,
+          hasTerminalFailure: nextHasTerminalFailure,
         });
       } else if (op.commandType === "trip.update" && existing) {
         stateById.set(op.entityId, {
@@ -980,15 +1012,17 @@ export class SyncStore {
           destination: parsed.destination ?? existing.destination,
           notes: parsed.notes ?? existing.notes,
           deleted: false,
-          syncBadge: existing.hasConflict ? "Conflict" : badgeForOp,
-          hasConflict: existing.hasConflict || op.status === "CONFLICT",
+          syncBadge: mergedBadge,
+          hasConflict: nextHasConflict,
+          hasTerminalFailure: nextHasTerminalFailure,
         });
       } else if (op.commandType === "trip.delete" && existing) {
         stateById.set(op.entityId, {
           ...existing,
-          deleted: op.status === "PENDING",
-          syncBadge: existing.hasConflict ? "Conflict" : badgeForOp,
-          hasConflict: existing.hasConflict || op.status === "CONFLICT",
+          deleted: op.status === "PENDING" && !nextHasConflict && !nextHasTerminalFailure,
+          syncBadge: mergedBadge,
+          hasConflict: nextHasConflict,
+          hasTerminalFailure: nextHasTerminalFailure,
         });
       }
     }
@@ -1005,6 +1039,7 @@ export class SyncStore {
         version: item.version,
         syncBadge: item.syncBadge,
         hasConflict: item.hasConflict,
+        hasTerminalFailure: item.hasTerminalFailure,
       }));
   }
 }

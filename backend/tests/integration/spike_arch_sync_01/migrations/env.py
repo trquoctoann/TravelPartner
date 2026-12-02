@@ -6,7 +6,8 @@ from typing import Any
 
 from alembic import context
 from sqlalchemy import MetaData, create_engine, pool
-from tests.integration.spike_arch_sync_01.prototype import SpikeSyncBase
+from sqlalchemy.types import NullType
+from tests.integration.spike_arch_sync_01.prototype import SpikeSyncBase, Xid8Type
 
 from travel_partner.bootstrap.config import load_migrator_settings
 from travel_partner.platform.database import (
@@ -65,6 +66,20 @@ def _wrap_spike_filters(
     return include_name, include_object
 
 
+def _compare_xid8_type(
+    ctx: Any,
+    inspected_column: Any,
+    metadata_column: Any,
+    inspected_type: Any,
+    metadata_type: Any,
+) -> bool | None:
+    _ = (ctx, inspected_column, metadata_column)
+    # SQLAlchemy reflects PostgreSQL built-in `xid8` columns as NullType.
+    if isinstance(metadata_type, Xid8Type) and isinstance(inspected_type, NullType):
+        return False
+    return None
+
+
 def run_migrations_offline() -> None:
     url, _ = _migrator_url_and_timeout()
     base_name, base_obj = build_alembic_include_filters()
@@ -74,7 +89,7 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         version_table=SPIKE_VERSION_TABLE,
         literal_binds=True,
-        compare_type=True,
+        compare_type=_compare_xid8_type,
         compare_server_default=True,
         include_name=include_name,
         include_object=include_object,
@@ -103,7 +118,7 @@ def run_migrations_online() -> None:
                 connection=connection,
                 target_metadata=target_metadata,
                 version_table=SPIKE_VERSION_TABLE,
-                compare_type=True,
+                compare_type=_compare_xid8_type,
                 compare_server_default=True,
                 include_name=include_name,
                 include_object=include_object,
