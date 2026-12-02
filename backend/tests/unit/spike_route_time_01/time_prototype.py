@@ -493,6 +493,8 @@ class RelativeDayItem:
     def __post_init__(self) -> None:
         if self.day_index < 1:
             raise TimeDomainError("INVALID_DAY_INDEX", "day_index must be >= 1.")
+        if self.duration_minutes <= 0:
+            raise TimeDomainError("INVALID_DURATION", "duration_minutes must be positive.")
         if self.local_time is not None and self.local_time.tzinfo is not None:
             raise TimeDomainError("AWARE_LOCAL_TIME", "RelativeDayItem.local_time must be naive.")
 
@@ -691,10 +693,14 @@ class LocalTimeResolutionChoice:
 @dataclass(frozen=True)
 class MaterializationItemPreview:
     item_id: str
+    day_index: int
     target_local_date: date
     local_time: time | None
     iana_timezone: str
     target_basis: TargetTimeBasis
+    duration_minutes: int
+    is_hard_booking: bool
+    out_of_range: bool
     dst_status: LocalTimeStatus | None
     resolved_utc_instant: datetime | None
     resolved_offset_seconds: int | None
@@ -710,12 +716,17 @@ class MaterializationPreview:
     rule_set_version: str
     preview_hash: str
     items: tuple[MaterializationItemPreview, ...]
+    out_of_range_item_ids: tuple[str, ...]
     unresolved_dst_item_ids: tuple[str, ...]
     hard_booking_conflict_ids: tuple[str, ...]
 
     @property
     def can_apply_directly(self) -> bool:
-        return len(self.unresolved_dst_item_ids) == 0 and len(self.hard_booking_conflict_ids) == 0
+        return (
+            len(self.out_of_range_item_ids) == 0
+            and len(self.unresolved_dst_item_ids) == 0
+            and len(self.hard_booking_conflict_ids) == 0
+        )
 
 
 def preview_materialize_trip_dates(
@@ -731,122 +742,172 @@ def preview_materialize_trip_dates(
     """Non-mutating preview converting RELATIVE_DAY items onto real calendar dates."""
     if total_days < 1:
         raise TimeDomainError("INVALID_TOTAL_DAYS", "total_days must be >= 1.")
+    if len({item.item_id for item in relative_items}) != len(relative_items):
+        raise TimeDomainError("DUPLICATE_RELATIVE_ITEM_ID", "Duplicate item_id in relative_items.")
     res_map = resolutions or {}
     trip_end_date = trip_start_date + timedelta(days=total_days - 1)
 
     item_previews: list[MaterializationItemPreview] = []
+    out_of_range_ids: list[str] = []
     unresolved_ids: list[str] = []
+    hashed_items: list[dict[str, object]] = []
 
     for item in relative_items:
         target_date = trip_start_date + timedelta(days=item.day_index - 1)
+        is_out_of_range = item.day_index > total_days
+        if is_out_of_range:
+            out_of_range_ids.append(item.item_id)
+        choice = res_map.get(item.item_id, LocalTimeResolutionChoice())
+
         if item.local_time is None:
             # Date-only relative item without clock time needs no DST probe.
             _ = tz_provider.get_tzinfo(item.iana_timezone)
-            item_previews.append(
-                MaterializationItemPreview(
-                    item_id=item.item_id,
-                    target_local_date=target_date,
-                    local_time=None,
-                    iana_timezone=item.iana_timezone,
-                    target_basis=item.target_basis,
-                    dst_status=None,
-                    resolved_utc_instant=None,
-                    resolved_offset_seconds=None,
-                    requires_resolution=False,
-                    probe=None,
-                )
+            preview_item = MaterializationItemPreview(
+                item_id=item.item_id,
+                day_index=item.day_index,
+                target_local_date=target_date,
+                local_time=None,
+                iana_timezone=item.iana_timezone,
+                target_basis=item.target_basis,
+                duration_minutes=item.duration_minutes,
+                is_hard_booking=item.is_hard_booking,
+                out_of_range=is_out_of_range,
+                dst_status=None,
+                resolved_utc_instant=None,
+                resolved_offset_seconds=None,
+                requires_resolution=False,
+                probe=None,
             )
-            continue
-
-        probe = probe_local_time(
-            target_date,
-            item.local_time,
-            item.iana_timezone,
-            tz_provider=tz_provider,
-        )
-        choice = res_map.get(item.item_id, LocalTimeResolutionChoice())
-        if probe.status == "UNAMBIGUOUS":
-            cand = probe.candidates[0]
-            item_previews.append(
-                MaterializationItemPreview(
+        else:
+            probe = probe_local_time(
+                target_date,
+                item.local_time,
+                item.iana_timezone,
+                tz_provider=tz_provider,
+            )
+            if probe.status == "UNAMBIGUOUS":
+                cand = probe.candidates[0]
+                preview_item = MaterializationItemPreview(
                     item_id=item.item_id,
+                    day_index=item.day_index,
                     target_local_date=cand.local_date,
                     local_time=cand.local_time,
                     iana_timezone=item.iana_timezone,
                     target_basis=item.target_basis,
+                    duration_minutes=item.duration_minutes,
+                    is_hard_booking=item.is_hard_booking,
+                    out_of_range=is_out_of_range,
                     dst_status="UNAMBIGUOUS",
                     resolved_utc_instant=cand.utc_instant,
                     resolved_offset_seconds=cand.offset_seconds,
                     requires_resolution=False,
                     probe=probe,
                 )
-            )
-        elif probe.status == "AMBIGUOUS_LOCAL_TIME" and choice.ambiguous_policy != "REJECT":
-            cand = resolve_local_time(
-                target_date,
-                item.local_time,
-                item.iana_timezone,
-                ambiguous_policy=choice.ambiguous_policy,
-                tz_provider=tz_provider,
-            )
-            item_previews.append(
-                MaterializationItemPreview(
+            elif probe.status == "AMBIGUOUS_LOCAL_TIME" and choice.ambiguous_policy != "REJECT":
+                cand = resolve_local_time(
+                    target_date,
+                    item.local_time,
+                    item.iana_timezone,
+                    ambiguous_policy=choice.ambiguous_policy,
+                    tz_provider=tz_provider,
+                )
+                preview_item = MaterializationItemPreview(
                     item_id=item.item_id,
+                    day_index=item.day_index,
                     target_local_date=cand.local_date,
                     local_time=cand.local_time,
                     iana_timezone=item.iana_timezone,
                     target_basis=item.target_basis,
+                    duration_minutes=item.duration_minutes,
+                    is_hard_booking=item.is_hard_booking,
+                    out_of_range=is_out_of_range,
                     dst_status="AMBIGUOUS_LOCAL_TIME",
                     resolved_utc_instant=cand.utc_instant,
                     resolved_offset_seconds=cand.offset_seconds,
                     requires_resolution=False,
                     probe=probe,
                 )
-            )
-        elif probe.status == "NONEXISTENT_LOCAL_TIME" and choice.nonexistent_policy != "REJECT":
-            cand = resolve_local_time(
-                target_date,
-                item.local_time,
-                item.iana_timezone,
-                nonexistent_policy=choice.nonexistent_policy,
-                tz_provider=tz_provider,
-            )
-            item_previews.append(
-                MaterializationItemPreview(
+            elif probe.status == "NONEXISTENT_LOCAL_TIME" and choice.nonexistent_policy != "REJECT":
+                cand = resolve_local_time(
+                    target_date,
+                    item.local_time,
+                    item.iana_timezone,
+                    nonexistent_policy=choice.nonexistent_policy,
+                    tz_provider=tz_provider,
+                )
+                preview_item = MaterializationItemPreview(
                     item_id=item.item_id,
+                    day_index=item.day_index,
                     target_local_date=cand.local_date,
                     local_time=cand.local_time,
                     iana_timezone=item.iana_timezone,
                     target_basis=item.target_basis,
+                    duration_minutes=item.duration_minutes,
+                    is_hard_booking=item.is_hard_booking,
+                    out_of_range=is_out_of_range,
                     dst_status="NONEXISTENT_LOCAL_TIME",
                     resolved_utc_instant=cand.utc_instant,
                     resolved_offset_seconds=cand.offset_seconds,
                     requires_resolution=False,
                     probe=probe,
                 )
-            )
-        else:
-            unresolved_ids.append(item.item_id)
-            item_previews.append(
-                MaterializationItemPreview(
+            else:
+                unresolved_ids.append(item.item_id)
+                preview_item = MaterializationItemPreview(
                     item_id=item.item_id,
+                    day_index=item.day_index,
                     target_local_date=target_date,
                     local_time=item.local_time,
                     iana_timezone=item.iana_timezone,
                     target_basis=item.target_basis,
+                    duration_minutes=item.duration_minutes,
+                    is_hard_booking=item.is_hard_booking,
+                    out_of_range=is_out_of_range,
                     dst_status=probe.status,
                     resolved_utc_instant=None,
                     resolved_offset_seconds=None,
                     requires_resolution=True,
                     probe=probe,
                 )
-            )
+
+        item_previews.append(preview_item)
+        hashed_items.append(
+            {
+                "item_id": item.item_id,
+                "title": item.title,
+                "day_index": item.day_index,
+                "leg_id": item.leg_id,
+                "iana_timezone": item.iana_timezone,
+                "local_time": item.local_time.isoformat() if item.local_time else None,
+                "target_basis": item.target_basis,
+                "duration_minutes": item.duration_minutes,
+                "is_hard_booking": item.is_hard_booking,
+                "ambiguous_policy": choice.ambiguous_policy,
+                "nonexistent_policy": choice.nonexistent_policy,
+                "out_of_range": is_out_of_range,
+                "target_local_date": preview_item.target_local_date.isoformat(),
+                "dst_status": preview_item.dst_status,
+                "requires_resolution": preview_item.requires_resolution,
+                "resolved_utc": format_utc_iso(preview_item.resolved_utc_instant)
+                if preview_item.resolved_utc_instant
+                else None,
+                "resolved_offset_seconds": preview_item.resolved_offset_seconds,
+            }
+        )
 
     hb_conflicts: list[str] = []
+    hb_bound: list[dict[str, object]] = []
     for hb in existing_hard_bookings:
+        ev_date = hb.original_local_date if isinstance(hb, FixedInstantEvent) else hb.local_date
+        hb_bound.append(
+            {
+                "event_id": hb.event_id,
+                "is_hard_booking": hb.is_hard_booking,
+                "date": ev_date.isoformat(),
+            }
+        )
         if not hb.is_hard_booking:
             continue
-        ev_date = hb.original_local_date if isinstance(hb, FixedInstantEvent) else hb.local_date
         if not (trip_start_date <= ev_date <= trip_end_date):
             hb_conflicts.append(hb.event_id)
 
@@ -855,20 +916,9 @@ def preview_materialize_trip_dates(
         "total_days": total_days,
         "tzdb_version": tz_provider.tzdb_version,
         "rule_set_version": rule_set_version,
-        "items": [
-            {
-                "item_id": p.item_id,
-                "target_local_date": p.target_local_date.isoformat(),
-                "local_time": p.local_time.isoformat() if p.local_time else None,
-                "iana_timezone": p.iana_timezone,
-                "dst_status": p.dst_status,
-                "requires_resolution": p.requires_resolution,
-                "resolved_utc": format_utc_iso(p.resolved_utc_instant)
-                if p.resolved_utc_instant
-                else None,
-            }
-            for p in item_previews
-        ],
+        "items": hashed_items,
+        "out_of_range_item_ids": sorted(out_of_range_ids),
+        "existing_hard_bookings": sorted(hb_bound, key=lambda r: str(r["event_id"])),
         "hard_booking_conflict_ids": sorted(hb_conflicts),
     }
     return MaterializationPreview(
@@ -878,6 +928,7 @@ def preview_materialize_trip_dates(
         rule_set_version=rule_set_version,
         preview_hash=compute_jcs_sha256(hash_payload),
         items=tuple(item_previews),
+        out_of_range_item_ids=tuple(sorted(out_of_range_ids)),
         unresolved_dst_item_ids=tuple(sorted(unresolved_ids)),
         hard_booking_conflict_ids=tuple(sorted(hb_conflicts)),
     )
@@ -909,6 +960,12 @@ def apply_materialize_trip_dates(
         raise MaterializationBlockedError(
             "MATERIALIZATION_REPREVIEW_REQUIRED",
             "Materialization inputs or tzdb version changed since preview.",
+        )
+    if fresh.out_of_range_item_ids:
+        raise MaterializationBlockedError(
+            "RELATIVE_DAY_OUT_OF_TRIP_RANGE",
+            f"Relative items exceed total_days={total_days}: "
+            f"{', '.join(fresh.out_of_range_item_ids)}",
         )
     if fresh.unresolved_dst_item_ids:
         raise MaterializationBlockedError(

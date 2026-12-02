@@ -662,3 +662,109 @@ def test_time_conformance_vectors_v1() -> None:
         assert span.elapsed_minutes == vec["expected_elapsed_minutes"]
         assert span.local_calendar_day_delta == vec["expected_local_calendar_day_delta"]
         assert span.day_delta_badge == vec["expected_badge"]
+
+
+def test_materialization_repreview_required_on_basis_duration_or_hard_booking_change() -> None:
+    """Regression for P2 #4: preview_hash binds all applied item semantics."""
+    base_item = RelativeDayItem(
+        item_id="rel-dinner",
+        title="Ramen Dinner",
+        day_index=1,
+        local_time=time(19, 0),
+        leg_id="leg-tyo",
+        iana_timezone="Asia/Tokyo",
+        target_basis="FIXED_LOCAL",
+        duration_minutes=60,
+        is_hard_booking=False,
+    )
+    prev = preview_materialize_trip_dates(
+        trip_start_date=date(2026, 12, 1),
+        total_days=2,
+        relative_items=(base_item,),
+    )
+    assert prev.can_apply_directly
+
+    mutated_variants = (
+        RelativeDayItem(
+            item_id="rel-dinner",
+            title="Ramen Dinner",
+            day_index=1,
+            local_time=time(19, 0),
+            leg_id="leg-tyo",
+            iana_timezone="Asia/Tokyo",
+            target_basis="FIXED_INSTANT",
+            duration_minutes=60,
+            is_hard_booking=False,
+        ),
+        RelativeDayItem(
+            item_id="rel-dinner",
+            title="Ramen Dinner",
+            day_index=1,
+            local_time=time(19, 0),
+            leg_id="leg-tyo",
+            iana_timezone="Asia/Tokyo",
+            target_basis="FIXED_LOCAL",
+            duration_minutes=180,
+            is_hard_booking=False,
+        ),
+        RelativeDayItem(
+            item_id="rel-dinner",
+            title="Ramen Dinner",
+            day_index=1,
+            local_time=time(19, 0),
+            leg_id="leg-tyo",
+            iana_timezone="Asia/Tokyo",
+            target_basis="FIXED_LOCAL",
+            duration_minutes=60,
+            is_hard_booking=True,
+        ),
+        RelativeDayItem(
+            item_id="rel-dinner",
+            title="Changed Title",
+            day_index=1,
+            local_time=time(19, 0),
+            leg_id="leg-tyo",
+            iana_timezone="Asia/Tokyo",
+            target_basis="FIXED_LOCAL",
+            duration_minutes=60,
+            is_hard_booking=False,
+        ),
+    )
+    for mutated in mutated_variants:
+        with pytest.raises(MaterializationBlockedError) as exc_info:
+            apply_materialize_trip_dates(
+                trip_start_date=date(2026, 12, 1),
+                total_days=2,
+                relative_items=(mutated,),
+                preview=prev,
+            )
+        assert exc_info.value.code == "MATERIALIZATION_REPREVIEW_REQUIRED"
+
+
+def test_materialization_rejects_relative_items_outside_trip_days() -> None:
+    """Regression for P2 #5: day_index > total_days cannot apply directly or materialize."""
+    day3_item = RelativeDayItem(
+        item_id="rel-day3",
+        title="Out of Range Activity",
+        day_index=3,
+        local_time=time(10, 0),
+        leg_id="leg-tyo",
+        iana_timezone="Asia/Tokyo",
+    )
+    prev = preview_materialize_trip_dates(
+        trip_start_date=date(2026, 12, 1),
+        total_days=1,
+        relative_items=(day3_item,),
+    )
+    assert prev.can_apply_directly is False
+    assert prev.out_of_range_item_ids == ("rel-day3",)
+    assert prev.items[0].out_of_range is True
+
+    with pytest.raises(MaterializationBlockedError) as exc_info:
+        apply_materialize_trip_dates(
+            trip_start_date=date(2026, 12, 1),
+            total_days=1,
+            relative_items=(day3_item,),
+            preview=prev,
+        )
+    assert exc_info.value.code == "RELATIVE_DAY_OUT_OF_TRIP_RANGE"

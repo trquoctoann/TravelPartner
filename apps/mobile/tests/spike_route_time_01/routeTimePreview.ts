@@ -39,11 +39,42 @@ export interface CandidateDayTripDto {
   readonly estimated_minor: number | null;
 }
 
+export interface TransitWaypointDto {
+  readonly waypoint_id: string;
+  readonly city_code: string;
+  readonly country_code: string;
+  readonly layover_minutes?: number;
+  readonly transit_hotel_night?: boolean;
+}
+
+export interface TransitSegmentDto {
+  readonly segment_id: string;
+  readonly origin_code: string;
+  readonly destination_code: string;
+  readonly mode: string;
+  readonly duration_minutes: number;
+  readonly waypoints?: readonly TransitWaypointDto[];
+}
+
+export interface TransitOptionDto {
+  readonly option_id: string;
+  readonly label: string;
+  readonly mode: string;
+  readonly segments: readonly TransitSegmentDto[];
+  readonly door_to_door_buffer_minutes?: number;
+  readonly overnight_kind: OvernightKind;
+  readonly overnight_nights: number;
+  readonly included_in_main_ticket?: boolean;
+  readonly estimated_minor?: number | null;
+}
+
 export interface CandidateTransitDto {
   readonly transit_id: string;
   readonly from_stop_id: string;
   readonly to_stop_id: string;
   readonly status: TransitStatus;
+  readonly options?: readonly TransitOptionDto[];
+  readonly selected_option_id?: string | null;
   readonly estimated_minor: number | null;
   readonly estimated_duration_minutes: number | null;
   readonly overnight_kind: OvernightKind;
@@ -179,6 +210,25 @@ export function validateCandidateRouteTs(route: CandidateRouteDto): CandidateRou
     }
     if (tr.overnight_kind !== "NONE" && tr.overnight_nights < 1) {
       structuralErrors.push(`INVALID_OVERNIGHT_COMBINATION:${tr.transit_id}`);
+    }
+    const opts = tr.options ?? [];
+    const optIds = new Set(opts.map((o) => o.option_id));
+    if (optIds.size !== opts.length) {
+      structuralErrors.push(`DUPLICATE_OPTION_ID:${tr.transit_id}`);
+    }
+    if (tr.selected_option_id !== undefined && tr.selected_option_id !== null) {
+      if (!optIds.has(tr.selected_option_id)) {
+        structuralErrors.push(`UNKNOWN_SELECTED_OPTION:${tr.transit_id}`);
+      }
+    }
+    for (const opt of opts) {
+      if (opt.overnight_nights < 0) {
+        structuralErrors.push(`INVALID_OPTION_OVERNIGHT:${opt.option_id}`);
+      } else if (opt.overnight_kind === "NONE" && opt.overnight_nights > 0) {
+        structuralErrors.push(`INVALID_OPTION_OVERNIGHT:${opt.option_id}`);
+      } else if (opt.overnight_kind !== "NONE" && opt.overnight_nights < 1) {
+        structuralErrors.push(`INVALID_OPTION_OVERNIGHT:${opt.option_id}`);
+      }
     }
   }
 

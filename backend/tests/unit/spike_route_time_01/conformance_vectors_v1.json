@@ -109,6 +109,100 @@
         "total_allocated_nights": 5,
         "expected_nights": 5
       }
+    },
+    {
+      "name": "unknown-selected-option-with-empty-options-rejected",
+      "route": {
+        "route_id": "vec-unknown-opt",
+        "route_revision": 1,
+        "total_days": 5,
+        "expected_travelers": 1,
+        "main_stops": [
+          { "stop_id": "tyo", "city_code": "TYO", "country_code": "JP", "timezone": "Asia/Tokyo", "nights": 2, "estimated_minor": 60000 },
+          { "stop_id": "kyo", "city_code": "KYO", "country_code": "JP", "timezone": "Asia/Tokyo", "nights": 2, "estimated_minor": 50000 }
+        ],
+        "transits": [
+          {
+            "transit_id": "t1",
+            "from_stop_id": "tyo",
+            "to_stop_id": "kyo",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": "opt-missing",
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          }
+        ],
+        "day_trips": [],
+        "day_budget_contexts": [[1, "tyo"], [2, "tyo"], [3, "tyo"], [4, "kyo"], [5, "kyo"]],
+        "start_boundary": { "location_code": "TYO", "country_code": "JP", "timezone": "Asia/Tokyo" },
+        "end_boundary": { "location_code": "KYO", "country_code": "JP", "timezone": "Asia/Tokyo" }
+      },
+      "expected": {
+        "is_structurally_valid": false,
+        "is_complete_for_standard_finalize": false,
+        "estimate_status": "INCOMPLETE_ESTIMATE",
+        "required_structural_error_prefixes": ["UNKNOWN_SELECTED_OPTION:t1"]
+      }
+    },
+    {
+      "name": "invalid-transit-option-overnight-rejected",
+      "route": {
+        "route_id": "vec-bad-opt-overnight",
+        "route_revision": 1,
+        "total_days": 5,
+        "expected_travelers": 1,
+        "main_stops": [
+          { "stop_id": "tyo", "city_code": "TYO", "country_code": "JP", "timezone": "Asia/Tokyo", "nights": 2, "estimated_minor": 60000 },
+          { "stop_id": "kyo", "city_code": "KYO", "country_code": "JP", "timezone": "Asia/Tokyo", "nights": 2, "estimated_minor": 50000 }
+        ],
+        "transits": [
+          {
+            "transit_id": "t1",
+            "from_stop_id": "tyo",
+            "to_stop_id": "kyo",
+            "status": "SPECIFIED",
+            "options": [
+              {
+                "option_id": "opt-bad",
+                "label": "Broken Night Spec",
+                "mode": "TRAIN",
+                "segments": [
+                  {
+                    "segment_id": "seg-1",
+                    "origin_code": "TYO",
+                    "destination_code": "KYO",
+                    "mode": "TRAIN",
+                    "duration_minutes": 135,
+                    "waypoints": []
+                  }
+                ],
+                "overnight_kind": "NONE",
+                "overnight_nights": 1
+              }
+            ],
+            "selected_option_id": "opt-bad",
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          }
+        ],
+        "day_trips": [],
+        "day_budget_contexts": [[1, "tyo"], [2, "tyo"], [3, "tyo"], [4, "kyo"], [5, "kyo"]],
+        "start_boundary": { "location_code": "TYO", "country_code": "JP", "timezone": "Asia/Tokyo" },
+        "end_boundary": { "location_code": "KYO", "country_code": "JP", "timezone": "Asia/Tokyo" }
+      },
+      "expected": {
+        "is_structurally_valid": false,
+        "is_complete_for_standard_finalize": false,
+        "estimate_status": "INCOMPLETE_ESTIMATE",
+        "required_structural_error_prefixes": ["INVALID_OPTION_OVERNIGHT:opt-bad"]
+      }
     }
   ],
   "time_probe_vectors": [
