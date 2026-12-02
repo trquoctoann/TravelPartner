@@ -2343,3 +2343,275 @@ def test_boundary_transit_bookings_allow_pre_stay_outbound_and_post_stay_return(
     with pytest.raises(RouteInvariantError) as ret_exc:
         assert_plan_invariants(bad_return)
     assert ret_exc.value.code == "ACTIVE_BOOKING_OUTSIDE_BOUNDARY_WINDOW"
+
+
+def test_preview_surfaces_competing_and_partial_overnight_transit_reuse_impacts() -> None:
+    """Regression for P2 (re-review of 769a4d2): preview must cover valid partial reuse choices."""
+    opt_tk_1n = TransitOption(
+        "opt-tk-1n",
+        "Overnight Bus TYO->KYO (1n)",
+        "BUS",
+        segments=(TransitSegment("s-tk-1", "TYO", "KYO", "BUS", 480),),
+        overnight_kind="ON_TRANSPORT",
+        overnight_nights=1,
+        estimated_minor=8000,
+    )
+    opt_tk_3n = TransitOption(
+        "opt-tk-3n",
+        "Coastal Ferry TYO->KYO (3n)",
+        "FERRY",
+        segments=(TransitSegment("s-tk-3", "TYO", "KYO", "FERRY", 3600),),
+        overnight_kind="ON_TRANSPORT",
+        overnight_nights=3,
+        estimated_minor=24000,
+    )
+
+    # 1. Two overnight transits (1n and 3n) compete for ONE newly created TYO->KYO slot.
+    #    Base projection places leg-b1 on Days 3..14 (Day 5 is INSIDE).
+    #    "Reuse all" fails with DUPLICATE_TRANSIT_REUSE_TARGET.
+    #    Valid partial reuse of t3 (3n) shifts leg-b1 to Days 6..17, stranding Day 5 item!
+    plan_compete = TripPlan(
+        plan_id="plan-compete-reuse",
+        plan_revision=1,
+        plan_revision_id="plan-compete-reuse-rev-1",
+        trip_state="PLANNING",
+        total_days=18,
+        expected_travelers=1,
+        legs=(
+            TripLeg("leg-a1", "TYO", "JP", "Asia/Tokyo", start_day=1, end_day=2, nights=1),
+            TripLeg("leg-b1", "KYO", "JP", "Asia/Tokyo", start_day=3, end_day=13, nights=10),
+            TripLeg("leg-a2", "TYO", "JP", "Asia/Tokyo", start_day=13, end_day=14, nights=1),
+            TripLeg("leg-b2", "KYO", "JP", "Asia/Tokyo", start_day=17, end_day=18, nights=1),
+        ),
+        inter_leg_transits=(
+            InterLegTransit(
+                "ilt-tk-1n",
+                "leg-a1",
+                "leg-b1",
+                status="SPECIFIED",
+                options=(opt_tk_1n,),
+                selected_option_id="opt-tk-1n",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=1,
+                departure_day=2,
+                estimated_minor=8000,
+            ),
+            InterLegTransit("ilt-kt", "leg-b1", "leg-a2", status="UNSPECIFIED", departure_day=13),
+            InterLegTransit(
+                "ilt-tk-3n",
+                "leg-a2",
+                "leg-b2",
+                status="SPECIFIED",
+                options=(opt_tk_3n,),
+                selected_option_id="opt-tk-3n",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=3,
+                departure_day=14,
+                estimated_minor=24000,
+            ),
+        ),
+        schedule_items=(
+            ScheduleItemRecord(
+                "it-hb-d5",
+                "leg-b1",
+                None,
+                "Booked Tea Master Class",
+                5,
+                600,
+                720,
+                "HARD_BOOKING",
+                booking_id=None,
+            ),
+        ),
+    )
+
+    move_merge = MoveTripLegCommand(("leg-a2", "leg-a1", "leg-b1", "leg-b2"))
+    prev = preview_structure_change(plan_compete, move_merge, now_utc=NOW_UTC)
+    assert prev.can_proceed_with_decisions
+    assert set(prev.reusable_broken_transit_ids) == {"ilt-tk-1n", "ilt-tk-3n"}
+    # Preview MUST surface standalone Day 5 HardBooking item reachable via partial reuse of t3!
+    assert prev.affected_hard_booking_item_ids == ("it-hb-d5",)
+
+    # Choosing partial reuse of ilt-tk-3n without Owner decision for it-hb-d5 fails closed.
+    with pytest.raises(HardBookingProtectionError) as missing_exc:
+        apply_structure_change(
+            plan_compete,
+            move_merge,
+            prev,
+            decisions=StructureChangeDecisions(
+                confirm_adjacent_city_merge=True,
+                transit_data_actions=(
+                    ("ilt-tk-1n", "KEEP_IN_NEEDS_REVIEW"),
+                    ("ilt-tk-3n", "REUSE"),
+                ),
+            ),
+            now_utc=NOW_UTC,
+        )
+    assert missing_exc.value.code == "HARD_BOOKING_DECISION_REQUIRED"
+
+    # Providing the preview-surfaced decision succeeds cleanly with leg-b1 shifted to Days 6..17.
+    applied_3n = apply_structure_change(
+        plan_compete,
+        move_merge,
+        prev,
+        decisions=StructureChangeDecisions(
+            confirm_adjacent_city_merge=True,
+            transit_data_actions=(
+                ("ilt-tk-1n", "KEEP_IN_NEEDS_REVIEW"),
+                ("ilt-tk-3n", "REUSE"),
+            ),
+            hard_booking_actions=(("it-hb-d5", "KEEP_IN_NEEDS_REVIEW"),),
+        ),
+        now_utc=NOW_UTC,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day) for leg in applied_3n.legs] == [
+        ("leg-a2", 1, 3),
+        ("leg-b1", 6, 17),
+    ]
+    assert applied_3n.schedule_items[0].status == "NEEDS_REVIEW"
+
+    # Choosing the 1n reuse instead leaves leg-b1 on Days 4..15 so Day 5 remains SCHEDULED!
+    applied_1n = apply_structure_change(
+        plan_compete,
+        move_merge,
+        prev,
+        decisions=StructureChangeDecisions(
+            confirm_adjacent_city_merge=True,
+            transit_data_actions=(
+                ("ilt-tk-1n", "REUSE"),
+                ("ilt-tk-3n", "KEEP_IN_NEEDS_REVIEW"),
+            ),
+        ),
+        now_utc=NOW_UTC,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day) for leg in applied_1n.legs] == [
+        ("leg-a2", 1, 3),
+        ("leg-b1", 4, 15),
+    ]
+    assert applied_1n.schedule_items[0].status == "SCHEDULED"
+
+    # 2. Multi-slot competition (3 overnight transits competing for 2 newly created TYO->KYO slots):
+    #    Valid 2-of-3 partial choice {t2(2n), t3(3n)} adds +5 days before b3, stranding Day 8 item!
+    opt_tk_2n = TransitOption(
+        "opt-tk-2n",
+        "Slow Ferry TYO->KYO (2n)",
+        "FERRY",
+        segments=(TransitSegment("s-tk-2", "TYO", "KYO", "FERRY", 2400),),
+        overnight_kind="ON_TRANSPORT",
+        overnight_nights=2,
+        estimated_minor=16000,
+    )
+    plan_multi = TripPlan(
+        plan_id="plan-multi-compete",
+        plan_revision=1,
+        plan_revision_id="plan-multi-compete-rev-1",
+        trip_state="PLANNING",
+        total_days=20,
+        expected_travelers=1,
+        legs=(
+            TripLeg("a1", "TYO", "JP", "Asia/Tokyo", 1, 2, nights=1),
+            TripLeg("b1", "KYO", "JP", "Asia/Tokyo", 3, 4, nights=1),
+            TripLeg("a2", "TYO", "JP", "Asia/Tokyo", 4, 5, nights=1),
+            TripLeg("b2", "KYO", "JP", "Asia/Tokyo", 7, 8, nights=1),
+            TripLeg("a3", "TYO", "JP", "Asia/Tokyo", 8, 9, nights=1),
+            TripLeg("b3", "KYO", "JP", "Asia/Tokyo", 12, 16, nights=4),
+        ),
+        inter_leg_transits=(
+            InterLegTransit(
+                "t1",
+                "a1",
+                "b1",
+                status="SPECIFIED",
+                options=(opt_tk_1n,),
+                selected_option_id="opt-tk-1n",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=1,
+                departure_day=2,
+            ),
+            InterLegTransit("k1", "b1", "a2", status="UNSPECIFIED", departure_day=4),
+            InterLegTransit(
+                "t2",
+                "a2",
+                "b2",
+                status="SPECIFIED",
+                options=(opt_tk_2n,),
+                selected_option_id="opt-tk-2n",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=2,
+                departure_day=5,
+            ),
+            InterLegTransit("k2", "b2", "a3", status="UNSPECIFIED", departure_day=8),
+            InterLegTransit(
+                "t3",
+                "a3",
+                "b3",
+                status="SPECIFIED",
+                options=(opt_tk_3n,),
+                selected_option_id="opt-tk-3n",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=3,
+                departure_day=9,
+            ),
+        ),
+        schedule_items=(
+            # Base after merging (a2+a3) -> b1 -> a1 -> (b3+b2):
+            # a2 (1..3), b1 (3..4), a1 (4..5), b3 (5..10).
+            # Reusing {t2(2n), t3(3n)} shifts b3 by +5 to 10..15, stranding Day 8 item!
+            ScheduleItemRecord(
+                "it-multi-d12",
+                "b3",
+                None,
+                "Kyoto Kaiseki Day 12",
+                12,
+                1080,
+                1200,
+                "HARD_BOOKING",
+                booking_id=None,
+            ),
+            ScheduleItemRecord(
+                "it-multi-d8",
+                "b2",
+                None,
+                "Kyoto Temple Tour Day 8",
+                8,
+                600,
+                720,
+                "HARD_BOOKING",
+                booking_id=None,
+            ),
+        ),
+    )
+    move_multi = MoveTripLegCommand(("a2", "a3", "b1", "a1", "b3", "b2"))
+    prev_multi = preview_structure_change(plan_multi, move_multi, now_utc=NOW_UTC)
+    assert prev_multi.can_proceed_with_decisions
+    assert set(prev_multi.reusable_broken_transit_ids) == {"t1", "t2", "t3"}
+    # it-multi-d8 (Day 8) is inside base b3 (5..10), AND outside 10..15 under {t2(2n), t3(3n)}!
+    assert "it-multi-d8" in prev_multi.affected_hard_booking_item_ids
+
+    applied_multi = apply_structure_change(
+        plan_multi,
+        move_multi,
+        prev_multi,
+        decisions=StructureChangeDecisions(
+            confirm_adjacent_city_merge=True,
+            transit_data_actions=(
+                ("t1", "KEEP_IN_NEEDS_REVIEW"),
+                ("t2", "REUSE"),
+                ("t3", "REUSE"),
+            ),
+            hard_booking_actions=(
+                ("it-multi-d8", "KEEP_IN_NEEDS_REVIEW"),
+                ("it-multi-d12", "KEEP_IN_NEEDS_REVIEW"),
+            ),
+        ),
+        now_utc=NOW_UTC,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day) for leg in applied_multi.legs] == [
+        ("a2", 1, 3),
+        ("b1", 5, 6),
+        ("a1", 6, 7),
+        ("b3", 10, 15),
+    ]
+    by_item = {it.item_id: it for it in applied_multi.schedule_items}
+    assert by_item["it-multi-d8"].status == "NEEDS_REVIEW"
+    assert by_item["it-multi-d12"].status == "SCHEDULED"  # Day 12 stays inside 10..15!
