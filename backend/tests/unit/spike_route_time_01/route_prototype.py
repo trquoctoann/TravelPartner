@@ -608,6 +608,39 @@ class TripBoundaryTransit:
     to_location_code: str
     leg_id: str
     status: TransitStatus = "UNSPECIFIED"
+    departure_day: int | None = None
+
+
+def _is_boundary_day_within_window(
+    bt: TripBoundaryTransit,
+    bt_leg: TripLeg,
+    day: int,
+    total_days: int,
+) -> bool:
+    """Validate a boundary transit day against trip movement bounds (supports AC-ST02).
+
+    - START boundary (origin -> first leg, e.g. Day 1 outbound flight before Day 2
+      destination stay): ``1 <= day <= first_leg.start_day``.
+    - END boundary (last leg -> return home, including overnight return arriving on a
+      later trip day): ``last_leg.end_day <= day <= total_days``.
+    """
+    if not (1 <= day <= total_days):
+        return False
+    if bt.boundary_kind == "START":
+        return 1 <= day <= bt_leg.start_day
+    return bt_leg.end_day <= day <= total_days
+
+
+def _is_boundary_booking_day_valid(
+    bt: TripBoundaryTransit,
+    bt_leg: TripLeg,
+    scheduled_day: int,
+    total_days: int,
+) -> bool:
+    """Validate an ACTIVE BOUNDARY_TRANSIT booking day against movement/trip bounds."""
+    if not _is_boundary_day_within_window(bt, bt_leg, scheduled_day, total_days):
+        return False
+    return bt.departure_day is None or scheduled_day == bt.departure_day
 
 
 @dataclass(frozen=True)
@@ -816,6 +849,29 @@ def assert_plan_invariants(plan: TripPlan) -> None:
             f"Expected boundary transits {sorted(expected_boundary_kinds)}, "
             f"got {sorted(actual_boundary_kinds)}.",
         )
+    for bt in plan.boundary_transits:
+        if bt.leg_id not in leg_by_id:
+            raise RouteInvariantError(
+                "BOUNDARY_TRANSIT_UNKNOWN_LEG",
+                f"Boundary transit {bt.boundary_transit_id} references unknown leg {bt.leg_id}.",
+            )
+        expected_bt_leg_id = (
+            plan.legs[0].leg_id if bt.boundary_kind == "START" else plan.legs[-1].leg_id
+        )
+        if bt.leg_id != expected_bt_leg_id:
+            raise RouteInvariantError(
+                "BOUNDARY_TRANSIT_LEG_MISMATCH",
+                f"Boundary transit {bt.boundary_transit_id} ({bt.boundary_kind}) must attach to "
+                f"{expected_bt_leg_id}, got {bt.leg_id}.",
+            )
+        if bt.departure_day is not None and not _is_boundary_day_within_window(
+            bt, leg_by_id[bt.leg_id], bt.departure_day, plan.total_days
+        ):
+            raise RouteInvariantError(
+                "INVALID_BOUNDARY_TRANSIT_DEPARTURE_DAY",
+                f"Boundary transit {bt.boundary_transit_id} departure_day={bt.departure_day} "
+                f"is outside its valid movement window.",
+            )
 
     item_ids = [item.item_id for item in plan.schedule_items]
     if len(set(item_ids)) != len(item_ids):
@@ -872,11 +928,14 @@ def assert_plan_invariants(plan: TripPlan) -> None:
             elif bk.target_kind == "BOUNDARY_TRANSIT":
                 target_bt = boundary_by_id[bk.target_id]
                 bt_leg = leg_by_id[target_bt.leg_id]
-                if not (bt_leg.start_day <= bk.scheduled_day <= bt_leg.end_day):
+                if not _is_boundary_booking_day_valid(
+                    target_bt, bt_leg, bk.scheduled_day, plan.total_days
+                ):
                     raise RouteInvariantError(
-                        "ACTIVE_BOOKING_OUTSIDE_BOUNDARY_LEG_DAYS",
+                        "ACTIVE_BOOKING_OUTSIDE_BOUNDARY_WINDOW",
                         f"Active booking {bk.booking_id} day {bk.scheduled_day} outside "
-                        f"boundary leg {bt_leg.leg_id} ({bt_leg.start_day}..{bt_leg.end_day}).",
+                        f"boundary transit {target_bt.boundary_transit_id} "
+                        f"({target_bt.boundary_kind}) movement window.",
                     )
 
     for it in plan.schedule_items:
@@ -901,6 +960,8 @@ def _build_boundary_transits(
     start_boundary: BoundaryPoint | None,
     end_boundary: BoundaryPoint | None,
     existing: tuple[TripBoundaryTransit, ...] = (),
+    *,
+    total_days: int | None = None,
 ) -> tuple[TripBoundaryTransit, ...]:
     existing_by_kind = {bt.boundary_kind: bt for bt in existing}
     result: list[TripBoundaryTransit] = []
@@ -914,7 +975,10 @@ def _build_boundary_transits(
             == _normalize_city(start_boundary.location_code)
             and prev.leg_id == legs[0].leg_id
         ):
-            result.append(prev)
+            if prev.departure_day is not None and prev.departure_day > legs[0].start_day:
+                result.append(replace(prev, departure_day=legs[0].start_day))
+            else:
+                result.append(prev)
         else:
             result.append(
                 TripBoundaryTransit(
@@ -936,7 +1000,14 @@ def _build_boundary_transits(
             == _normalize_city(end_boundary.location_code)
             and prev.leg_id == legs[-1].leg_id
         ):
-            result.append(prev)
+            max_day = total_days if total_days is not None else legs[-1].end_day
+            if prev.departure_day is not None and not (
+                legs[-1].end_day <= prev.departure_day <= max_day
+            ):
+                clamped = max(legs[-1].end_day, min(prev.departure_day, max_day))
+                result.append(replace(prev, departure_day=clamped))
+            else:
+                result.append(prev)
         else:
             result.append(
                 TripBoundaryTransit(
@@ -1631,6 +1702,15 @@ def _plan_snapshot_for_hash(plan: TripPlan) -> dict[str, Any]:
             }
             for t in plan.inter_leg_transits
         ],
+        "boundary_transits": [
+            {
+                "boundary_transit_id": bt.boundary_transit_id,
+                "boundary_kind": bt.boundary_kind,
+                "leg_id": bt.leg_id,
+                "departure_day": bt.departure_day,
+            }
+            for bt in plan.boundary_transits
+        ],
         "day_trips": [
             {
                 "day_trip_id": dt.day_trip_id,
@@ -1778,11 +1858,13 @@ def _try_recalculate_leg_timeline(
     legs: tuple[TripLeg, ...],
     total_days: int,
     transits: tuple[InterLegTransit, ...],
+    *,
+    start_cursor: int = 1,
 ) -> tuple[tuple[TripLeg, ...] | None, str | None]:
     """Allocate non-truncated chronological (start_day, end_day) with overnight gaps."""
     overnight_by_pair = {(t.from_leg_id, t.to_leg_id): t.overnight_nights for t in transits}
     recalculated: list[TripLeg] = []
-    cursor = 1
+    cursor = max(1, start_cursor)
     for idx, leg in enumerate(legs):
         if leg.nights < 0:
             return None, "NEGATIVE_LEG_NIGHTS"
@@ -1814,9 +1896,13 @@ def _recalculate_leg_timeline(
     legs: tuple[TripLeg, ...],
     total_days: int,
     transits: tuple[InterLegTransit, ...],
+    *,
+    start_cursor: int = 1,
 ) -> tuple[TripLeg, ...]:
     """Recompute strictly monotonic non-truncated chronological (start_day, end_day)."""
-    recalculated, err = _try_recalculate_leg_timeline(legs, total_days, transits)
+    recalculated, err = _try_recalculate_leg_timeline(
+        legs, total_days, transits, start_cursor=start_cursor
+    )
     if err is not None or recalculated is None:
         raise RouteInvariantError(
             err or "INSUFFICIENT_TRIP_DURATION",
@@ -2254,8 +2340,13 @@ def _project_proposed_timeline_impact(
         decisions=base_decisions,
         review_entries=[],
     )
+    start_cursor = (
+        plan.legs[0].start_day
+        if proposed_legs and proposed_legs[0].leg_id == plan.legs[0].leg_id
+        else 1
+    )
     base_legs, base_err = _try_recalculate_leg_timeline(
-        proposed_legs, proposed_total_days, base_transits
+        proposed_legs, proposed_total_days, base_transits, start_cursor=start_cursor
     )
     if base_err is not None or base_legs is None:
         return _TimelineImpactProjection(
@@ -2306,7 +2397,7 @@ def _project_proposed_timeline_impact(
             r_reused = {}
         if reuse_transits:
             reuse_legs, reuse_err = _try_recalculate_leg_timeline(
-                proposed_legs, proposed_total_days, reuse_transits
+                proposed_legs, proposed_total_days, reuse_transits, start_cursor=start_cursor
             )
             if reuse_err is None and reuse_legs is not None:
                 _, r_shifted_tr = _sync_transit_departure_days(
@@ -2953,6 +3044,7 @@ def _apply_booking_decisions(
     schedule_items: tuple[ScheduleItemRecord, ...] = (),
     reattach_day_trip_to_leg: tuple[str, str] | None = None,
     merged_leg_redirects: dict[str, str] | None = None,
+    total_days: int | None = None,
 ) -> tuple[BookingRecord, ...]:
     affected_hard_set = set(affected_hard_ids)
     affected_soft_set = set(affected_soft_ids)
@@ -3015,9 +3107,17 @@ def _apply_booking_decisions(
             and bk.target_id in boundaries_map
             and bk.scheduled_day is not None
         ):
-            bt_leg = legs_map.get(boundaries_map[bk.target_id].leg_id)
+            target_bt = boundaries_map[bk.target_id]
+            bt_leg = legs_map.get(target_bt.leg_id)
             if bt_leg is not None:
-                boundary_day_ok = bt_leg.start_day <= bk.scheduled_day <= bt_leg.end_day
+                eff_total_days = (
+                    total_days
+                    if total_days is not None
+                    else max((leg.end_day for leg in legs_map.values()), default=bt_leg.end_day)
+                )
+                boundary_day_ok = _is_boundary_booking_day_valid(
+                    target_bt, bt_leg, bk.scheduled_day, eff_total_days
+                )
 
         day_trip_day_ok = True
         if (
@@ -3524,7 +3624,12 @@ def apply_structure_change(
         )
         # 2. Allocate non-truncated leg dates honoring both leg.nights and rebuilt overnight_nights.
         old_ranges = {leg.leg_id: (leg.start_day, leg.end_day) for leg in plan.legs}
-        new_legs = _recalculate_leg_timeline(new_legs, new_total_days, rebuilt_transits)
+        start_cursor = (
+            plan.legs[0].start_day if new_legs and new_legs[0].leg_id == plan.legs[0].leg_id else 1
+        )
+        new_legs = _recalculate_leg_timeline(
+            new_legs, new_total_days, rebuilt_transits, start_cursor=start_cursor
+        )
         new_ranges = {leg.leg_id: (leg.start_day, leg.end_day) for leg in new_legs}
 
         # 3. Sync transit departure_day without clobbering valid unchanged departures.
@@ -3540,6 +3645,7 @@ def apply_structure_change(
             plan.start_boundary,
             plan.end_boundary,
             existing=plan.boundary_transits,
+            total_days=new_total_days,
         )
 
         (
@@ -3652,6 +3758,7 @@ def apply_structure_change(
         schedule_items=tuple(it for it in plan.schedule_items if it.status == "SCHEDULED"),
         reattach_day_trip_to_leg=reattach_dt_to_leg,
         merged_leg_redirects=merged_leg_redirects,
+        total_days=new_total_days,
     )
 
     # Require explicit Owner confirmation for any uncovered HARD_BOOKING schedule item.

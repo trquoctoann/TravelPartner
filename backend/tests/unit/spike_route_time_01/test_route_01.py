@@ -2169,3 +2169,177 @@ def test_reused_overnight_transit_preserves_overnight_gap_after_promotion() -> N
     with pytest.raises(RouteInvariantError) as gap_exc:
         assert_plan_invariants(bad_gap)
     assert gap_exc.value.code == "MISSING_OVERNIGHT_TRANSIT_GAP"
+
+
+def test_boundary_transit_bookings_allow_pre_stay_outbound_and_post_stay_return() -> None:
+    """Regression for P2 (re-review of d25593c): boundary travel spans pre-stay / post-stay days."""
+    from tests.unit.spike_route_time_01.route_prototype import _build_boundary_transits
+
+    bkk = BoundaryPoint("BKK", "TH", "Asia/Bangkok")
+    tokyo_only = (TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", start_day=2, end_day=3, nights=1),)
+    # AC-ST02: Outbound flight departs Bangkok on Day 1, Tokyo stay starts Day 2..3,
+    # return flight arrives Bangkok on Day 4 (total_days=4).
+    plan = TripPlan(
+        plan_id="plan-ac-st02",
+        plan_revision=1,
+        plan_revision_id="plan-ac-st02-rev-1",
+        trip_state="PLANNING",
+        total_days=4,
+        expected_travelers=1,
+        legs=tokyo_only,
+        inter_leg_transits=(),
+        boundary_transits=_build_boundary_transits(tokyo_only, bkk, bkk, total_days=4),
+        start_boundary=bkk,
+        end_boundary=bkk,
+        bookings=(
+            BookingRecord(
+                "hb-outbound",
+                "Bangkok -> Tokyo Overnight Flight",
+                True,
+                "BOUNDARY_TRANSIT",
+                "bt-start-leg-tyo",
+                scheduled_day=1,
+            ),
+            BookingRecord(
+                "hb-return",
+                "Tokyo -> Bangkok Overnight Return",
+                True,
+                "BOUNDARY_TRANSIT",
+                "bt-end-leg-tyo",
+                scheduled_day=4,
+            ),
+        ),
+    )
+    assert_plan_invariants(plan)
+
+    # 1. Unrelated Day-Trip preview & apply succeed cleanly with both boundary bookings ACTIVE.
+    add_dt = AddDayTripCommand(DayTripDestination("dt-nikko", "leg-tyo", "NIKKO", "JP"))
+    dt_prev = preview_structure_change(plan, add_dt, now_utc=NOW_UTC)
+    assert dt_prev.can_proceed_with_decisions
+    assert dt_prev.affected_hard_booking_ids == ()
+    after_dt = apply_structure_change(plan, add_dt, dt_prev, now_utc=NOW_UTC)
+    assert all(bk.status == "ACTIVE" for bk in after_dt.bookings)
+
+    # 2. Appending Kyoto after Tokyo preserves Tokyo on Days 2..3 and keeps Day 1 outbound intact!
+    kyo = TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", start_day=3, end_day=5, nights=2)
+    append_cmd = InsertTripLegCommand(kyo, insert_index=1, added_days=2)
+    append_prev = preview_structure_change(plan, append_cmd, now_utc=NOW_UTC)
+    assert append_prev.can_proceed_with_decisions
+    assert append_prev.affected_hard_booking_ids == ("hb-return",)
+    after_append = apply_structure_change(
+        plan,
+        append_cmd,
+        append_prev,
+        decisions=StructureChangeDecisions(
+            hard_booking_actions=(("hb-return", "KEEP_IN_NEEDS_REVIEW"),)
+        ),
+        now_utc=NOW_UTC,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day) for leg in after_append.legs] == [
+        ("leg-tyo", 2, 3),
+        ("leg-kyo", 3, 5),
+    ]
+    bk_map = {bk.booking_id: bk for bk in after_append.bookings}
+    assert bk_map["hb-outbound"].status == "ACTIVE"
+    assert bk_map["hb-return"].status == "NEEDS_REVIEW"
+
+    # 3. Booking reattachment validation uses boundary movement windows (not stay dates):
+    #    - Pushing last leg past return flight day rejects REATTACH_IF_VALID.
+    #    - Keeping return flight day within [last_leg.end_day, total_days] allows REATTACH_IF_VALID.
+    two_legs = (
+        TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", start_day=2, end_day=3, nights=1),
+        TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", start_day=3, end_day=5, nights=2),
+    )
+    two_leg_plan = TripPlan(
+        plan_id="plan-bt-reattach",
+        plan_revision=1,
+        plan_revision_id="plan-bt-reattach-rev-1",
+        trip_state="PLANNING",
+        total_days=6,
+        expected_travelers=1,
+        legs=two_legs,
+        inter_leg_transits=(InterLegTransit("ilt-tk", "leg-tyo", "leg-kyo", departure_day=3),),
+        boundary_transits=_build_boundary_transits(two_legs, bkk, bkk, total_days=6),
+        start_boundary=bkk,
+        end_boundary=bkk,
+        bookings=(
+            BookingRecord(
+                "hb-outbound", "Outbound Day 1", True, "BOUNDARY_TRANSIT", "bt-start-leg-tyo", 1
+            ),
+            BookingRecord(
+                "hb-return-d5", "Return Day 5", True, "BOUNDARY_TRANSIT", "bt-end-leg-kyo", 5
+            ),
+            BookingRecord(
+                "hb-return-d6", "Return Day 6", True, "BOUNDARY_TRANSIT", "bt-end-leg-kyo", 6
+            ),
+        ),
+    )
+    osa = TripLeg("leg-osa", "OSA", "JP", "Asia/Tokyo", start_day=3, end_day=5, nights=2)
+    ins_mid = InsertTripLegCommand(osa, insert_index=1, added_days=2)
+    ins_prev = preview_structure_change(two_leg_plan, ins_mid, now_utc=NOW_UTC)
+    assert set(ins_prev.affected_hard_booking_ids) == {"hb-return-d5", "hb-return-d6"}
+    # leg-kyo shifts to 5..7 -> Day 5 and Day 6 are BEFORE end_day=7 -> REATTACH_IF_VALID fails!
+    with pytest.raises(HardBookingProtectionError) as invalid_end_exc:
+        apply_structure_change(
+            two_leg_plan,
+            ins_mid,
+            ins_prev,
+            decisions=StructureChangeDecisions(
+                hard_booking_actions=(
+                    ("hb-return-d5", "REATTACH_IF_VALID"),
+                    ("hb-return-d6", "KEEP_IN_NEEDS_REVIEW"),
+                )
+            ),
+            now_utc=NOW_UTC,
+        )
+    assert invalid_end_exc.value.code == "HARD_BOOKING_REATTACH_INVALID"
+
+    # Removing leg-tyo shifts leg-kyo to 1..3 inside total_days=6 -> Day 6 return stays valid!
+    rem_tyo = RemoveTripLegCommand("leg-tyo")
+    rem_prev = preview_structure_change(two_leg_plan, rem_tyo, now_utc=NOW_UTC)
+    assert set(rem_prev.affected_hard_booking_ids) == {
+        "hb-outbound",
+        "hb-return-d5",
+        "hb-return-d6",
+    }
+    reattached_end = apply_structure_change(
+        two_leg_plan,
+        rem_tyo,
+        rem_prev,
+        decisions=StructureChangeDecisions(
+            hard_booking_actions=(
+                ("hb-outbound", "KEEP_IN_NEEDS_REVIEW"),
+                ("hb-return-d5", "REATTACH_IF_VALID"),
+                ("hb-return-d6", "REATTACH_IF_VALID"),
+            )
+        ),
+        now_utc=NOW_UTC,
+    )
+    end_bks = {bk.booking_id: bk for bk in reattached_end.bookings}
+    assert end_bks["hb-return-d5"].status == "ACTIVE"
+    assert end_bks["hb-return-d6"].status == "ACTIVE"
+
+    # 4. Outbound booked AFTER first stay starts or return BEFORE last stay ends still fails!
+    bad_outbound = replace(
+        plan,
+        bookings=(
+            BookingRecord(
+                "hb-late-out", "Late Outbound", True, "BOUNDARY_TRANSIT", "bt-start-leg-tyo", 3
+            ),
+        ),
+    )
+    with pytest.raises(RouteInvariantError) as out_exc:
+        assert_plan_invariants(bad_outbound)
+    assert out_exc.value.code == "ACTIVE_BOOKING_OUTSIDE_BOUNDARY_WINDOW"
+
+    bad_return = replace(
+        plan,
+        bookings=(
+            BookingRecord(
+                "hb-early-ret", "Early Return", True, "BOUNDARY_TRANSIT", "bt-end-leg-tyo", 2
+            ),
+        ),
+    )
+    with pytest.raises(RouteInvariantError) as ret_exc:
+        assert_plan_invariants(bad_return)
+    assert ret_exc.value.code == "ACTIVE_BOOKING_OUTSIDE_BOUNDARY_WINDOW"
