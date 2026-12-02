@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import cast
 from uuid import UUID
 
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from travel_partner.core.auth import ActorType, Principal, derive_external_identity_hash
-from travel_partner.platform.uow import DbActorContext, bind_db_actor_context
+from travel_partner.core.auth import (
+    ActorType,
+    AuthorizationDecision,
+    AuthorizationRequest,
+    Principal,
+    derive_external_identity_hash,
+)
+from travel_partner.core.canonical_json import compute_command_fingerprint
+from travel_partner.core.clock import FixedClock
+from travel_partner.platform.idempotency import CommandExecutionOutput, IdempotencyService
+from travel_partner.platform.uow import DbActorContext, SqlAlchemyUnitOfWork, bind_db_actor_context
 
 
 def test_db_actor_context_from_principal_external_and_account() -> None:
@@ -69,3 +79,55 @@ async def test_bind_db_actor_context_requires_active_transaction() -> None:
     ctx = DbActorContext.system("worker")
     with pytest.raises(RuntimeError, match="outside an active database transaction"):
         await bind_db_actor_context(cast(AsyncSession, _InactiveSession()), ctx)
+
+
+async def test_idempotency_service_rejects_mismatched_actor_context() -> None:
+    account_a = UUID("11111111-1111-4111-8111-111111111111")
+    account_b = UUID("22222222-2222-4222-8222-222222222222")
+    principal_a = Principal(
+        issuer="https://idp.travelpartner.test",
+        subject="sub-a",
+        internal_account_id=str(account_a),
+    )
+    principal_b = Principal(
+        issuer="https://idp.travelpartner.test",
+        subject="sub-b",
+        internal_account_id=str(account_b),
+    )
+
+    class _AllowAuthorizer:
+        async def authorize(self, request: AuthorizationRequest) -> AuthorizationDecision:
+            _ = request
+            return AuthorizationDecision(allowed=True, reason="Allowed in unit test.")
+
+    async def _never_called(uow: SqlAlchemyUnitOfWork) -> CommandExecutionOutput:
+        _ = uow
+        raise AssertionError("handler must not execute when actor_context mismatches principal")
+
+    service = IdempotencyService(
+        session_factory=cast(async_sessionmaker[AsyncSession], object()),
+        clock=FixedClock(datetime(2026, 12, 2, 1, 0, tzinfo=UTC)),
+    )
+    fingerprint = compute_command_fingerprint(
+        command_type="trip.create",
+        schema_version="1",
+        payload={"entity_id": "trip-1", "title": "Da Lat"},
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"actor_context\.actor_id must match principal actor key",
+    ):
+        await service.execute(
+            principal=principal_a,
+            authorizer=_AllowAuthorizer(),
+            authorization_request=AuthorizationRequest(
+                principal=principal_a,
+                action="trip.create",
+                resource_type="trip",
+                resource_id="trip-1",
+            ),
+            operation_id="op-mismatch-1",
+            fingerprint=fingerprint,
+            actor_context=DbActorContext.from_principal(principal_b),
+            handler=_never_called,
+        )

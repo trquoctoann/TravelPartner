@@ -30,7 +30,7 @@ from travel_partner.core.clock import Clock
 from travel_partner.core.errors import AppError, ErrorCode
 from travel_partner.core.ports import IdempotencyExecutionResult, IdempotencyFingerprint
 from travel_partner.platform.models import IdempotencyRecordModel
-from travel_partner.platform.uow import SqlAlchemyUnitOfWork
+from travel_partner.platform.uow import DbActorContext, SqlAlchemyUnitOfWork
 
 MIN_IDEMPOTENCY_RETENTION_DAYS = 180
 DEFAULT_IN_PROGRESS_TTL_SECONDS = 30.0
@@ -354,6 +354,7 @@ class IdempotencyService:
         fingerprint: IdempotencyFingerprint,
         handler: IdempotentCommandHandler,
         device_id: str | None = None,
+        actor_context: DbActorContext | None = None,
         retention_days: int = MIN_IDEMPOTENCY_RETENTION_DAYS,
         response_retention_days: int | None = 30,
         in_progress_ttl_seconds: float | None = None,
@@ -361,6 +362,10 @@ class IdempotencyService:
         """Execute or safely replay an idempotent command with authorization and lease fencing."""
         if authorization_request.principal != principal:
             raise ValueError("authorization_request.principal must match principal.")
+
+        actor_id = derive_actor_key(principal)
+        if actor_context is not None and actor_context.actor_id != actor_id:
+            raise ValueError("actor_context.actor_id must match principal actor key.")
 
         validated_op_id = _validate_identifier(
             operation_id, field_name="operation_id", max_length=128
@@ -391,7 +396,6 @@ class IdempotencyService:
         # Always re-verify current authorization before reading or replaying any cached result.
         await require_authorized(authorizer, authorization_request)
 
-        actor_id = derive_actor_key(principal)
         claim_outcome = await self._claim_or_replay(
             actor_id=actor_id,
             operation_id=validated_op_id,
@@ -407,7 +411,10 @@ class IdempotencyService:
         lock_token = claim_outcome
         committed = False
         try:
-            async with SqlAlchemyUnitOfWork(self._session_factory) as domain_uow:
+            async with SqlAlchemyUnitOfWork(
+                self._session_factory,
+                actor_context=actor_context,
+            ) as domain_uow:
                 output = await handler(domain_uow)
                 if domain_uow.is_committed:
                     raise RuntimeError(
