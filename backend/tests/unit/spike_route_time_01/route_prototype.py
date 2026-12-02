@@ -681,6 +681,7 @@ class TripPlan:
     initial_target_budget_minor: int | None = None
     forecast_revision: int = 1
     source_candidate_route_id: str | None = None
+    day_budget_contexts: tuple[tuple[int, str], ...] = ()
 
 
 def assert_plan_invariants(plan: TripPlan) -> None:
@@ -708,6 +709,12 @@ def assert_plan_invariants(plan: TripPlan) -> None:
                 "INVALID_LEG_DAY_RANGE",
                 f"Leg {leg.leg_id} ({leg.start_day}..{leg.end_day}) outside 1..{plan.total_days}.",
             )
+        if leg.end_day - leg.start_day < leg.nights:
+            raise RouteInvariantError(
+                "TRUNCATED_LEG_STAY",
+                f"Leg {leg.leg_id} ({leg.start_day}..{leg.end_day}) spans fewer days than "
+                f"declared nights={leg.nights}.",
+            )
 
     for idx in range(len(plan.legs) - 1):
         cur_leg = plan.legs[idx]
@@ -730,6 +737,16 @@ def assert_plan_invariants(plan: TripPlan) -> None:
             "TRANSIT_COUNT_MISMATCH",
             f"Expected {expected_transits} InterLegTransits, got {len(plan.inter_leg_transits)}.",
         )
+    total_allocated_nights = sum(leg.nights for leg in plan.legs) + sum(
+        tr.overnight_nights for tr in plan.inter_leg_transits
+    )
+    if total_allocated_nights > plan.total_days - 1:
+        raise RouteInvariantError(
+            "INSUFFICIENT_TRIP_DURATION",
+            f"Allocated nights ({total_allocated_nights}) exceed trip capacity "
+            f"({plan.total_days - 1} nights across {plan.total_days} days).",
+        )
+
     for idx, tr in enumerate(plan.inter_leg_transits):
         from_leg = plan.legs[idx]
         to_leg = plan.legs[idx + 1]
@@ -738,13 +755,31 @@ def assert_plan_invariants(plan: TripPlan) -> None:
                 "TRANSIT_ENDPOINTS_MISMATCH",
                 f"Transit {tr.transit_id} does not connect legs[{idx}] -> legs[{idx + 1}].",
             )
+        if (
+            tr.overnight_nights < 0
+            or (tr.overnight_kind == "NONE" and tr.overnight_nights > 0)
+            or (tr.overnight_kind != "NONE" and tr.overnight_nights < 1)
+        ):
+            raise RouteInvariantError(
+                "INVALID_OVERNIGHT_COMBINATION",
+                f"Transit {tr.transit_id} has inconsistent overnight spec "
+                f"({tr.overnight_kind}, {tr.overnight_nights}).",
+            )
+        if to_leg.start_day - from_leg.end_day < tr.overnight_nights:
+            raise RouteInvariantError(
+                "MISSING_OVERNIGHT_TRANSIT_GAP",
+                f"Transit {tr.transit_id} requires {tr.overnight_nights} overnight night(s) "
+                f"between {from_leg.leg_id} (ends day {from_leg.end_day}) and "
+                f"{to_leg.leg_id} (starts day {to_leg.start_day}).",
+            )
         if tr.departure_day is not None and not (
             from_leg.start_day <= tr.departure_day <= from_leg.end_day
-            and tr.departure_day <= to_leg.start_day
+            and tr.departure_day + tr.overnight_nights <= to_leg.start_day
         ):
             raise RouteInvariantError(
                 "INVALID_TRANSIT_DEPARTURE_DAY",
-                f"Transit {tr.transit_id} departure_day={tr.departure_day} breaks chronology.",
+                f"Transit {tr.transit_id} departure_day={tr.departure_day} "
+                f"(overnight_nights={tr.overnight_nights}) breaks chronology.",
             )
 
     for dt in plan.day_trips:
@@ -786,23 +821,79 @@ def assert_plan_invariants(plan: TripPlan) -> None:
     if len(set(item_ids)) != len(item_ids):
         raise RouteInvariantError("DUPLICATE_SCHEDULE_ITEM", "Duplicate schedule item IDs.")
 
-    transit_id_set = {t.transit_id for t in plan.inter_leg_transits}
-    boundary_id_set = {bt.boundary_transit_id for bt in plan.boundary_transits}
-    day_trip_id_set = {dt.day_trip_id for dt in plan.day_trips}
+    transit_by_id = {t.transit_id: t for t in plan.inter_leg_transits}
+    boundary_by_id = {bt.boundary_transit_id: bt for bt in plan.boundary_transits}
+    day_trip_by_id = {dt.day_trip_id: dt for dt in plan.day_trips}
     for bk in plan.bookings:
         if bk.status != "ACTIVE":
             continue
         valid_target = (
-            (bk.target_kind == "LEG" and bk.target_id in leg_id_set)
-            or (bk.target_kind == "TRANSIT" and bk.target_id in transit_id_set)
-            or (bk.target_kind == "BOUNDARY_TRANSIT" and bk.target_id in boundary_id_set)
-            or (bk.target_kind == "DAY_TRIP" and bk.target_id in day_trip_id_set)
+            (bk.target_kind == "LEG" and bk.target_id in leg_by_id)
+            or (bk.target_kind == "TRANSIT" and bk.target_id in transit_by_id)
+            or (bk.target_kind == "BOUNDARY_TRANSIT" and bk.target_id in boundary_by_id)
+            or (bk.target_kind == "DAY_TRIP" and bk.target_id in day_trip_by_id)
         )
         if not valid_target:
             raise RouteInvariantError(
                 "DANGLING_ACTIVE_BOOKING",
                 f"Active booking {bk.booking_id} misses {bk.target_kind}:{bk.target_id}.",
             )
+        if bk.scheduled_day is not None:
+            if bk.target_kind == "LEG":
+                target_leg = leg_by_id[bk.target_id]
+                if not (target_leg.start_day <= bk.scheduled_day <= target_leg.end_day):
+                    raise RouteInvariantError(
+                        "ACTIVE_BOOKING_OUTSIDE_LEG_DAYS",
+                        f"Active booking {bk.booking_id} day {bk.scheduled_day} outside "
+                        f"leg {target_leg.leg_id} ({target_leg.start_day}..{target_leg.end_day}).",
+                    )
+            elif bk.target_kind == "TRANSIT":
+                target_tr = transit_by_id[bk.target_id]
+                if target_tr.departure_day is not None and (
+                    bk.scheduled_day != target_tr.departure_day
+                ):
+                    raise RouteInvariantError(
+                        "ACTIVE_BOOKING_TRANSIT_DAY_MISMATCH",
+                        f"Active booking {bk.booking_id} day {bk.scheduled_day} != "
+                        f"transit {target_tr.transit_id} departure_day={target_tr.departure_day}.",
+                    )
+            elif bk.target_kind == "DAY_TRIP":
+                target_dt = day_trip_by_id[bk.target_id]
+                base_leg = leg_by_id[target_dt.base_leg_id]
+                if not (base_leg.start_day <= bk.scheduled_day <= base_leg.end_day) or (
+                    target_dt.scheduled_day is not None
+                    and bk.scheduled_day != target_dt.scheduled_day
+                ):
+                    raise RouteInvariantError(
+                        "ACTIVE_BOOKING_DAY_TRIP_DAY_MISMATCH",
+                        f"Active booking {bk.booking_id} day {bk.scheduled_day} conflicts with "
+                        f"day trip {target_dt.day_trip_id}.",
+                    )
+            elif bk.target_kind == "BOUNDARY_TRANSIT":
+                target_bt = boundary_by_id[bk.target_id]
+                bt_leg = leg_by_id[target_bt.leg_id]
+                if not (bt_leg.start_day <= bk.scheduled_day <= bt_leg.end_day):
+                    raise RouteInvariantError(
+                        "ACTIVE_BOOKING_OUTSIDE_BOUNDARY_LEG_DAYS",
+                        f"Active booking {bk.booking_id} day {bk.scheduled_day} outside "
+                        f"boundary leg {bt_leg.leg_id} ({bt_leg.start_day}..{bt_leg.end_day}).",
+                    )
+
+    for it in plan.schedule_items:
+        if (
+            it.fixity == "HARD_BOOKING"
+            and it.status == "SCHEDULED"
+            and it.leg_id is not None
+            and it.leg_id in leg_by_id
+            and it.day_index is not None
+        ):
+            it_leg = leg_by_id[it.leg_id]
+            if not (it_leg.start_day <= it.day_index <= it_leg.end_day):
+                raise RouteInvariantError(
+                    "SCHEDULED_HARD_BOOKING_ITEM_OUTSIDE_LEG_DAYS",
+                    f"Scheduled HardBooking item {it.item_id} day {it.day_index} outside "
+                    f"leg {it_leg.leg_id} ({it_leg.start_day}..{it_leg.end_day}).",
+                )
 
 
 def _build_boundary_transits(
@@ -861,22 +952,35 @@ def _build_boundary_transits(
 
 
 def _derive_leg_day_ranges(route: CandidateRoute) -> dict[str, tuple[int, int]]:
-    days_by_stop: dict[str, list[int]] = {s.stop_id: [] for s in route.main_stops}
-    for day_idx, stop_id in route.day_budget_contexts:
-        if stop_id in days_by_stop:
-            days_by_stop[stop_id].append(day_idx)
+    """Derive strictly monotonic non-truncated (start_day, end_day) from nights & overnight gaps."""
+    overnight_by_pair = {(t.from_stop_id, t.to_stop_id): t.overnight_nights for t in route.transits}
     ranges: dict[str, tuple[int, int]] = {}
     cursor = 1
-    for stop in route.main_stops:
-        assigned = sorted(days_by_stop[stop.stop_id])
-        if assigned:
-            ranges[stop.stop_id] = (assigned[0], assigned[-1])
-            cursor = assigned[-1]
-        else:
-            start_day = min(cursor, route.total_days)
-            end_day = min(start_day + max(0, stop.nights), route.total_days)
-            ranges[stop.stop_id] = (start_day, end_day)
-            cursor = end_day
+    for idx, stop in enumerate(route.main_stops):
+        if stop.nights < 0:
+            raise RouteInvariantError(
+                "NEGATIVE_STOP_NIGHTS",
+                f"Main stop {stop.stop_id} has negative nights={stop.nights}.",
+            )
+        start_day = cursor
+        end_day = start_day + stop.nights
+        if start_day > route.total_days or end_day > route.total_days:
+            raise RouteInvariantError(
+                "INSUFFICIENT_TRIP_DURATION",
+                f"Main stop {stop.stop_id} ({start_day}..{end_day}) exceeds "
+                f"total_days={route.total_days}.",
+            )
+        ranges[stop.stop_id] = (start_day, end_day)
+        cursor = end_day
+        if idx < len(route.main_stops) - 1:
+            overnight = overnight_by_pair.get((stop.stop_id, route.main_stops[idx + 1].stop_id), 0)
+            cursor += max(0, overnight)
+            if cursor > route.total_days:
+                raise RouteInvariantError(
+                    "INSUFFICIENT_TRIP_DURATION",
+                    f"Overnight transit after {stop.stop_id} exceeds "
+                    f"total_days={route.total_days}.",
+                )
     return ranges
 
 
@@ -1049,13 +1153,19 @@ def finalize_candidate_route(
         forecast_rev = 1
         next_rev = 1
 
-    # BR-ST04 / AC-ST03: On re-finalizing a different route, move orphaned bookings to Needs Review.
+    # BR-ST04 / AC-ST03: On re-finalizing a different route, move orphaned or out-of-window
+    # bookings to Needs Review.
     carried_bookings: list[BookingRecord] = []
     carried_review: list[NeedsReviewEntry] = []
     if existing_plan is not None:
-        new_leg_ids = {leg.leg_id for leg in legs}
+        new_legs_by_id = {leg.leg_id: leg for leg in legs}
         for bk in existing_plan.bookings:
-            if bk.target_kind == "LEG" and bk.target_id in new_leg_ids:
+            target_leg = new_legs_by_id.get(bk.target_id) if bk.target_kind == "LEG" else None
+            in_window = target_leg is not None and (
+                bk.scheduled_day is None
+                or target_leg.start_day <= bk.scheduled_day <= target_leg.end_day
+            )
+            if in_window:
                 carried_bookings.append(bk)
             else:
                 carried_bookings.append(replace(bk, status="NEEDS_REVIEW"))
@@ -1088,6 +1198,7 @@ def finalize_candidate_route(
         initial_target_budget_minor=baseline_minor,
         forecast_revision=forecast_rev,
         source_candidate_route_id=route.route_id,
+        day_budget_contexts=tuple(sorted(route.day_budget_contexts)),
     )
     assert_plan_invariants(plan)
     return plan
@@ -1168,6 +1279,7 @@ def start_planning_from_known_route(
         initial_target_budget_minor=None,
         forecast_revision=1,
         source_candidate_route_id=route.route_id,
+        day_budget_contexts=tuple(sorted(route.day_budget_contexts)),
     )
     assert_plan_invariants(plan)
     return plan
@@ -1219,16 +1331,26 @@ def return_plan_to_exploring(plan: TripPlan, *, new_route_id: str) -> CandidateR
         )
         for dt in plan.day_trips
     )
-    day_contexts: list[tuple[int, str]] = []
-    assigned_days: set[int] = set()
-    for leg in plan.legs:
-        for d in range(leg.start_day, leg.end_day + 1):
-            if 1 <= d <= plan.total_days and d not in assigned_days:
-                day_contexts.append((d, leg_to_stop[leg.leg_id]))
-                assigned_days.add(d)
-    for d in range(1, plan.total_days + 1):
-        if d not in assigned_days:
-            day_contexts.append((d, leg_to_stop[plan.legs[-1].leg_id]))
+    valid_stop_ids = {s.stop_id for s in stops}
+    stored_ctx = plan.day_budget_contexts
+    if (
+        len(stored_ctx) == plan.total_days
+        and {d for d, _ in stored_ctx} == set(range(1, plan.total_days + 1))
+        and all(sid in valid_stop_ids for _, sid in stored_ctx)
+    ):
+        projected_day_contexts = tuple(sorted(stored_ctx))
+    else:
+        day_contexts: list[tuple[int, str]] = []
+        assigned_days: set[int] = set()
+        for leg in plan.legs:
+            for d in range(leg.start_day, leg.end_day + 1):
+                if 1 <= d <= plan.total_days and d not in assigned_days:
+                    day_contexts.append((d, leg_to_stop[leg.leg_id]))
+                    assigned_days.add(d)
+        for d in range(1, plan.total_days + 1):
+            if d not in assigned_days:
+                day_contexts.append((d, leg_to_stop[plan.legs[-1].leg_id]))
+        projected_day_contexts = tuple(sorted(day_contexts))
 
     return CandidateRoute(
         route_id=new_route_id,
@@ -1238,7 +1360,7 @@ def return_plan_to_exploring(plan: TripPlan, *, new_route_id: str) -> CandidateR
         main_stops=stops,
         transits=transits,
         day_trips=day_trips,
-        day_budget_contexts=tuple(sorted(day_contexts)),
+        day_budget_contexts=projected_day_contexts,
         start_boundary=plan.start_boundary,
         end_boundary=plan.end_boundary,
         source_plan_revision_id=plan.plan_revision_id,
@@ -1256,6 +1378,7 @@ class InsertTripLegCommand:
     insert_index: int
     duration_strategy: DurationStrategy = "EXTEND_TRIP"
     added_days: int = 0
+    redistributed_leg_nights: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1294,6 +1417,8 @@ class PromoteDayTripToTripLegCommand:
     split_base_leg: bool = True
     return_leg_id: str | None = None
     added_days: int = 0
+    duration_strategy: DurationStrategy = "EXTEND_TRIP"
+    redistributed_leg_nights: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1386,6 +1511,7 @@ class StructureImpactPreview:
     boundaries_changed: tuple[BoundaryKind, ...]
     visa_reentry_warnings: tuple[str, ...]
     budget_forecast_revision_needed: bool
+    affected_hard_booking_item_ids: tuple[str, ...] = ()
 
     @property
     def can_proceed_with_decisions(self) -> bool:
@@ -1399,6 +1525,9 @@ def _serialize_command_for_hash(command: StructureCommand) -> dict[str, Any]:
             "insert_index": command.insert_index,
             "duration_strategy": command.duration_strategy,
             "added_days": command.added_days,
+            "redistributed_leg_nights": [
+                [leg_id, nights] for leg_id, nights in sorted(command.redistributed_leg_nights)
+            ],
             "new_leg": {
                 "leg_id": command.new_leg.leg_id,
                 "city_code": _normalize_city(command.new_leg.city_code),
@@ -1439,6 +1568,10 @@ def _serialize_command_for_hash(command: StructureCommand) -> dict[str, Any]:
             "split_base_leg": command.split_base_leg,
             "return_leg_id": command.return_leg_id,
             "added_days": command.added_days,
+            "duration_strategy": command.duration_strategy,
+            "redistributed_leg_nights": [
+                [leg_id, nights] for leg_id, nights in sorted(command.redistributed_leg_nights)
+            ],
         }
     if isinstance(command, DemoteTripLegToDayTripCommand):
         return {
@@ -1478,6 +1611,8 @@ def _plan_snapshot_for_hash(plan: TripPlan) -> dict[str, Any]:
                 "leg_id": leg.leg_id,
                 "city_code": _normalize_city(leg.city_code),
                 "country_code": _normalize_country(leg.country_code),
+                "start_day": leg.start_day,
+                "end_day": leg.end_day,
                 "nights": leg.nights,
                 "started": leg.started,
             }
@@ -1489,6 +1624,9 @@ def _plan_snapshot_for_hash(plan: TripPlan) -> dict[str, Any]:
                 "from_leg_id": t.from_leg_id,
                 "to_leg_id": t.to_leg_id,
                 "status": t.status,
+                "overnight_kind": t.overnight_kind,
+                "overnight_nights": t.overnight_nights,
+                "departure_day": t.departure_day,
                 "started": t.started,
             }
             for t in plan.inter_leg_transits
@@ -1502,7 +1640,14 @@ def _plan_snapshot_for_hash(plan: TripPlan) -> dict[str, Any]:
             for dt in plan.day_trips
         ],
         "hard_bookings": sorted(
-            bk.booking_id for bk in plan.bookings if bk.is_hard_booking and bk.status == "ACTIVE"
+            (bk.booking_id, bk.target_kind, bk.target_id, bk.scheduled_day)
+            for bk in plan.bookings
+            if bk.is_hard_booking and bk.status == "ACTIVE"
+        ),
+        "hard_booking_items": sorted(
+            (it.item_id, it.leg_id, it.day_trip_id, it.day_index, it.booking_id)
+            for it in plan.schedule_items
+            if it.fixity == "HARD_BOOKING" and it.status == "SCHEDULED"
         ),
     }
 
@@ -1529,28 +1674,156 @@ def _compute_adjacent_merge_plan(
     return tuple(merged), tuple(merge_pairs), merged_from_to
 
 
-def _recalculate_leg_timeline(
+def _apply_redistributed_nights(
+    plan: TripPlan,
+    legs: tuple[TripLeg, ...],
+    duration_strategy: DurationStrategy,
+    redistributed_leg_nights: tuple[tuple[str, int], ...],
+) -> tuple[tuple[TripLeg, ...], list[str]]:
+    """Validate and apply explicit REDISTRIBUTE_FUTURE_DAYS night reductions."""
+    errors: list[str] = []
+    if not redistributed_leg_nights:
+        return legs, errors
+    if duration_strategy != "REDISTRIBUTE_FUTURE_DAYS":
+        errors.append("INVALID_DURATION_REDISTRIBUTION")
+        return legs, errors
+
+    plan_index_by_id = {leg.leg_id: idx for idx, leg in enumerate(plan.legs)}
+    seen: set[str] = set()
+    updates: dict[str, int] = {}
+    for target_leg_id, new_nights in redistributed_leg_nights:
+        if target_leg_id in seen:
+            errors.append("INVALID_DURATION_REDISTRIBUTION")
+            continue
+        seen.add(target_leg_id)
+        if target_leg_id not in plan_index_by_id:
+            errors.append("UNKNOWN_REDISTRIBUTION_LEG")
+            continue
+        if new_nights < 0:
+            errors.append("NEGATIVE_LEG_NIGHTS")
+            continue
+        if plan.trip_state == "ACTIVE" and _is_leg_started_or_in_flight(
+            plan, plan_index_by_id[target_leg_id]
+        ):
+            errors.append("ACTIVE_PAST_OR_STARTED_LEG_LOCKED")
+            continue
+        updates[target_leg_id] = new_nights
+
+    if errors:
+        return legs, errors
+    updated = tuple(
+        replace(leg, nights=updates[leg.leg_id]) if leg.leg_id in updates else leg for leg in legs
+    )
+    return updated, errors
+
+
+def _build_promoted_legs(
+    plan: TripPlan,
+    command: PromoteDayTripToTripLegCommand,
+    target_dt: DayTripDestination,
+    base_idx: int,
+) -> tuple[TripLeg, ...]:
+    """Shared leg-topology builder for PromoteDayTripToTripLeg (preview + apply)."""
+    base_leg = plan.legs[base_idx]
+    split_day = target_dt.scheduled_day or base_leg.start_day
+    added = command.added_days if command.duration_strategy == "EXTEND_TRIP" else 0
+    if command.split_base_leg:
+        ret_id = command.return_leg_id or f"{base_leg.leg_id}-return"
+        first_nights = min(base_leg.nights, max(0, split_day - base_leg.start_day))
+        remaining_after_split = base_leg.nights - first_nights
+        second_nights = min(
+            remaining_after_split,
+            max(0, remaining_after_split - max(0, command.nights) + max(0, added)),
+        )
+        first_part = replace(base_leg, end_day=split_day, nights=first_nights)
+        promoted_leg = TripLeg(
+            leg_id=command.new_leg_id,
+            city_code=target_dt.city_code,
+            country_code=target_dt.country_code,
+            timezone=command.new_leg_timezone,
+            start_day=split_day,
+            end_day=split_day + max(0, command.nights),
+            nights=command.nights,
+            estimated_minor=target_dt.estimated_minor,
+        )
+        second_part = replace(
+            base_leg,
+            leg_id=ret_id,
+            start_day=promoted_leg.end_day,
+            end_day=promoted_leg.end_day + second_nights,
+            nights=second_nights,
+        )
+        return (
+            *plan.legs[:base_idx],
+            first_part,
+            promoted_leg,
+            second_part,
+            *plan.legs[base_idx + 1 :],
+        )
+
+    promoted_leg = TripLeg(
+        leg_id=command.new_leg_id,
+        city_code=target_dt.city_code,
+        country_code=target_dt.country_code,
+        timezone=command.new_leg_timezone,
+        start_day=base_leg.end_day,
+        end_day=base_leg.end_day + max(0, command.nights),
+        nights=command.nights,
+        estimated_minor=target_dt.estimated_minor,
+    )
+    return (*plan.legs[: base_idx + 1], promoted_leg, *plan.legs[base_idx + 1 :])
+
+
+def _try_recalculate_leg_timeline(
     legs: tuple[TripLeg, ...],
     total_days: int,
-    old_transits: tuple[InterLegTransit, ...],
-) -> tuple[TripLeg, ...]:
-    """Recompute strictly monotonic chronological (start_day, end_day) across editable legs."""
-    overnight_by_pair = {(t.from_leg_id, t.to_leg_id): t.overnight_nights for t in old_transits}
+    transits: tuple[InterLegTransit, ...],
+) -> tuple[tuple[TripLeg, ...] | None, str | None]:
+    """Allocate non-truncated chronological (start_day, end_day) with overnight gaps."""
+    overnight_by_pair = {(t.from_leg_id, t.to_leg_id): t.overnight_nights for t in transits}
     recalculated: list[TripLeg] = []
     cursor = 1
     for idx, leg in enumerate(legs):
+        if leg.nights < 0:
+            return None, "NEGATIVE_LEG_NIGHTS"
         if leg.started:
+            if leg.start_day < cursor:
+                return None, "NON_MONOTONIC_LEG_TIMELINE"
+            if leg.end_day - leg.start_day < leg.nights or leg.end_day > total_days:
+                return None, "INSUFFICIENT_TRIP_DURATION"
             recalculated.append(leg)
             cursor = leg.end_day
         else:
-            start_day = min(max(1, cursor), total_days)
-            end_day = min(start_day + max(0, leg.nights), total_days)
+            start_day = cursor
+            end_day = start_day + leg.nights
+            if start_day > total_days or end_day > total_days:
+                return None, "INSUFFICIENT_TRIP_DURATION"
             recalculated.append(replace(leg, start_day=start_day, end_day=end_day))
             cursor = end_day
         if idx < len(legs) - 1:
             overnight = overnight_by_pair.get((leg.leg_id, legs[idx + 1].leg_id), 0)
-            cursor = min(total_days, cursor + max(0, overnight))
-    return tuple(recalculated)
+            if overnight < 0:
+                return None, "NEGATIVE_TRANSIT_NIGHTS"
+            cursor += overnight
+            if cursor > total_days:
+                return None, "INSUFFICIENT_TRIP_DURATION"
+    return tuple(recalculated), None
+
+
+def _recalculate_leg_timeline(
+    legs: tuple[TripLeg, ...],
+    total_days: int,
+    transits: tuple[InterLegTransit, ...],
+) -> tuple[TripLeg, ...]:
+    """Recompute strictly monotonic non-truncated chronological (start_day, end_day)."""
+    recalculated, err = _try_recalculate_leg_timeline(legs, total_days, transits)
+    if err is not None or recalculated is None:
+        raise RouteInvariantError(
+            err or "INSUFFICIENT_TRIP_DURATION",
+            f"Cannot allocate leg stays and overnight transits inside {total_days} days without "
+            "truncating declared stays.",
+        )
+    return recalculated
 
 
 def _is_transit_compatible_for_reuse(
@@ -1665,6 +1938,421 @@ def _participants_overlap(a: tuple[str, ...], b: tuple[str, ...]) -> bool:
     return bool(set(a) & set(b))
 
 
+def _rebuild_plan_transits_with_meta(
+    new_legs: tuple[TripLeg, ...],
+    old_legs: tuple[TripLeg, ...],
+    old_transits: tuple[InterLegTransit, ...],
+    *,
+    decisions: StructureChangeDecisions,
+    review_entries: list[NeedsReviewEntry],
+) -> tuple[tuple[InterLegTransit, ...], set[int], dict[int, InterLegTransit]]:
+    """Rebuild exact N-1 InterLegTransits BEFORE timeline date allocation.
+
+    Preserved leg pairs retain their existing transit record (including departure_day)
+    verbatim. Newly created pairs receive validated 1-to-1 REUSE metadata (including
+    overnight_kind and overnight_nights) before leg dates are allocated.
+    """
+    by_pair = {(t.from_leg_id, t.to_leg_id): t for t in old_transits}
+    old_leg_by_id = {leg.leg_id: leg for leg in old_legs}
+    used_ids: set[str] = set()
+    existing_ids = {t.transit_id for t in old_transits}
+    rebuilt: list[InterLegTransit] = []
+    newly_created_indices: set[int] = set()
+    reused_from_by_idx: dict[int, InterLegTransit] = {}
+
+    for idx in range(len(new_legs) - 1):
+        pair = (new_legs[idx].leg_id, new_legs[idx + 1].leg_id)
+        if pair in by_pair:
+            tr = by_pair[pair]
+            rebuilt.append(tr)
+            used_ids.add(tr.transit_id)
+        else:
+            tid = f"ilt-{pair[0]}-to-{pair[1]}"
+            counter = 1
+            while tid in existing_ids:
+                counter += 1
+                tid = f"ilt-{pair[0]}-to-{pair[1]}-{counter}"
+            existing_ids.add(tid)
+            newly_created_indices.add(idx)
+            rebuilt.append(
+                InterLegTransit(
+                    transit_id=tid,
+                    from_leg_id=pair[0],
+                    to_leg_id=pair[1],
+                    status="UNSPECIFIED",
+                    departure_day=None,
+                )
+            )
+
+    claimed_reuse_indices: set[int] = set()
+    for old_tr in old_transits:
+        if old_tr.transit_id not in used_ids and old_tr.has_user_data:
+            act = decisions.transit_action(old_tr.transit_id)
+            if act is None:
+                raise DecisionRequiredError(
+                    "TRANSIT_DECISION_REQUIRED",
+                    f"Broken transit {old_tr.transit_id} with user data requires a decision.",
+                )
+            if act == "KEEP_IN_NEEDS_REVIEW":
+                review_entries.append(
+                    NeedsReviewEntry(
+                        entry_id=f"nr-transit-{old_tr.transit_id}",
+                        source_kind="TRANSIT",
+                        source_id=old_tr.transit_id,
+                        reason="STRUCTURAL_ROUTE_CHANGE",
+                        original_target_id=f"{old_tr.from_leg_id}->{old_tr.to_leg_id}",
+                    )
+                )
+            elif act == "REUSE":
+                compatible_indices = [
+                    idx
+                    for idx in sorted(newly_created_indices)
+                    if _is_transit_compatible_for_reuse(
+                        old_tr,
+                        old_leg_by_id,
+                        new_legs[idx],
+                        new_legs[idx + 1],
+                    )
+                ]
+                if not compatible_indices:
+                    raise RouteInvariantError(
+                        "INCOMPATIBLE_TRANSIT_REUSE",
+                        f"Broken transit {old_tr.transit_id} endpoints/segments are incompatible "
+                        "with any newly created leg pair; keep in Needs Review instead.",
+                    )
+                available_indices = [
+                    i for i in compatible_indices if i not in claimed_reuse_indices
+                ]
+                if not available_indices:
+                    raise RouteInvariantError(
+                        "DUPLICATE_TRANSIT_REUSE_TARGET",
+                        f"All compatible transit slots for {old_tr.transit_id} are already claimed "
+                        "by another reuse decision.",
+                    )
+                target_idx = available_indices[0]
+                claimed_reuse_indices.add(target_idx)
+                reused_from_by_idx[target_idx] = old_tr
+                candidate = rebuilt[target_idx]
+                rebuilt[target_idx] = replace(
+                    candidate,
+                    status=old_tr.status,
+                    options=old_tr.options,
+                    selected_option_id=old_tr.selected_option_id,
+                    overnight_kind=old_tr.overnight_kind,
+                    overnight_nights=old_tr.overnight_nights,
+                    estimated_minor=old_tr.estimated_minor,
+                    estimated_duration_minutes=old_tr.estimated_duration_minutes,
+                    included_in_main_ticket=old_tr.included_in_main_ticket,
+                )
+
+    return tuple(rebuilt), newly_created_indices, reused_from_by_idx
+
+
+def _rebuild_plan_transits(
+    new_legs: tuple[TripLeg, ...],
+    old_legs: tuple[TripLeg, ...],
+    old_transits: tuple[InterLegTransit, ...],
+    *,
+    decisions: StructureChangeDecisions,
+    review_entries: list[NeedsReviewEntry],
+) -> tuple[InterLegTransit, ...]:
+    rebuilt, _, _ = _rebuild_plan_transits_with_meta(
+        new_legs,
+        old_legs,
+        old_transits,
+        decisions=decisions,
+        review_entries=review_entries,
+    )
+    return rebuilt
+
+
+def _sync_transit_departure_days(
+    new_legs: tuple[TripLeg, ...],
+    old_legs: tuple[TripLeg, ...],
+    transits: tuple[InterLegTransit, ...],
+    newly_created_indices: set[int],
+    reused_from_by_idx: dict[int, InterLegTransit],
+) -> tuple[tuple[InterLegTransit, ...], set[str]]:
+    """Synchronize transit departure_day against allocated leg dates without clobbering valid ones.
+
+    Returns ``(synced_transits, shifted_transit_ids)`` where ``shifted_transit_ids``
+    contains every preserved transit whose ``departure_day`` changed.
+    """
+    old_leg_by_id = {leg.leg_id: leg for leg in old_legs}
+    synced: list[InterLegTransit] = []
+    shifted_transit_ids: set[str] = set()
+
+    for idx, tr in enumerate(transits):
+        from_leg = new_legs[idx]
+        to_leg = new_legs[idx + 1]
+        max_valid_dep = min(from_leg.end_day, to_leg.start_day - tr.overnight_nights)
+
+        if tr.started:
+            synced.append(tr)
+            continue
+
+        if idx in newly_created_indices:
+            reused_src = reused_from_by_idx.get(idx)
+            if (
+                reused_src is not None
+                and reused_src.departure_day is not None
+                and from_leg.start_day <= reused_src.departure_day <= max_valid_dep
+            ):
+                dep = reused_src.departure_day
+            else:
+                dep = max_valid_dep
+            synced.append(replace(tr, departure_day=dep))
+            continue
+
+        # Preserved transit: keep None as None, and preserve valid unchanged departure days.
+        if tr.departure_day is None:
+            synced.append(tr)
+            continue
+
+        old_from = old_leg_by_id.get(tr.from_leg_id)
+        if (
+            old_from is not None
+            and (from_leg.start_day, from_leg.end_day) == (old_from.start_day, old_from.end_day)
+            and from_leg.start_day <= tr.departure_day <= max_valid_dep
+        ):
+            synced.append(tr)
+            continue
+
+        if (
+            old_from is not None
+            and from_leg.start_day == old_from.start_day
+            and tr.departure_day < old_from.end_day
+            and from_leg.start_day <= tr.departure_day <= max_valid_dep
+        ):
+            synced.append(tr)
+            continue
+
+        if old_from is not None and tr.departure_day == old_from.end_day:
+            candidate = max_valid_dep
+        elif old_from is not None:
+            candidate = tr.departure_day + (from_leg.start_day - old_from.start_day)
+        else:
+            candidate = max_valid_dep
+        candidate = max(from_leg.start_day, min(candidate, max_valid_dep))
+        if candidate != tr.departure_day:
+            shifted_transit_ids.add(tr.transit_id)
+        synced.append(replace(tr, departure_day=candidate))
+
+    return tuple(synced), shifted_transit_ids
+
+
+@dataclass(frozen=True)
+class _TimelineImpactProjection:
+    duration_error: str | None
+    shifted_leg_ids: set[str]
+    shifted_transit_ids: set[str]
+    shifted_boundary_ids: set[str]
+    shifted_day_trip_ids: set[str]
+    out_of_window_hard_item_ids: set[str]
+    projected_legs_by_id: dict[str, TripLeg]
+
+
+def _collect_timeline_deltas(
+    plan: TripPlan,
+    recalc_legs: tuple[TripLeg, ...],
+    shifted_transit_ids: set[str],
+    *,
+    merged_from_to: dict[str, str],
+    removed_leg_ids: set[str],
+) -> tuple[set[str], set[str], set[str], set[str], dict[str, TripLeg]]:
+    old_by_id = {leg.leg_id: leg for leg in plan.legs}
+    new_by_id = {leg.leg_id: leg for leg in recalc_legs}
+    shifted_leg_ids: set[str] = {
+        leg.leg_id
+        for leg in recalc_legs
+        if leg.leg_id in old_by_id
+        and (
+            (leg.start_day, leg.end_day)
+            != (old_by_id[leg.leg_id].start_day, old_by_id[leg.leg_id].end_day)
+            or leg.nights != old_by_id[leg.leg_id].nights
+        )
+    }
+
+    shifted_boundary_ids: set[str] = set()
+    for bt in plan.boundary_transits:
+        if bt.leg_id not in old_by_id or bt.leg_id not in new_by_id:
+            continue
+        old_leg = old_by_id[bt.leg_id]
+        new_leg = new_by_id[bt.leg_id]
+        if (bt.boundary_kind == "START" and new_leg.start_day != old_leg.start_day) or (
+            bt.boundary_kind == "END" and new_leg.end_day != old_leg.end_day
+        ):
+            shifted_boundary_ids.add(bt.boundary_transit_id)
+
+    shifted_day_trip_ids: set[str] = set()
+    for dt in plan.day_trips:
+        eff_base_id = merged_from_to.get(dt.base_leg_id, dt.base_leg_id)
+        if eff_base_id not in new_by_id:
+            continue
+        new_base = new_by_id[eff_base_id]
+        if dt.scheduled_day is not None and eff_base_id in shifted_leg_ids:
+            shifted_day_trip_ids.add(dt.day_trip_id)
+            continue
+        for bk in plan.bookings:
+            if (
+                bk.status == "ACTIVE"
+                and bk.target_kind == "DAY_TRIP"
+                and bk.target_id == dt.day_trip_id
+                and bk.scheduled_day is not None
+                and not (new_base.start_day <= bk.scheduled_day <= new_base.end_day)
+            ):
+                shifted_day_trip_ids.add(dt.day_trip_id)
+
+    out_of_window_hard_items: set[str] = set()
+    for it in plan.schedule_items:
+        if it.fixity != "HARD_BOOKING" or it.status != "SCHEDULED":
+            continue
+        if it.leg_id in removed_leg_ids:
+            out_of_window_hard_items.add(it.item_id)
+            continue
+        if it.leg_id is None or it.day_index is None:
+            continue
+        eff_leg_id = merged_from_to.get(it.leg_id, it.leg_id)
+        if eff_leg_id not in new_by_id:
+            out_of_window_hard_items.add(it.item_id)
+            continue
+        target_leg = new_by_id[eff_leg_id]
+        if not (target_leg.start_day <= it.day_index <= target_leg.end_day):
+            out_of_window_hard_items.add(it.item_id)
+
+    return (
+        shifted_leg_ids,
+        shifted_boundary_ids,
+        shifted_day_trip_ids,
+        out_of_window_hard_items,
+        new_by_id,
+    )
+
+
+def _project_proposed_timeline_impact(
+    plan: TripPlan,
+    proposed_legs: tuple[TripLeg, ...],
+    proposed_total_days: int,
+    *,
+    broken_transit_ids: set[str],
+    reusable_broken_ids: tuple[str, ...],
+    merged_from_to: dict[str, str],
+    removed_leg_ids: set[str],
+) -> _TimelineImpactProjection:
+    """Compute complete proposed-timeline impact across base and overnight-reuse projections."""
+    base_decisions = StructureChangeDecisions(
+        transit_data_actions=tuple(
+            (tr.transit_id, "KEEP_IN_NEEDS_REVIEW")
+            for tr in plan.inter_leg_transits
+            if tr.transit_id in broken_transit_ids and tr.has_user_data
+        )
+    )
+    base_transits, newly_created, reused_map = _rebuild_plan_transits_with_meta(
+        proposed_legs,
+        plan.legs,
+        plan.inter_leg_transits,
+        decisions=base_decisions,
+        review_entries=[],
+    )
+    base_legs, base_err = _try_recalculate_leg_timeline(
+        proposed_legs, proposed_total_days, base_transits
+    )
+    if base_err is not None or base_legs is None:
+        return _TimelineImpactProjection(
+            duration_error=base_err or "INSUFFICIENT_TRIP_DURATION",
+            shifted_leg_ids=set(),
+            shifted_transit_ids=set(),
+            shifted_boundary_ids=set(),
+            shifted_day_trip_ids=set(),
+            out_of_window_hard_item_ids=set(),
+            projected_legs_by_id={},
+        )
+
+    _, shifted_transits = _sync_transit_departure_days(
+        base_legs, plan.legs, base_transits, newly_created, reused_map
+    )
+    shifted_legs, shifted_bounds, shifted_dts, hard_items, legs_by_id = _collect_timeline_deltas(
+        plan,
+        base_legs,
+        shifted_transits,
+        merged_from_to=merged_from_to,
+        removed_leg_ids=removed_leg_ids,
+    )
+
+    # Also project reusable overnight transits so preview reflects both REUSE and KEEP outcomes.
+    has_reusable_overnight = any(
+        tr.transit_id in reusable_broken_ids and tr.overnight_nights > 0
+        for tr in plan.inter_leg_transits
+    )
+    if has_reusable_overnight:
+        reuse_actions: list[tuple[str, TransitDataAction]] = []
+        for tr in plan.inter_leg_transits:
+            if tr.transit_id in broken_transit_ids and tr.has_user_data:
+                act: TransitDataAction = (
+                    "REUSE" if tr.transit_id in reusable_broken_ids else "KEEP_IN_NEEDS_REVIEW"
+                )
+                reuse_actions.append((tr.transit_id, act))
+        try:
+            reuse_transits, r_created, r_reused = _rebuild_plan_transits_with_meta(
+                proposed_legs,
+                plan.legs,
+                plan.inter_leg_transits,
+                decisions=StructureChangeDecisions(transit_data_actions=tuple(reuse_actions)),
+                review_entries=[],
+            )
+        except RouteDomainError:
+            reuse_transits = ()
+            r_created = set()
+            r_reused = {}
+        if reuse_transits:
+            reuse_legs, reuse_err = _try_recalculate_leg_timeline(
+                proposed_legs, proposed_total_days, reuse_transits
+            )
+            if reuse_err is None and reuse_legs is not None:
+                _, r_shifted_tr = _sync_transit_departure_days(
+                    reuse_legs, plan.legs, reuse_transits, r_created, r_reused
+                )
+                r_legs, r_bounds, r_dts, r_items, _ = _collect_timeline_deltas(
+                    plan,
+                    reuse_legs,
+                    r_shifted_tr,
+                    merged_from_to=merged_from_to,
+                    removed_leg_ids=removed_leg_ids,
+                )
+                shifted_legs |= r_legs
+                shifted_transits |= r_shifted_tr
+                shifted_bounds |= r_bounds
+                shifted_dts |= r_dts
+                hard_items |= r_items
+
+    return _TimelineImpactProjection(
+        duration_error=None,
+        shifted_leg_ids=shifted_legs,
+        shifted_transit_ids=shifted_transits,
+        shifted_boundary_ids=shifted_bounds,
+        shifted_day_trip_ids=shifted_dts,
+        out_of_window_hard_item_ids=hard_items,
+        projected_legs_by_id=legs_by_id,
+    )
+
+
+def _uncovered_hard_booking_item_ids(
+    plan: TripPlan,
+    candidate_item_ids: set[str],
+    affected_hard_booking_ids: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Return impacted HARD_BOOKING items not covered by an affected HardBooking."""
+    covered_booking_ids = set(affected_hard_booking_ids)
+    uncovered: list[str] = []
+    for it in plan.schedule_items:
+        if it.item_id not in candidate_item_ids:
+            continue
+        if it.booking_id is not None and it.booking_id in covered_booking_ids:
+            continue
+        uncovered.append(it.item_id)
+    return tuple(sorted(set(uncovered)))
+
+
 def preview_structure_change(
     plan: TripPlan,
     command: StructureCommand,
@@ -1685,6 +2373,7 @@ def preview_structure_change(
     blocking: list[str] = []
     affected_hard: tuple[str, ...] = ()
     affected_soft: tuple[str, ...] = ()
+    affected_hard_items: tuple[str, ...] = ()
     broken_transits_with_data: list[str] = []
     orphaned_day_trips: list[str] = []
     unscheduled_items: list[str] = []
@@ -1707,6 +2396,8 @@ def preview_structure_change(
             blocking.append("DUPLICATE_LEG_ID")
         if command.new_leg.nights < 0:
             blocking.append("NEGATIVE_LEG_NIGHTS")
+        if command.added_days < 0:
+            blocking.append("NEGATIVE_ADDED_DAYS")
 
         if (
             plan.trip_state == "ACTIVE"
@@ -1726,11 +2417,18 @@ def preview_structure_change(
             blocking.append("EXCEEDS_MAX_DAYS")
 
         if 0 <= command.insert_index <= len(plan.legs):
-            resulting_legs = (
+            raw_legs = (
                 *plan.legs[: command.insert_index],
                 command.new_leg,
                 *plan.legs[command.insert_index :],
             )
+            resulting_legs, redist_errors = _apply_redistributed_nights(
+                plan,
+                raw_legs,
+                command.duration_strategy,
+                command.redistributed_leg_nights,
+            )
+            blocking.extend(redist_errors)
             if command.insert_index > 0 and _normalize_city(
                 plan.legs[command.insert_index - 1].city_code
             ) == _normalize_city(command.new_leg.city_code):
@@ -1740,12 +2438,16 @@ def preview_structure_change(
             ) == _normalize_city(command.new_leg.city_code):
                 blocking.append("ADJACENT_DUPLICATE_CITY")
 
+            new_pairs_ins = {
+                (resulting_legs[idx].leg_id, resulting_legs[idx + 1].leg_id)
+                for idx in range(len(resulting_legs) - 1)
+            }
             broken_t_ids: set[str] = set()
-            if 0 < command.insert_index < len(plan.legs):
-                split_tr = plan.inter_leg_transits[command.insert_index - 1]
-                broken_t_ids.add(split_tr.transit_id)
-                if split_tr.has_user_data:
-                    broken_transits_with_data.append(split_tr.transit_id)
+            for tr in plan.inter_leg_transits:
+                if (tr.from_leg_id, tr.to_leg_id) not in new_pairs_ins:
+                    broken_t_ids.add(tr.transit_id)
+                    if tr.has_user_data:
+                        broken_transits_with_data.append(tr.transit_id)
 
             replaced_bt_ids: set[str] = set()
             if command.insert_index == 0 and plan.start_boundary is not None:
@@ -1759,21 +2461,32 @@ def preview_structure_change(
                     if bt.boundary_kind == "END":
                         replaced_bt_ids.add(bt.boundary_transit_id)
 
-            recalc_insert = _recalculate_leg_timeline(
-                resulting_legs, resulting_total_days, plan.inter_leg_transits
+            reusable_for_proj = _compute_reusable_broken_transits(
+                plan.legs,
+                plan.inter_leg_transits,
+                resulting_legs,
+                set(broken_transits_with_data),
             )
-            old_ranges_ins = {leg.leg_id: (leg.start_day, leg.end_day) for leg in plan.legs}
-            shifted_leg_ids = {
-                leg.leg_id
-                for leg in recalc_insert
-                if leg.leg_id in old_ranges_ins
-                and (leg.start_day, leg.end_day) != old_ranges_ins[leg.leg_id]
-            }
+            proj = _project_proposed_timeline_impact(
+                plan,
+                resulting_legs,
+                resulting_total_days,
+                broken_transit_ids=broken_t_ids,
+                reusable_broken_ids=reusable_for_proj,
+                merged_from_to={},
+                removed_leg_ids=set(),
+            )
+            if proj.duration_error is not None:
+                blocking.append(proj.duration_error)
             affected_hard, affected_soft = _bookings_for_targets(
                 plan,
-                leg_ids=shifted_leg_ids,
-                transit_ids=broken_t_ids,
-                boundary_ids=replaced_bt_ids,
+                leg_ids=proj.shifted_leg_ids,
+                transit_ids=broken_t_ids | proj.shifted_transit_ids,
+                boundary_ids=replaced_bt_ids | proj.shifted_boundary_ids,
+                day_trip_ids=proj.shifted_day_trip_ids,
+            )
+            affected_hard_items = _uncovered_hard_booking_item_ids(
+                plan, proj.out_of_window_hard_item_ids, affected_hard
             )
 
     elif isinstance(command, RemoveTripLegCommand):
@@ -1795,17 +2508,16 @@ def preview_structure_change(
             adjacent_merge_pairs.extend(merge_pairs)
             resulting_legs = merged_preview_legs
 
+            new_pairs_rem = {
+                (resulting_legs[idx].leg_id, resulting_legs[idx + 1].leg_id)
+                for idx in range(len(resulting_legs) - 1)
+            }
             broken_t_ids = set()
-            if rem_idx > 0:
-                t_in = plan.inter_leg_transits[rem_idx - 1]
-                broken_t_ids.add(t_in.transit_id)
-                if t_in.has_user_data:
-                    broken_transits_with_data.append(t_in.transit_id)
-            if rem_idx < len(plan.legs) - 1:
-                t_out = plan.inter_leg_transits[rem_idx]
-                broken_t_ids.add(t_out.transit_id)
-                if t_out.has_user_data:
-                    broken_transits_with_data.append(t_out.transit_id)
+            for tr in plan.inter_leg_transits:
+                if (tr.from_leg_id, tr.to_leg_id) not in new_pairs_rem:
+                    broken_t_ids.add(tr.transit_id)
+                    if tr.has_user_data:
+                        broken_transits_with_data.append(tr.transit_id)
 
             replaced_bt_ids = set()
             if (
@@ -1834,13 +2546,34 @@ def preview_structure_change(
                 if item.leg_id == command.leg_id and item.fixity != "HARD_BOOKING":
                     unscheduled_items.append(item.item_id)
 
-            affected_leg_ids = {command.leg_id} | set(merged_from_to.keys())
+            reusable_for_proj = _compute_reusable_broken_transits(
+                plan.legs,
+                plan.inter_leg_transits,
+                resulting_legs,
+                set(broken_transits_with_data),
+            )
+            proj = _project_proposed_timeline_impact(
+                plan,
+                resulting_legs,
+                resulting_total_days,
+                broken_transit_ids=broken_t_ids,
+                reusable_broken_ids=reusable_for_proj,
+                merged_from_to=merged_from_to,
+                removed_leg_ids={command.leg_id},
+            )
+            if proj.duration_error is not None:
+                blocking.append(proj.duration_error)
+
+            affected_leg_ids = {command.leg_id} | set(merged_from_to.keys()) | proj.shifted_leg_ids
             affected_hard, affected_soft = _bookings_for_targets(
                 plan,
                 leg_ids=affected_leg_ids,
-                transit_ids=broken_t_ids,
-                boundary_ids=replaced_bt_ids,
-                day_trip_ids=set(orphaned_day_trips),
+                transit_ids=broken_t_ids | proj.shifted_transit_ids,
+                boundary_ids=replaced_bt_ids | proj.shifted_boundary_ids,
+                day_trip_ids=set(orphaned_day_trips) | proj.shifted_day_trip_ids,
+            )
+            affected_hard_items = _uncovered_hard_booking_item_ids(
+                plan, proj.out_of_window_hard_item_ids, affected_hard
             )
 
     elif isinstance(command, MoveTripLegCommand):
@@ -1892,12 +2625,34 @@ def preview_structure_change(
                     if bt.boundary_kind == "END":
                         replaced_bt_ids.add(bt.boundary_transit_id)
 
-            # EC-04.2: HardBookings on moved or merged-away legs require explicit disposition.
+            reusable_for_proj = _compute_reusable_broken_transits(
+                plan.legs,
+                plan.inter_leg_transits,
+                resulting_legs,
+                set(broken_transits_with_data),
+            )
+            proj = _project_proposed_timeline_impact(
+                plan,
+                resulting_legs,
+                resulting_total_days,
+                broken_transit_ids=broken_t_ids,
+                reusable_broken_ids=reusable_for_proj,
+                merged_from_to=merged_from_to,
+                removed_leg_ids=set(),
+            )
+            if proj.duration_error is not None:
+                blocking.append(proj.duration_error)
+
+            # EC-04.2: HardBookings on moved, merged-away, or shifted legs/transits need decision.
             affected_hard, affected_soft = _bookings_for_targets(
                 plan,
-                leg_ids=moved_leg_ids,
-                transit_ids=broken_t_ids,
-                boundary_ids=replaced_bt_ids,
+                leg_ids=moved_leg_ids | proj.shifted_leg_ids,
+                transit_ids=broken_t_ids | proj.shifted_transit_ids,
+                boundary_ids=replaced_bt_ids | proj.shifted_boundary_ids,
+                day_trip_ids=proj.shifted_day_trip_ids,
+            )
+            affected_hard_items = _uncovered_hard_booking_item_ids(
+                plan, proj.out_of_window_hard_item_ids, affected_hard
             )
 
     elif isinstance(command, AddDayTripCommand):
@@ -1935,12 +2690,19 @@ def preview_structure_change(
             blocking.append("UNKNOWN_DAY_TRIP")
         else:
             budget_revision_needed = True
+            removed_dt_hard_items: set[str] = set()
             for item in plan.schedule_items:
-                if item.day_trip_id == command.day_trip_id and item.fixity != "HARD_BOOKING":
-                    unscheduled_items.append(item.item_id)
+                if item.day_trip_id == command.day_trip_id:
+                    if item.fixity == "HARD_BOOKING" and item.status == "SCHEDULED":
+                        removed_dt_hard_items.add(item.item_id)
+                    elif item.fixity != "HARD_BOOKING":
+                        unscheduled_items.append(item.item_id)
             affected_hard, affected_soft = _bookings_for_targets(
                 plan,
                 day_trip_ids={command.day_trip_id},
+            )
+            affected_hard_items = _uncovered_hard_booking_item_ids(
+                plan, removed_dt_hard_items, affected_hard
             )
 
     elif isinstance(command, PromoteDayTripToTripLegCommand):
@@ -1960,11 +2722,14 @@ def preview_structure_change(
                 blocking.append("ADJACENT_DUPLICATE_CITY")
             if command.nights < 0:
                 blocking.append("NEGATIVE_LEG_NIGHTS")
+            if command.added_days < 0:
+                blocking.append("NEGATIVE_ADDED_DAYS")
 
             extra_legs = 2 if command.split_base_leg else 1
             if len(plan.legs) + extra_legs > MAX_TRIP_LEGS:
                 blocking.append("EXCEEDS_MAX_LEGS")
-            resulting_total_days = plan.total_days + max(0, command.added_days)
+            added = command.added_days if command.duration_strategy == "EXTEND_TRIP" else 0
+            resulting_total_days = plan.total_days + max(0, added)
             if resulting_total_days > MAX_TRIP_DAYS:
                 blocking.append("EXCEEDS_MAX_DAYS")
 
@@ -1972,81 +2737,84 @@ def preview_structure_change(
                 ret_id = command.return_leg_id or f"{base_leg.leg_id}-return"
                 if any(leg.leg_id == ret_id for leg in plan.legs) or ret_id == command.new_leg_id:
                     blocking.append("DUPLICATE_RETURN_LEG_ID")
-                promoted_leg = TripLeg(
-                    leg_id=command.new_leg_id,
-                    city_code=dt.city_code,
-                    country_code=dt.country_code,
-                    timezone=command.new_leg_timezone,
-                    start_day=dt.scheduled_day or base_leg.start_day,
-                    end_day=min(
-                        resulting_total_days,
-                        (dt.scheduled_day or base_leg.start_day) + command.nights,
-                    ),
-                    nights=command.nights,
-                    estimated_minor=dt.estimated_minor,
-                )
-                return_leg = replace(base_leg, leg_id=ret_id)
-                resulting_legs = (
-                    *plan.legs[: base_idx + 1],
-                    promoted_leg,
-                    return_leg,
-                    *plan.legs[base_idx + 1 :],
-                )
-                broken_t_ids = set()
-                if base_idx < len(plan.legs) - 1:
-                    broken_tr = plan.inter_leg_transits[base_idx]
-                    broken_t_ids.add(broken_tr.transit_id)
-                    if broken_tr.has_user_data:
-                        broken_transits_with_data.append(broken_tr.transit_id)
-                replaced_bt_ids = set()
-                if base_idx == len(plan.legs) - 1 and plan.end_boundary is not None:
-                    boundaries_changed.append("END")
-                    for bt in plan.boundary_transits:
-                        if bt.boundary_kind == "END":
-                            replaced_bt_ids.add(bt.boundary_transit_id)
-                affected_hard, affected_soft = _bookings_for_targets(
-                    plan,
-                    leg_ids={base_leg.leg_id},
-                    transit_ids=broken_t_ids,
-                    boundary_ids=replaced_bt_ids,
-                )
-            else:
-                promoted_leg = TripLeg(
-                    leg_id=command.new_leg_id,
-                    city_code=dt.city_code,
-                    country_code=dt.country_code,
-                    timezone=command.new_leg_timezone,
-                    start_day=base_leg.end_day,
-                    end_day=min(resulting_total_days, base_leg.end_day + command.nights),
-                    nights=command.nights,
-                    estimated_minor=dt.estimated_minor,
-                )
-                if base_idx + 1 < len(plan.legs) and _normalize_city(
-                    plan.legs[base_idx + 1].city_code
-                ) == _normalize_city(dt.city_code):
-                    blocking.append("ADJACENT_DUPLICATE_CITY")
-                resulting_legs = (
-                    *plan.legs[: base_idx + 1],
-                    promoted_leg,
-                    *plan.legs[base_idx + 1 :],
-                )
-                broken_t_ids = set()
-                if base_idx < len(plan.legs) - 1:
-                    broken_tr = plan.inter_leg_transits[base_idx]
-                    broken_t_ids.add(broken_tr.transit_id)
-                    if broken_tr.has_user_data:
-                        broken_transits_with_data.append(broken_tr.transit_id)
-                replaced_bt_ids = set()
-                if base_idx == len(plan.legs) - 1 and plan.end_boundary is not None:
-                    boundaries_changed.append("END")
-                    for bt in plan.boundary_transits:
-                        if bt.boundary_kind == "END":
-                            replaced_bt_ids.add(bt.boundary_transit_id)
-                affected_hard, affected_soft = _bookings_for_targets(
-                    plan,
-                    transit_ids=broken_t_ids,
-                    boundary_ids=replaced_bt_ids,
-                )
+            elif base_idx + 1 < len(plan.legs) and _normalize_city(
+                plan.legs[base_idx + 1].city_code
+            ) == _normalize_city(dt.city_code):
+                blocking.append("ADJACENT_DUPLICATE_CITY")
+
+            raw_promoted = _build_promoted_legs(plan, command, dt, base_idx)
+            resulting_legs, redist_errors = _apply_redistributed_nights(
+                plan,
+                raw_promoted,
+                command.duration_strategy,
+                command.redistributed_leg_nights,
+            )
+            blocking.extend(redist_errors)
+
+            new_pairs_promo = {
+                (resulting_legs[idx].leg_id, resulting_legs[idx + 1].leg_id)
+                for idx in range(len(resulting_legs) - 1)
+            }
+            broken_t_ids = set()
+            for tr in plan.inter_leg_transits:
+                if (tr.from_leg_id, tr.to_leg_id) not in new_pairs_promo:
+                    broken_t_ids.add(tr.transit_id)
+                    if tr.has_user_data:
+                        broken_transits_with_data.append(tr.transit_id)
+
+            replaced_bt_ids = set()
+            if base_idx == len(plan.legs) - 1 and plan.end_boundary is not None:
+                boundaries_changed.append("END")
+                for bt in plan.boundary_transits:
+                    if bt.boundary_kind == "END":
+                        replaced_bt_ids.add(bt.boundary_transit_id)
+
+            reusable_for_proj = _compute_reusable_broken_transits(
+                plan.legs,
+                plan.inter_leg_transits,
+                resulting_legs,
+                set(broken_transits_with_data),
+            )
+            proj = _project_proposed_timeline_impact(
+                plan,
+                resulting_legs,
+                resulting_total_days,
+                broken_transit_ids=broken_t_ids,
+                reusable_broken_ids=reusable_for_proj,
+                merged_from_to={},
+                removed_leg_ids=set(),
+            )
+            if proj.duration_error is not None:
+                blocking.append(proj.duration_error)
+
+            affected_dt_ids = {
+                dt_id for dt_id in proj.shifted_day_trip_ids if dt_id != command.day_trip_id
+            }
+            promoted_proj = proj.projected_legs_by_id.get(command.new_leg_id)
+            if promoted_proj is not None:
+                for bk in plan.bookings:
+                    if (
+                        bk.status == "ACTIVE"
+                        and bk.target_kind == "DAY_TRIP"
+                        and bk.target_id == command.day_trip_id
+                        and bk.scheduled_day is not None
+                        and not (
+                            promoted_proj.start_day <= bk.scheduled_day <= promoted_proj.end_day
+                        )
+                    ):
+                        affected_dt_ids.add(command.day_trip_id)
+
+            base_leg_affected = {base_leg.leg_id} if command.split_base_leg else set()
+            affected_hard, affected_soft = _bookings_for_targets(
+                plan,
+                leg_ids=base_leg_affected | proj.shifted_leg_ids,
+                transit_ids=broken_t_ids | proj.shifted_transit_ids,
+                boundary_ids=replaced_bt_ids | proj.shifted_boundary_ids,
+                day_trip_ids=affected_dt_ids,
+            )
+            affected_hard_items = _uncovered_hard_booking_item_ids(
+                plan, proj.out_of_window_hard_item_ids, affected_hard
+            )
 
     elif isinstance(command, ApplyScheduleProposalCommand):
         items_by_id = {it.item_id: it for it in plan.schedule_items}
@@ -2164,110 +2932,8 @@ def preview_structure_change(
         boundaries_changed=tuple(boundaries_changed),
         visa_reentry_warnings=visa_reentries,
         budget_forecast_revision_needed=budget_revision_needed,
+        affected_hard_booking_item_ids=affected_hard_items,
     )
-
-
-def _rebuild_plan_transits(
-    new_legs: tuple[TripLeg, ...],
-    old_legs: tuple[TripLeg, ...],
-    old_transits: tuple[InterLegTransit, ...],
-    *,
-    decisions: StructureChangeDecisions,
-    review_entries: list[NeedsReviewEntry],
-) -> tuple[InterLegTransit, ...]:
-    by_pair = {(t.from_leg_id, t.to_leg_id): t for t in old_transits}
-    old_leg_by_id = {leg.leg_id: leg for leg in old_legs}
-    used_ids: set[str] = set()
-    existing_ids = {t.transit_id for t in old_transits}
-    rebuilt: list[InterLegTransit] = []
-    newly_created_indices: set[int] = set()
-
-    for idx in range(len(new_legs) - 1):
-        pair = (new_legs[idx].leg_id, new_legs[idx + 1].leg_id)
-        if pair in by_pair:
-            tr = by_pair[pair]
-            updated_dep = tr.departure_day if tr.started else new_legs[idx].end_day
-            rebuilt.append(replace(tr, departure_day=updated_dep))
-            used_ids.add(tr.transit_id)
-        else:
-            tid = f"ilt-{pair[0]}-to-{pair[1]}"
-            counter = 1
-            while tid in existing_ids:
-                counter += 1
-                tid = f"ilt-{pair[0]}-to-{pair[1]}-{counter}"
-            existing_ids.add(tid)
-            newly_created_indices.add(idx)
-            rebuilt.append(
-                InterLegTransit(
-                    transit_id=tid,
-                    from_leg_id=pair[0],
-                    to_leg_id=pair[1],
-                    status="UNSPECIFIED",
-                    departure_day=new_legs[idx].end_day,
-                )
-            )
-
-    claimed_reuse_indices: set[int] = set()
-    for old_tr in old_transits:
-        if old_tr.transit_id not in used_ids and old_tr.has_user_data:
-            act = decisions.transit_action(old_tr.transit_id)
-            if act is None:
-                raise DecisionRequiredError(
-                    "TRANSIT_DECISION_REQUIRED",
-                    f"Broken transit {old_tr.transit_id} with user data requires a decision.",
-                )
-            if act == "KEEP_IN_NEEDS_REVIEW":
-                review_entries.append(
-                    NeedsReviewEntry(
-                        entry_id=f"nr-transit-{old_tr.transit_id}",
-                        source_kind="TRANSIT",
-                        source_id=old_tr.transit_id,
-                        reason="STRUCTURAL_ROUTE_CHANGE",
-                        original_target_id=f"{old_tr.from_leg_id}->{old_tr.to_leg_id}",
-                    )
-                )
-            elif act == "REUSE":
-                compatible_indices = [
-                    idx
-                    for idx in sorted(newly_created_indices)
-                    if _is_transit_compatible_for_reuse(
-                        old_tr,
-                        old_leg_by_id,
-                        new_legs[idx],
-                        new_legs[idx + 1],
-                    )
-                ]
-                if not compatible_indices:
-                    raise RouteInvariantError(
-                        "INCOMPATIBLE_TRANSIT_REUSE",
-                        f"Broken transit {old_tr.transit_id} endpoints/segments are incompatible "
-                        "with any newly created leg pair; keep in Needs Review instead.",
-                    )
-                available_indices = [
-                    i for i in compatible_indices if i not in claimed_reuse_indices
-                ]
-                if not available_indices:
-                    raise RouteInvariantError(
-                        "DUPLICATE_TRANSIT_REUSE_TARGET",
-                        f"All compatible transit slots for {old_tr.transit_id} are already claimed "
-                        "by another reuse decision.",
-                    )
-                target_idx = available_indices[0]
-                claimed_reuse_indices.add(target_idx)
-                candidate = rebuilt[target_idx]
-                rebuilt[target_idx] = replace(
-                    candidate,
-                    status=old_tr.status,
-                    options=old_tr.options,
-                    selected_option_id=old_tr.selected_option_id,
-                    overnight_kind=old_tr.overnight_kind,
-                    overnight_nights=old_tr.overnight_nights,
-                    estimated_minor=old_tr.estimated_minor,
-                    estimated_duration_minutes=old_tr.estimated_duration_minutes,
-                    included_in_main_ticket=old_tr.included_in_main_ticket,
-                )
-
-    return tuple(rebuilt)
 
 
 def _apply_booking_decisions(
@@ -2281,6 +2947,10 @@ def _apply_booking_decisions(
     valid_boundary_ids: set[str],
     valid_day_trip_ids: set[str],
     valid_legs_by_id: dict[str, TripLeg] | None = None,
+    valid_transits_by_id: dict[str, InterLegTransit] | None = None,
+    valid_boundaries_by_id: dict[str, TripBoundaryTransit] | None = None,
+    valid_day_trips_by_id: dict[str, DayTripDestination] | None = None,
+    schedule_items: tuple[ScheduleItemRecord, ...] = (),
     reattach_day_trip_to_leg: tuple[str, str] | None = None,
     merged_leg_redirects: dict[str, str] | None = None,
 ) -> tuple[BookingRecord, ...]:
@@ -2288,6 +2958,9 @@ def _apply_booking_decisions(
     affected_soft_set = set(affected_soft_ids)
     redirects = merged_leg_redirects or {}
     legs_map = valid_legs_by_id or {}
+    transits_map = valid_transits_by_id or {}
+    boundaries_map = valid_boundaries_by_id or {}
+    day_trips_map = valid_day_trips_by_id or {}
     updated: list[BookingRecord] = []
     for bk in bookings:
         if (
@@ -2296,21 +2969,89 @@ def _apply_booking_decisions(
             and bk.target_kind == "DAY_TRIP"
             and bk.target_id == reattach_day_trip_to_leg[0]
         ):
-            updated.append(replace(bk, target_kind="LEG", target_id=reattach_day_trip_to_leg[1]))
-            continue
+            promo_leg = legs_map.get(reattach_day_trip_to_leg[1])
+            promo_day_ok = promo_leg is not None and (
+                bk.scheduled_day is None
+                or promo_leg.start_day <= bk.scheduled_day <= promo_leg.end_day
+            )
+            if promo_day_ok and bk.booking_id not in affected_hard_set:
+                updated.append(
+                    replace(bk, target_kind="LEG", target_id=reattach_day_trip_to_leg[1])
+                )
+                continue
 
         resolved_leg_id = (
             redirects.get(bk.target_id, bk.target_id) if bk.target_kind == "LEG" else bk.target_id
         )
         leg_window_ok = True
-        if bk.target_kind == "LEG" and resolved_leg_id in legs_map and bk.scheduled_day is not None:
+        if bk.target_kind == "LEG" and resolved_leg_id in legs_map:
             target_leg = legs_map[resolved_leg_id]
-            leg_window_ok = target_leg.start_day <= bk.scheduled_day <= target_leg.end_day
+            if bk.scheduled_day is not None:
+                leg_window_ok = target_leg.start_day <= bk.scheduled_day <= target_leg.end_day
+            if leg_window_ok:
+                for it in schedule_items:
+                    if (
+                        it.booking_id == bk.booking_id
+                        and it.fixity == "HARD_BOOKING"
+                        and it.day_index is not None
+                        and not (target_leg.start_day <= it.day_index <= target_leg.end_day)
+                    ):
+                        leg_window_ok = False
+                        break
+
+        transit_day_ok = True
+        if (
+            bk.target_kind == "TRANSIT"
+            and bk.target_id in transits_map
+            and bk.scheduled_day is not None
+        ):
+            target_tr = transits_map[bk.target_id]
+            if target_tr.departure_day is not None:
+                transit_day_ok = bk.scheduled_day == target_tr.departure_day
+
+        boundary_day_ok = True
+        if (
+            bk.target_kind == "BOUNDARY_TRANSIT"
+            and bk.target_id in boundaries_map
+            and bk.scheduled_day is not None
+        ):
+            bt_leg = legs_map.get(boundaries_map[bk.target_id].leg_id)
+            if bt_leg is not None:
+                boundary_day_ok = bt_leg.start_day <= bk.scheduled_day <= bt_leg.end_day
+
+        day_trip_day_ok = True
+        if (
+            bk.target_kind == "DAY_TRIP"
+            and bk.target_id in day_trips_map
+            and bk.scheduled_day is not None
+        ):
+            target_dt = day_trips_map[bk.target_id]
+            base_leg = legs_map.get(target_dt.base_leg_id)
+            if (
+                base_leg is None
+                or not (base_leg.start_day <= bk.scheduled_day <= base_leg.end_day)
+                or (
+                    target_dt.scheduled_day is not None
+                    and bk.scheduled_day != target_dt.scheduled_day
+                )
+            ):
+                day_trip_day_ok = False
+
         target_still_valid = (
             (bk.target_kind == "LEG" and resolved_leg_id in valid_leg_ids and leg_window_ok)
-            or (bk.target_kind == "TRANSIT" and bk.target_id in valid_transit_ids)
-            or (bk.target_kind == "BOUNDARY_TRANSIT" and bk.target_id in valid_boundary_ids)
-            or (bk.target_kind == "DAY_TRIP" and bk.target_id in valid_day_trip_ids)
+            or (
+                bk.target_kind == "TRANSIT" and bk.target_id in valid_transit_ids and transit_day_ok
+            )
+            or (
+                bk.target_kind == "BOUNDARY_TRANSIT"
+                and bk.target_id in valid_boundary_ids
+                and boundary_day_ok
+            )
+            or (
+                bk.target_kind == "DAY_TRIP"
+                and bk.target_id in valid_day_trip_ids
+                and day_trip_day_ok
+            )
         )
 
         if bk.booking_id in affected_hard_set:
@@ -2329,7 +3070,8 @@ def _apply_booking_decisions(
                 if not target_still_valid:
                     raise HardBookingProtectionError(
                         "HARD_BOOKING_REATTACH_INVALID",
-                        f"HardBooking {bk.booking_id} target {bk.target_id} no longer exists.",
+                        f"HardBooking {bk.booking_id} target {bk.target_id} is no longer valid "
+                        "for its booked day or target.",
                     )
                 if bk.target_kind == "LEG" and resolved_leg_id != bk.target_id:
                     updated.append(replace(bk, target_id=resolved_leg_id))
@@ -2351,6 +3093,7 @@ def _apply_booking_decisions(
                 bk.target_kind == "LEG"
                 and resolved_leg_id != bk.target_id
                 and resolved_leg_id in valid_leg_ids
+                and leg_window_ok
             ):
                 updated.append(replace(bk, target_id=resolved_leg_id))
             elif not target_still_valid:
@@ -2369,6 +3112,33 @@ def _apply_booking_decisions(
         else:
             updated.append(bk)
     return tuple(updated)
+
+
+def _enforce_standalone_hard_item_decision(
+    item: ScheduleItemRecord,
+    *,
+    covered_booking_ids: set[str],
+    decisions: StructureChangeDecisions,
+) -> None:
+    """Require explicit Owner confirmation before marking an uncovered HARD_BOOKING NEEDS_REVIEW."""
+    if item.booking_id is not None and item.booking_id in covered_booking_ids:
+        return
+    action = decisions.booking_action(item.item_id)
+    if action is None:
+        raise HardBookingProtectionError(
+            "HARD_BOOKING_DECISION_REQUIRED",
+            f"HardBooking schedule item {item.item_id} requires explicit disposition.",
+        )
+    if action == "CANCEL_OPERATION":
+        raise HardBookingProtectionError(
+            "OPERATION_CANCELLED_FOR_HARD_BOOKING",
+            f"Owner cancelled operation to preserve HardBooking item {item.item_id}.",
+        )
+    if action == "REATTACH_IF_VALID":
+        raise HardBookingProtectionError(
+            "HARD_BOOKING_REATTACH_INVALID",
+            f"HardBooking schedule item {item.item_id} is outside its valid target/day window.",
+        )
 
 
 def apply_structure_change(
@@ -2434,6 +3204,8 @@ def apply_structure_change(
     new_wishlist = list(plan.wishlist_place_ids)
     new_total_days = fresh_preview.resulting_total_days
     merged_leg_redirects: dict[str, str] = {}
+    removed_leg_ids: set[str] = set()
+    removed_day_trip_hard_items: list[ScheduleItemRecord] = []
     leg_structure_changed = False
     new_forecast_rev = (
         plan.forecast_revision + 1
@@ -2443,14 +3215,21 @@ def apply_structure_change(
 
     if isinstance(command, InsertTripLegCommand):
         leg_structure_changed = True
-        new_legs = (
+        raw_legs = (
             *plan.legs[: command.insert_index],
             command.new_leg,
             *plan.legs[command.insert_index :],
         )
+        new_legs, _ = _apply_redistributed_nights(
+            plan,
+            raw_legs,
+            command.duration_strategy,
+            command.redistributed_leg_nights,
+        )
 
     elif isinstance(command, RemoveTripLegCommand):
         leg_structure_changed = True
+        removed_leg_ids.add(command.leg_id)
         rem_idx = next(i for i, leg in enumerate(plan.legs) if leg.leg_id == command.leg_id)
         remaining_list = list(plan.legs[:rem_idx] + plan.legs[rem_idx + 1 :])
 
@@ -2527,6 +3306,8 @@ def apply_structure_change(
         for item in new_items:
             if item.leg_id == command.leg_id:
                 if item.fixity == "HARD_BOOKING":
+                    if item.status == "SCHEDULED":
+                        removed_day_trip_hard_items.append(item)
                     updated_items.append(replace(item, status="NEEDS_REVIEW"))
                 else:
                     updated_items.append(
@@ -2582,14 +3363,20 @@ def apply_structure_change(
         for pid in target_dt.place_ids:
             if pid not in new_wishlist:
                 new_wishlist.append(pid)
-        new_items = [
-            replace(it, day_trip_id=None, day_index=None, status="UNSCHEDULED")
-            if it.day_trip_id == command.day_trip_id and it.fixity != "HARD_BOOKING"
-            else (
-                replace(it, status="NEEDS_REVIEW") if it.day_trip_id == command.day_trip_id else it
-            )
-            for it in new_items
-        ]
+        updated_dt_items: list[ScheduleItemRecord] = []
+        for it in new_items:
+            if it.day_trip_id == command.day_trip_id:
+                if it.fixity == "HARD_BOOKING":
+                    if it.status == "SCHEDULED":
+                        removed_day_trip_hard_items.append(it)
+                    updated_dt_items.append(replace(it, status="NEEDS_REVIEW"))
+                else:
+                    updated_dt_items.append(
+                        replace(it, day_trip_id=None, day_index=None, status="UNSCHEDULED")
+                    )
+            else:
+                updated_dt_items.append(it)
+        new_items = updated_dt_items
 
     elif isinstance(command, PromoteDayTripToTripLegCommand):
         leg_structure_changed = True
@@ -2597,37 +3384,15 @@ def apply_structure_change(
         base_idx = next(i for i, leg in enumerate(plan.legs) if leg.leg_id == target_dt.base_leg_id)
         base_leg = plan.legs[base_idx]
         split_day = target_dt.scheduled_day or base_leg.start_day
-        promoted_leg = TripLeg(
-            leg_id=command.new_leg_id,
-            city_code=target_dt.city_code,
-            country_code=target_dt.country_code,
-            timezone=command.new_leg_timezone,
-            start_day=split_day,
-            end_day=min(new_total_days, split_day + command.nights),
-            nights=command.nights,
-            estimated_minor=target_dt.estimated_minor,
-        )
         ret_id = command.return_leg_id or f"{base_leg.leg_id}-return"
-        if command.split_base_leg:
-            first_nights = max(0, split_day - base_leg.start_day)
-            second_nights = max(0, base_leg.nights - first_nights - command.nights)
-            first_part = replace(base_leg, end_day=split_day, nights=first_nights)
-            second_part = replace(
-                base_leg,
-                leg_id=ret_id,
-                start_day=promoted_leg.end_day,
-                end_day=max(promoted_leg.end_day, base_leg.end_day + command.added_days),
-                nights=second_nights,
-            )
-            new_legs = (
-                *plan.legs[:base_idx],
-                first_part,
-                promoted_leg,
-                second_part,
-                *plan.legs[base_idx + 1 :],
-            )
-        else:
-            new_legs = (*plan.legs[: base_idx + 1], promoted_leg, *plan.legs[base_idx + 1 :])
+
+        raw_promoted = _build_promoted_legs(plan, command, target_dt, base_idx)
+        new_legs, _ = _apply_redistributed_nights(
+            plan,
+            raw_promoted,
+            command.duration_strategy,
+            command.redistributed_leg_nights,
+        )
 
         # Remove promoted DayTrip, re-anchor later sibling DayTrips on split base leg,
         # and MOVE (never duplicate) the promoted DayTrip's activities to the new TripLeg.
@@ -2740,10 +3505,70 @@ def apply_structure_change(
                 )
             )
 
+    actual_shifted_legs: set[str] = set()
+    actual_shifted_transits: set[str] = set()
+    actual_shifted_bounds: set[str] = set()
+    actual_shifted_dts: set[str] = set()
+    out_of_window_hard_items: list[ScheduleItemRecord] = list(removed_day_trip_hard_items)
+
     if leg_structure_changed:
+        # 1. Resolve final transit graph (including REUSE overnight metadata) BEFORE dates!
+        rebuilt_transits, newly_created_indices, reused_from_by_idx = (
+            _rebuild_plan_transits_with_meta(
+                new_legs,
+                plan.legs,
+                plan.inter_leg_transits,
+                decisions=decisions,
+                review_entries=new_review,
+            )
+        )
+        # 2. Allocate non-truncated leg dates honoring both leg.nights and rebuilt overnight_nights.
         old_ranges = {leg.leg_id: (leg.start_day, leg.end_day) for leg in plan.legs}
-        new_legs = _recalculate_leg_timeline(new_legs, new_total_days, plan.inter_leg_transits)
+        new_legs = _recalculate_leg_timeline(new_legs, new_total_days, rebuilt_transits)
         new_ranges = {leg.leg_id: (leg.start_day, leg.end_day) for leg in new_legs}
+
+        # 3. Sync transit departure_day without clobbering valid unchanged departures.
+        new_transits, actual_shifted_transits = _sync_transit_departure_days(
+            new_legs,
+            plan.legs,
+            rebuilt_transits,
+            newly_created_indices,
+            reused_from_by_idx,
+        )
+        new_boundaries = _build_boundary_transits(
+            new_legs,
+            plan.start_boundary,
+            plan.end_boundary,
+            existing=plan.boundary_transits,
+        )
+
+        (
+            actual_shifted_legs,
+            actual_shifted_bounds,
+            actual_shifted_dts,
+            _,
+            _,
+        ) = _collect_timeline_deltas(
+            plan,
+            new_legs,
+            actual_shifted_transits,
+            merged_from_to=merged_leg_redirects,
+            removed_leg_ids=removed_leg_ids,
+        )
+        if reattach_dt_to_leg is not None:
+            promo_dt_id, promo_leg_id = reattach_dt_to_leg
+            actual_shifted_dts.discard(promo_dt_id)
+            promo_leg = next((leg for leg in new_legs if leg.leg_id == promo_leg_id), None)
+            if promo_leg is not None:
+                for bk in plan.bookings:
+                    if (
+                        bk.status == "ACTIVE"
+                        and bk.target_kind == "DAY_TRIP"
+                        and bk.target_id == promo_dt_id
+                        and bk.scheduled_day is not None
+                        and not (promo_leg.start_day <= bk.scheduled_day <= promo_leg.end_day)
+                    ):
+                        actual_shifted_dts.add(promo_dt_id)
 
         # Reconcile scheduled Day-Trips with recalculated leg windows.
         reconciled_dts: list[DayTripDestination] = []
@@ -2770,6 +3595,8 @@ def apply_structure_change(
             o_start = old_ranges.get(it.leg_id, (n_start, n_end))[0]
             if it.fixity == "HARD_BOOKING":
                 if not (n_start <= it.day_index <= n_end):
+                    if it.status == "SCHEDULED":
+                        out_of_window_hard_items.append(it)
                     reconciled_items.append(replace(it, status="NEEDS_REVIEW"))
                     new_review.append(
                         NeedsReviewEntry(
@@ -2789,24 +3616,29 @@ def apply_structure_change(
                 else:
                     reconciled_items.append(replace(it, day_index=None, status="UNSCHEDULED"))
         new_items = reconciled_items
+    else:
+        # Non-leg-structure edits NEVER rebuild transits or alter departure_day.
+        new_transits = plan.inter_leg_transits
+        new_boundaries = plan.boundary_transits
 
-    new_transits = _rebuild_plan_transits(
-        new_legs,
-        plan.legs,
-        plan.inter_leg_transits,
-        decisions=decisions,
-        review_entries=new_review,
+    actual_hard, actual_soft = _bookings_for_targets(
+        plan,
+        leg_ids=actual_shifted_legs,
+        transit_ids=actual_shifted_transits,
+        boundary_ids=actual_shifted_bounds,
+        day_trip_ids=actual_shifted_dts,
     )
-    new_boundaries = _build_boundary_transits(
-        new_legs,
-        plan.start_boundary,
-        plan.end_boundary,
-        existing=plan.boundary_transits,
+    all_affected_hard = tuple(
+        sorted(set(fresh_preview.affected_hard_booking_ids) | set(actual_hard))
     )
+    all_affected_soft = tuple(
+        sorted(set(fresh_preview.affected_soft_booking_ids) | set(actual_soft))
+    )
+
     new_bookings = _apply_booking_decisions(
         plan.bookings,
-        fresh_preview.affected_hard_booking_ids,
-        fresh_preview.affected_soft_booking_ids,
+        all_affected_hard,
+        all_affected_soft,
         decisions,
         new_review,
         valid_leg_ids={leg.leg_id for leg in new_legs},
@@ -2814,9 +3646,22 @@ def apply_structure_change(
         valid_boundary_ids={bt.boundary_transit_id for bt in new_boundaries},
         valid_day_trip_ids={dt.day_trip_id for dt in new_day_trips},
         valid_legs_by_id={leg.leg_id: leg for leg in new_legs},
+        valid_transits_by_id={t.transit_id: t for t in new_transits},
+        valid_boundaries_by_id={bt.boundary_transit_id: bt for bt in new_boundaries},
+        valid_day_trips_by_id={dt.day_trip_id: dt for dt in new_day_trips},
+        schedule_items=tuple(it for it in plan.schedule_items if it.status == "SCHEDULED"),
         reattach_day_trip_to_leg=reattach_dt_to_leg,
         merged_leg_redirects=merged_leg_redirects,
     )
+
+    # Require explicit Owner confirmation for any uncovered HARD_BOOKING schedule item.
+    covered_hard_ids = set(all_affected_hard)
+    for hb_item in out_of_window_hard_items:
+        _enforce_standalone_hard_item_decision(
+            hb_item,
+            covered_booking_ids=covered_hard_ids,
+            decisions=decisions,
+        )
 
     next_rev = plan.plan_revision + 1
     result = replace(
@@ -2833,6 +3678,7 @@ def apply_structure_change(
         wishlist_place_ids=tuple(new_wishlist),
         needs_review=tuple(new_review),
         forecast_revision=new_forecast_rev,
+        day_budget_contexts=() if leg_structure_changed else plan.day_budget_contexts,
     )
     assert_plan_invariants(result)
     return result
