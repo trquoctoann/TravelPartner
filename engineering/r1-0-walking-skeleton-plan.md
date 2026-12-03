@@ -1,0 +1,483 @@
+# R1.0 Walking Skeleton — Implementation Plan
+
+| Attribute | Value |
+| --- | --- |
+| Milestone / Target | **`R1.0 Walking Skeleton`** (first end-to-end production business slice after `BASE-READY` and Gate A) |
+| Document Status | **Preparation Plan — Submitted for Technical Review (NO production R1.0 implementation started yet)** |
+| Gate A Status | **OPEN (`NOT PASSED`)** — Foundation/security host work, cold device reboot (`AC-HD-01`), and corrupt-report wipe recovery passed review; **`AC-AD-08` (`200%` font-scale clipping on HyperOS / Android 16)** font-layout correction is prepared and host-verified, pending physical Android device re-verification tomorrow. |
+| Date / Version | `2026-12-03` / `v1.0` |
+| Owners | Technical Architect / Tech Lead + Backend + Mobile + QA |
+| Accepted / Proposed Baselines | `BASE-READY` (`a384cc6`, [base-ready-evidence.md](base-ready-evidence.md)), [ADR-002 (Draft — AC-AD-08 Open)](adr/002-mobile-native-architecture-and-local-storage.md), [ADR-003 (Accepted)](adr/003-postgres-rls-and-data-access.md), [ADR-004 (Proposed / Verified)](adr/004-sync-protocol-and-offline-engine.md), [ADR-005 (Proposed / Verified)](adr/005-route-time-and-money-invariants.md), [ADR-006 (Proposed / Hardware Verified)](adr/006-offline-security-and-private-vault-storage.md) |
+| Physical Closure Evidence | [Combined Physical Android Closure Evidence](spikes/android-physical-closure-evidence.md) |
+
+> [!IMPORTANT]
+> **Strict Gate Discipline**:
+> 1. **Gate A remains OPEN** until the prepared `AC-AD-08` `200%` font-scale fix is visually verified on the physical Android device tomorrow (or formally amended by the product owner) and pending ADRs (`ADR-002`, `ADR-004`, `ADR-005`, `ADR-006`) are signed off.
+> 2. **Zero production R1.0 feature code** (`backend/src/travel_partner/modules/`, `backend/migrations/`, `contracts/openapi.json`, `apps/mobile/src/`, `apps/mobile/app/`, `apps/mobile/app.json`, lockfiles) starts until **both** Gate A closes and this preparation package passes review.
+> 3. **Product-owner accessibility scope (`2026-12-03`)**: TalkBack screen-reader verification was explicitly removed from `AC-AD-08` and mobile app requirements; English UI copy (`i18n/en.ts`), non-color-only state indicators, and `200%` dynamic font scaling without clipping remain mandatory.
+
+---
+
+## 1. Scope, Acceptance Criteria, and Definition of Ready
+
+### 1.1. End-to-End Scope (`R1.0 Walking Skeleton`)
+
+Deliver the smallest production-grade, local-first vertical journey for a **Solo traveler** built directly on top of `BASE-READY` primitives and the accepted Gate A spike contracts:
+
+```mermaid
+flowchart LR
+  S[1. Sign In\nOIDC / JWKS JWT] --> A[2. Internal Account Resolution\nPOST /api/v1/account/bootstrap\nfail-closed tp_app RLS]
+  A --> C[3. Create / Read Solo Trip\nLocal SQLCipher + pending_operations\nor Server Sync Command]
+  C --> P[4. Server & Local Persistence\nPostgreSQL 17 RLS + Audit + Idempotency\nSQLCipher + Keystore 3-Tier Keys]
+  P --> Y[5. Sync Convergence\nPOST /api/v1/sync/commands\nGET /api/v1/sync/changes & snapshot]
+  Y --> O[6. Offline Cold Read\nAirplane Mode + force-stop/reboot\n0 backend requests]
+```
+
+**Explicitly Out of Scope for `R1.0` (deferred to subsequent R1/R2 slices)**:
+- `R1.1 Explore & Plan`: `CandidateRoute`, `CandidateMainStop`, `TripLeg`, `DayTripDestination`, `InterLegTransit`, two-phase `PreviewStructureChange -> ApplyStructureChange`, `Place` / `Wishlist`.
+- `R1.2 Execute Solo`: `ScheduleItem`, `HardBooking`, `Checklist`, `Today View`, `Ripple Shift`, manual disruption recovery.
+- `R1.3 Vault / Money / Reminder`: `DOC-01` private document upload/scan/quota pipeline, `Expense` / `Refund` / `FxRateSnapshot` ledger, three-view budget UI, local OS reminders, and background worker lifecycle auto-transitions (`JOB-01`).
+- `R1.4 Offline Hardening`: full-dataset soak tests (30 legs, 90 days, 1,000 items), upgrade-from-previous-version migration tests, and backup/restore purge drills.
+- `R2 / R3`: Multi-member group trips, `Editor`/`Member`/`Ghost Member` roles, invitations, ownership transfer, Public Share, Visa Export, Trip Clone, OCR extraction, and price tracking.
+- TalkBack screen-reader verification (removed by explicit product-owner decision on `2026-12-03`).
+
+### 1.2. Definition of Ready (`DoR`) Gate Checklist
+
+Production coding for Batch `R1.0-B1` may begin **only when every item below is checked**:
+
+- [ ] **Gate A Closed (`R1.0-B0`)**: Physical Android `200%` font-scale re-verification of `ClosureHarnessApp` passes on the Redmi Note 13 Pro+ 5G (updating `AC-AD-08` to `PASS`) and `ADR-002`, `ADR-004`, `ADR-005`, `ADR-006` are marked `Accepted` (`ADR-003` is already `Accepted`).
+- [ ] **Preparation Package Reviewed**: This plan and the host-verified font-layout fix pass technical review with zero unresolved P0/P1 findings.
+- [ ] **Requirement Traceability Bound**: Every `R1.0` batch traces to `BR-ACC01`, `BR-ACC02`, `BR-ACC03`, `AC-ACC01`, `AC-ACC03`, `BR-ST01`–`BR-ST10` (initial `EXPLORING` & non-`ACTIVE` soft-delete baseline), `ASR-01`, `ASR-02`, `ASR-06`, `ASR-07`, `ASR-09`, `ASR-13`, `ASR-15`, `NFR-05`–`NFR-12`, and `NFR-32`.
+- [ ] **UX States Specified in English**: Every screen defines `loading`, `empty`, `error`, `offline`, `pending sync`, `synced`, `conflict`, `sync failed`, `reauth_required`, `upgrade_required`, and `session_revoked` states using `apps/mobile/src/i18n/en.ts` (preserving Unicode user data).
+- [ ] **Authorization & Data Classification Frozen**: Two-layer API `Authorizer` + PostgreSQL `tp_app` RLS matrix, fail-closed `404`/`403` concealment, and zero-PII log/error/audit allowlists are locked in Sections 2–4.
+- [ ] **Migration & Schema Compatibility Path Clear**: Forward/backward Alembic migrations (`0003`, `0004`), `schema_manifest.json` expand/contract updates, and rollback strategy are locked in Section 3.
+- [ ] **Dependencies Accounted For**: Exact Expo SDK 52-compatible `expo-file-system` addition is isolated to `R1.0-B3`; zero new backend Python dependencies are needed.
+
+### 1.3. `R1.0 Walking Skeleton` Acceptance Criteria (`AC-R1.0-01`–`AC-R1.0-12`)
+
+| ID | Criterion | Traceability | Verification Evidence |
+| --- | --- | --- | --- |
+| `AC-R1.0-01` | Valid OIDC/JWKS Bearer JWT resolves to a stable internal `account_id` via idempotent `POST /api/v1/account/bootstrap` and reads/updates profile (`display_name`, `preferred_currency`, `home_timezone`) via `GET`/`PATCH /api/v1/account` under fail-closed `tp_app` RLS without `SECURITY DEFINER`. | `BR-ACC01`, `BR-ACC02`, `AC-ACC01`, `ADR-003` | Backend API + PostgreSQL 17 RLS tests |
+| `AC-R1.0-02` | Authenticated Solo user creates a Trip (online or offline-first via client UUIDv4 + `trip.create` command) inheriting account `preferred_currency` default, preserving Unicode text, starting in `EXPLORING` (`mode = SOLO`, `version = 1`), with `owner_account_id` derived strictly server-side (client-supplied `owner_account_id`/`role`/`status` rejected `422`). | `BR-ACC01`, `BR-ST01`, `ASR-09`, `ASR-15` | Backend unit/API/DB + mobile tests |
+| `AC-R1.0-03` | `GET /api/v1/trips` and `GET /api/v1/trips/{trip_id}` return strictly caller-owned non-deleted Solo Trips; cross-account access fails closed (`404 NOT_FOUND` concealment via RLS + explicit `Authorizer`) with zero existence oracle. | `ASR-09`, `R-07`, `ADR-003` | Two-account HTTP + `tp_app` RLS matrix |
+| `AC-R1.0-04` | Every sync command commits domain state (`trips`, `trip_memberships`), `sync_changes`, `entitlement_events` (on create/revoke), `audit_events`, and `COMPLETED` `idempotency_records` atomically inside one `SqlAlchemyUnitOfWork` under `tp_app` + `DbActorContext`. | `FND-06`, `FND-07`, `ADR-003`, `ADR-004` | Real PostgreSQL 17 transaction & rollback tests |
+| `AC-R1.0-05` | `POST /api/v1/sync/commands` enforces `UNIQUE(actor_id, operation_id)` replay (`response_retention_days = 180`), `409 IDEMPOTENCY_MISMATCH`, `409 IDEMPOTENCY_IN_PROGRESS` (`Retry-After`), optimistic `base_version` (`409 VERSION_CONFLICT` with `server_snapshot`), 120-day cutoff (`409 SYNC_OPERATION_EXPIRED`), and `426 SYNC_PROTOCOL_UNSUPPORTED`. | `ADR-004`, `NFR-05`–`NFR-08` | Backend DB concurrency + API fault tests |
+| `AC-R1.0-06` | `GET /api/v1/sync/changes` (`REPEATABLE READ, READ ONLY`, `commit_xid < pg_snapshot_xmin(pg_current_snapshot())`) never skips reversed concurrent commits, returns `410 SYNC_CURSOR_EXPIRED` with attached `entitlement_events`, and `GET /api/v1/sync/snapshot` verifies RFC 8785 JCS SHA-256 and preserves tombstones. | `ADR-004` | Reversed-commit DB concurrency + mobile resync tests |
+| `AC-R1.0-07` | Mobile persists trips in per-account native SQLCipher (`PRAGMA cipher_version`, non-plaintext header) keyed by hardware-backed Android Keystore 3-tier hierarchy (`<= 512` B keys separate from Bearer JWT in `SecureTokenStore`), surviving `am force-stop` and cold device reboot without reprovisioning. | `ASR-01`, `NFR-11`, `ADR-002`, `ADR-006` | Mobile unit + physical Android cold-reboot check |
+| `AC-R1.0-08` | Offline Solo Trip create -> force-stop cold restart (`Pending sync`) -> reconnect sync (`Synced`) -> offline cold restart read (`Synced`) completes with `0` backend requests during offline phases (Mode A & Mode B), preserving local drafts on `409` conflicts (`sync_conflicts`, zero silent LWW) and badge precedence `Conflict > Sync failed > Pending sync > Synced`. | `ASR-02`, `NFR-05`–`NFR-09`, `ADR-004` | Mobile SQLite fault suite + physical Android Mode A/B |
+| `AC-R1.0-09` | Session/device revocation (`POST /api/v1/account/sessions/revoke-all` and per-device `revoke`) invalidates pre-revocation JWTs immediately (`401 SESSION_REVOKED`), distinguishes routine expiry (`401 UNAUTHENTICATED` -> `REAUTH_REQUIRED`, drafts preserved) from revocation (`401 SESSION_REVOKED` -> full cryptographic-erasure-first wipe), and recovers interrupted wipes unconditionally before state load. | `BR-ACC03`, `AC-ACC03`, `NFR-09`, `NFR-10`, `ADR-006` | Backend + mobile wipe-crash + physical Android test |
+| `AC-R1.0-10` | `contracts/openapi.json`, `contracts/generated/openapi.d.ts`, `schema_manifest.json`, `/health/ready`, and AST layer boundary rules (`core`/module `domain` & `application` zero FastAPI/SQLAlchemy imports) remain 100% synchronized. | `FND-01`, `FND-03B`, `FND-13` | `export_openapi.py --check`, `check:api-drift`, `test_layer_boundaries.py` |
+| `AC-R1.0-11` | Production Android manifest enforces `allowBackup="false"`, `data_extraction_rules`, `FLAG_SECURE`, zero global cleartext; backend JSON logs, RFC 9457 errors, `audit_events`, and `adb logcat` contain `0` JWTs, session tokens, or private notes. | `NFR-10`, `NFR-11`, `NFR-32`, `ADR-006` | Config-plugin test, redaction suites, device audit |
+| `AC-R1.0-12` | All R1.0 mobile screens render English i18n copy (`i18n/en.ts`), non-color-only status badges, edge-to-edge safe areas, and zero clipping at `200%` system font scale on Android 15/16 / HyperOS. | `ASR-15`, `R-12`, `ADR-002` | RNTL `200%` layout tests + physical Android check |
+
+---
+
+## 2. Domain Model: Account & Solo Trip Fields, Lifecycle, Ownership & Authorization
+
+### 2.1. Account & Device Session Entities (`modules/accounts`)
+
+#### `Account` (`public.accounts`)
+
+| Field | Domain / Wire Type | Constraints & Defaults | Mutability & Rules |
+| --- | --- | --- | --- |
+| `id` | `UUID` | Server-generated UUIDv4 PK | Immutable internal canonical ID; stable across IdP claims updates. |
+| `issuer` | `str` (`1..255`) | Non-blank; from verified JWT `iss` | Immutable; `UNIQUE(issuer, external_subject)`. |
+| `external_subject` | `str` (`1..255`) | Non-blank; from verified JWT `sub` | Immutable; never accepted from request body. |
+| `external_identity_hash` | `str` (`75`) | `ext:sha256:<64-hex>` via `derive_external_identity_hash(iss, sub)`; `UNIQUE` | Immutable; powers `tp_app` self-only RLS lookup before `internal_account_id` is resolved. |
+| `display_name` | `str` (`1..120`) | Non-blank trimmed Unicode; default `"Traveler"` on initial bootstrap | User-editable via `PATCH /api/v1/account` (`BR-ACC01`, `BR-ACC02`). |
+| `preferred_locale` | `str` (`2..16`) | Default `"en"`; R1 allowlist `{"en"}` | User-editable within supported locales; keeps i18n seam (`ASR-15`). |
+| `preferred_currency` | `str` (`CHAR(3)`) | Uppercase ISO-4217 from `ADR-005` `iso4217-subset/v1`; default `"USD"` | User-editable; used as default `base_currency` for newly created Solo Trips (`AC-ACC01`). |
+| `home_timezone` | `str` (`1..64`) | Strict canonical IANA key (`zoneinfo.available_timezones()`); rejects `"UTC+7"`, `"EST"`; default `"UTC"` | User-editable (`BR-ACC02`, `ADR-005`). |
+| `status` | `AccountStatus` | `ACTIVE` \| `DELETION_PENDING` \| `DELETED`; default `ACTIVE` | Only `ACTIVE` accounts may mutate/sync trips. Non-`ACTIVE` fails closed (`403 FORBIDDEN`). Full 30-day deletion flow (`BR-ACC04`) wired in later R1 slice. |
+| `deletion_requested_at` | `datetime \| None` | UTC `timestamptz`, nullable; `CHECK` non-null iff `status != 'ACTIVE'` | Server-managed only. |
+| `session_epoch` | `int` (`>= 1`) | Default `1`, monotonically incremented on `revoke-all` | Server-managed only; exposed as non-sensitive integer to client profile. |
+| `session_revoked_before_utc` | `datetime \| None` | UTC `timestamptz`, nullable; updated to `clock.now()` on `revoke-all` | Server-managed only; any JWT with `iat < session_revoked_before_utc` (or missing `iat`) fails closed with `401 SESSION_REVOKED`. |
+| `version` | `int` (`>= 1`) | Default `1`; incremented on every `PATCH /api/v1/account` | Optimistic concurrency token (`409 VERSION_CONFLICT`). |
+| `created_at` / `updated_at` | `datetime` (UTC) | Server `Clock.now()` `timestamptz` | Server-managed only. |
+
+#### `AccountSession` (`public.account_sessions`) — Device/Session Registry (`BR-ACC03`, `AC-ACC03`)
+
+| Field | Type | Constraints & Defaults | Purpose |
+| --- | --- | --- | --- |
+| `id` | `UUID` | Server-generated UUIDv4 PK | Target handle for `POST /api/v1/account/sessions/{session_id}/revoke`. |
+| `account_id` | `UUID` | FK `accounts.id ON DELETE RESTRICT` | Strictly owner-bound via `tp_app` RLS. |
+| `device_id` | `str` (`1..128`) | `^[A-Za-z0-9._:-]{1,128}$`; `UNIQUE(account_id, device_id)` | Client installation ID sent via `X-Device-ID` on bootstrap/sync. |
+| `device_label` | `str` (`1..120`) | Non-blank trimmed Unicode (e.g. `"Pixel 8"`, `"Android Device"`) | Displayed in device list (`BR-ACC03`); never logged with PII. |
+| `status` | `SessionStatus` | `ACTIVE` \| `REVOKED`; default `ACTIVE` | `REVOKED` rejects API/sync calls carrying that `device_id` with `401 SESSION_REVOKED` until the user re-authenticates with a fresh post-revocation token (`jwt.iat > revoked_at`) and re-bootstraps. |
+| `min_token_iat_utc` | `datetime` (UTC) | Set to `clock.now()` on revocation or initial register | Ensures tokens minted prior to per-device revocation cannot re-activate the revoked device. |
+| `last_seen_at` | `datetime` (UTC) | Updated opportunistically on bootstrap/sync (throttled to avoid write amplification) | Visibility for device management (`BR-ACC03`). |
+| `revoked_at` | `datetime \| None` | Non-null iff `status = 'REVOKED'` | Audit & freshness proof. |
+| `created_at` / `updated_at` | `datetime` (UTC) | Server `Clock.now()` | Server-managed only. |
+
+> [!NOTE]
+> **Stateless OIDC JWT Revocation Semantics**: Because `JwksTokenVerifier` verifies stateless RS256/ES256 access tokens (e.g., Supabase Auth), `JwksTokenVerifier` will additionally surface `issued_at: datetime | None` from the verified `iat` claim onto `Principal` (strictly requiring `iat` on protected domain routes). During account resolution inside the request's `SqlAlchemyUnitOfWork`, the account resolver enforces **both** `account.session_revoked_before_utc` (global `revoke-all`) and `account_sessions` (`device_id` revocation when `X-Device-ID` is present), immediately failing pre-revocation tokens with **`401 SESSION_REVOKED`** — even before the JWT's natural `exp` expires.
+
+### 2.2. Solo Trip & Membership Entities (`modules/trips`)
+
+#### `Trip` (`public.trips`)
+
+| Field | Domain / Wire Type | Constraints & Defaults | Mutability & R1.0 vs Later Rules |
+| --- | --- | --- | --- |
+| `id` | `UUID` | Client-generated UUIDv4 (offline-safe) or server-validated canonical UUID PK | Immutable after creation (`ADR-004`). |
+| `owner_account_id` | `UUID` | FK `accounts.id ON DELETE RESTRICT` | Immutable in R1; **always derived server-side** from resolved `internal_account_id`. |
+| `scope_id` | `str` (`max 96`) | Canonical `f"trip:{id}"`, `UNIQUE` | Immutable; links `trips`, `trip_memberships`, `sync_changes`, `entitlement_events`, and `ADR-006` `scope_dek` AAD. |
+| `mode` | `TripMode` | `SOLO` (`CHECK (mode = 'SOLO')` in R1.0) | Immutable in R1; expands to `GROUP` in R2. |
+| `status` | `TripStatus` | `EXPLORING` \| `PLANNING` \| `ACTIVE` \| `COMPLETED` \| `CANCELLED` \| `ARCHIVED` | R1.0 `trip.create` **always** initializes `EXPLORING` (`BR-ST01`); client cannot force arbitrary status via create/update. |
+| `title` | `str` (`1..160`) | Non-blank trimmed Unicode (`btrim(title) <> ''`) | Editable via `trip.update` while non-deleted and not `COMPLETED`/`CANCELLED`/`ARCHIVED`. |
+| `destination_summary` | `str` (`1..160`) | Non-blank trimmed Unicode (`btrim(destination_summary) <> ''`) | Editable via `trip.update`; lightweight R1.0 summary label before `R1.1` adds structured `CandidateMainStop`/`TripLeg` tables. |
+| `notes` | `str` (`0..2000`) | Default `""`, Unicode preserved | Editable via `trip.update`; never echoed into logs or audit metadata. |
+| `base_currency` | `str` (`CHAR(3)`) | Uppercase ISO-4217 from `iso4217-subset/v1`; defaults to `account.preferred_currency` if omitted on create | Editable in `EXPLORING` (locked once finalized/ledger entries exist in `R1.1`/`R1.3`). |
+| `currency_registry_version` | `str` (`32`) | Default `"iso4217-subset/v1"` (`ADR-005`) | Server-enforced from active currency registry. |
+| `expected_travelers` | `int` (`1..20`) | Default `1`, `CHECK (expected_travelers BETWEEN 1 AND 20)` | Budget-estimation assumption (`BR-01.6`); strictly never creates memberships. |
+| `start_timezone` / `end_timezone` | `str \| None` (`1..64`) | Nullable in `EXPLORING`; strict canonical IANA key when present | Nullable in R1.0; required before `ACTIVE` in `R1.1` (`BR-ST01`, `AC-ST01`). |
+| `start_at_utc` / `end_at_utc` | `datetime \| None` | Nullable UTC `timestamptz`; `CHECK (end_at_utc IS NULL OR start_at_utc IS NULL OR end_at_utc >= start_at_utc)` | Nullable in R1.0 `EXPLORING`; required before `ACTIVE` in `R1.1` (`FIXED_INSTANT` boundaries per `ADR-005`). |
+| `version` | `int` (`>= 1`) | Default `1`; monotonically incremented on every `trip.update` / `trip.delete` | Optimistic concurrency guard (`409 VERSION_CONFLICT`). |
+| `deleted_at` | `datetime \| None` | Nullable UTC `timestamptz` | Set by `trip.delete` (soft-delete tombstone for 30-day trash window `BR-ST07`); physical rows are never `DELETE`d by `tp_app`. |
+| `created_at` / `updated_at` | `datetime` (UTC) | Server `Clock.now()` | Server-managed only. |
+
+#### `TripMembership` (`public.trip_memberships`) — R1.0 Single-Owner Entitlement Seam
+
+| Field | Type | Constraints & Defaults | Purpose |
+| --- | --- | --- | --- |
+| `scope_id` | `str` (`max 96`) | Composite PK `(scope_id, account_id)`, FK `trips.scope_id ON DELETE RESTRICT` | Binds RLS and `entitlement_events`. |
+| `account_id` | `UUID` | Composite PK `(scope_id, account_id)`, FK `accounts.id ON DELETE RESTRICT` | Owner account (`account_id = trips.owner_account_id` in R1.0). |
+| `trip_id` | `UUID` | FK `trips.id ON DELETE RESTRICT`, `NOT NULL` | Direct join key for trip queries. |
+| `role` | `str` (`16`) | `OWNER` (`CHECK (role = 'OWNER')` in R1.0; expands to `EDITOR`/`MEMBER` in R2) | Consistent authorization model across R1 -> R2. |
+| `status` | `str` (`16`) | `ACTIVE` \| `REVOKED`; default `ACTIVE` | Revocation flips to `REVOKED`, bumps `scope_version` + `key_epoch`, and emits `entitlement_events`. |
+| `scope_version` | `int` (`>= 1`) | Default `1` | Monotonic entitlement version (`ADR-004`). |
+| `key_epoch` | `int` (`>= 1`) | Default `1` | Monotonic local encryption epoch (`ADR-006`). |
+| `created_at` / `updated_at` | `datetime` (UTC) | Server `Clock.now()` | Server-managed only. |
+
+### 2.3. Trip Lifecycle State Machine (`R1.0` Baseline vs `R1.1+` Expansion)
+
+| State | Allowed in `R1.0`? | Semantics & Permitted Mutations | Transition Guard (`BR-ST01`–`BR-ST10`) |
+| --- | --- | --- | --- |
+| **`EXPLORING`** | **Yes (default on create)** | Initial state of every newly created Solo Trip. Owner can read, update `title`/`destination_summary`/`notes`/`base_currency`/`expected_travelers`, and soft-delete (`trip.delete`). | Created via `POST /api/v1/sync/commands` (`command_type = "trip.create"`). |
+| **`PLANNING`** | Schema enum present; transitions in `R1.1` | Entered via `FinalizeCandidateRoute` or `StartPlanningFromKnownRoute` (`BR-ST01`). | Blocked from direct field mutation in `R1.0` (`status` is not client-writable). |
+| **`ACTIVE`** | Schema enum present; transitions in `R1.1` | Active travel execution (`BR-ST02`); **soft-delete (`trip.delete`) is strictly forbidden while `ACTIVE`** (`BR-ST07`). | Requires non-null `start_at_utc`/`end_at_utc` + IANA timezones (`AC-ST01`). |
+| **`COMPLETED`** / **`CANCELLED`** | Schema enum present; transitions in `R1.1` | Terminal travel states (`BR-ST03`, `BR-ST05`, `BR-ST09`); never transition back to `PLANNING`/`ACTIVE`; soft-delete allowed. | Structural edits blocked; read-only in `R1.0`. |
+| **`ARCHIVED`** | Schema enum present; transitions in `R1.1` | Read-only hidden archive of `COMPLETED`/`CANCELLED` (`BR-ST06`); soft-delete allowed. | Restores only to prior `COMPLETED`/`CANCELLED` state in `R1.1`. |
+| **Soft-Deleted (`deleted_at IS NOT NULL`)** | **Yes (`trip.delete`)** | Excluded from active lists (`GET /api/v1/trips`), returns `404 NOT_FOUND` on direct read, propagates `change_type = 'TOMBSTONE'` in `sync_changes`, and rejects further `trip.update` with `409 VERSION_CONFLICT` (`server_snapshot` shows tombstone). | `BR-ST07` 30-day restore & purge job ship in later R1 slice; tombstones stay retained `>=` `sync_watermarks.min_retained_cursor` (`ADR-004`). |
+
+### 2.4. Two-Layer Ownership & Authorization Matrix (`ADR-003` + `ADR-006`)
+
+Every protected endpoint executes **both**:
+1. **Layer 1 — FastAPI Application `Authorizer`**: A composite deny-by-default `R1PolicyAuthorizer` implementing `core/auth.py:Authorizer` (registered at `bootstrap/app.py:create_app`; any unregistered `(action, resource_type)` fails closed with `403 FORBIDDEN`).
+2. **Layer 2 — PostgreSQL `tp_app` Fail-Closed RLS**: Executed inside `SqlAlchemyUnitOfWork` using transaction-local `bind_db_actor_context(session, DbActorContext.from_principal(...))` (`set_config(..., true)`).
+
+| Action (`AuthorizationRequest.action`) | Resource Type | JWT / Session Preconditions | Application Policy Check | PostgreSQL `tp_app` RLS Policy | Unauthorized / Cross-Account Behavior |
+| --- | --- | --- | --- | --- | --- |
+| `account.bootstrap` | `account` | Valid JWT (`iss`, `sub`, `iat`), not globally/device-revoked | External identity hash matches JWT; inserts or returns caller's own account | `accounts` `SELECT`/`INSERT` matches `app.external_identity_hash` | `401 UNAUTHENTICATED` / `401 SESSION_REVOKED` / `403 FORBIDDEN` if account `DELETED` |
+| `account.read` / `account.update` | `account` | Resolved `ACTIVE` internal `account_id`, unrevoked session | `owner_account_id == caller_account_id` | `accounts.id = app.account_id` | `403 FORBIDDEN` if unprovisioned or status `!= ACTIVE` |
+| `account.sessions.list` / `revoke` | `account_session` | Resolved `ACTIVE` internal `account_id`, unrevoked session | `owner_account_id == caller_account_id` | `account_sessions.account_id = app.account_id` | Non-owned `session_id` returns `404 NOT_FOUND` (concealment) |
+| `trip.list` / `trip.read` | `trip` | Resolved `ACTIVE` internal `account_id`, unrevoked session, scope `trips:read` or `trips:write` | `owner_account_id == caller_account_id` + active `OWNER` membership | `EXISTS` active `trip_memberships` for `(scope_id, app.account_id)` | Cross-account or deleted `trip_id` returns **`404 NOT_FOUND`** (zero existence oracle) |
+| `sync.command.trip.create` | `trip` | Resolved `ACTIVE` internal `account_id`, unrevoked session, scope `trips:write` | `owner_account_id == caller_account_id`; rejects client-supplied `owner_account_id` (`422`) | `trips` `INSERT` checks `owner_account_id = app.account_id` AND active membership | `403 FORBIDDEN` if missing scope/unprovisioned; `422` on extra fields |
+| `sync.command.trip.update` / `delete` | `trip` | Resolved `ACTIVE` internal `account_id`, unrevoked session, scope `trips:write` | Re-checks active `OWNER` membership **before** idempotency replay; `trip.delete` rejects `status = ACTIVE` (`409`) | `trips` `UPDATE` requires `owner_account_id = app.account_id` AND active membership | Missing/non-owned `trip_id` -> `404 NOT_FOUND` (or `403 FORBIDDEN` if membership explicitly `REVOKED`) |
+| `sync.changes.read` / `sync.snapshot.read` | `sync_feed` | Resolved `ACTIVE` internal `account_id`, unrevoked session, scope `trips:read` or `trips:write` | Caller has resolved `ACTIVE` internal account | `entitlement_events`: `target_account_id = app.account_id`; `sync_changes` & `trips`: active membership `EXISTS` | Revoked scopes emit `REVOKED` control event while returning `0` domain rows |
+
+> [!TIP]
+> **Scope Compatibility Note for Local/Managed OIDC Providers**: Many OIDC providers (including Supabase Auth) issue default scopes such as `authenticated` rather than custom `trips:write` scopes unless configured. In `R1.0`, define an explicit, testable scope policy helper (`AppSettings.auth_require_trip_scopes: bool`, defaulting appropriately per OIDC profile and documented in `config.py`) OR map standard authenticated user tokens cleanly while still enforcing explicit scope denial whenever narrow read-only tokens (e.g. `trips:read` without `trips:write`) attempt write commands.
+
+---
+
+## 3. Database Schema, Migrations, Constraints, Privileges, and RLS Policies
+
+### 3.1. Alembic Migration Chain & Model Registration
+
+Current production head is `20261025_0002` (`reliability_primitives`), recorded in `backend/src/travel_partner/platform/schema_manifest.json`. Business ORM models live strictly inside feature infrastructure packages (`modules/accounts/infrastructure/models.py`, `modules/trips/infrastructure/models.py`, `modules/sync/infrastructure/models.py`) and register onto `Base.metadata` via an explicit import list in `backend/migrations/env.py` — **never** by polluting `platform/models.py`.
+
+| Revision (Planned) | Down Revision | Tables Created | `schema_manifest.json` Update |
+| --- | --- | --- | --- |
+| `0003_accounts_and_sessions` | `20261025_0002` | `public.accounts`, `public.account_sessions` | Update `compatible_revisions` + `minimum_revision` |
+| `0004_solo_trips_and_sync` | `0003_accounts_and_sessions` | `public.trips`, `public.trip_memberships`, `public.sync_changes`, `public.entitlement_events`, `public.sync_watermarks` | Update `compatible_revisions` + `minimum_revision` |
+
+Every migration MUST:
+1. Execute exclusively under `tp_migrator` (`TP_DB_MIGRATOR_URL`); `tableowner = 'tp_migrator'` verified in integration tests.
+2. Immediately execute `REVOKE ALL ON TABLE public.<table> FROM PUBLIC, tp_app;` (overriding `01-roles.sql` default privileges!) before granting exact least-privilege operations to `tp_app`.
+3. Enable `ALTER TABLE public.<table> ENABLE ROW LEVEL SECURITY;` on every user/scoped table and attach explicit fail-closed policies scoped `TO tp_app`.
+4. Implement a clean `downgrade()` and pass the 2x idempotent Alembic verification (`upgrade -> downgrade -> upgrade`).
+
+### 3.2. Physical DDL, Constraints, Privileges, and RLS Policies
+
+#### Migration `0003`: `public.accounts` and `public.account_sessions`
+
+- **`public.accounts`**:
+  - Columns: `id UUID PK`, `issuer VARCHAR(255) NOT NULL`, `external_subject VARCHAR(255) NOT NULL`, `external_identity_hash VARCHAR(75) NOT NULL`, `display_name VARCHAR(120) NOT NULL DEFAULT 'Traveler'`, `preferred_locale VARCHAR(16) NOT NULL DEFAULT 'en'`, `preferred_currency CHAR(3) NOT NULL DEFAULT 'USD'`, `home_timezone VARCHAR(64) NOT NULL DEFAULT 'UTC'`, `status VARCHAR(24) NOT NULL DEFAULT 'ACTIVE'`, `deletion_requested_at TIMESTAMPTZ NULL`, `session_epoch INTEGER NOT NULL DEFAULT 1`, `session_revoked_before_utc TIMESTAMPTZ NULL`, `version INTEGER NOT NULL DEFAULT 1`, `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`, `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
+  - Constraints:
+    - `uq_accounts_issuer_subject UNIQUE (issuer, external_subject)`
+    - `uq_accounts_external_identity_hash UNIQUE (external_identity_hash)`
+    - `ck_accounts_display_name_non_blank CHECK (btrim(display_name) <> '')`
+    - `ck_accounts_currency_upper CHECK (preferred_currency ~ '^[A-Z]{3}$')`
+    - `ck_accounts_status_valid CHECK (status IN ('ACTIVE', 'DELETION_PENDING', 'DELETED'))`
+    - `ck_accounts_deletion_ts CHECK ((status = 'ACTIVE' AND deletion_requested_at IS NULL) OR (status <> 'ACTIVE' AND deletion_requested_at IS NOT NULL))`
+    - `ck_accounts_epochs_positive CHECK (session_epoch >= 1 AND version >= 1)`
+  - Grants to `tp_app`: `SELECT, INSERT, UPDATE` (**NO `DELETE`**).
+  - RLS policies (`TO tp_app`):
+    - `accounts_self_select (FOR SELECT)`: `external_identity_hash = NULLIF(current_setting('app.external_identity_hash', true), '') OR id = NULLIF(current_setting('app.account_id', true), '')::uuid`
+    - `accounts_self_insert (FOR INSERT)`: `WITH CHECK (external_identity_hash = NULLIF(current_setting('app.external_identity_hash', true), '') AND status = 'ACTIVE')`
+    - `accounts_self_update (FOR UPDATE)`: `USING (id = NULLIF(current_setting('app.account_id', true), '')::uuid) WITH CHECK (id = NULLIF(current_setting('app.account_id', true), '')::uuid AND external_identity_hash = NULLIF(current_setting('app.external_identity_hash', true), ''))`
+
+- **`public.account_sessions`**:
+  - Columns: `id UUID PK`, `account_id UUID NOT NULL REFERENCES public.accounts(id) ON DELETE RESTRICT`, `device_id VARCHAR(128) NOT NULL`, `device_label VARCHAR(120) NOT NULL`, `status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE'`, `min_token_iat_utc TIMESTAMPTZ NOT NULL`, `last_seen_at TIMESTAMPTZ NOT NULL`, `revoked_at TIMESTAMPTZ NULL`, `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`, `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
+  - Constraints & Indexes: `uq_account_sessions_account_device UNIQUE (account_id, device_id)`, `ck_account_sessions_status CHECK (status IN ('ACTIVE', 'REVOKED'))`, `ck_account_sessions_revoked_ts CHECK ((status = 'ACTIVE' AND revoked_at IS NULL) OR (status = 'REVOKED' AND revoked_at IS NOT NULL))`, `ix_account_sessions_account_status (account_id, status)`.
+  - Grants to `tp_app`: `SELECT, INSERT, UPDATE` (**NO `DELETE`**).
+  - RLS policies (`TO tp_app`): `SELECT`, `INSERT`, `UPDATE` all enforce `account_id = NULLIF(current_setting('app.account_id', true), '')::uuid`.
+
+#### Migration `0004`: `public.trips`, `public.trip_memberships`, `public.sync_changes`, `public.entitlement_events`, `public.sync_watermarks`
+
+- **`public.trips`**:
+  - Columns: `id UUID PK`, `owner_account_id UUID NOT NULL REFERENCES public.accounts(id) ON DELETE RESTRICT`, `scope_id VARCHAR(96) NOT NULL`, `mode VARCHAR(16) NOT NULL DEFAULT 'SOLO'`, `status VARCHAR(24) NOT NULL DEFAULT 'EXPLORING'`, `title VARCHAR(160) NOT NULL`, `destination_summary VARCHAR(160) NOT NULL`, `notes VARCHAR(2000) NOT NULL DEFAULT ''`, `base_currency CHAR(3) NOT NULL DEFAULT 'USD'`, `currency_registry_version VARCHAR(32) NOT NULL DEFAULT 'iso4217-subset/v1'`, `expected_travelers SMALLINT NOT NULL DEFAULT 1`, `start_timezone VARCHAR(64) NULL`, `end_timezone VARCHAR(64) NULL`, `start_at_utc TIMESTAMPTZ NULL`, `end_at_utc TIMESTAMPTZ NULL`, `version INTEGER NOT NULL DEFAULT 1`, `deleted_at TIMESTAMPTZ NULL`, `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`, `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
+  - Constraints & Indexes:
+    - `uq_trips_scope_id UNIQUE (scope_id)`
+    - `ck_trips_scope_format CHECK (scope_id = ('trip:' || id::text))`
+    - `ck_trips_mode_r1 CHECK (mode = 'SOLO')`
+    - `ck_trips_status_valid CHECK (status IN ('EXPLORING', 'PLANNING', 'ACTIVE', 'COMPLETED', 'CANCELLED', 'ARCHIVED'))`
+    - `ck_trips_title_non_blank CHECK (btrim(title) <> '')`
+    - `ck_trips_dest_non_blank CHECK (btrim(destination_summary) <> '')`
+    - `ck_trips_currency_upper CHECK (base_currency ~ '^[A-Z]{3}$')`
+    - `ck_trips_travelers_range CHECK (expected_travelers BETWEEN 1 AND 20)`
+    - `ck_trips_boundary_order CHECK (start_at_utc IS NULL OR end_at_utc IS NULL OR end_at_utc >= start_at_utc)`
+    - `ck_trips_version_positive CHECK (version >= 1)`
+    - `ck_trips_no_delete_while_active CHECK (NOT (status = 'ACTIVE' AND deleted_at IS NOT NULL))`
+    - Indexes: `ix_trips_owner_updated (owner_account_id, updated_at DESC, id)` (partial `WHERE deleted_at IS NULL`), `ix_trips_owner_all (owner_account_id)`.
+  - Grants to `tp_app`: `SELECT, INSERT, UPDATE` (**NO `DELETE`** — explicit tombstones only per `ADR-004`).
+  - RLS policies (`TO tp_app`):
+    - `trips_member_select (FOR SELECT)`: `EXISTS (SELECT 1 FROM public.trip_memberships m WHERE m.scope_id = trips.scope_id AND m.account_id = NULLIF(current_setting('app.account_id', true), '')::uuid AND m.status = 'ACTIVE')`
+    - `trips_owner_insert (FOR INSERT)`: `WITH CHECK (owner_account_id = NULLIF(current_setting('app.account_id', true), '')::uuid AND mode = 'SOLO')` *(Note: `trip.create` inserts `trips` first, then `trip_memberships` inside the same transaction because `trip_memberships.trip_id` has FK to `trips.id`! Verify that `INSERT` policy checks `owner_account_id = app.account_id` while `SELECT`/`UPDATE` enforce active `trip_memberships`, avoiding an impossible circular FK/RLS deadlock!)*
+    - `trips_owner_update (FOR UPDATE)`: `USING (owner_account_id = NULLIF(current_setting('app.account_id', true), '')::uuid AND EXISTS (SELECT 1 FROM public.trip_memberships m WHERE m.scope_id = trips.scope_id AND m.account_id = NULLIF(current_setting('app.account_id', true), '')::uuid AND m.status = 'ACTIVE'))` + identical `WITH CHECK`.
+
+- **`public.trip_memberships`**:
+  - Columns: `scope_id VARCHAR(96) NOT NULL`, `account_id UUID NOT NULL REFERENCES public.accounts(id) ON DELETE RESTRICT`, `trip_id UUID NOT NULL REFERENCES public.trips(id) ON DELETE RESTRICT`, `role VARCHAR(16) NOT NULL DEFAULT 'OWNER'`, `status VARCHAR(16) NOT NULL DEFAULT 'ACTIVE'`, `scope_version INTEGER NOT NULL DEFAULT 1`, `key_epoch INTEGER NOT NULL DEFAULT 1`, `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`, `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
+  - Constraints & Indexes: `pk_trip_memberships PRIMARY KEY (scope_id, account_id)`, `fk_trip_memberships_scope FOREIGN KEY (scope_id) REFERENCES public.trips(scope_id) ON DELETE RESTRICT`, `ck_trip_memberships_role CHECK (role = 'OWNER')`, `ck_trip_memberships_status CHECK (status IN ('ACTIVE', 'REVOKED'))`, `ck_trip_memberships_versions CHECK (scope_version >= 1 AND key_epoch >= 1)`, `ix_trip_memberships_account_status (account_id, status)`.
+  - Grants to `tp_app`: `SELECT, INSERT, UPDATE` (**NO `DELETE`**).
+  - RLS policies (`TO tp_app`): `SELECT`/`UPDATE` enforce `account_id = app.account_id`; `INSERT` enforces `account_id = app.account_id AND role = 'OWNER' AND status = 'ACTIVE'`.
+
+- **`public.sync_changes`** (append-only commit-safe `xid8` change feed — promoted from `ADR-004`):
+  - Columns: `change_seq BIGINT GENERATED ALWAYS AS IDENTITY PK`, `commit_xid xid8 NOT NULL DEFAULT pg_current_xact_id()`, `scope_id VARCHAR(96) NOT NULL`, `entity_type VARCHAR(32) NOT NULL`, `entity_id UUID NOT NULL`, `change_type VARCHAR(16) NOT NULL`, `entity_version INTEGER NOT NULL`, `origin_operation_id VARCHAR(128) NOT NULL`, `payload_json JSONB NOT NULL`, `occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
+  - Constraints & Indexes: `ck_sync_changes_entity_type CHECK (entity_type IN ('trip'))`, `ck_sync_changes_type CHECK (change_type IN ('UPSERT', 'TOMBSTONE'))`, `ck_sync_changes_version CHECK (entity_version >= 1)`, `ix_sync_changes_commit_seq (commit_xid, change_seq)`, `ix_sync_changes_scope_seq (scope_id, change_seq)`, `ix_sync_changes_origin_op (origin_operation_id)`.
+  - Grants to `tp_app`: `SELECT, INSERT` (**NO `UPDATE`, NO `DELETE`**) + `USAGE, SELECT` on identity sequence.
+  - RLS policies (`TO tp_app`): `SELECT` and `INSERT` require `EXISTS (SELECT 1 FROM public.trip_memberships m WHERE m.scope_id = sync_changes.scope_id AND m.account_id = NULLIF(current_setting('app.account_id', true), '')::uuid AND m.status = 'ACTIVE')`.
+
+- **`public.entitlement_events`** (append-only non-sensitive control stream — promoted from `ADR-004`):
+  - Columns: `control_seq BIGINT GENERATED ALWAYS AS IDENTITY PK`, `commit_xid xid8 NOT NULL DEFAULT pg_current_xact_id()`, `target_account_id UUID NOT NULL REFERENCES public.accounts(id) ON DELETE RESTRICT`, `scope_id VARCHAR(96) NOT NULL`, `scope_version INTEGER NOT NULL`, `key_epoch INTEGER NOT NULL`, `status VARCHAR(16) NOT NULL`, `occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`.
+  - Constraints & Indexes: `ck_entitlement_events_status CHECK (status IN ('ACTIVE', 'REVOKED'))`, `ck_entitlement_events_versions CHECK (scope_version >= 1 AND key_epoch >= 1)`, `ix_entitlement_events_target_commit (target_account_id, commit_xid, control_seq)`.
+  - Grants to `tp_app`: `SELECT, INSERT` (**NO `UPDATE`, NO `DELETE`**) + `USAGE, SELECT` on identity sequence.
+  - RLS policies (`TO tp_app`): `SELECT` and `INSERT` enforce `target_account_id = NULLIF(current_setting('app.account_id', true), '')::uuid` (so `REVOKED` events remain readable even after domain RLS hides the trip, carrying zero sensitive payload!).
+
+- **`public.sync_watermarks`** (server compaction horizon — promoted from `ADR-004`):
+  - Columns: `id SMALLINT PK CHECK (id = 1)`, `min_retained_xid xid8 NOT NULL DEFAULT '0'::xid8`, `min_retained_seq BIGINT NOT NULL DEFAULT 0 CHECK (min_retained_seq >= 0)`, `updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`; seeded with `(1, '0'::xid8, 0, NOW())`.
+  - Grants to `tp_app`: **`SELECT` ONLY** (**NO `INSERT`, `UPDATE`, `DELETE`**; advanced solely by privileged compaction maintenance under `tp_migrator`/dedicated ops role strictly below `pg_snapshot_xmin(pg_current_snapshot())`).
+
+- **Foundation tables (`idempotency_records`, `audit_events`) alignment**:
+  - `audit_events` already enforces `SELECT, INSERT` only for `tp_app` (`20261025_0002`); all R1.0 commands write allowlisted metadata (`ALLOWED_AUDIT_METADATA_KEYS`) inside the domain UoW with `actor_id = "acct:<uuid>"` and `actor_type = "account"`.
+  - `idempotency_records` enforces `UNIQUE(actor_id, operation_id)` where `actor_id` is server-derived `acct:<uuid>` after account resolution. Keeping foundation `idempotency_records` backward-compatible preserves existing `FND-06` DB integration tests while `IdempotencyService.execute(..., actor_context=DbActorContext.from_principal(mapped_principal))` guarantees transaction-local RLS context inside every command's `domain_uow`.
+
+---
+
+## 4. API Contracts, Validation, Errors, Idempotency, and Concurrency Behavior
+
+### 4.1. OpenAPI 3.1.0 Endpoint Catalogue (`/api/v1/*`)
+
+Existing foundation endpoints (`GET /health/live`, `GET /health/ready`, `GET /metrics`, `GET /api/v1/me`) remain 100% backward-compatible. All new R1.0 endpoints export deterministically into `contracts/openapi.json` and generate `contracts/generated/openapi.d.ts` via `pnpm run generate:api`.
+
+| Method & Path | `operationId` | Purpose | Status Codes |
+| --- | --- | --- | --- |
+| `POST /api/v1/account/bootstrap` | `bootstrapAccount` | Idempotent sign-in account resolution: looks up `(iss, sub)` or provisions `Account` + registers/refreshes `AccountSession` (`X-Device-ID`). Strictly separates side effects from `GET`. | `200` (existing), `201` (created), `401`, `403`, `422`, `503` |
+| `GET /api/v1/account` | `getCurrentAccount` | Read-only profile & `session_epoch` for the authenticated internal account. | `200`, `401`, `403`, `503` |
+| `PATCH /api/v1/account` | `updateCurrentAccount` | Update `display_name`, `preferred_currency`, `home_timezone`, `preferred_locale` with required `expected_version`. | `200`, `401`, `403`, `409`, `422`, `503` |
+| `GET /api/v1/account/sessions` | `listAccountSessions` | List caller's registered devices/sessions (`BR-ACC03`). | `200`, `401`, `403`, `503` |
+| `POST /api/v1/account/sessions/revoke-all` | `revokeAllAccountSessions` | Increments `session_epoch`, sets `session_revoked_before_utc = now`, marks all sessions `REVOKED`, emits audit event (`AC-NFR-10`). | `200`, `401`, `403`, `503` |
+| `POST /api/v1/account/sessions/{session_id}/revoke` | `revokeAccountSession` | Marks one owned device session `REVOKED` (`AC-ACC03`); non-owned `session_id` returns `404`. | `200`, `401`, `403`, `404`, `503` |
+| `GET /api/v1/trips` | `listTrips` | Cursor-paginated list of caller's active non-deleted Solo Trips (`limit: 1..100`, default `50`, `cursor` opaque). | `200`, `401`, `403`, `422`, `503` |
+| `GET /api/v1/trips/{trip_id}` | `getTrip` | Read one owned active Solo Trip; non-owned or deleted returns `404 NOT_FOUND`. | `200`, `401`, `403`, `404`, `422`, `503` |
+| `POST /api/v1/sync/commands` | `executeSyncCommand` | **Single authoritative write path (`ADR-004`)** for `trip.create`, `trip.update`, `trip.delete` (online and offline-queued). | `201` (create), `200` (update/delete/replay), `401`, `403`, `404`, `409`, `422`, `426`, `503` |
+| `GET /api/v1/sync/changes` | `pullSyncChanges` | Commit-safe `xid8` incremental pull (`cursor`, `control_cursor`, `limit: 1..200`, `protocol_version`). | `200`, `401`, `403`, `410`, `422`, `426`, `503` |
+| `GET /api/v1/sync/snapshot` | `getSyncSnapshot` | Consistent `REPEATABLE READ` full resync snapshot (`protocol_version`) with JCS SHA-256 checksum and minimal tombstones. | `200`, `401`, `403`, `422`, `426`, `503` |
+
+> [!IMPORTANT]
+> **Single Authoritative Write Path (`ADR-004`)**: `R1.0` intentionally does **not** expose a separate `POST /api/v1/trips` or `PATCH /api/v1/trips/{id}` write route alongside `POST /api/v1/sync/commands`. Every Solo Trip creation, edit, and soft-delete — whether triggered online or drained from the offline queue — flows through `POST /api/v1/sync/commands` so `UNIQUE(actor_id, operation_id)` idempotency, optimistic `base_version`, `sync_changes` publication, and `audit_events` can never diverge.
+
+### 4.2. Validation & Strict Payload Rules
+
+- **Strict DTO boundaries**: Every Pydantic request model uses `model_config = ConfigDict(extra="forbid")` (`owner_account_id`, `role`, `status`, `version`, `deleted_at` rejected with `422 VALIDATION_ERROR`).
+- **Strict JSON parsing**: `POST /api/v1/sync/commands` and `PATCH /api/v1/account` validate raw bodies via `core/canonical_json.py:parse_strict_json_object` (rejecting duplicate JSON keys and `NaN`/`Infinity`).
+- **Headers**:
+  - `Authorization: Bearer <jwt>` (required on all `/api/v1/*` routes).
+  - `X-Correlation-ID` (optional, validated `^[A-Za-z0-9._-]{1,64}$` by existing `RequestContextMiddleware`).
+  - `X-Device-ID` (optional on reads, required on `POST /api/v1/account/bootstrap`, validated `^[A-Za-z0-9._:-]{1,128}$`; add to CORS `allow_headers` cleanly in `bootstrap/app.py`).
+- **Domain value validation**:
+  - `title` / `destination_summary` / `display_name`: stripped non-empty length bounds, Unicode preserved intact without transliteration (`ASR-15`).
+  - `base_currency` / `preferred_currency`: validated against `iso4217-subset/v1` registry (`ADR-005`).
+  - `home_timezone` / `start_timezone` / `end_timezone`: validated via `zoneinfo.available_timezones()` (rejects fixed offsets like `"UTC+7"`).
+  - `client_created_at`: strictly timezone-aware UTC ISO-8601 datetime (`ADR-005`).
+  - `cursor` / `control_cursor`: strictly `^(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})$` bounded by `uint64` `xid` and `int64` `seq`.
+
+### 4.3. RFC 9457 Error Contract & Platform Extensions
+
+Extend `backend/src/travel_partner/core/errors.py` (`ErrorCode`, `AppError`) and `api/errors.py` (`_STATUS_BY_CODE`, `ProblemDetails`, `build_problem_response`) cleanly with structured, allowlisted RFC 9457 extension fields (never leaking secrets or raw user input):
+
+| `ErrorCode` | HTTP Status | Extension Fields (Allowlisted) | Trigger & Client Action |
+| --- | --- | --- | --- |
+| `UNAUTHENTICATED` | `401` (`WWW-Authenticate`) | — | Missing/invalid/naturally expired JWT -> Mobile sets `REAUTH_REQUIRED` and **preserves** offline trips & pending drafts (`ADR-004`). |
+| `SESSION_REVOKED` *(new)* | `401` (`WWW-Authenticate`) | `session_revoked: true` | Token `iat < account.session_revoked_before_utc` or `account_sessions.status = REVOKED` -> Mobile executes **immediate full cryptographic wipe** (`ADR-006`). |
+| `FORBIDDEN` | `403` | — | Unprovisioned account (before bootstrap), deleted account, insufficient scope, or revoked trip scope. |
+| `NOT_FOUND` | `404` | — | Missing or non-owned `trip_id` / `session_id` (RLS concealment). |
+| `VERSION_CONFLICT` | `409` | `server_version`, `server_snapshot` | Stale `base_version` / `expected_version` or edit against tombstoned/active-delete-blocked Trip -> Mobile saves `sync_conflicts` (`Conflict`, zero silent LWW). |
+| `IDEMPOTENCY_MISMATCH` | `409` | — | Same `(actor_id, operation_id)` with different command/version/canonical payload -> Mobile marks `FAILED_TERMINAL` (`Sync failed`). |
+| `IDEMPOTENCY_IN_PROGRESS` | `409` (`Retry-After: 1`) | — | Concurrent duplicate command in flight -> Mobile retains `PENDING`, backs off per `Retry-After`, retries same `operation_id`. |
+| `SYNC_OPERATION_EXPIRED` *(new)* | `409` | `max_offline_days: 120` | Unapplied new command older than 120 days -> Mobile marks `FAILED_TERMINAL`, preserves draft for user review/resubmit. |
+| `SYNC_CURSOR_EXPIRED` *(new)* | `410` | `min_retained_cursor`, `resync_required: true`, `entitlement_events`, `next_control_cursor` | Client cursor `< sync_watermarks` -> Mobile processes attached `entitlement_events` FIRST, then runs `GET /api/v1/sync/snapshot`. |
+| `VALIDATION_ERROR` | `422` | `errors: ValidationIssue[]` | Invalid schema, unknown fields (`extra="forbid"`), invalid currency/timezone/UUID. |
+| `SYNC_PROTOCOL_UNSUPPORTED` *(new)* | `426` | `supported_versions: [1]` | Unsupported `sync_protocol_version` / `protocol_version` -> Mobile sets `UPGRADE_REQUIRED` and preserves pending drafts. |
+| `AUTH_NOT_CONFIGURED` / `DEPENDENCY_UNAVAILABLE` | `503` | — | Auth disabled (`TP_AUTH_ENABLED=false`) or JWKS/DB unavailable. |
+
+### 4.4. Idempotency & Concurrency Guarantees
+
+1. **180-Day Idempotency Replay vs 120-Day Offline Cutoff (`ADR-004` §3.1)**:
+   - `POST /api/v1/sync/commands` calls `IdempotencyService.execute(...)` with `actor_id = "acct:<internal_account_id>"`, `retention_days = 180`, and **`response_retention_days = 180`** (persisting only compact, non-sensitive sync ACK metadata, validated by `validate_persisted_response_payload`).
+   - Already-committed operations replayed within 180 days deduplicate cleanly (`replayed: true`, zero double mutation); **new** unapplied commands with `server_now - client_created_at > 120 days` abort inside the handler with `409 SYNC_OPERATION_EXPIRED` (releasing the `IN_PROGRESS` row).
+   - Authorization AND session revocation are always re-checked **before** returning a cached idempotent replay (`FND-06`).
+2. **Row-Level Locking & Optimistic Concurrency**:
+   - `trip.create` checks whether `entity_id` already exists (handling cross-operation duplicate UUID collisions deterministically with `409 VERSION_CONFLICT` if owned or `409` opaque conflict without revealing another user's row — note: since `trips.id` is a global UUIDv4 PK, an `IntegrityError` on another account's UUID maps to an opaque `409` without echoing any foreign snapshot!).
+   - `trip.update` and `trip.delete` lock the target row via `SELECT ... FROM trips WHERE id = :id FOR UPDATE` inside `SqlAlchemyUnitOfWork`, verifying `deleted_at IS NULL`, `status != 'ACTIVE'` (for `trip.delete`), and `trip.version == base_version`.
+3. **Commit-Safe MVCC Publication (`xid8` Horizon)**:
+   - `GET /api/v1/sync/changes` and `GET /api/v1/sync/snapshot` open `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`, bind `DbActorContext`, read `safe_xmin = pg_snapshot_xmin(pg_current_snapshot())`, and publish strictly rows where `commit_xid < safe_xmin`. Reversed concurrent commits never advance past an earlier uncommitted transaction.
+
+---
+
+## 5. Mobile Encrypted Persistence, Sync Commands, Retries, and Revocation
+
+### 5.1. Hardware-Backed Key Hierarchy & Storage Seam (`ADR-002` + `ADR-006`)
+
+```mermaid
+flowchart TD
+  SS["SecureTokenStore (expo-secure-store)\nWHEN_UNLOCKED_THIS_DEVICE_ONLY (<= 2048 B)\nBearer JWT + active_account_id + device_id"]
+  KV["ExpoSecureStoreKeyVault (<= 512 B ceiling)\nCross-alias serialized setItemIfAbsent\nAndroid Keystore TEE / StrongBox"]
+  KV --> RK["tp.offsec.v1.device_root_key (256-bit)"]
+  RK -->|"AES-256-GCM AAD=wrap-kek|v1|<acct>"| KEK["account_kek (per account)"]
+  KEK -->|"AES-256-GCM AAD=wrap-dbkey|v1|<acct>"| DBK["sqlcipher_db_key (64-hex)"]
+  KEK -->|"AES-256-GCM AAD=wrap-dek|v1|<acct>|<scope>|<epoch>"| DEK["scope_dek (per trip scope & epoch)"]
+  DBK --> DB["ExpoSqlCipherAdapter\ntp_acct_<accountHash>.db\nSingle keyed conn + FIFO opQueue\nBEGIN IMMEDIATE / SAVEPOINT"]
+  DEK --> ENC["EncryptedAccountVault\ntp_vault/accounts/acct_<hash>/cache/*.enc\n(R1.0 wipe-journal ready; R1.3 Vault files)"]
+```
+
+Key hardware-verified constraints carried directly into production `apps/mobile/src/`:
+1. **Token vs Key Separation (`ADR-002` §3.3)**: 2048-bit RS256 Bearer JWTs (~650 B) live strictly in `SecureTokenStore` (`expo-secure-store` upgraded to pass `keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY`), never inside `ExpoSecureStoreKeyVault`'s `<= 512` B key-only boundary.
+2. **Single-Connection SQLCipher Discipline (`ADR-006`)**: `ExpoSqlCipherAdapter` executes `PRAGMA key = "x'<64-hex>'";` -> `PRAGMA cipher_compatibility = 4;` -> `PRAGMA cipher_version;` (fail closed if empty) -> `PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;` -> `PRAGMA integrity_check;`. All writes serialize through its FIFO `opQueue` using `BEGIN IMMEDIATE`/`COMMIT`/`ROLLBACK` and `SAVEPOINT` — **never** calling `expo-sqlite`'s `withExclusiveTransactionAsync()` (which opens a second unkeyed handle and fails with `SQLITE_NOTADB`).
+3. **Fail-Closed Startup Boot Order (`P2 #1` Invariant)**: `runFailClosedBootstrap()` executes `EncryptedAccountVault.recoverPendingWipes()` **unconditionally first** on every app launch — before opening any SQLCipher DB, parsing any preferences/diagnostic JSON, or rendering authenticated screens.
+4. **Native Hardening Plugin**: Promote `withAndroidClosureSecurity.cjs` into a clean production Expo config plugin `apps/mobile/plugins/withAndroidSecurityHardening.cjs` registered in `apps/mobile/app.json` (SQLCipher, `allowBackup="false"`, `tp_backup_rules.xml`, `tp_data_extraction_rules.xml`, `FLAG_SECURE`, production `TravelPartnerCryptoModule.kt`, and environment-gated debug-only loopback `networkSecurityConfig` — excluding test-only `embedClosureApp` hooks). Add pinned Expo SDK 52-compatible `expo-file-system` to `apps/mobile/package.json`.
+
+### 5.2. Local Encrypted SQLite Schema (`tp_acct_<accountHash>.db`, `user_version = 1`)
+
+Every user account opens an isolated encrypted database file (`tp_acct_<sha256("acct|" + accountId)[:16]>.db`). Unauthenticated pre-sign-in app metadata remains minimal in the non-sensitive shell DB (zero Trip/Account PII).
+
+| Table | Purpose & Key Columns |
+| --- | --- |
+| `account_profile` | Cached internal `account_id` (PK), `display_name`, `preferred_locale`, `preferred_currency`, `home_timezone`, `session_epoch`, `version`, `updated_at`. |
+| `sync_meta` | `key TEXT PK`, `value TEXT` (`cursor`, `control_cursor`, `auth_state`, `protocol_state`, `last_synced_at`, `consecutive_failures`, `next_retry_at`). |
+| `entitlement_scopes` | `scope_id TEXT PK`, `scope_version INT`, `key_epoch INT`, `status ('ACTIVE'\|'REVOKED')`, `key_locked (0\|1)`, `updated_at TEXT`. |
+| `server_trips` | Authoritative server base: `id TEXT PK`, `scope_id`, `mode`, `status`, `title`, `destination_summary`, `notes`, `base_currency`, `currency_registry_version`, `expected_travelers`, `start_timezone`, `end_timezone`, `start_at_utc`, `end_at_utc`, `version (>= 1)`, `deleted_at`, `created_at`, `updated_at`. |
+| `pending_operations` | FIFO device outbox: `seq INTEGER PK AUTOINCREMENT`, `operation_id TEXT UNIQUE`, `entity_id`, `scope_id`, `command_type ('trip.create'\|'trip.update'\|'trip.delete')`, `base_version INT NULL`, `payload_json`, `client_created_at`, `status ('PENDING'\|'CONFLICT'\|'FAILED_TERMINAL')`, `error_code`, `error_detail`, `retry_count`. |
+| `sync_conflicts` | Preserves non-lossy conflict pairs: `id PK`, `operation_id UNIQUE`, `entity_id`, `scope_id`, `local_draft_json`, `server_snapshot_json`, `server_version`, `resolution_status ('OPEN'\|'RESOLVED'\|'DISCARDED')`, `created_at`. |
+| `staging_snapshot_trips` | Temporary staging table used strictly inside atomic `applySnapshotResync` swaps after RFC 8785 JCS SHA-256 verification. |
+
+### 5.3. Sync Command Lifecycle, Retries, and Backoff
+
+1. **Local-First Mutation**: Creating/editing/deleting a Solo Trip writes strictly into `pending_operations` inside a single `ExpoSqlCipherAdapter.withTransactionAsync` call (minting client UUIDv4 `tripId` and `operationId` via native `SecureRandom`). UI immediately re-queries the SQLCipher overlay read model (`server_trips` + `pending_operations`), displaying **`Pending sync`** — never claiming `Synced` optimistically.
+2. **Convergence Cycle (`SyncCoordinator.syncOnce()`)**:
+   - Single-flight lock prevents overlapping sync cycles across connectivity listeners, app foreground resume, and manual "Sync now" taps.
+   - Executes **`pullOnce() -> pushPending() -> pullOnce()`**:
+     - If `pullOnce()` finishes with `PARTIAL_PULL` (page budget reached while `has_more = true`), command push pauses cleanly until pull catch-up drains completely (`ADR-004`).
+     - `pushPending()` uploads at most one head `PENDING` op per `entity_id` in `seq ASC` order; a head `CONFLICT` or `FAILED_TERMINAL` blocks dependent ops for that `entity_id` while allowing unrelated trips to sync normally.
+     - Both `ACK-before-pull` and `pull-before-ACK` (`origin_operation_id` match) execute atomically inside one SQLCipher transaction, rebasing the next dependent `PENDING` op's `base_version` to the confirmed server version.
+3. **Retry & Error Disposition Policy**:
+   - **Transient (`NETWORK_OFFLINE`, timeout, `5xx`, `503`)**: Keeps operation `PENDING`, increments `retry_count`, schedules bounded exponential backoff with ±20% jitter (`2s, 4s, 8s, 16s, 32s, 64s, 128s`, capped at `300s`), resets backoff immediately on connectivity restoration or manual retry.
+   - **`409 IDEMPOTENCY_IN_PROGRESS`**: Keeps operation `PENDING` (zero conflict record), respects `Retry-After` header (minimum `1s`), returns `RETRY_LATER` to retry the exact same `operation_id`.
+   - **`409 VERSION_CONFLICT` / `REPREVIEW_REQUIRED`**: Marks head op `CONFLICT`, persists local draft + `server_snapshot` in `sync_conflicts`, updates `server_trips`, surfaces **`Conflict`** badge (blocking precedence: **`Conflict` > `Sync failed` > `Pending sync` > `Synced`**).
+   - **`409 SYNC_OPERATION_EXPIRED` (> 120d) / `409 IDEMPOTENCY_MISMATCH` / unrevoked `403 FORBIDDEN`**: Marks head op `FAILED_TERMINAL` (**`Sync failed`**), stops infinite retries, preserves local draft for copy/export/resubmit.
+   - **`410 SYNC_CURSOR_EXPIRED`**: Applies attached `entitlement_events` first, runs `GET /api/v1/sync/snapshot` -> JCS SHA-256 verification -> atomic staging swap preserving unconfirmed offline `trip.create` scopes -> incremental catch-up.
+   - **`426 SYNC_PROTOCOL_UNSUPPORTED`**: Sets `protocol_state = "UPGRADE_REQUIRED"`, pauses sync, preserves drafts.
+
+### 5.4. Authentication Expiry vs Revocation & Logout Wipe Matrix
+
+| Event | Server Signal | Mobile Security & Data Action |
+| --- | --- | --- |
+| **Routine offline JWT expiry** | `401 UNAUTHENTICATED` | Set `sync_meta.auth_state = "REAUTH_REQUIRED"`, clear expired Bearer token from `SecureTokenStore`, pause sync, **keep encrypted local SQLCipher DB & pending drafts readable** until user signs back in (`ADR-004`). |
+| **Remote session / device revocation** | `401 SESSION_REVOKED` | **Immediate fail-closed full account wipe (`REMOTE_SESSION_REVOKED`)**: journal `JOURNALED` -> destroy `account_kek`, `dbkey`, and all `scope_dek`s + zeroize RAM -> `KEYS_DESTROYED` -> close SQLCipher -> delete `.db`/`-wal`/`-shm` + account vault dir + clear `SecureTokenStore` + clear TanStack Query cache -> delete journal entry -> redirect to Sign-In with revoked banner (`ADR-006`). |
+| **Explicit user Logout** | Best-effort `POST /api/v1/account/sessions/{id}/revoke` (if online) | Execute identical full account wipe (`LOGOUT`) unconditionally even when offline. |
+| **Single-scope revocation (R2-ready seam)** | `entitlement_events` (`status = "REVOKED"`) on `changes` / `410` | Before applying domain changes: mark `entitlement_scopes.key_locked = 1`, destroy `scope_dek` via wipe journal (`SCOPE_SELECTIVE`), purge `server_trips` / `staging_snapshot_trips` / `sync_conflicts` / `pending_operations` for that `scope_id`. |
+
+### 5.5. Mandatory R1.0 Mobile UI & `200%` Font-Scale Rules
+
+Every R1.0 production screen (`SignIn`, `TripsList`, `CreateTrip`, `TripDetail`, `SyncConflict`, `AccountSessions`, `Diagnostics`) MUST:
+- Externalize all static UI text in `apps/mobile/src/i18n/en.ts` (preserving Unicode user content).
+- Render domain Trip lists and details **strictly from local SQLCipher repository queries** (TanStack Query used only for auth/session/diagnostics network actions, avoiding dual state sources).
+- Enforce the Android 16 / HyperOS `200%` font-scale layout contract validated in `closureFontLayout.ts`: `SafeAreaProvider` + `useSafeAreaInsets()`, explicit Android `fontFamily: "sans-serif"`, `allowFontScaling={true}`, `maxFontSizeMultiplier={2}`, `textBreakStrategy="simple"`, omitted fixed `lineHeight` on scalable text (preventing `CustomLineHeightSpan` cropping under Android 14–16 non-linear scaling), zero column-axis `flexShrink: 1`, zero fixed `height`/`maxHeight` on text containers, soft-break opportunities (`\u200B`) on technical identifiers, and `useWindowDimensions().fontScale`-keyed scrollable roots.
+
+---
+
+## 6. Integration Points for Promoting Accepted Spike Implementations
+
+No spike code is copied blindly into production; each accepted spike artifact is promoted cleanly into the modular monolith and mobile platform architecture while preserving strict layer boundaries and retiring disposable `/_spike/*` routes once production coverage lands.
+
+| Accepted Spike Artifact | Target Production Location | Required Production Refinements | Disposition & Retirement Trigger |
+| --- | --- | --- | --- |
+| `backend/tests/integration/spike_auth_data_01/prototype.py` (two-phase account resolution, `PrivateResourceOwnershipAuthorizer`, optimistic update) | `backend/src/travel_partner/modules/accounts/` & `modules/trips/` + `bootstrap/app.py` | Split cleanly into `domain/` (pure Python entities/errors), `application/` (use cases + ports), `infrastructure/` (SQLAlchemy ORM/repos), `presentation/` (FastAPI routers/DTOs); add `AccountSession` revocation checks and composite `R1PolicyAuthorizer`. | Retire `spike_auth_data_01` after `R1.0-B1` & `R1.0-B2` production RLS matrices pass. |
+| `backend/tests/integration/spike_arch_sync_01/prototype.py` (`SyncCursor`, `Xid8Type`, `REPEATABLE READ` + `pg_snapshot_xmin` pull/snapshot, JCS checksum, command execution) | `backend/src/travel_partner/modules/sync/{domain,application,infrastructure,presentation}/` | Replace `/_spike/sync/*` with `/api/v1/sync/*`; wire `Trips` domain fields (`mode`, `status`, `destination_summary`, `base_currency`, `expected_travelers`); pass `response_retention_days = 180` to `IdempotencyService.execute`; use extended `AppError` RFC 9457 extensions instead of ad-hoc `JSONResponse`. | Retire `spike_arch_sync_01` backend prototype after `R1.0-B6` passes. |
+| `spike_auth_data_01` & `spike_arch_sync_01` spike migrations | `backend/migrations/versions/0003_*.py` & `0004_*.py` + `platform/schema_manifest.json` | Drop `spike_` table prefixes; enforce `ck_trips_scope_format`, `ck_trips_no_delete_while_active`, non-circular `trips` `INSERT` RLS + `trip_memberships` FK; register module models in `migrations/env.py`. | Remove disposable `alembic_version_spike_*` branches when retiring spike tests. |
+| `apps/mobile/tests/spike_arch_sync_01/{sqliteTypes,syncStore,syncCoordinator}.ts` | `apps/mobile/src/platform/database/sqlite.ts` & `apps/mobile/src/platform/sync/{cursor,syncStore,syncCoordinator}.ts` | Extend `SqliteAdapter` with `getAllAsync` + `withTransactionAsync` (strip test-only `simulateHardCrashMidTransaction` from production interface); replace hardcoded `/_spike/sync/*` `fetch` calls with typed `openapi-fetch` `/api/v1/sync/*` client; add `401 SESSION_REVOKED` wipe trigger and bounded exponential backoff. | Keep fault test suite targeting production `SyncStore`/`SyncCoordinator` in `R1.0-B4`, then retire spike copies. |
+| `apps/mobile/tests/spike_offsec_doc_00/securityContracts.ts` + `spike_android_closure/{nativeSafePrimitives,nativeAdapters,nativeAndroidCrypto,closureStartupBootstrap}.ts` | `apps/mobile/src/platform/security/{contracts,primitives,keyVault,encryptedVault,nativeCrypto,startupBootstrap}.ts` + `platform/database/sqlcipherAdapter.ts` | Upgrade `SecureTokenStore` to `WHEN_UNLOCKED_THIS_DEVICE_ONLY`; rename `ClosureCrypto` native module to `TravelPartnerCrypto`; wire `runFailClosedBootstrap()` into `apps/mobile/src/bootstrap/providers.tsx` before DB open; add `expo-file-system` to `package.json`. | Keep security unit tests against production `platform/security/*`; retire `spike_android_closure` UI after `R1.0-B6`. |
+| `apps/mobile/tests/spike_android_closure/withAndroidClosureSecurity.cjs` | `apps/mobile/plugins/withAndroidSecurityHardening.cjs` (referenced by `apps/mobile/app.json`) | Split production hardening (SQLCipher, `allowBackup=false`, `data_extraction_rules`, `FLAG_SECURE`, `TravelPartnerCryptoModule.kt`, env-gated debug loopback `networkSecurityConfig`) cleanly away from test-only `embedClosureApp` (`debuggableVariants = []`, `getUseDeveloperSupport = false`). | Retain closure build script only until `R1.0-B6` verifies real production dev build. |
+| `apps/mobile/tests/spike_android_closure/closureFontLayout.ts` | `apps/mobile/src/shared/ui/fontLayout.ts` | Generalize typography/padding/soft-break helpers and `ScalableText` wrapper for all R1.0 production screens (`FoundationShellScreen`, `TripsList`, `CreateTrip`, `TripDetail`, `SyncConflict`, `AccountSessions`). | Supersede spike-only copy in `R1.0-B5`. |
+
+---
+
+## 7. Test Coverage Matrix
+
+Every R1.0 batch must satisfy all applicable test layers below before merging:
+
+| Layer | Target Suites & Tooling | Mandatory Test Cases |
+| --- | --- | --- |
+| **Backend Unit & Architecture** | `pytest -m "not integration"`, `ruff check`, `ruff format --check`, `mypy --platform linux` & `--platform win32` | Account/Trip domain validation (Unicode, ISO-4217 currency, strict IANA tz, `EXPLORING` default, non-`ACTIVE` delete rule); `SyncCursor` edge bounds (`uint64`/`int64`); JCS snapshot checksum parity; `test_layer_boundaries.py` confirming `modules/{accounts,trips,sync}/{domain,application}` import zero FastAPI/SQLAlchemy/SDK modules; log & RFC 9457 error redaction (`0` raw JWTs/notes). |
+| **Backend Authorization & HTTP API** | `backend/tests/api/test_accounts_api.py`, `test_trips_api.py`, `test_sync_api.py` | Full matrix across two accounts (Alpha vs Bravo): `401 UNAUTHENTICATED`, `401 SESSION_REVOKED` (global & per-device revoke), `403 FORBIDDEN` (unprovisioned, deleted account, read-only scope on write, unregistered action), `404 NOT_FOUND` cross-account Trip & Session concealment, `422 VALIDATION_ERROR` (`extra="forbid"` rejecting client `owner_account_id`/`role`/`status`, duplicate JSON keys), `409 VERSION_CONFLICT` (with `server_snapshot`), `409 IDEMPOTENCY_MISMATCH`, `409 IDEMPOTENCY_IN_PROGRESS` (`Retry-After`), `409 SYNC_OPERATION_EXPIRED` (> 120d), `410 SYNC_CURSOR_EXPIRED` (with attached `entitlement_events`), `426 SYNC_PROTOCOL_UNSUPPORTED`, `503 AUTH_NOT_CONFIGURED`. |
+| **Backend PostgreSQL 17 Integration (Real `tp_app` vs `tp_migrator`)** | `pytest -m integration` against isolated `travel_partner_test` (`travel_partner` dev DB untouched) | Alembic `upgrade -> downgrade -> upgrade` 2x idempotency for `0003` & `0004`; `/health/ready` `schema_manifest.json` verification; `tableowner = 'tp_migrator'` & `relrowsecurity = true`; `tp_app` privilege denial (`DELETE FROM trips/accounts/sync_changes`, `UPDATE sync_watermarks`, `DISABLE ROW LEVEL SECURITY`, `DROP POLICY`, `SET ROLE tp_migrator`); single-connection (`pool_size=1`) & 18-task `asyncio.gather` RLS isolation across commit/rollback/exception/cancellation; reversed concurrent commit `xid8` cursor visibility + snapshot tombstone non-resurrection across paginated catch-up; 180-day idempotency replay & concurrent race fencing. |
+| **Contract & OpenAPI Drift** | `export_openapi.py --check`, `pnpm run check:api-drift`, `check_repo_hygiene.py`, `test_operational_handoff.py` | Zero OpenAPI / generated TypeScript drift; strict Problem Details schema & extension typing in `apps/mobile/src/platform/api/errors.ts`; zero tracked `docs/` or `.local/` files. |
+| **Mobile Encrypted Storage & Offline Sync Faults** | Jest (`apps/mobile/tests/`), `tsc --noEmit`, `check:bundle:android` | `ExpoSecureStoreKeyVault` cross-alias `setItemIfAbsent` serialization + `<= 512` B cap; `ExpoSqlCipherAdapter` keyed `BEGIN IMMEDIATE`/`ROLLBACK`/`SAVEPOINT` serialization; `runFailClosedBootstrap()` wipe recovery under corrupt local state; `SyncStore` + `SyncCoordinator` full fault matrix (`ACK-before-pull`, `pull-before-ACK`, dependent rebase, `409` conflict preservation, `409 IDEMPOTENCY_IN_PROGRESS`, `410` checksum mismatch abort & staging swap preserving brand-new offline creates, `401 UNAUTHENTICATED` draft preservation vs `401 SESSION_REVOKED` immediate cryptographic wipe, `426` upgrade state, badge precedence `Conflict > Sync failed > Pending sync > Synced`, exponential backoff). |
+| **Mobile UI & `200%` Accessibility** | RNTL (`@testing-library/react-native`) | Every R1.0 screen renders all required English states (`loading`, `empty`, `error`, `offline`, `pending sync`, `synced`, `conflict`, `reauth_required`), zero `act(...)` warnings, plus `200%` font-scale layout assertions on `360dp` and `407dp` viewports (explicit Android `sans-serif`, zero vertical `flexShrink: 1`, zero fixed text heights, zero overflowing unbreakable tokens). |
+| **Physical Android Device E2E (`R1.0-B6`)** | Production Android dev build (`com.travelpartner.mobile`) over Wireless/USB ADB | Online sign-in -> `POST /api/v1/account/bootstrap` -> Mode A (`tcp:8000` removed, `delta=0`) & Mode B (Airplane Mode ON, `delta=0`) offline create -> force-stop -> reconnect sync -> PostgreSQL 17 `psql` check -> cold device reboot (`BOOT_COUNT + 1`, `createIfMissing: false`) -> offline read -> remote session revoke wipe -> `200%` font-scale check -> flash `.db` header + `logcat` `0`-leak audit. |
+
+---
+
+## 8. Small Implementation Batches, Dependencies, and Completion Evidence
+
+Work executes strictly at **maximum WIP = 2** in small, reviewable batches (`R1.0-B0` -> `R1.0-B6`).
+
+```mermaid
+flowchart LR
+  B0["R1.0-B0\nClose Gate A\n(AC-AD-08 phone + ADRs)"] --> B1["R1.0-B1\nBackend Errors &\nAccounts / Sessions"]
+  B1 --> B2["R1.0-B2\nBackend Solo Trips &\nSync Protocol"]
+  B1 --> B3["R1.0-B3\nMobile Contracts &\nEncrypted Storage Promotion"]
+  B2 --> B3
+  B2 --> B4["R1.0-B4\nMobile Sync Engine &\nRevocation Wiring"]
+  B3 --> B4
+  B4 --> B5["R1.0-B5\nMobile R1.0 English UI &\n200% Layout Flows"]
+  B5 --> B6["R1.0-B6\nPhysical Android E2E &\nSpike Retirement"]
+```
+
+| Batch | Dependencies | Exact Deliverables | Completion Evidence Required | Rollback / Containment |
+| --- | --- | --- | --- | --- |
+| **`R1.0-B0`** *(Gate Prerequisite)* | Prepared `AC-AD-08` fix (done on host) + physical phone tomorrow | Rebuild closure APK with `closureFontLayout.ts` fix, verify `200%` font scale on Redmi Note 13 Pro+ 5G, record evidence, sign off `ADR-002`, `ADR-004`, `ADR-005`, `ADR-006`, approve this R1.0 plan. | Updated `android-physical-closure-evidence.md` (`AC-AD-08: PASS` or owner amendment), accepted ADRs, Gate A sign-off. | Zero production code touched; isolated to closure harness. |
+| **`R1.0-B1`** *(Backend Accounts & Platform Extensions)* | `R1.0-B0` | Extend `core/errors.py` & `api/errors.py` (`SESSION_REVOKED`, `SYNC_*`, RFC 9457 `extensions`), surface JWT `iat` on `Principal`, add migration `0003` (`accounts`, `account_sessions`, RLS) + `schema_manifest.json`, build `modules/accounts/` + composite `R1PolicyAuthorizer`, update `contracts/openapi.json`. | Ruff, cross-platform `mypy`, layer boundary tests, `0003` 2x Alembic + `tp_app` RLS + session revocation PostgreSQL 17 integration tests, `export_openapi.py --check`. | Alembic `downgrade 20261025_0002`; routes isolated to `modules/accounts/`. |
+| **`R1.0-B2`** *(Backend Solo Trips & Sync Protocol)* | `R1.0-B1` | Add migration `0004` (`trips`, `trip_memberships`, `sync_changes`, `entitlement_events`, `sync_watermarks`, RLS) + `schema_manifest.json`, build `modules/trips/` (`GET /api/v1/trips*`) & `modules/sync/` (`POST /commands`, `GET /changes`, `GET /snapshot`, `response_retention_days=180`), update `contracts/openapi.json`. | All unit/API/PostgreSQL 17 integration suites (reversed-commit `xid8`, `409`/`410`/`426`, 18-task RLS concurrency, `tp_app` privilege denials), `export_openapi.py --check`. | Alembic `downgrade 0003`; isolated module routers. |
+| **`R1.0-B3`** *(Mobile Contracts & Encrypted Storage Promotion)* | `R1.0-B2` *(security promotion may prep in parallel once `B1` lands; final contract sync waits for `B2`)* | Regenerate `contracts/generated/openapi.d.ts`; extend `TravelPartnerApiClient` & `ApiProblemError` (RFC 9457 extensions); add `expo-file-system` (Expo SDK 52 compatible); create `plugins/withAndroidSecurityHardening.cjs` & wire `app.json`; promote `SecureTokenStore`, `ExpoSecureStoreKeyVault`, `ExpoSqlCipherAdapter`, `EncryptedAccountVault`, `runFailClosedBootstrap()`. | `check:api-drift`, `tsc --noEmit`, Jest security/SQLCipher/config-plugin tests, `check:bundle:android` (zero `node:*` built-ins), `expo install --check`. | Production shell routes still functional; plugin toggleable before native release. |
+| **`R1.0-B4`** *(Mobile Production Sync Engine & Revocation)* | `R1.0-B2`, `R1.0-B3` | Promote `SyncStore` & `SyncCoordinator` into `apps/mobile/src/platform/sync/`; wire typed `/api/v1/sync/*` API client, connectivity/foreground sync trigger, exponential backoff + `Retry-After`, `401 UNAUTHENTICATED` vs `401 SESSION_REVOKED` wipe flow, and `account_profile` persistence. | Full mobile SQLite fault-injection suite (ACK/pull ordering, `409`/`410`/`426`, revocation wipe, offline cold restart), `tsc --noEmit`, `check:bundle:android`. | Isolated inside `platform/sync/` behind repository interfaces. |
+| **`R1.0-B5`** *(Mobile R1.0 English UI & Local-First Flows)* | `R1.0-B4` | Promote `shared/ui/fontLayout.ts`; add English copy to `i18n/en.ts`; build `features/account/` & `features/trips/` screens + Expo Router routes (`SignIn`, `TripsList`, `CreateTrip`, `TripDetail`, `SyncConflict`, `AccountSessions`), wiring `AppProviders` to `runFailClosedBootstrap()` + SQLCipher repository. | RNTL tests for all screens and states (`loading`/`empty`/`error`/`offline`/`pending`/`synced`/`conflict`/`reauth`) + `200%` font-scale layout tests, `tsc --noEmit`, `check:bundle:android`. | Feature routes cleanly modularized under `app/` and `src/features/`. |
+| **`R1.0-B6`** *(Physical Android E2E Verification & Spike Cleanup)* | `R1.0-B5` | Run production Android dev build E2E on physical Android phone (sign-in -> bootstrap -> Mode A & Mode B offline create -> sync -> cold reboot -> offline read -> session revoke wipe -> `200%` font scale -> `logcat`/flash audit); publish `engineering/r1-0-walking-skeleton-evidence.md`; retire superseded `spike_auth_data_01` & `spike_arch_sync_01` prototypes. | Complete physical-device evidence report (`0` leaks, `delta=0` offline, `BOOT_COUNT + 1` cold reboot), full backend + mobile CI green, clean repo hygiene. | Spike retirement occurs strictly **after** production E2E passes. |
+
+---
+
+## 9. Open Review Questions (Before Starting `R1.0-B1`)
+
+1. **Scope enforcement on OIDC tokens (`Section 2.4`)**: Should `R1.0` require explicit `trips:read` / `trips:write` JWT scopes by default in production (`TP_AUTH_REQUIRE_TRIP_SCOPES=true`), or accept standard OIDC `authenticated` tokens as full Solo account owners while honoring explicit read-only scopes when present?
+2. **Sign-in mechanism for local Android development builds (`R1.0-B5`)**: For `R1.0` local development against a local JWKS test issuer (before live Supabase Auth OAuth redirect is provisioned), is a debug-only (`EXPO_PUBLIC_ENVIRONMENT=local`) developer sign-in form / OIDC PKCE loopback callback acceptable while staging/production enforce full OIDC PKCE?
+3. **Physical device verification window (`R1.0-B0`)**: Confirm tomorrow's quick re-test on the Redmi Note 13 Pro+ 5G (`build-closure-apk.mjs` -> install -> `200%` font-scale check) closes `AC-AD-08` and Gate A prior to starting `R1.0-B1`.
