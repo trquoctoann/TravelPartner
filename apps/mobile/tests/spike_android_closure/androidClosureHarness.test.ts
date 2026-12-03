@@ -1,0 +1,681 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { compileModsAsync } from "@expo/config-plugins";
+import type { ExpoConfig } from "@expo/config-types";
+import type { SecureStoreOptions } from "expo-secure-store";
+
+import { RealSqliteBridgeAdapter, type SpikeSqliteAdapter } from "../spike_arch_sync_01/realSqliteAdapter";
+import { OfflineSecurityError, SimulatedCrashError } from "../spike_offsec_doc_00/offlineSecurityEngine";
+import {
+  type CombinedAndroidClosureEvidenceRecord,
+  validateCombinedAndroidClosureEvidence,
+} from "./combinedEvidenceValidator";
+import {
+  type AeadCipherPort,
+  ExpoEncryptedFileVault,
+  type ExpoFileInfo,
+  type ExpoFileSystemPort,
+  ExpoSecureStoreKeyVault,
+  ExpoSqlCipherAdapter,
+  type ExpoSqliteDatabasePort,
+  type SecureStoreModulePort,
+  runNativeClosureWorkflow,
+  utf8Bytes,
+} from "./nativeAdapters";
+
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const withAndroidClosureSecurity = require("./withAndroidClosureSecurity.cjs") as (
+  config: ExpoConfig,
+  options?: { allowDebugLoopbackCleartext?: boolean }
+) => ExpoConfig;
+
+const SYNTH_PDF = utf8Bytes(
+  "%PDF-1.4\n% SYNTH-PASSPORT-998877 / SYNTH-PNR-AB12CD\n1 0 obj << >> endobj\n%%EOF\n"
+);
+
+class NodeHostAeadCipher implements AeadCipherPort {
+  randomBytes(length: number): Uint8Array {
+    return new Uint8Array(crypto.randomBytes(length));
+  }
+
+  sha256Hex(data: Uint8Array | string): string {
+    return crypto.createHash("sha256").update(data).digest("hex");
+  }
+
+  encryptAes256Gcm(key: Uint8Array, plaintext: Uint8Array, aad: string): Uint8Array {
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv("aes-256-gcm", Buffer.from(key), iv);
+    cipher.setAAD(Buffer.from(aad, "utf-8"));
+    const ciphertext = Buffer.concat([cipher.update(Buffer.from(plaintext)), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return new Uint8Array(Buffer.concat([Buffer.from([0x01]), iv, tag, ciphertext]));
+  }
+
+  decryptAes256Gcm(key: Uint8Array, envelope: Uint8Array, aad: string): Uint8Array {
+    const buf = Buffer.from(envelope);
+    if (buf.length < 29 || buf[0] !== 0x01) {
+      throw new OfflineSecurityError("DECRYPTION_OR_INTEGRITY_FAILED", "Malformed AEAD envelope.");
+    }
+    const iv = buf.subarray(1, 13);
+    const tag = buf.subarray(13, 29);
+    const ciphertext = buf.subarray(29);
+    try {
+      const decipher = crypto.createDecipheriv("aes-256-gcm", Buffer.from(key), iv);
+      decipher.setAAD(Buffer.from(aad, "utf-8"));
+      decipher.setAuthTag(tag);
+      return new Uint8Array(Buffer.concat([decipher.update(ciphertext), decipher.final()]));
+    } catch {
+      throw new OfflineSecurityError("DECRYPTION_OR_INTEGRITY_FAILED", "AEAD auth failed.");
+    }
+  }
+}
+
+class InMemorySecureStorePort implements SecureStoreModulePort {
+  readonly WHEN_UNLOCKED_THIS_DEVICE_ONLY = 6;
+  readonly store = new Map<string, string>();
+  readonly observedOptions: SecureStoreOptions[] = [];
+
+  constructor(private readonly delayMs = 0) {}
+
+  private async tick(): Promise<void> {
+    if (this.delayMs > 0) {
+      await new Promise((r) => setTimeout(r, this.delayMs));
+    }
+  }
+
+  async isAvailableAsync(): Promise<boolean> {
+    return true;
+  }
+
+  async getItemAsync(key: string, options?: SecureStoreOptions): Promise<string | null> {
+    if (options) this.observedOptions.push(options);
+    await this.tick();
+    return this.store.get(key) ?? null;
+  }
+
+  async setItemAsync(key: string, value: string, options?: SecureStoreOptions): Promise<void> {
+    if (options) this.observedOptions.push(options);
+    await this.tick();
+    this.store.set(key, value);
+  }
+
+  async deleteItemAsync(key: string, options?: SecureStoreOptions): Promise<void> {
+    if (options) this.observedOptions.push(options);
+    await this.tick();
+    this.store.delete(key);
+  }
+}
+
+class NodeBackedExpoFileSystem implements ExpoFileSystemPort {
+  readonly documentDirectory: string;
+
+  constructor(private readonly rootDir: string) {
+    this.documentDirectory = `file://${rootDir.replace(/\\/g, "/")}/`;
+  }
+
+  private toFsPath(uri: string): string {
+    const stripped = uri.replace(/^file:\/\//, "");
+    return path.normalize(stripped);
+  }
+
+  async getInfoAsync(fileUri: string): Promise<ExpoFileInfo> {
+    const p = this.toFsPath(fileUri);
+    if (!fs.existsSync(p)) {
+      return { exists: false, isDirectory: false };
+    }
+    const stat = fs.statSync(p);
+    return { exists: true, isDirectory: stat.isDirectory() };
+  }
+
+  async makeDirectoryAsync(fileUri: string, options?: { intermediates?: boolean }): Promise<void> {
+    fs.mkdirSync(this.toFsPath(fileUri), { recursive: options?.intermediates ?? true });
+  }
+
+  async readAsStringAsync(
+    fileUri: string,
+    options?: { encoding?: "utf8" | "base64" }
+  ): Promise<string> {
+    const buf = fs.readFileSync(this.toFsPath(fileUri));
+    return options?.encoding === "base64" ? buf.toString("base64") : buf.toString("utf-8");
+  }
+
+  async writeAsStringAsync(
+    fileUri: string,
+    contents: string,
+    options?: { encoding?: "utf8" | "base64" }
+  ): Promise<void> {
+    const p = this.toFsPath(fileUri);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const buf =
+      options?.encoding === "base64"
+        ? Buffer.from(contents, "base64")
+        : Buffer.from(contents, "utf-8");
+    fs.writeFileSync(p, buf);
+  }
+
+  async moveAsync(options: { from: string; to: string }): Promise<void> {
+    const toPath = this.toFsPath(options.to);
+    fs.mkdirSync(path.dirname(toPath), { recursive: true });
+    fs.renameSync(this.toFsPath(options.from), toPath);
+  }
+
+  async deleteAsync(fileUri: string, options?: { idempotent?: boolean }): Promise<void> {
+    const p = this.toFsPath(fileUri);
+    if (!fs.existsSync(p)) {
+      if (options?.idempotent) return;
+      throw new Error(`Path does not exist: ${p}`);
+    }
+    fs.rmSync(p, { recursive: true, force: true });
+  }
+
+  async readDirectoryAsync(fileUri: string): Promise<string[]> {
+    return fs.readdirSync(this.toFsPath(fileUri));
+  }
+}
+
+describe("Isolated Native Android Closure Harness (ARCH-01 + OFFSEC-01 + DOC-00)", () => {
+  const tempDirs: string[] = [];
+
+  function makeTempDir(prefix: string): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir && fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("compiles withAndroidClosureSecurity plugin to enforce SQLCipher, allowBackup=false, data_extraction_rules, debug-only loopback, and FLAG_SECURE", async () => {
+    const projectRoot = makeTempDir("tp-expo-plugin-");
+    const androidRoot = path.join(projectRoot, "android");
+    const mainDir = path.join(androidRoot, "app", "src", "main");
+    const javaDir = path.join(mainDir, "java", "com", "travelpartner", "mobile");
+    fs.mkdirSync(javaDir, { recursive: true });
+
+    fs.writeFileSync(path.join(androidRoot, "gradle.properties"), "org.gradle.jvmargs=-Xmx2048m\n");
+    fs.writeFileSync(
+      path.join(mainDir, "AndroidManifest.xml"),
+      `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application android:name=".MainApplication" android:allowBackup="true" android:usesCleartextTraffic="true">
+    <activity android:name=".MainActivity" android:exported="true" />
+  </application>
+</manifest>
+`,
+      "utf-8"
+    );
+    fs.writeFileSync(
+      path.join(javaDir, "MainActivity.kt"),
+      `package com.travelpartner.mobile
+
+import android.os.Bundle
+import com.facebook.react.ReactActivity
+
+class MainActivity : ReactActivity() {
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(null)
+  }
+}
+`,
+      "utf-8"
+    );
+
+    const baseConfig: ExpoConfig = {
+      name: "TravelPartner",
+      slug: "travel-partner",
+      android: { package: "com.travelpartner.mobile" },
+    };
+
+    const modifiedConfig = withAndroidClosureSecurity(baseConfig, {
+      allowDebugLoopbackCleartext: true,
+    });
+    await compileModsAsync(modifiedConfig, {
+      projectRoot,
+      platforms: ["android"],
+    });
+
+    const gradleProps = fs.readFileSync(path.join(androidRoot, "gradle.properties"), "utf-8");
+    expect(gradleProps).toContain("expo.sqlite.useSQLCipher=true");
+
+    const manifest = fs.readFileSync(path.join(mainDir, "AndroidManifest.xml"), "utf-8");
+    expect(manifest).toContain('android:allowBackup="false"');
+    expect(manifest).toContain('android:fullBackupContent="@xml/tp_backup_rules"');
+    expect(manifest).toContain('android:dataExtractionRules="@xml/tp_data_extraction_rules"');
+    expect(manifest).toContain('android:networkSecurityConfig="@xml/tp_debug_network_security_config"');
+    expect(manifest).not.toContain('android:usesCleartextTraffic="true"');
+
+    const backupXml = fs.readFileSync(
+      path.join(mainDir, "res", "xml", "tp_backup_rules.xml"),
+      "utf-8"
+    );
+    expect(backupXml).toContain('<exclude domain="database" path="." />');
+    expect(backupXml).toContain('<exclude domain="sharedpref" path="." />');
+    expect(backupXml).toContain('<exclude domain="file" path="." />');
+
+    const extractionXml = fs.readFileSync(
+      path.join(mainDir, "res", "xml", "tp_data_extraction_rules.xml"),
+      "utf-8"
+    );
+    expect(extractionXml).toContain("<cloud-backup");
+    expect(extractionXml).toContain("<device-transfer>");
+    expect(extractionXml).toContain('<exclude domain="database" path="." />');
+
+    const netConfig = fs.readFileSync(
+      path.join(mainDir, "res", "xml", "tp_debug_network_security_config.xml"),
+      "utf-8"
+    );
+    expect(netConfig).toContain('<base-config cleartextTrafficPermitted="false" />');
+    expect(netConfig).toContain("127.0.0.1");
+    expect(netConfig).toContain("localhost");
+
+    const mainActivity = fs.readFileSync(path.join(javaDir, "MainActivity.kt"), "utf-8");
+    expect(mainActivity).toContain("import android.view.WindowManager");
+    expect(mainActivity).toContain("WindowManager.LayoutParams.FLAG_SECURE");
+
+    // Verify release mode omits debug loopback networkSecurityConfig while retaining all protections.
+    const releaseRoot = makeTempDir("tp-expo-plugin-release-");
+    const relAndroid = path.join(releaseRoot, "android");
+    const relMain = path.join(relAndroid, "app", "src", "main");
+    const relJava = path.join(relMain, "java", "com", "travelpartner", "mobile");
+    fs.mkdirSync(relJava, { recursive: true });
+    fs.writeFileSync(path.join(relAndroid, "gradle.properties"), "org.gradle.jvmargs=-Xmx2048m\n");
+    fs.writeFileSync(
+      path.join(relMain, "AndroidManifest.xml"),
+      `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application android:name=".MainApplication" android:allowBackup="true">
+    <activity android:name=".MainActivity" android:exported="true" />
+  </application>
+</manifest>
+`,
+      "utf-8"
+    );
+    fs.writeFileSync(
+      path.join(relJava, "MainActivity.kt"),
+      `package com.travelpartner.mobile
+import android.os.Bundle
+import com.facebook.react.ReactActivity
+class MainActivity : ReactActivity() {
+  override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState) }
+}
+`,
+      "utf-8"
+    );
+    const releaseBaseConfig: ExpoConfig = {
+      name: "TravelPartner",
+      slug: "travel-partner",
+      android: { package: "com.travelpartner.mobile" },
+    };
+    const releaseCfg = withAndroidClosureSecurity(releaseBaseConfig, {
+      allowDebugLoopbackCleartext: false,
+    });
+    await compileModsAsync(releaseCfg, { projectRoot: releaseRoot, platforms: ["android"] });
+    const relManifest = fs.readFileSync(path.join(relMain, "AndroidManifest.xml"), "utf-8");
+    expect(relManifest).toContain('android:allowBackup="false"');
+    expect(relManifest).not.toContain("networkSecurityConfig");
+    expect(
+      fs.existsSync(path.join(relMain, "res", "xml", "tp_debug_network_security_config.xml"))
+    ).toBe(false);
+  });
+
+  it("enforces ExpoSecureStoreKeyVault atomic provisioning, small-key cap, and ExpoSqlCipherAdapter PRAGMA key ordering", async () => {
+    const secureStore = new InMemorySecureStorePort(10);
+    const keyVault = new ExpoSecureStoreKeyVault(secureStore, { isHardwareBacked: true });
+
+    expect(keyVault.isHardwareBacked).toBe(true);
+    await expect(keyVault.assertHardwareAvailable()).resolves.toBe(true);
+    await expect(keyVault.setItem("tp.offsec.v1.too_big", "A".repeat(600))).rejects.toMatchObject({
+      code: "KEY_VAULT_PAYLOAD_TOO_LARGE",
+    });
+
+    // Concurrent setItemIfAbsent must converge on ONE winning key.
+    const [r1, r2] = await Promise.all([
+      keyVault.setItemIfAbsent("tp.offsec.v1.device_root_key", "key-winner-aaa"),
+      keyVault.setItemIfAbsent("tp.offsec.v1.device_root_key", "key-loser-bbb"),
+    ]);
+    expect(r1.value).toBe(r2.value);
+    expect(r1.created !== r2.created).toBe(true);
+    expect(secureStore.observedOptions.every((o) => o.keychainAccessible === 6)).toBe(true);
+
+    // SQLCipher adapter rejects invalid/SQL-injection keys and runs PRAGMA key FIRST.
+    const executedSql: string[] = [];
+    const fakeSqliteDb: ExpoSqliteDatabasePort = {
+      execAsync: async (sql: string) => {
+        executedSql.push(sql);
+      },
+      getFirstAsync: async <T>(sql: string): Promise<T | null> => {
+        executedSql.push(sql);
+        if (sql.includes("cipher_version")) {
+          return { cipher_version: "4.6.1 community" } as T;
+        }
+        if (sql.includes("integrity_check")) {
+          return { integrity_check: "ok" } as T;
+        }
+        return null;
+      },
+      getAllAsync: async <T>(): Promise<T[]> => [],
+      runAsync: async () => ({ changes: 1, lastInsertRowId: 1 }),
+      withExclusiveTransactionAsync: async (task) => {
+        await task(fakeSqliteDb as unknown as Parameters<typeof task>[0]);
+      },
+      closeAsync: async () => undefined,
+    };
+
+    await expect(
+      ExpoSqlCipherAdapter.openEncrypted({
+        dbName: "bad.db",
+        rawKeyHex: "not-hex'; DROP TABLE users;--",
+        openDatabase: async () => fakeSqliteDb,
+      })
+    ).rejects.toMatchObject({ code: "KEY_UNAVAILABLE" });
+
+    const validHex = "a".repeat(64);
+    const adapter = await ExpoSqlCipherAdapter.openEncrypted({
+      dbName: "tp_acct_123.db",
+      rawKeyHex: validHex,
+      openDatabase: async () => fakeSqliteDb,
+      verifyCipherVersion: true,
+    });
+    expect(executedSql[0]).toBe(`PRAGMA key = "x'${validHex}'";`);
+    expect(executedSql[1]).toBe("PRAGMA cipher_compatibility = 4;");
+    expect(await adapter.integrityCheck()).toBe("ok");
+    await adapter.closeAsync();
+    await expect(adapter.integrityCheck()).rejects.toMatchObject({ code: "VAULT_LOCKED" });
+  });
+
+  it("verifies ExpoEncryptedFileVault account isolation, wipe-journal crash recovery, and combined ARCH-01/OFFSEC-01/DOC-00 workflow", async () => {
+    const rootDir = makeTempDir("tp-native-closure-");
+    const cipher = new NodeHostAeadCipher();
+    const fsPort = new NodeBackedExpoFileSystem(rootDir);
+    const secureStore = new InMemorySecureStorePort();
+    const keyVault = new ExpoSecureStoreKeyVault(secureStore, { isHardwareBacked: false });
+
+    // 1. Test interrupted-wipe crash recovery on ExpoFileSystem port.
+    const crashVault = new ExpoEncryptedFileVault(fsPort, "acct-crash-test", keyVault, cipher);
+    await crashVault.unlock({ createIfMissing: true });
+    const blob = await crashVault.writeEncryptedBlob({
+      scopeId: "trip:crash",
+      documentId: "doc-crash-1",
+      content: SYNTH_PDF,
+    });
+    // Raw file on disk must never contain PDF header or synthetic secrets.
+    const rawDisk = fs.readFileSync(blob.blobUri.replace(/^file:\/\//, ""));
+    expect(rawDisk.includes(Buffer.from("%PDF-1.4"))).toBe(false);
+    expect(rawDisk.includes(Buffer.from("SYNTH-PASSPORT-998877"))).toBe(false);
+
+    // Seed a dummy SQLite DB + WAL + SHM under Expo SQLite dir to verify crash recovery purges them.
+    const crashDbBase = path.join(rootDir, "SQLite", crashVault.dbFilename);
+    fs.mkdirSync(path.dirname(crashDbBase), { recursive: true });
+    fs.writeFileSync(crashDbBase, "encrypted-db-placeholder");
+    fs.writeFileSync(`${crashDbBase}-wal`, "encrypted-wal-placeholder");
+    fs.writeFileSync(`${crashDbBase}-shm`, "encrypted-shm-placeholder");
+
+    await expect(
+      crashVault.wipeAccount("REMOTE_SESSION_REVOKED", { crashAt: "AFTER_KEY_DESTROY" })
+    ).rejects.toThrow(SimulatedCrashError);
+    await expect(crashVault.unlock({ createIfMissing: false })).rejects.toMatchObject({
+      code: "WIPE_PENDING_ACCESS_DENIED",
+    });
+    const recovered = await ExpoEncryptedFileVault.recoverPendingWipes(fsPort, keyVault);
+    expect(recovered.recoveredWipeIds).toHaveLength(1);
+    expect(recovered.remainingPendingWipes).toBe(0);
+    expect(fs.existsSync(crashVault.accountRootUri.replace(/^file:\/\//, ""))).toBe(false);
+    expect(fs.existsSync(crashDbBase)).toBe(false);
+    expect(fs.existsSync(`${crashDbBase}-wal`)).toBe(false);
+    expect(fs.existsSync(`${crashDbBase}-shm`)).toBe(false);
+
+    // 1b. Multi-account isolation on ExpoFileSystem port (distinct dirs & transplant rejection).
+    const acctAVault = new ExpoEncryptedFileVault(fsPort, "acct-iso-a", keyVault, cipher);
+    const acctBVault = new ExpoEncryptedFileVault(fsPort, "acct-iso-b", keyVault, cipher);
+    await Promise.all([
+      acctAVault.unlock({ createIfMissing: true }),
+      acctBVault.unlock({ createIfMissing: true }),
+    ]);
+    expect(acctAVault.accountRootUri).not.toBe(acctBVault.accountRootUri);
+    const blobA = await acctAVault.writeEncryptedBlob({
+      scopeId: "trip:shared",
+      documentId: "doc-a",
+      content: SYNTH_PDF,
+    });
+    const blobB = await acctBVault.writeEncryptedBlob({
+      scopeId: "trip:shared",
+      documentId: "doc-b",
+      content: utf8Bytes("%PDF-1.4\n% BRAVO\n%%EOF\n"),
+    });
+    // Transplant Account A's encrypted .enc file over Account B's blob -> AAD/key mismatch.
+    fs.copyFileSync(
+      blobA.blobUri.replace(/^file:\/\//, ""),
+      blobB.blobUri.replace(/^file:\/\//, "")
+    );
+    await expect(
+      acctBVault.readEncryptedBlob({
+        scopeId: "trip:shared",
+        cacheId: blobB.cacheId,
+        expectedSha256: blobB.sha256,
+      })
+    ).rejects.toMatchObject({ code: "DECRYPTION_OR_INTEGRITY_FAILED" });
+    await acctAVault.wipeAccount("LOGOUT");
+    await acctBVault.wipeAccount("LOGOUT");
+
+    // 2. Run combined ARCH-01 + OFFSEC-01 + DOC-00 native workflow with strict offline API isolation.
+    let apiReachable = true;
+    let offlineRequestAttempts = 0;
+    const syncedTrips = new Map<string, Record<string, unknown>>();
+    const vaultDocs = new Map<
+      string,
+      { owner: string; bytes: Uint8Array; revoked: boolean; grantToken: string }
+    >();
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (!apiReachable) {
+        offlineRequestAttempts += 1;
+        throw new TypeError("Network request failed (API isolated offline)");
+      }
+      const headers = new Headers(init?.headers);
+      const auth = headers.get("authorization") ?? "";
+
+      if (url.endsWith("/api/v1/me")) {
+        return new Response(JSON.stringify({ subject: "closure-user-alpha" }), { status: 200 });
+      }
+      if (url.includes("/_spike/sync/changes")) {
+        return new Response(
+          JSON.stringify({
+            protocol_version: 1,
+            entitlement_events: [],
+            next_control_cursor: "0:0",
+            changes: [],
+            next_cursor: "0:0",
+            has_more: false,
+            server_time: new Date().toISOString(),
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/_spike/sync/commands") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as {
+          operation_id: string;
+          entity_id: string;
+          scope_id?: string;
+          payload: { title: string; destination: string; notes: string };
+        };
+        const nowIso = new Date().toISOString();
+        const scopeId = body.scope_id ?? `trip:${body.entity_id}`;
+        const serverTrip = {
+          id: body.entity_id,
+          scope_id: scopeId,
+          title: body.payload.title,
+          destination: body.payload.destination,
+          notes: body.payload.notes,
+          version: 1,
+          deleted_at: null,
+          updated_at: nowIso,
+        };
+        syncedTrips.set(body.entity_id, serverTrip);
+        return new Response(
+          JSON.stringify({
+            operation_id: body.operation_id,
+            replayed: false,
+            entity_id: body.entity_id,
+            scope_id: scopeId,
+            version: 1,
+            change_seq: 1,
+            deleted_at: null,
+            server_trip: serverTrip,
+            applied_at: nowIso,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/_spike/v1/vault/documents") && init?.method === "POST") {
+        const docId = "doc-closure-001";
+        vaultDocs.set(docId, {
+          owner: auth,
+          bytes: new Uint8Array(init.body as Buffer),
+          revoked: false,
+          grantToken: "grant-closure-token-1",
+        });
+        return new Response(JSON.stringify({ document_id: docId }), { status: 201 });
+      }
+      if (url.includes("/_spike/v1/vault/documents/")) {
+        const match = /\/documents\/([^/?]+)/.exec(url);
+        const docId = match?.[1] ?? "";
+        const doc = vaultDocs.get(docId);
+        if (!doc || doc.owner !== auth) {
+          return new Response(
+            JSON.stringify({ code: "FORBIDDEN", detail: "You do not have permission." }),
+            { status: 403 }
+          );
+        }
+        if (url.includes("/access-grant")) {
+          return new Response(JSON.stringify({ grant_token: doc.grantToken }), { status: 200 });
+        }
+        if (url.includes("/revoke")) {
+          doc.revoked = true;
+          return new Response(JSON.stringify({ status: "DELETED" }), { status: 200 });
+        }
+        if (url.includes("/download")) {
+          if (doc.revoked || headers.get("x-vault-grant") !== doc.grantToken) {
+            return new Response(JSON.stringify({ code: "FORBIDDEN" }), { status: 403 });
+          }
+          return new Response(Buffer.from(doc.bytes), { status: 200 });
+        }
+      }
+      return new Response("Not found", { status: 404 });
+    };
+
+    const sqliteDir = path.join(rootDir, "sqlite");
+    fs.mkdirSync(sqliteDir, { recursive: true });
+    const openRealHostSqlite = async (dbName: string): Promise<SpikeSqliteAdapter> =>
+      RealSqliteBridgeAdapter.open(path.join(sqliteDir, dbName));
+
+    const result = await runNativeClosureWorkflow({
+      baseUrl: "http://127.0.0.1:8000",
+      accountId: "acct-closure-alpha",
+      accessToken: "token-alpha",
+      otherAccountToken: "token-bravo",
+      syntheticPdfBytes: SYNTH_PDF,
+      keyVault,
+      fileSystem: fsPort,
+      cipher,
+      openSqlCipherDb: (dbName) => openRealHostSqlite(dbName),
+      fetchImpl: mockFetch,
+      setApiReachable: async (reachable) => {
+        apiReachable = reachable;
+      },
+    });
+
+    expect(result.signedInSubject).toBe("closure-user-alpha");
+    expect(result.badgeAfterOfflineRestart).toBe("Pending sync");
+    expect(result.badgeAfterOnlineSync).toBe("Synced");
+    expect(result.offlineReadAfterSecondRestartTitle).toBe("Kyoto Offline Closure Trip");
+    expect(result.vaultRevokeInvalidatedGrant).toBe(true);
+    expect(offlineRequestAttempts).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(result.redactedTelemetryEvents)).not.toContain("token-alpha");
+    expect(JSON.stringify(result.redactedTelemetryEvents)).not.toContain("SYNTH-PASSPORT-998877");
+  });
+
+  it("fail-closed combined evidence validator rejects host/prebuild/emulator records and missing hardware security checks", () => {
+    const completePhysicalRecord: CombinedAndroidClosureEvidenceRecord = {
+      executionMode: "PHYSICAL_ANDROID_DEVICE",
+      deviceSerial: "R5CR123456A",
+      manufacturer: "Samsung",
+      model: "SM-S911B",
+      androidRelease: "14",
+      apiLevel: 34,
+      buildFingerprint: "samsung/dm1qxxx/dm1q:14/UP1A/S911BXXU:user/release-keys",
+      applicationId: "com.travelpartner.mobile",
+      apkSha256: "a".repeat(64),
+      keystoreAuthVerified: true,
+      apiForwardingRemovedDuringOfflinePhases: true,
+      offlinePhaseBackendRequestCount: 0,
+      offlineCreateColdRestartVerified: true,
+      onlineSyncRlsVerified: true,
+      offlineReadAfterColdRestartVerified: true,
+      logcatJwtLeakCount: 0,
+      serverLogJwtLeakCount: 0,
+      matchedCorrelationIds: ["mob-sync-1"],
+      talkBackVerified: true,
+      fontScale200Verified: true,
+      secureStoreHardwareAvailable: true,
+      keystoreKeySurvivedForceStop: true,
+      sqlcipherCipherVersion: "4.6.1 community",
+      sqlcipherHeaderNotPlaintextSqlite: true,
+      sqlcipherPlaintextLeakCount: 0,
+      encryptedCachePlaintextLeakCount: 0,
+      multiAccountIsolationVerifiedOnDevice: true,
+      logoutAndRevocationWipeVerifiedOnDevice: true,
+      interruptedWipeRecoveryVerifiedAfterForceStop: true,
+      apkManifestAllowBackupFalse: true,
+      apkManifestDataExtractionRulesPresent: true,
+      apkManifestNoGlobalCleartext: true,
+      flagSecureAppSwitcherVerified: true,
+      doc00UploadDownloadIdorRevokeVerified: true,
+      logcatSensitiveSecretLeakCount: 0,
+      serverLogSensitiveSecretLeakCount: 0,
+    };
+
+    expect(validateCombinedAndroidClosureEvidence(completePhysicalRecord)).toEqual({
+      valid: true,
+      errors: [],
+    });
+
+    // Rejects PREBUILD_CONFIG_ONLY / HOST_JEST_ONLY / ANDROID_EMULATOR.
+    for (const badMode of [
+      "PREBUILD_CONFIG_ONLY",
+      "HOST_JEST_ONLY",
+      "ANDROID_EMULATOR",
+      "METRO_BUNDLE_EXPORT_ONLY",
+    ] as const) {
+      const check = validateCombinedAndroidClosureEvidence({
+        ...completePhysicalRecord,
+        executionMode: badMode,
+      });
+      expect(check.valid).toBe(false);
+      expect(check.errors).toContain(`NON_PHYSICAL_DEVICE_EVIDENCE_REJECTED:${badMode}`);
+    }
+
+    // Rejects plaintext SQLite header, missing allowBackup=false, missing FLAG_SECURE, and logcat leaks.
+    const failedSecurity = validateCombinedAndroidClosureEvidence({
+      ...completePhysicalRecord,
+      sqlcipherHeaderNotPlaintextSqlite: false,
+      apkManifestAllowBackupFalse: false,
+      flagSecureAppSwitcherVerified: false,
+      logcatSensitiveSecretLeakCount: 1,
+    });
+    expect(failedSecurity.valid).toBe(false);
+    expect(failedSecurity.errors).toContain("AC-HD-02:SQLITE_HEADER_STILL_PLAINTEXT");
+    expect(failedSecurity.errors).toContain("AC-HD-05:APK_ALLOW_BACKUP_NOT_FALSE");
+    expect(failedSecurity.errors).toContain("AC-HD-06:FLAG_SECURE_APP_SWITCHER_NOT_VERIFIED");
+    expect(failedSecurity.errors).toContain("AC-HD-08:LOGCAT_SENSITIVE_LEAK_DETECTED");
+  });
+});
