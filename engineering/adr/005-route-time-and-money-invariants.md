@@ -2,14 +2,14 @@
 
 | Attribute | Value |
 | --- | --- |
-| Date / Version | `2026-12-02` / `v0.5 (Draft — Partial)` |
-| Status | **Draft / Partial (`TIME-01` locally accepted; `ROUTE-01` hardened & ready for re-review; pending `MONEY-01` before finalization)** |
+| Date / Version | `2026-12-03` / `v1.0 (Proposed — Locally Verified)` |
+| Status | **Proposed / Locally Verified (`ROUTE-01`, `TIME-01`, and `MONEY-01` all verified locally; ready for acceptance)** |
 | Owners | Backend + Mobile + Technical Architect |
-| Spikes / Evidence | `ROUTE-01`, `TIME-01` — [ROUTE-01 & TIME-01 Evidence Report](../spikes/route-01-time-01-evidence.md), [Spike Plan](../spikes/route-01-time-01-plan.md); **`MONEY-01` pending** |
-| Related | [ADR-003](003-postgres-rls-and-data-access.md), [ADR-004](004-sync-protocol-and-offline-engine.md), `R1.1 Explore & Plan`, `R1.2 Execute Solo`, `R1.3 Vault/Money/Reminder` |
+| Spikes / Evidence | `ROUTE-01` & `TIME-01` — [ROUTE-01 & TIME-01 Evidence Report](../spikes/route-01-time-01-evidence.md), [Plan](../spikes/route-01-time-01-plan.md); `MONEY-01` — [MONEY-01 Evidence Report](../spikes/money-01-evidence.md), [Plan](../spikes/money-01-plan.md) |
+| Related | [ADR-003](003-postgres-rls-and-data-access.md), [ADR-004](004-sync-protocol-and-offline-engine.md), `R1.1 Explore & Plan`, `R1.2 Execute Solo`, `R1.3 Vault/Money/Reminder`, R2 `MONEY-02` |
 
-> [!IMPORTANT]
-> This ADR records verified findings for **`ROUTE-01`** (Section 2) and **`TIME-01`** (Section 3). **Section 4 (`MONEY-01`) is intentionally incomplete and must be completed and verified before finalizing or accepting `ADR-005`.**
+> [!NOTE]
+> All three pure-domain Gate A discovery spikes (`ROUTE-01`, `TIME-01`, and `MONEY-01`) share the identical architectural pattern — framework-free Python 3.14 domain kernels paired with offline TypeScript preview mirrors validated against versioned JSON conformance fixtures — so their invariants remain consolidated in `ADR-005` rather than splitting into separate ADRs. **`GATE-A-PASSED` remains NOT PASSED** pending hardware-gated `ARCH-01` physical-device validation (`ADR-002`) and `OFFSEC-01` / `DOC-00` (`ADR-006`).
 
 ## 1. Context and Decision Drivers
 
@@ -18,7 +18,7 @@ TravelPartner's R1 Solo planning and execution engine requires domain invariants
 - **Structural route integrity (`ROUTE-01`)**: Multi-stop trips are transactional aggregates — never flat lists of places. Structural mutations must maintain exact `N - 1` inter-leg transit continuity, distinguish Main Stops (including 0-night stops), Day-Trips, Transit Waypoints, and overnight transits, enforce a strict two-phase `Preview -> Apply` contract, and never silently mutate or delete `HardBooking`s.
 - **Multi-timezone temporal accuracy (`TIME-01`)**: International itineraries span DST boundaries, half-hour/quarter-hour offsets, International Date Line crossings, pre-dated `Day 1..N` drafts, changing device timezones, and future IANA `tzdb` updates. Using a single UTC timestamp column for every item causes silent schedule drift and broken reminders.
 - **Cross-language conformance without shared runtime code**: Backend Python 3.14 is authoritative, while mobile TypeScript executes optimistic local previews offline (`ADR-004`). Both sides implement the same versioned rule specification and verify parity against shared versioned JSON conformance fixtures (`conformance_vectors_v1.json`) rather than embedding a shared runtime VM.
-- **Monetary precision & budget integrity (`MONEY-01`)**: Deferred to the next Sprint 0 spike (`Section 4`).
+- **Monetary precision & budget integrity (`MONEY-01`)**: Multi-currency trips involve 0-, 2-, and 3-decimal currencies, high-nominal currencies (`VND`), changing FX rates, multi-level route estimates, confirmed bookings, and actual expenses/refunds. IEEE-754 floating-point math, retroactive FX recomputation, or collapsing baseline/forecast/actual into a single mutable total causes silent penny drift, historical ledger corruption, and double-counted budgets.
 
 ## 2. Decision — `ROUTE-01`: Route Aggregate, `N-1` Continuity, and Two-Phase Structural Preview
 
@@ -90,24 +90,67 @@ TravelPartner's R1 Solo planning and execution engine requires domain invariants
    - `preview_materialize_trip_dates` inspects all `RELATIVE_DAY` items non-destructively, validating `1 <= day_index <= total_days` (`out_of_range_item_ids` sets `can_apply_directly = False` and blocks apply with `RELATIVE_DAY_OUT_OF_TRIP_RANGE`), surfacing `UNRESOLVED_DST_TIME` diagnostics and out-of-range `HardBooking` conflicts, and binding **every** applied semantic field (`title`, `day_index`, `leg_id`, `target_basis`, `duration_minutes`, `is_hard_booking`, `resolutions`, `existing_hard_bookings`, `tzdb_version`) into the RFC 8785 JCS `preview_hash` before `apply_materialize_trip_dates` commits materialized events with `tzdb_version`.
    - `audit_tzdb_upgrade` re-evaluates stored events against a newer `TzProvider` **without mutating source records**: flags `FIXED_LOCAL_UTC_SHIFT` (reminder reschedule required), `FIXED_LOCAL_BECAME_AMBIGUOUS` / `FIXED_LOCAL_BECAME_NONEXISTENT` (user review required, while suppressing false positives when an already-disambiguated fold/offset/UTC still matches!), and `FIXED_INSTANT_LOCAL_DISPLAY_SHIFT` (UTC instant preserved, local display drift flagged for review).
 
-## 4. `MONEY-01`: Monetary Precision, FX Snapshots & Budget Views — **[PENDING `MONEY-01`]**
+## 4. Decision — `MONEY-01`: Minor-Unit Precision, Immutable FX Snapshots & Three-View Budget Integrity
 
-> [!WARNING]
-> **Not yet executed or verified.** This section is reserved for the upcoming **`MONEY-01`** Sprint 0 spike (minor-unit integer storage, string decimal serialization, 0/2/3-decimal currencies, deterministic rounding, immutable FX snapshots, and three-view baseline/forecast/actual budget anti-double-counting including `EC-01.1` set-once `UNSET -> SET` baseline). **Do not accept or finalize `ADR-005` until `MONEY-01` passes and completes this section.**
+### 4.1. Exact Minor-Unit Storage, Versioned Currency Metadata & Canonical Decimal-String Wire Contract
 
-## 5. Consequences, Evidence & Rollback Path (Draft for `ROUTE-01` & `TIME-01`)
+1. **Zero Floating Point Anywhere for Money**:
+   - Domain values store exact integer minor units (`amount_minor: int` in Python; `bigint` in TypeScript; `BIGINT` in PostgreSQL) paired with an uppercase ISO-4217 currency code and explicit `currency_registry_version` (`iso4217-subset/v1`).
+   - Constructors and parsers fail closed on IEEE-754 `float` / JS `number`, booleans (`bool`), `NaN`/`Infinity`, scientific notation (`1e5`), leading zeros (`01.00`), negative zero (`-0.00`), trailing newlines (`\A...\Z`), unknown currency codes, and excess fractional digits beyond the currency's scale (`INVALID_DECIMAL_SCALE`).
+   - Arithmetic remains 100% lossless above IEEE-754 `Number.MAX_SAFE_INTEGER` (`2^53 - 1 = 9,007,199,254,740,991`) in both Python `int` and TypeScript `BigInt`, never coercing monetary amounts or ratio basis points into JS `number`.
+2. **Versioned ISO-4217 Currency Registry (0-, 2-, and 3-Decimal Scales)**:
+   - Currency minor-unit exponents are resolved strictly from a versioned registry (`CURRENCY_REGISTRY_VERSION = "iso4217-subset/v1"`): **0-decimal** (`VND`, `JPY`, `KRW`), **2-decimal** (`USD`, `EUR`, `SGD`, `THB`, `GBP`, `AUD`, `CAD`, `CHF`, `CNY`, `HKD`, `TWD`), and **3-decimal** (`KWD`, `BHD`, `OMR`, `JOD`, `TND`).
+   - OpenAPI / JSON wire payloads serialize all monetary amounts (`"1650000"`, `"12.50"`, `"1.250"`, `"-0.05"`) and FX rates (`"165"`, `"0.00001205"`) strictly as **canonical decimal strings**.
+3. **Strict Currency-Mismatch Guard**:
+   - Direct addition, subtraction, or comparison across distinct currencies or mismatched registry versions fails closed with `CURRENCY_MISMATCH` / `CURRENCY_REGISTRY_MISMATCH`; all cross-currency aggregations require explicit conversion through an `FxRateSnapshot`.
 
-### Verified Local Evidence (`2026-12-02`)
+### 4.2. Immutable FX Snapshots, Exact Rational Rounding & Historical Immutability
 
-Full reproducible outputs are documented in [ROUTE-01 & TIME-01 Evidence Report](../spikes/route-01-time-01-evidence.md):
+1. **Immutable `FxRateSnapshot` Provenance & PostgreSQL Precision Alignment**:
+   - Every conversion captures an immutable `FxRateSnapshot` recording `snapshot_id`, `base_currency`, `quote_currency`, strictly positive canonical decimal-string `rate`, `source_type` (`PROVIDER_REFERENCE` | `MANUAL_OVERRIDE` | `CARD_STATEMENT` | `CASH_EXCHANGE`), `source_ref`, strict UTC ISO-8601 `observed_at_utc`, explicit `rounding_mode` (default `ROUND_HALF_EVEN`; also supporting `ROUND_HALF_UP` and `ROUND_DOWN`), and `currency_registry_version`.
+   - Rate validation enforces `<= 12` integer digits and `<= 12` fractional digits (matching PostgreSQL `NUMERIC(24, 12)` cleanly without DB overflow) and requires unit rate `1` on identity pairs (`base_currency == quote_currency`, failing closed with `IDENTITY_FX_RATE_MUST_BE_ONE` otherwise).
+2. **Exact Rational Integer Conversion (Identical Across Python & TypeScript)**:
+   - Given `amount_minor` at scale `s_b`, rate `r_num / 10^s_r`, and target scale `s_q`, conversion computes `numerator = amount_minor * r_num * 10^s_q` over `denominator = 10^(s_b + s_r)` in arbitrary-precision integer arithmetic and applies symmetric rounding around zero (`round_rational`) matching 80-digit `Decimal.quantize` bit-for-bit across all `(0, 2, 3) -> (0, 2, 3)` scale pairs and negative refund ties.
+3. **Historical Immutability vs. Explicit Read-Only Revalued View (`BR-07.1`, `AC-07.8`)**:
+   - Recorded `Expense` and `Refund` entries freeze their `fx_snapshot` and `trip_currency_amount_minor` permanently. Newer reference FX rates **never** retroactively mutate historical ledger entries; user-requested FX revaluation produces a separate read-only `RevaluedActualView` reporting `historical_actual_net_minor`, `revalued_actual_net_minor`, and `fx_revaluation_delta_minor` while leaving ledger records untouched.
 
-- **Python pure-domain verification**: `31` new `ROUTE-01` & `TIME-01` tests (`22` `ROUTE-01` + `9` `TIME-01`; `213` total backend fast tests passed in `9.32s`), including `500` seeded randomized multi-step route command sequences (`>= 2,500` commands, `>= 1,000` accepted transitions) enforcing non-truncated stay spans, overnight transit gaps, pre-stay/post-stay boundary movement windows (`AC-ST02`), complete partial/competing transit-reuse preview projections, promoted Day-Trip booking/activity remapping (`BR-04.17`), shifted-timeline booking protection, and strict chronological leg/transit/Day-Trip monotonicity, `1,000` randomized IANA round-trips across `19` curated zones, and `14,400` exhaustive minute-by-minute DST transition probes across `5` Northern/Southern/half-hour/quarter-hour zones, plus AST verification of zero framework imports.
-- **Cross-language Python <-> TypeScript conformance**: `4` mobile Jest conformance tests (`42` total mobile Jest tests across `6` suites passed in `9.50s`, `tsc --noEmit` exit `0`) executing the shared `conformance_vectors_v1.json` fixture (including negative transit option-selection and option-overnight vectors) with byte-identical RFC 8785 JCS SHA-256 digests, route validation, DST gap/fold probing, and date-line spans.
-- **Zero production pollution**: `contracts/openapi.json`, `backend/uv.lock`, `apps/mobile/pnpm-lock.yaml`, and the production Android Metro/Hermes JS bundle (`1196` modules, `3,575,369` bytes, unchanged hash `a9fa0893586a31aa69cb685d09b2fbec`) remain completely untouched.
+### 4.3. Four-Level Candidate Route Cost Rollup & Three-View Anti-Double-Counting Budget Engine
+
+1. **Four-Level Candidate Route Rollup (`BR-01.5`, `BR-01.12`, `AC-01.1`, `AC-01.4`, `AC-01.9`)**:
+   - Estimates roll up across four explicit levels with line-level provenance (`source_ref_id`): **Destination** (`DESTINATION_MAIN_STOP` + `DESTINATION_DAY_TRIP`, rejecting independent Day-Trip lodging), **Internal Transit**, **Country Visa** (rejecting duplicate base visa lines per country while allowing explicit `is_reentry_surcharge = True` per `EC-01.5`), and **Trip-Level** (boundary transits, main ticket, insurance, contingency).
+   - Lines scale deterministically by unit basis (`GROUP_FLAT`, `PER_PERSON`, `PER_PERSON_PER_DAY`, `PER_ROOM_PER_NIGHT` via `ceil(travelers / room_capacity) * nights`, `PER_VEHICLE_OR_TRIP` via `ceil(travelers / vehicle_capacity) * trips`), apply **multiply-in-source-currency-then-convert-once** to cap rounding drift at `<= 0.5` minor unit per line, zero out `included_in_main_ticket = True` transits (`AC-01.9`), and compare candidates against the Anchor by group total, per-person, and per-person-per-day deltas in trip currency.
+2. **Three Strictly Separate Budget Views (`BR-01.9`, `EC-01.1`, `BR-07.13`, `AC-07.7`)**:
+   - **View 1 — `InitialTargetBaseline`**: Locked at first standard `FinalizeCandidateRoute` (`status = "SET"`). Under **`EC-01.1` Known-Route Shortcut**, baseline initializes to `status = "UNSET"` and `initial_target_budget_minor = None` (never `0`), suppressing baseline variance percentages (`None`), transitions **set-once** `UNSET -> SET` upon the first confirmed complete estimate (`confirm_initial_complete_estimate`, including any already-confirmed standalone bookings), and fails closed (`BASELINE_ALREADY_SET`) on any subsequent overwrite attempt.
+   - **View 2 — `CurrentForecast` (Monotonic `forecast_revision`)**: Every post-baseline estimate or booking update increments `forecast_revision` and appends an immutable `ForecastRevisionSnapshot` without altering `Baseline`. Active `CONFIRMED` bookings **replace** their linked `Estimate` component (`AC-07.7`; multiple confirmed bookings linked to one estimate replace it once, and full cancellation falls back cleanly to the active estimate); linking a confirmed booking to an `included_in_main_ticket = True` estimate fails closed (`BOOKING_LINKED_TO_INCLUDED_TRANSIT`); and `Expense`/`Refund` records linked to a booking or estimate **never** enter `CurrentForecast`.
+   - **View 3 — `ActualSpending` & Exact Integer `EC-07.2` Alerts**: Computed strictly from non-deleted `Expense` (`> 0`) and linked `Refund` (`< 0`) ledger records using their immutable FX snapshots, with independent per-Leg, per-Country, and Trip-level rollups. Progress alerts (`OK < 80%`, `WARNING_80 >= 80%`, `EXCEEDED_100 >= 100%`, `UNAVAILABLE` when `forecast <= 0`) use exact integer cross-multiplication (`actual * 100 >= forecast * 80`) and **never** block recording new expenses.
+
+### 4.4. Linked Refunds, Audit Preservation, Solo Privacy & Foundational Split Primitive
+
+1. **Linked Refunds, Edit/Delete Audit Trails & Privacy (`BR-07.5`, `BR-07.6`, `BR-07.8`, `AC-07.9`)**:
+   - Refunds must target an active non-refund `Expense` and carry their own refund-date `FxRateSnapshot`, preserving real FX gain/loss on full same-currency refunds while capping over-refunds across both same-currency and mixed-currency combinations (re-checked on `edit_expense`).
+   - Edits append immutable before/after `ExpenseAuditEvent` entries; soft-deletes require explicit cascading when active child refunds exist and preserve tombstones in audit history while excluding deleted records from `ActualSpending`.
+   - Solo trips fail closed (`ACCESS_DENIED`) for non-owner viewers (`AC-07.9`), and `PERSONAL_PRIVATE` entries are strictly invisible to and non-inferable by other viewers (`BR-07.2`, `AC-07.5`).
+2. **Foundational Deterministic Remainder-Conserving Splits (`BR-07.7`, `AC-07.2`)**:
+   - `split_equal`, `split_by_weights`, `split_by_percentages` (requiring exact `100%` sum with `<= 6` fractional digits), and `split_by_exact_amounts` use largest-remainder distribution on `abs(total_minor)` with `(descending remainder, payer_id first, ascending participant_id)` tie-breaking over positive-weight participants only, re-applying sign to guarantee exact conservation (`sum(shares) == total`), quota bound (`|share - exact| < 1` minor unit), and exact refund negation symmetry (`split(-X) == -split(X)`).
+   - **R2 Scope Boundary**: Multi-member Group Cash Pools (`Quỹ chung`), cross-debt graph simplification, settlement lifecycle (`Proposed / Paid / Confirmed / Disputed`), and post-settlement reversals remain explicitly deferred to **`MONEY-02` (R2 discovery)**.
+
+## 5. Consequences, Verified Evidence & Rollback Path
+
+### Verified Local Evidence (`2026-12-02` – `2026-12-03`)
+
+Full reproducible outputs are documented in [ROUTE-01 & TIME-01 Evidence Report](../spikes/route-01-time-01-evidence.md) and [MONEY-01 Evidence Report](../spikes/money-01-evidence.md):
+
+- **Python pure-domain verification**: `42` spike verification tests (`22` `ROUTE-01` + `9` `TIME-01` + `11` `MONEY-01`; `224` total backend fast tests passed in `9.67s`, Ruff `97` files clean, `mypy` `94` files clean on both Linux and Windows), covering:
+  - `ROUTE-01`: `500` seeded randomized multi-step route command sequences (`>= 2,500` commands, `>= 1,000` accepted transitions) enforcing `N - 1` continuity, non-truncated stay spans, overnight transit gaps, pre-stay/post-stay boundary movement windows (`AC-ST02`), complete partial/competing transit-reuse preview projections, promoted Day-Trip booking/activity remapping (`BR-04.17`), shifted-timeline `HardBooking` protection, and strict chronological monotonicity.
+  - `TIME-01`: `1,000` randomized IANA round-trips across `19` curated zones and `14,400` exhaustive minute-by-minute DST transition probes across `5` Northern/Southern/half-hour/quarter-hour zones.
+  - `MONEY-01`: `1,000` randomized cross-scale FX conversions verified against an independent 80-digit `Decimal` oracle, `1,000` randomized remainder-conserving split cases (proving conservation, quota bound, and exact refund negation symmetry), `500` randomized 12-step three-view budget state-machine sequences (`6,000` transitions), and AST verification confirming zero framework/DB/SDK imports across all three prototypes.
+- **Cross-language Python <-> TypeScript conformance**: `9` mobile Jest conformance tests (`4` `ROUTE-01`/`TIME-01` + `5` `MONEY-01` `BigInt`; `47` total mobile Jest tests across `7` suites passed in `16.05s`, `tsc --noEmit` exit `0`) executing `conformance_vectors_v1.json` and `money_conformance_vectors_v1.json` (both positive and negative vectors) with 100% byte-identical parity.
+- **Zero production pollution**: `contracts/openapi.json`, `backend/uv.lock`, `apps/mobile/pnpm-lock.yaml`, and the production Android Metro/Hermes JS bundle (`1196` modules, `3,575,368` bytes, unchanged hash `a9fa0893586a31aa69cb685d09b2fbec`) remain completely untouched.
 
 ### Trade-offs, Production Obligations & Rollback Path
 
-- **Dual-language rule maintenance**: Implementing preview logic in both Python and TypeScript avoids shipping a cross-language runtime bridge but requires maintaining shared versioned conformance fixtures (`conformance_vectors_v*.json`) in CI for every rule-set bump (`RULE_SET_VERSION`). Any preview mismatch safely fails closed on sync via `409 REPREVIEW_REQUIRED` (`ADR-004`).
+- **Dual-language rule maintenance**: Implementing pure-domain preview logic in both Python and TypeScript avoids shipping a cross-language runtime bridge but requires maintaining shared versioned conformance fixtures (`conformance_vectors_v*.json`, `money_conformance_vectors_v*.json`) in CI for every rule-set or currency-registry bump. Any offline preview drift safely fails closed on sync via `409 REPREVIEW_REQUIRED` (`ADR-004`).
+- **Database & API contract obligations for R1 slices**: Production migrations must store monetary minor units as PostgreSQL `BIGINT`, FX rates as `NUMERIC(24, 12)` (`CHECK (rate > 0)`), currency registry versions alongside currency codes, immutable FX snapshot FKs on `Expense`/`Refund`/`Booking`/`Estimate` records, and serialize all OpenAPI amounts/rates strictly as canonical decimal strings (`type: string`).
 - **Tzdb deployment hygiene**: Production containers and CI images must keep `tzdata` updated on a tracked cadence and run `audit_tzdb_upgrade` via a background job (`JOB-01`) whenever `tzdb_version` advances so destination-local reminders stay accurate without silent source mutation.
-- **Prototype disposition**: `backend/tests/unit/spike_route_time_01/` and `apps/mobile/tests/spike_route_time_01/` stay strictly test-isolated until `GATE-A-PASSED` and `R1.1 Explore & Plan`, when the verified domain kernels will be promoted into production `backend/src/travel_partner/modules/route/` and `apps/mobile/src/domain/` alongside real persistence and OpenAPI contracts.
-- **Rollback path**: Because `ROUTE-01` and `TIME-01` are currently isolated pure-domain prototypes with zero production schema or API coupling, reversing or splitting `ADR-005` (e.g., into separate Route/Time and Money ADRs if `MONEY-01` reveals distinct trade-offs) carries zero migration or runtime rollback risk.
+- **Prototype disposition**: `backend/tests/unit/spike_route_time_01/`, `apps/mobile/tests/spike_route_time_01/`, `backend/tests/unit/spike_money_01/`, and `apps/mobile/tests/spike_money_01/` stay strictly test-isolated until `GATE-A-PASSED` and `R1.1` / `R1.3`, when the verified domain kernels will be promoted into production `backend/src/travel_partner/modules/` and `apps/mobile/src/domain/` alongside real persistence and OpenAPI contracts.
+- **Rollback path**: Because `ROUTE-01`, `TIME-01`, and `MONEY-01` are currently isolated pure-domain prototypes with zero production schema or API coupling, revising any invariant or splitting `ADR-005` prior to `R1.1` carries zero migration or runtime rollback risk.
