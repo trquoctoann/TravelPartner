@@ -6,6 +6,7 @@ import path from "node:path";
 import { compileModsAsync } from "@expo/config-plugins";
 import type { ExpoConfig } from "@expo/config-types";
 import type { SecureStoreOptions } from "expo-secure-store";
+import type { SQLiteRunResult } from "expo-sqlite";
 
 import { RealSqliteBridgeAdapter } from "../spike_arch_sync_01/realSqliteAdapter";
 import type { SpikeSqliteAdapter } from "../spike_arch_sync_01/sqliteTypes";
@@ -22,7 +23,6 @@ import {
   ExpoSecureStoreKeyVault,
   ExpoSqlCipherAdapter,
   type ExpoSqliteDatabasePort,
-  type ExpoSqliteTransactionPort,
   type SecureStoreModulePort,
   runNativeClosureWorkflow,
   utf8Bytes,
@@ -96,6 +96,15 @@ class InMemorySecureStorePort implements SecureStoreModulePort {
     }
   }
 
+  /**
+   * Mirrors Expo Android `SecureStoreModule.kt` (`DEFAULT_KEYSTORE_ALIAS = "key_v1"`),
+   * where omitted `keychainService` and explicit `"key_v1"` address the exact same backing slot.
+   */
+  private storageKey(key: string, options?: SecureStoreOptions): string {
+    const service = options?.keychainService || "key_v1";
+    return `${service}-${key}`;
+  }
+
   async isAvailableAsync(): Promise<boolean> {
     return true;
   }
@@ -103,19 +112,19 @@ class InMemorySecureStorePort implements SecureStoreModulePort {
   async getItemAsync(key: string, options?: SecureStoreOptions): Promise<string | null> {
     if (options) this.observedOptions.push(options);
     await this.tick();
-    return this.store.get(key) ?? null;
+    return this.store.get(this.storageKey(key, options)) ?? null;
   }
 
   async setItemAsync(key: string, value: string, options?: SecureStoreOptions): Promise<void> {
     if (options) this.observedOptions.push(options);
     await this.tick();
-    this.store.set(key, value);
+    this.store.set(this.storageKey(key, options), value);
   }
 
   async deleteItemAsync(key: string, options?: SecureStoreOptions): Promise<void> {
     if (options) this.observedOptions.push(options);
     await this.tick();
-    this.store.delete(key);
+    this.store.delete(this.storageKey(key, options));
   }
 }
 
@@ -337,98 +346,146 @@ class MainActivity : ReactActivity() {
     ).toBe(false);
   });
 
-  it("enforces ExpoSecureStoreKeyVault atomic provisioning, small-key cap, and ExpoSqlCipherAdapter PRAGMA key ordering", async () => {
+  it("enforces ExpoSecureStoreKeyVault cross-alias serialization and ExpoSqlCipherAdapter keyed transaction isolation", async () => {
     const secureStore = new InMemorySecureStorePort(10);
-    const keyVault = new ExpoSecureStoreKeyVault(secureStore, { isHardwareBacked: true });
+    const keyVaultDefault = new ExpoSecureStoreKeyVault(secureStore, { isHardwareBacked: true });
+    const keyVaultExplicitAndroidDefault = new ExpoSecureStoreKeyVault(secureStore, {
+      isHardwareBacked: true,
+      keychainService: "key_v1",
+    });
+    const keyVaultSiblingDefault = new ExpoSecureStoreKeyVault(secureStore, {
+      isHardwareBacked: true,
+    });
 
-    expect(keyVault.isHardwareBacked).toBe(true);
-    await expect(keyVault.assertHardwareAvailable()).resolves.toBe(true);
-    await expect(keyVault.setItem("tp.offsec.v1.too_big", "A".repeat(600))).rejects.toMatchObject({
+    expect(keyVaultDefault.isHardwareBacked).toBe(true);
+    await expect(keyVaultDefault.assertHardwareAvailable()).resolves.toBe(true);
+    await expect(
+      keyVaultDefault.setItem("tp.offsec.v1.too_big", "A".repeat(600))
+    ).rejects.toMatchObject({
       code: "KEY_VAULT_PAYLOAD_TOO_LARGE",
     });
 
-    // Concurrent setItemIfAbsent on SAME wrapper AND across TWO SEPARATE wrapper instances
-    // sharing the same SecureStore namespace must converge on ONE winning key (no overwrite).
-    const keyVaultSibling = new ExpoSecureStoreKeyVault(secureStore, { isHardwareBacked: true });
+    // Concurrent setItemIfAbsent mixing default wrapper (omitted keychainService) with explicit
+    // Android default (`keychainService: "key_v1"`) MUST share serialization and converge on ONE
+    // winning key without overwriting.
     const [r1, r2, r3] = await Promise.all([
-      keyVault.setItemIfAbsent("tp.offsec.v1.device_root_key", "key-winner-aaa"),
-      keyVaultSibling.setItemIfAbsent("tp.offsec.v1.device_root_key", "key-loser-bbb"),
-      keyVaultSibling.setItemIfAbsent("tp.offsec.v1.device_root_key", "key-loser-ccc"),
+      keyVaultDefault.setItemIfAbsent("tp.offsec.v1.device_root_key", "key-winner-default"),
+      keyVaultExplicitAndroidDefault.setItemIfAbsent(
+        "tp.offsec.v1.device_root_key",
+        "key-loser-explicit-key-v1"
+      ),
+      keyVaultSiblingDefault.setItemIfAbsent("tp.offsec.v1.device_root_key", "key-loser-sibling"),
     ]);
     expect(r1.value).toBe(r2.value);
     expect(r2.value).toBe(r3.value);
     expect([r1.created, r2.created, r3.created].filter(Boolean)).toHaveLength(1);
-    expect(secureStore.store.get("tp.offsec.v1.device_root_key")).toBe(r1.value);
+    expect(secureStore.store.get("key_v1-tp.offsec.v1.device_root_key")).toBe(r1.value);
+    expect(await keyVaultExplicitAndroidDefault.getItem("tp.offsec.v1.device_root_key")).toBe(
+      r1.value
+    );
     expect(secureStore.observedOptions.every((o) => o.keychainAccessible === 6)).toBe(true);
 
-    // SQLCipher adapter rejects invalid/SQL-injection keys, runs PRAGMA key FIRST, routes all
-    // writes strictly through the transaction connection (`txn`), and rolls back cleanly on throw.
+    // Strict SQLCipher single-connection model:
+    // - Rejects any non-PRAGMA-key statement with SQLITE_NOTADB until PRAGMA key is executed.
+    // - Executes BEGIN IMMEDIATE / COMMIT / ROLLBACK / SAVEPOINT strictly on the keyed connection.
+    // - Rejects overlapping BEGIN IMMEDIATE calls (proving concurrent txns never collide).
     const executedSql: string[] = [];
-    let committedRows: string[] = [];
-    let outerWritesDuringTxn = 0;
+    let keyApplied = false;
     let inTxn = false;
+    let committedRows: string[] = [];
+    let stagedRows: string[] = [];
+    const savepointStack: Array<{ name: string; snapshot: string[] }> = [];
 
-    const fakeSqliteDb: ExpoSqliteDatabasePort = {
+    const assertKeyed = (): void => {
+      if (!keyApplied) {
+        throw new Error("SQLITE_NOTADB: file is not a database (PRAGMA key missing)");
+      }
+    };
+
+    const fakeSqlCipherDb: ExpoSqliteDatabasePort = {
       execAsync: async (sql: string) => {
-        if (inTxn) outerWritesDuringTxn += 1;
-        executedSql.push(sql);
+        const trimmed = sql.trim();
+        executedSql.push(trimmed);
+        if (/^PRAGMA\s+key\s*=\s*"x'[0-9a-f]{64}'";?$/i.test(trimmed)) {
+          keyApplied = true;
+          return;
+        }
+        assertKeyed();
+        if (/^BEGIN\s+IMMEDIATE;?$/i.test(trimmed)) {
+          if (inTxn) {
+            throw new Error("SQLITE_ERROR: cannot start a transaction within a transaction");
+          }
+          inTxn = true;
+          stagedRows = [...committedRows];
+          savepointStack.length = 0;
+          return;
+        }
+        if (/^COMMIT;?$/i.test(trimmed)) {
+          if (!inTxn) {
+            throw new Error("SQLITE_ERROR: cannot commit - no transaction is active");
+          }
+          committedRows = [...stagedRows];
+          inTxn = false;
+          savepointStack.length = 0;
+          return;
+        }
+        if (/^ROLLBACK;?$/i.test(trimmed)) {
+          if (!inTxn) {
+            throw new Error("SQLITE_ERROR: cannot rollback - no transaction is active");
+          }
+          stagedRows = [];
+          inTxn = false;
+          savepointStack.length = 0;
+          return;
+        }
+        const spCreate = /^SAVEPOINT\s+(\w+);?$/i.exec(trimmed);
+        if (spCreate?.[1]) {
+          if (!inTxn) throw new Error("SAVEPOINT requires active transaction");
+          savepointStack.push({ name: spCreate[1], snapshot: [...stagedRows] });
+          return;
+        }
+        const spRollback = /^ROLLBACK\s+TO\s+SAVEPOINT\s+(\w+);?$/i.exec(trimmed);
+        if (spRollback?.[1]) {
+          const idx = savepointStack.findIndex((s) => s.name === spRollback[1]);
+          if (idx < 0) throw new Error(`SQLITE_ERROR: no such savepoint: ${spRollback[1]}`);
+          stagedRows = [...savepointStack[idx]!.snapshot];
+          savepointStack.splice(idx + 1);
+          return;
+        }
+        const spRelease = /^RELEASE\s+SAVEPOINT\s+(\w+);?$/i.exec(trimmed);
+        if (spRelease?.[1]) {
+          const idx = savepointStack.findIndex((s) => s.name === spRelease[1]);
+          if (idx < 0) throw new Error(`SQLITE_ERROR: no such savepoint: ${spRelease[1]}`);
+          savepointStack.splice(idx);
+          return;
+        }
       },
       getFirstAsync: async <T>(sql: string): Promise<T | null> => {
-        executedSql.push(sql);
+        executedSql.push(sql.trim());
+        assertKeyed();
         if (sql.includes("cipher_version")) {
           return { cipher_version: "4.6.1 community" } as T;
         }
         if (sql.includes("integrity_check")) {
           return { integrity_check: "ok" } as T;
         }
-        return null;
+        const rows = inTxn ? stagedRows : committedRows;
+        return (rows.length > 0 ? { v: rows[rows.length - 1] } : null) as T | null;
       },
-      getAllAsync: async <T>(): Promise<T[]> => committedRows.map((v) => ({ v }) as T),
+      getAllAsync: async <T>(): Promise<T[]> => {
+        assertKeyed();
+        const rows = inTxn ? stagedRows : committedRows;
+        return rows.map((v) => ({ v }) as T);
+      },
       runAsync: async (_sql: string, ...params: unknown[]) => {
-        // Direct write on outer `db` bypasses txn rollback and MUST NOT be called inside a txn.
+        assertKeyed();
+        const value = String(params[0] ?? "");
         if (inTxn) {
-          outerWritesDuringTxn += 1;
+          stagedRows.push(value);
+          return { changes: 1, lastInsertRowId: stagedRows.length };
         }
-        committedRows.push(String(params[0] ?? ""));
+        committedRows.push(value);
         return { changes: 1, lastInsertRowId: committedRows.length };
-      },
-      withExclusiveTransactionAsync: async (task) => {
-        inTxn = true;
-        let staged = [...committedRows];
-        const savepoints = new Map<string, string[]>();
-        const txn: ExpoSqliteTransactionPort = {
-          execAsync: async (sql: string) => {
-            executedSql.push(`TXN:${sql}`);
-            const spCreate = /^SAVEPOINT\s+(\w+);?$/i.exec(sql.trim());
-            if (spCreate?.[1]) {
-              savepoints.set(spCreate[1], [...staged]);
-              return;
-            }
-            const spRollback = /^ROLLBACK\s+TO\s+SAVEPOINT\s+(\w+)/i.exec(sql.trim());
-            if (spRollback?.[1]) {
-              staged = [...(savepoints.get(spRollback[1]) ?? staged)];
-              savepoints.delete(spRollback[1]);
-              return;
-            }
-            const spRelease = /^RELEASE\s+SAVEPOINT\s+(\w+)/i.exec(sql.trim());
-            if (spRelease?.[1]) {
-              savepoints.delete(spRelease[1]);
-            }
-          },
-          getFirstAsync: async <T>(): Promise<T | null> =>
-            (staged.length > 0 ? { v: staged[staged.length - 1] } : null) as T | null,
-          getAllAsync: async <T>(): Promise<T[]> => staged.map((v) => ({ v }) as T),
-          runAsync: async (_sql: string, ...params: unknown[]) => {
-            staged.push(String(params[0] ?? ""));
-            return { changes: 1, lastInsertRowId: staged.length };
-          },
-        };
-        try {
-          await task(txn);
-          committedRows = staged;
-        } finally {
-          inTxn = false;
-        }
       },
       closeAsync: async () => undefined,
     };
@@ -437,7 +494,7 @@ class MainActivity : ReactActivity() {
       ExpoSqlCipherAdapter.openEncrypted({
         dbName: "bad.db",
         rawKeyHex: "not-hex'; DROP TABLE users;--",
-        openDatabase: async () => fakeSqliteDb,
+        openDatabase: async () => fakeSqlCipherDb,
       })
     ).rejects.toMatchObject({ code: "KEY_UNAVAILABLE" });
 
@@ -445,38 +502,78 @@ class MainActivity : ReactActivity() {
     const adapter = await ExpoSqlCipherAdapter.openEncrypted({
       dbName: "tp_acct_123.db",
       rawKeyHex: validHex,
-      openDatabase: async () => fakeSqliteDb,
+      openDatabase: async () => fakeSqlCipherDb,
       verifyCipherVersion: true,
     });
     expect(executedSql[0]).toBe(`PRAGMA key = "x'${validHex}'";`);
     expect(executedSql[1]).toBe("PRAGMA cipher_compatibility = 4;");
     expect(await adapter.integrityCheck()).toBe("ok");
 
-    // Failed transaction MUST route through `txn` and roll back all writes completely.
+    // 1. Failed transaction executes BEGIN IMMEDIATE + ROLLBACK on the keyed connection.
+    let capturedStaleTx: SpikeSqliteAdapter | null = null;
     await expect(
-      adapter.withTransactionAsync(async () => {
-        await adapter.runAsync("INSERT INTO t VALUES (?)", "rolled-back-row");
-        expect(await adapter.getAllAsync<{ v: string }>("SELECT v FROM t")).toEqual([
+      adapter.withTransactionAsync(async (tx) => {
+        capturedStaleTx = tx;
+        await tx.runAsync("INSERT INTO t VALUES (?)", "rolled-back-row");
+        expect(await tx.getAllAsync<{ v: string }>("SELECT v FROM t")).toEqual([
           { v: "rolled-back-row" },
         ]);
         throw new Error("Simulated mid-transaction abort");
       })
     ).rejects.toThrow("Simulated mid-transaction abort");
-    expect(outerWritesDuringTxn).toBe(0);
     expect(committedRows).toEqual([]);
+    expect(inTxn).toBe(false);
 
-    // Successful transaction with a rolled-back nested SAVEPOINT commits only outer write.
-    await adapter.withTransactionAsync(async () => {
-      await adapter.runAsync("INSERT INTO t VALUES (?)", "outer-committed-row");
-      await expect(
-        adapter.withTransactionAsync(async () => {
-          await adapter.runAsync("INSERT INTO t VALUES (?)", "inner-rolled-back-row");
-          throw new Error("Inner failure");
-        })
-      ).rejects.toThrow("Inner failure");
+    // Stale transaction handle MUST fail closed after commit/rollback.
+    await expect(capturedStaleTx!.runAsync("INSERT INTO t VALUES (?)", "stale")).rejects.toMatchObject({
+      code: "VAULT_LOCKED",
     });
-    expect(outerWritesDuringTxn).toBe(0);
-    expect(committedRows).toEqual(["outer-committed-row"]);
+
+    // 2. Concurrent independent transactions MUST serialize (NEVER be mistaken for nested
+    //    savepoints): if txA aborts after yielding, independent txB and standalone writes commit
+    //    cleanly and survive!
+    const [resA, resB, resStandalone] = await Promise.allSettled([
+      adapter.withTransactionAsync(async (txA) => {
+        await txA.runAsync("INSERT INTO t VALUES (?)", "A-must-rollback");
+        await new Promise((r) => setTimeout(r, 25));
+        throw new Error("Independent txn A failed");
+      }),
+      adapter.withTransactionAsync(async (txB) => {
+        await txB.runAsync("INSERT INTO t VALUES (?)", "B-must-commit");
+        return "B-ok";
+      }),
+      adapter.runAsync("INSERT INTO t VALUES (?)", "OUTSIDE-must-commit"),
+    ]);
+    expect(resA.status).toBe("rejected");
+    expect(resB).toEqual({ status: "fulfilled", value: "B-ok" });
+    expect(resStandalone.status).toBe("fulfilled");
+    expect(committedRows).toEqual(["B-must-commit", "OUTSIDE-must-commit"]);
+
+    // 3. Explicit nested `tx.withTransactionAsync(...)` uses SAVEPOINT so inner failure rolls
+    //    back only the inner savepoint while the outer transaction commits. Concurrent sibling
+    //    nested savepoints on the same `tx` also serialize without corrupting the savepoint stack.
+    await adapter.withTransactionAsync(async (tx) => {
+      await tx.runAsync("INSERT INTO t VALUES (?)", "outer-committed-row");
+      const [nestedFail, nestedOk] = await Promise.allSettled([
+        tx.withTransactionAsync(async (innerTx1) => {
+          await innerTx1.runAsync("INSERT INTO t VALUES (?)", "inner-rolled-back-row");
+          await new Promise((r) => setTimeout(r, 15));
+          throw new Error("Inner failure");
+        }),
+        tx.withTransactionAsync(async (innerTx2) => {
+          await innerTx2.runAsync("INSERT INTO t VALUES (?)", "inner-committed-row");
+          return "inner-2-ok";
+        }),
+      ]);
+      expect(nestedFail.status).toBe("rejected");
+      expect(nestedOk).toEqual({ status: "fulfilled", value: "inner-2-ok" });
+    });
+    expect(committedRows).toEqual([
+      "B-must-commit",
+      "OUTSIDE-must-commit",
+      "outer-committed-row",
+      "inner-committed-row",
+    ]);
 
     await adapter.closeAsync();
     await expect(adapter.integrityCheck()).rejects.toMatchObject({ code: "VAULT_LOCKED" });
@@ -703,8 +800,58 @@ class MainActivity : ReactActivity() {
 
     const sqliteDir = path.join(rootDir, "sqlite");
     fs.mkdirSync(sqliteDir, { recursive: true });
-    const openRealHostSqlite = async (dbName: string): Promise<SpikeSqliteAdapter> =>
-      RealSqliteBridgeAdapter.open(path.join(sqliteDir, dbName));
+    // Bridge real host SQLite 3 through `ExpoSqlCipherAdapter.openEncrypted` so the full
+    // `runNativeClosureWorkflow` + `SyncStore` executes on `ExpoSqlCipherAdapter` transactions!
+    const openHostSqliteThroughSqlCipherAdapter = async (
+      dbName: string,
+      rawKeyHex: string
+    ): Promise<SpikeSqliteAdapter> =>
+      ExpoSqlCipherAdapter.openEncrypted({
+        dbName,
+        rawKeyHex,
+        verifyCipherVersion: false,
+        openDatabase: async (name) => {
+          const bridge = await RealSqliteBridgeAdapter.open(path.join(sqliteDir, name));
+          let pragmaKeySeen = false;
+          const assertKeySeen = (): void => {
+            if (!pragmaKeySeen) {
+              throw new Error("SQLITE_NOTADB: PRAGMA key must execute first");
+            }
+          };
+          return {
+            execAsync: async (source: string) => {
+              const trimmed = source.trim();
+              if (/^PRAGMA\s+key\s*=\s*"x'[0-9a-f]{64}'";?$/i.test(trimmed)) {
+                pragmaKeySeen = true;
+                return;
+              }
+              assertKeySeen();
+              if (/^PRAGMA\s+cipher_compatibility/i.test(trimmed)) {
+                return;
+              }
+              if (/^(BEGIN\s+IMMEDIATE|COMMIT|ROLLBACK|SAVEPOINT|RELEASE\s+SAVEPOINT|ROLLBACK\s+TO\s+SAVEPOINT)\b/i.test(trimmed)) {
+                // Single-statement txn control executes via conn.execute (no executescript commit).
+                await bridge.runAsync(trimmed);
+                return;
+              }
+              await bridge.execAsync(source);
+            },
+            getFirstAsync: async <T>(source: string, ...params: unknown[]) => {
+              assertKeySeen();
+              return bridge.getFirstAsync<T>(source, ...params);
+            },
+            getAllAsync: async <T>(source: string, ...params: unknown[]) => {
+              assertKeySeen();
+              return bridge.getAllAsync<T>(source, ...params);
+            },
+            runAsync: async (source: string, ...params: unknown[]) => {
+              assertKeySeen();
+              return (await bridge.runAsync(source, ...params)) as SQLiteRunResult;
+            },
+            closeAsync: () => bridge.closeAsync(),
+          };
+        },
+      });
 
     const result = await runNativeClosureWorkflow({
       baseUrl: "http://127.0.0.1:8000",
@@ -715,7 +862,8 @@ class MainActivity : ReactActivity() {
       keyVault,
       fileSystem: fsPort,
       cipher,
-      openSqlCipherDb: (dbName) => openRealHostSqlite(dbName),
+      openSqlCipherDb: (dbName, rawKeyHex) =>
+        openHostSqliteThroughSqlCipherAdapter(dbName, rawKeyHex),
       fetchImpl: mockFetch,
       setApiReachable: async (reachable) => {
         apiReachable = reachable;

@@ -6,7 +6,7 @@ import type { SqliteAdapter } from "@/platform/database/sqlite";
  */
 export interface SpikeSqliteAdapter extends SqliteAdapter {
   getAllAsync<T>(source: string, ...params: unknown[]): Promise<T[]>;
-  withTransactionAsync<T>(fn: () => Promise<T>): Promise<T>;
+  withTransactionAsync<T>(fn: (tx: SpikeSqliteAdapter) => Promise<T>): Promise<T>;
   integrityCheck(): Promise<string>;
   simulateHardCrashMidTransaction(sql: string, ...params: unknown[]): Promise<void>;
 }

@@ -137,10 +137,10 @@ export class RealSqliteBridgeAdapter implements SpikeSqliteAdapter {
     return this.send("run", source, params);
   }
 
-  async withTransactionAsync<T>(fn: () => Promise<T>): Promise<T> {
+  async withTransactionAsync<T>(fn: (tx: SpikeSqliteAdapter) => Promise<T>): Promise<T> {
     await this.send("begin");
     try {
-      const value = await fn();
+      const value = await fn(this);
       await this.send("commit");
       return value;
     } catch (error) {

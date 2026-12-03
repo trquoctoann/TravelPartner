@@ -78,7 +78,6 @@ export type ExpoSqliteTransactionPort = Pick<
 >;
 
 export interface ExpoSqliteDatabasePort extends ExpoSqliteTransactionPort {
-  withExclusiveTransactionAsync(task: (txn: ExpoSqliteTransactionPort) => Promise<void>): Promise<void>;
   closeAsync(): Promise<void>;
 }
 
@@ -89,32 +88,27 @@ export interface AeadCipherPort {
   decryptAes256Gcm(key: Uint8Array, envelope: Uint8Array, aad: string): Uint8Array;
 }
 
-const DEFAULT_SECURE_STORE_NAMESPACE = "__default__";
-const secureStoreNamespaceQueues = new WeakMap<
-  SecureStoreModulePort,
-  Map<string, Promise<void>>
->();
+const secureStoreQueues = new WeakMap<SecureStoreModulePort, Promise<void>>();
 
-function runSerializedForSecureStoreNamespace<T>(
+/**
+ * Serializes all operations across a backing `SecureStoreModulePort` regardless of
+ * `keychainService` aliases (e.g. default `undefined` vs Android's `"key_v1"` or iOS `"app"`),
+ * ensuring separate wrappers targeting equivalent namespaces can never race or overwrite keys.
+ */
+function runSerializedForSecureStore<T>(
   secureStore: SecureStoreModulePort,
-  namespace: string,
   fn: () => Promise<T>
 ): Promise<T> {
-  let byNamespace = secureStoreNamespaceQueues.get(secureStore);
-  if (byNamespace === undefined) {
-    byNamespace = new Map<string, Promise<void>>();
-    secureStoreNamespaceQueues.set(secureStore, byNamespace);
-  }
-  const previous = byNamespace.get(namespace) ?? Promise.resolve();
+  const previous = secureStoreQueues.get(secureStore) ?? Promise.resolve();
   const next = previous.then(fn, fn);
   const settled = next.then(
     () => undefined,
     () => undefined
   );
-  byNamespace.set(namespace, settled);
+  secureStoreQueues.set(secureStore, settled);
   void settled.finally(() => {
-    if (byNamespace?.get(namespace) === settled) {
-      byNamespace.delete(namespace);
+    if (secureStoreQueues.get(secureStore) === settled) {
+      secureStoreQueues.delete(secureStore);
     }
   });
   return next;
@@ -127,15 +121,14 @@ function runSerializedForSecureStoreNamespace<T>(
  * - Android Keystore / iOS Keychain `WHEN_UNLOCKED_THIS_DEVICE_ONLY` accessibility.
  * - Strict `<= 512` byte payload ceiling (small key material only, never documents).
  * - Valid SecureStore key character set (`[A-Za-z0-9._-]`).
- * - Shared namespace-level serialization across separate wrapper instances backed by the same
- *   SecureStore module + `keychainService`, so concurrent `setItemIfAbsent` calls never overwrite
+ * - Shared backing-module serialization across all wrapper instances (covering equivalent
+ *   default/`"key_v1"`/`"app"` aliases), so concurrent `setItemIfAbsent` calls never overwrite
  *   an already-persisted key across `device_root_key`, `account_kek`, or `scope_dek`.
  */
 export class ExpoSecureStoreKeyVault implements KeyVaultPort {
   readonly runtimeKind: "HARDWARE_KEYSTORE" | "HOST_SIMULATED_KEY_VAULT";
   readonly isHardwareBacked: boolean;
 
-  private readonly namespaceKey: string;
   private readonly storeOptions: SecureStoreOptions;
 
   constructor(
@@ -147,7 +140,6 @@ export class ExpoSecureStoreKeyVault implements KeyVaultPort {
   ) {
     this.isHardwareBacked = options?.isHardwareBacked ?? true;
     this.runtimeKind = this.isHardwareBacked ? "HARDWARE_KEYSTORE" : "HOST_SIMULATED_KEY_VAULT";
-    this.namespaceKey = options?.keychainService ?? DEFAULT_SECURE_STORE_NAMESPACE;
     this.storeOptions = {
       keychainAccessible: secureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
       ...(options?.keychainService ? { keychainService: options.keychainService } : {}),
@@ -155,7 +147,7 @@ export class ExpoSecureStoreKeyVault implements KeyVaultPort {
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-    return runSerializedForSecureStoreNamespace(this.secureStore, this.namespaceKey, fn);
+    return runSerializedForSecureStore(this.secureStore, fn);
   }
 
   private assertValidKey(key: string): void {
@@ -264,15 +256,128 @@ export class ExpoSecureStoreKeyVault implements KeyVaultPort {
 }
 
 /**
+ * Transaction-scoped handle passed to `ExpoSqlCipherAdapter.withTransactionAsync(async (tx) => ...)`.
+ *
+ * All statements on `tx` execute strictly on the already-keyed SQLCipher connection inside the
+ * active `BEGIN IMMEDIATE` transaction. Nested `tx.withTransactionAsync(...)` calls use explicit
+ * SQLite `SAVEPOINT`s on the same transaction, while independent concurrent calls on the outer
+ * `ExpoSqlCipherAdapter` remain strictly serialized behind the active transaction.
+ */
+class ExpoSqlCipherTransactionHandle implements SpikeSqliteAdapter {
+  private active = true;
+  private nestedTxQueue: Promise<void> = Promise.resolve();
+
+  constructor(
+    private readonly db: ExpoSqliteDatabasePort,
+    private readonly allocateSavepointName: () => string,
+    private readonly isParentClosed: () => boolean
+  ) {}
+
+  invalidate(): void {
+    this.active = false;
+  }
+
+  private assertActive(): void {
+    if (!this.active || this.isParentClosed()) {
+      throw new OfflineSecurityError(
+        "VAULT_LOCKED",
+        "SQLCipher transaction handle is no longer active."
+      );
+    }
+  }
+
+  private enqueueNestedTx<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.nestedTxQueue.then(fn, fn);
+    this.nestedTxQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  async execAsync(source: string): Promise<void> {
+    this.assertActive();
+    await this.db.execAsync(source);
+  }
+
+  async getFirstAsync<T>(source: string, ...params: unknown[]): Promise<T | null> {
+    this.assertActive();
+    return this.db.getFirstAsync<T>(source, ...(params as []));
+  }
+
+  async getAllAsync<T>(source: string, ...params: unknown[]): Promise<T[]> {
+    this.assertActive();
+    return this.db.getAllAsync<T>(source, ...(params as []));
+  }
+
+  async runAsync(source: string, ...params: unknown[]): Promise<unknown> {
+    this.assertActive();
+    return this.db.runAsync(source, ...(params as []));
+  }
+
+  async withTransactionAsync<T>(fn: (tx: SpikeSqliteAdapter) => Promise<T>): Promise<T> {
+    return this.enqueueNestedTx(async () => {
+      this.assertActive();
+      const spName = this.allocateSavepointName();
+      await this.db.execAsync(`SAVEPOINT ${spName};`);
+      const childHandle = new ExpoSqlCipherTransactionHandle(
+        this.db,
+        this.allocateSavepointName,
+        () => !this.active || this.isParentClosed()
+      );
+      try {
+        const value = await fn(childHandle);
+        await this.db.execAsync(`RELEASE SAVEPOINT ${spName};`);
+        return value;
+      } catch (error) {
+        try {
+          await this.db.execAsync(`ROLLBACK TO SAVEPOINT ${spName};`);
+          await this.db.execAsync(`RELEASE SAVEPOINT ${spName};`);
+        } catch {
+          // Preserve original failure if SQLite already rolled back or closed.
+        }
+        throw error;
+      } finally {
+        childHandle.invalidate();
+      }
+    });
+  }
+
+  async integrityCheck(): Promise<string> {
+    this.assertActive();
+    const row = await this.db.getFirstAsync<{ integrity_check?: string }>("PRAGMA integrity_check;");
+    return row?.integrity_check ?? "unknown";
+  }
+
+  async simulateHardCrashMidTransaction(): Promise<void> {
+    throw new Error(
+      "OS-level SIGKILL simulation is executed via `adb shell am force-stop` on physical Android."
+    );
+  }
+
+  async closeAsync(): Promise<void> {
+    throw new OfflineSecurityError(
+      "VAULT_LOCKED",
+      "Cannot close database directly from a transaction handle."
+    );
+  }
+}
+
+/**
  * Native `expo-sqlite` + SQLCipher adapter implementing `SpikeSqliteAdapter` so verified
  * `SyncStore` and Vault metadata schemas run directly over an encrypted SQLCipher database.
+ *
+ * Uses a single SQLCipher-keyed connection serialized through a FIFO operation mutex (`opQueue`)
+ * with explicit `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` transactions rather than `expo-sqlite`'s
+ * `withExclusiveTransactionAsync()` (which opens a fresh unkeyed `Transaction` connection before
+ * running `BEGIN`, causing `SQLITE_NOTADB` under SQLCipher). Independent concurrent transactions
+ * and top-level queries serialize strictly in FIFO order; only explicit `tx.withTransactionAsync`
+ * calls create nested `SAVEPOINT`s.
  */
 export class ExpoSqlCipherAdapter implements SpikeSqliteAdapter {
   private closed = false;
-  private activeTxn: ExpoSqliteTransactionPort | null = null;
-  private txnDepth = 0;
   private savepointSeq = 0;
-  private outerTxnQueue: Promise<void> = Promise.resolve();
+  private opQueue: Promise<void> = Promise.resolve();
 
   private constructor(
     readonly dbName: string,
@@ -336,78 +441,80 @@ export class ExpoSqlCipherAdapter implements SpikeSqliteAdapter {
     }
   }
 
-  private currentExecutor(): ExpoSqliteTransactionPort {
-    this.assertOpen();
-    return this.activeTxn ?? this.db;
-  }
-
-  async execAsync(source: string): Promise<void> {
-    await this.currentExecutor().execAsync(source);
-  }
-
-  async getFirstAsync<T>(source: string, ...params: unknown[]): Promise<T | null> {
-    return this.currentExecutor().getFirstAsync<T>(source, ...(params as []));
-  }
-
-  async getAllAsync<T>(source: string, ...params: unknown[]): Promise<T[]> {
-    return this.currentExecutor().getAllAsync<T>(source, ...(params as []));
-  }
-
-  async runAsync(source: string, ...params: unknown[]): Promise<unknown> {
-    return this.currentExecutor().runAsync(source, ...(params as []));
-  }
-
-  async withTransactionAsync<T>(fn: () => Promise<T>): Promise<T> {
-    this.assertOpen();
-    // Nested call inside an active transaction uses a SQLite SAVEPOINT on the same `txn`.
-    if (this.activeTxn !== null) {
-      const txn = this.activeTxn;
-      this.savepointSeq += 1;
-      const spName = `tp_sp_${this.savepointSeq}`;
-      await txn.execAsync(`SAVEPOINT ${spName};`);
-      this.txnDepth += 1;
-      try {
-        const nestedResult = await fn();
-        await txn.execAsync(`RELEASE SAVEPOINT ${spName};`);
-        return nestedResult;
-      } catch (err) {
-        await txn.execAsync(`ROLLBACK TO SAVEPOINT ${spName}; RELEASE SAVEPOINT ${spName};`);
-        throw err;
-      } finally {
-        this.txnDepth -= 1;
-      }
-    }
-
-    // Serialize outer transactions so `activeTxn` always belongs exclusively to one transaction.
-    const runExclusive = async (): Promise<T> => {
-      this.assertOpen();
-      let result!: T;
-      await this.db.withExclusiveTransactionAsync(async (txn) => {
-        this.activeTxn = txn;
-        this.txnDepth = 1;
-        try {
-          result = await fn();
-        } finally {
-          this.activeTxn = null;
-          this.txnDepth = 0;
-        }
-      });
-      return result;
-    };
-
-    const next = this.outerTxnQueue.then(runExclusive, runExclusive);
-    this.outerTxnQueue = next.then(
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.opQueue.then(fn, fn);
+    this.opQueue = next.then(
       () => undefined,
       () => undefined
     );
     return next;
   }
 
+  async execAsync(source: string): Promise<void> {
+    await this.enqueue(async () => {
+      this.assertOpen();
+      await this.db.execAsync(source);
+    });
+  }
+
+  async getFirstAsync<T>(source: string, ...params: unknown[]): Promise<T | null> {
+    return this.enqueue(async () => {
+      this.assertOpen();
+      return this.db.getFirstAsync<T>(source, ...(params as []));
+    });
+  }
+
+  async getAllAsync<T>(source: string, ...params: unknown[]): Promise<T[]> {
+    return this.enqueue(async () => {
+      this.assertOpen();
+      return this.db.getAllAsync<T>(source, ...(params as []));
+    });
+  }
+
+  async runAsync(source: string, ...params: unknown[]): Promise<unknown> {
+    return this.enqueue(async () => {
+      this.assertOpen();
+      return this.db.runAsync(source, ...(params as []));
+    });
+  }
+
+  async withTransactionAsync<T>(fn: (tx: SpikeSqliteAdapter) => Promise<T>): Promise<T> {
+    return this.enqueue(async () => {
+      this.assertOpen();
+      await this.db.execAsync("BEGIN IMMEDIATE;");
+      const txHandle = new ExpoSqlCipherTransactionHandle(
+        this.db,
+        () => {
+          this.savepointSeq += 1;
+          return `tp_sp_${this.savepointSeq}`;
+        },
+        () => this.closed
+      );
+      try {
+        const result = await fn(txHandle);
+        await this.db.execAsync("COMMIT;");
+        return result;
+      } catch (error) {
+        try {
+          await this.db.execAsync("ROLLBACK;");
+        } catch {
+          // Preserve original failure if SQLite already rolled back.
+        }
+        throw error;
+      } finally {
+        txHandle.invalidate();
+      }
+    });
+  }
+
   async integrityCheck(): Promise<string> {
-    const row = await this.currentExecutor().getFirstAsync<{ integrity_check?: string }>(
-      "PRAGMA integrity_check;"
-    );
-    return row?.integrity_check ?? "unknown";
+    return this.enqueue(async () => {
+      this.assertOpen();
+      const row = await this.db.getFirstAsync<{ integrity_check?: string }>(
+        "PRAGMA integrity_check;"
+      );
+      return row?.integrity_check ?? "unknown";
+    });
   }
 
   async simulateHardCrashMidTransaction(): Promise<void> {
@@ -417,10 +524,12 @@ export class ExpoSqlCipherAdapter implements SpikeSqliteAdapter {
   }
 
   async closeAsync(): Promise<void> {
-    if (!this.closed) {
-      this.closed = true;
-      await this.db.closeAsync();
-    }
+    await this.enqueue(async () => {
+      if (!this.closed) {
+        this.closed = true;
+        await this.db.closeAsync();
+      }
+    });
   }
 }
 

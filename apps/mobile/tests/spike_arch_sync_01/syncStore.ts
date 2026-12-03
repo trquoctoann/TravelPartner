@@ -328,16 +328,16 @@ export class SyncStore {
     await this.db.execAsync(SYNC_SCHEMA_DDL);
   }
 
-  async getMeta(key: string): Promise<string | null> {
-    const row = await this.db.getFirstAsync<{ value: string }>(
+  async getMeta(key: string, db: SpikeSqliteAdapter = this.db): Promise<string | null> {
+    const row = await db.getFirstAsync<{ value: string }>(
       "SELECT value FROM sync_meta WHERE key = ?",
       key
     );
     return row?.value ?? null;
   }
 
-  async setMeta(key: string, value: string): Promise<void> {
-    await this.db.runAsync(
+  async setMeta(key: string, value: string, db: SpikeSqliteAdapter = this.db): Promise<void> {
+    await db.runAsync(
       "INSERT INTO sync_meta (key, value) VALUES (?, ?) " +
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       key,
@@ -345,13 +345,13 @@ export class SyncStore {
     );
   }
 
-  async getCursor(): Promise<string> {
-    const raw = await this.getMeta("cursor");
+  async getCursor(db: SpikeSqliteAdapter = this.db): Promise<string> {
+    const raw = await this.getMeta("cursor", db);
     return raw && CURSOR_RE.test(raw) ? raw : ZERO_CURSOR;
   }
 
-  async getControlCursor(): Promise<string> {
-    const raw = await this.getMeta("control_cursor");
+  async getControlCursor(db: SpikeSqliteAdapter = this.db): Promise<string> {
+    const raw = await this.getMeta("control_cursor", db);
     return raw && CURSOR_RE.test(raw) ? raw : ZERO_CURSOR;
   }
 
@@ -369,8 +369,8 @@ export class SyncStore {
       destination: params.destination,
       notes: params.notes,
     });
-    await this.db.withTransactionAsync(async () => {
-      await this.db.runAsync(
+    await this.db.withTransactionAsync(async (tx) => {
+      await tx.runAsync(
         "INSERT INTO pending_operations " +
           "(operation_id, entity_id, scope_id, command_type, base_version, payload_json, client_created_at, status) " +
           "VALUES (?, ?, ?, 'trip.create', NULL, ?, ?, 'PENDING')",
@@ -398,12 +398,12 @@ export class SyncStore {
       destination: params.destination,
       notes: params.notes,
     });
-    await this.db.withTransactionAsync(async () => {
+    await this.db.withTransactionAsync(async (tx) => {
       let baseVersion: number | null;
       if (params.overrideBaseVersion !== undefined) {
         baseVersion = params.overrideBaseVersion;
       } else {
-        const priorPending = await this.db.getFirstAsync<{ cnt: number }>(
+        const priorPending = await tx.getFirstAsync<{ cnt: number }>(
           "SELECT COUNT(*) AS cnt FROM pending_operations WHERE entity_id = ?",
           params.tripId
         );
@@ -411,14 +411,14 @@ export class SyncStore {
           // Dependent operation: will be rebased atomically when earlier op commits.
           baseVersion = null;
         } else {
-          const existing = await this.db.getFirstAsync<{ version: number }>(
+          const existing = await tx.getFirstAsync<{ version: number }>(
             "SELECT version FROM server_trips WHERE id = ?",
             params.tripId
           );
           baseVersion = existing?.version ?? null;
         }
       }
-      await this.db.runAsync(
+      await tx.runAsync(
         "INSERT INTO pending_operations " +
           "(operation_id, entity_id, scope_id, command_type, base_version, payload_json, client_created_at, status) " +
           "VALUES (?, ?, ?, 'trip.update', ?, ?, ?, 'PENDING')",
@@ -439,26 +439,26 @@ export class SyncStore {
     overrideBaseVersion?: number | null;
   }): Promise<void> {
     const scopeId = tripScopeId(params.tripId);
-    await this.db.withTransactionAsync(async () => {
+    await this.db.withTransactionAsync(async (tx) => {
       let baseVersion: number | null;
       if (params.overrideBaseVersion !== undefined) {
         baseVersion = params.overrideBaseVersion;
       } else {
-        const priorPending = await this.db.getFirstAsync<{ cnt: number }>(
+        const priorPending = await tx.getFirstAsync<{ cnt: number }>(
           "SELECT COUNT(*) AS cnt FROM pending_operations WHERE entity_id = ?",
           params.tripId
         );
         if ((priorPending?.cnt ?? 0) > 0) {
           baseVersion = null;
         } else {
-          const existing = await this.db.getFirstAsync<{ version: number }>(
+          const existing = await tx.getFirstAsync<{ version: number }>(
             "SELECT version FROM server_trips WHERE id = ?",
             params.tripId
           );
           baseVersion = existing?.version ?? null;
         }
       }
-      await this.db.runAsync(
+      await tx.runAsync(
         "INSERT INTO pending_operations " +
           "(operation_id, entity_id, scope_id, command_type, base_version, payload_json, client_created_at, status) " +
           "VALUES (?, ?, ?, 'trip.delete', ?, '{}', ?, 'PENDING')",
@@ -525,8 +525,8 @@ export class SyncStore {
     }));
   }
 
-  async listScopes(): Promise<RawScopeRow[]> {
-    return this.db.getAllAsync<RawScopeRow>(
+  async listScopes(db: SpikeSqliteAdapter = this.db): Promise<RawScopeRow[]> {
+    return db.getAllAsync<RawScopeRow>(
       "SELECT scope_id, scope_version, key_epoch, status, key_locked, updated_at " +
         "FROM entitlement_scopes ORDER BY scope_id ASC"
     );
@@ -539,8 +539,8 @@ export class SyncStore {
     );
   }
 
-  private async upsertServerTripInTx(trip: TripRecord): Promise<void> {
-    const existing = await this.db.getFirstAsync<{ version: number; deleted_at: string | null }>(
+  private async upsertServerTripInTx(tx: SpikeSqliteAdapter, trip: TripRecord): Promise<void> {
+    const existing = await tx.getFirstAsync<{ version: number; deleted_at: string | null }>(
       "SELECT version, deleted_at FROM server_trips WHERE id = ?",
       trip.id
     );
@@ -553,7 +553,7 @@ export class SyncStore {
         return;
       }
     }
-    await this.db.runAsync(
+    await tx.runAsync(
       "INSERT INTO server_trips (id, scope_id, title, destination, notes, version, deleted_at, updated_at) " +
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
         "ON CONFLICT(id) DO UPDATE SET " +
@@ -575,8 +575,12 @@ export class SyncStore {
     );
   }
 
-  private async rebaseNextPendingOpInTx(entityId: string, committedVersion: number): Promise<void> {
-    const nextOp = await this.db.getFirstAsync<{ seq: number; base_version: number | null }>(
+  private async rebaseNextPendingOpInTx(
+    tx: SpikeSqliteAdapter,
+    entityId: string,
+    committedVersion: number
+  ): Promise<void> {
+    const nextOp = await tx.getFirstAsync<{ seq: number; base_version: number | null }>(
       "SELECT seq, base_version FROM pending_operations " +
         "WHERE entity_id = ? AND status = 'PENDING' ORDER BY seq ASC LIMIT 1",
       entityId
@@ -585,7 +589,7 @@ export class SyncStore {
       return;
     }
     if (nextOp.base_version === null || nextOp.base_version < committedVersion) {
-      await this.db.runAsync(
+      await tx.runAsync(
         "UPDATE pending_operations SET base_version = ? WHERE seq = ?",
         committedVersion,
         nextOp.seq
@@ -593,13 +597,16 @@ export class SyncStore {
     }
   }
 
-  private async purgeRevokedScopeInTx(params: {
-    scopeId: string;
-    scopeVersion: number;
-    keyEpoch: number;
-    occurredAt: string;
-  }): Promise<void> {
-    await this.db.runAsync(
+  private async purgeRevokedScopeInTx(
+    tx: SpikeSqliteAdapter,
+    params: {
+      scopeId: string;
+      scopeVersion: number;
+      keyEpoch: number;
+      occurredAt: string;
+    }
+  ): Promise<void> {
+    await tx.runAsync(
       "INSERT INTO entitlement_scopes (scope_id, scope_version, key_epoch, status, key_locked, updated_at) " +
         "VALUES (?, ?, ?, 'REVOKED', 1, ?) " +
         "ON CONFLICT(scope_id) DO UPDATE SET " +
@@ -613,26 +620,27 @@ export class SyncStore {
       params.keyEpoch,
       params.occurredAt
     );
-    await this.db.runAsync("DELETE FROM server_trips WHERE scope_id = ?", params.scopeId);
-    await this.db.runAsync("DELETE FROM staging_snapshot_trips WHERE scope_id = ?", params.scopeId);
-    await this.db.runAsync("DELETE FROM sync_conflicts WHERE scope_id = ?", params.scopeId);
-    await this.db.runAsync("DELETE FROM pending_operations WHERE scope_id = ?", params.scopeId);
+    await tx.runAsync("DELETE FROM server_trips WHERE scope_id = ?", params.scopeId);
+    await tx.runAsync("DELETE FROM staging_snapshot_trips WHERE scope_id = ?", params.scopeId);
+    await tx.runAsync("DELETE FROM sync_conflicts WHERE scope_id = ?", params.scopeId);
+    await tx.runAsync("DELETE FROM pending_operations WHERE scope_id = ?", params.scopeId);
   }
 
   private async applyEntitlementEventsInTx(
+    tx: SpikeSqliteAdapter,
     events: readonly EntitlementEventDto[],
     nextControlCursor: string
   ): Promise<void> {
     for (const ev of events) {
       if (ev.status === "REVOKED") {
-        await this.purgeRevokedScopeInTx({
+        await this.purgeRevokedScopeInTx(tx, {
           scopeId: ev.scope_id,
           scopeVersion: ev.scope_version,
           keyEpoch: ev.key_epoch,
           occurredAt: ev.occurred_at,
         });
       } else {
-        await this.db.runAsync(
+        await tx.runAsync(
           "INSERT INTO entitlement_scopes (scope_id, scope_version, key_epoch, status, key_locked, updated_at) " +
             "VALUES (?, ?, ?, 'ACTIVE', 0, ?) " +
             "ON CONFLICT(scope_id) DO UPDATE SET " +
@@ -649,9 +657,9 @@ export class SyncStore {
         );
       }
     }
-    const current = await this.getControlCursor();
+    const current = await this.getControlCursor(tx);
     if (compareCursor(nextControlCursor, current) > 0) {
-      await this.setMeta("control_cursor", nextControlCursor);
+      await this.setMeta("control_cursor", nextControlCursor, tx);
     }
   }
 
@@ -663,34 +671,34 @@ export class SyncStore {
     operationId: string;
     serverTrip: TripRecord;
   }): Promise<void> {
-    await this.db.withTransactionAsync(async () => {
-      const scopeRow = await this.db.getFirstAsync<{ status: string; key_locked: number }>(
+    await this.db.withTransactionAsync(async (tx) => {
+      const scopeRow = await tx.getFirstAsync<{ status: string; key_locked: number }>(
         "SELECT status, key_locked FROM entitlement_scopes WHERE scope_id = ?",
         params.serverTrip.scope_id
       );
       if (scopeRow && (scopeRow.status === "REVOKED" || scopeRow.key_locked === 1)) {
         // Never re-populate a locally revoked scope from a delayed ACK.
-        await this.db.runAsync(
+        await tx.runAsync(
           "DELETE FROM pending_operations WHERE operation_id = ?",
           params.operationId
         );
         return;
       }
 
-      await this.upsertServerTripInTx(params.serverTrip);
+      await this.upsertServerTripInTx(tx, params.serverTrip);
       if (!scopeRow) {
-        await this.db.runAsync(
+        await tx.runAsync(
           "INSERT INTO entitlement_scopes (scope_id, scope_version, key_epoch, status, key_locked, updated_at) " +
             "VALUES (?, 1, 1, 'ACTIVE', 0, ?)",
           params.serverTrip.scope_id,
           params.serverTrip.updated_at
         );
       }
-      await this.db.runAsync(
+      await tx.runAsync(
         "DELETE FROM pending_operations WHERE operation_id = ?",
         params.operationId
       );
-      await this.rebaseNextPendingOpInTx(params.serverTrip.id, params.serverTrip.version);
+      await this.rebaseNextPendingOpInTx(tx, params.serverTrip.id, params.serverTrip.version);
     });
   }
 
@@ -705,8 +713,8 @@ export class SyncStore {
     if (events.length === 0 && compareCursor(nextControlCursor, await this.getControlCursor()) <= 0) {
       return;
     }
-    await this.db.withTransactionAsync(async () => {
-      await this.applyEntitlementEventsInTx(events, nextControlCursor);
+    await this.db.withTransactionAsync(async (tx) => {
+      await this.applyEntitlementEventsInTx(tx, events, nextControlCursor);
     });
   }
 
@@ -720,13 +728,13 @@ export class SyncStore {
     changes: readonly ChangeEventDto[];
     nextCursor: string;
   }): Promise<void> {
-    await this.db.withTransactionAsync(async () => {
+    await this.db.withTransactionAsync(async (tx) => {
       // 1. Entitlement / revocation control stream ALWAYS executes before domain changes.
-      await this.applyEntitlementEventsInTx(params.entitlementEvents, params.nextControlCursor);
+      await this.applyEntitlementEventsInTx(tx, params.entitlementEvents, params.nextControlCursor);
 
       // 2. Apply domain changes for non-revoked scopes.
       for (const ch of params.changes) {
-        const scope = await this.db.getFirstAsync<{ status: string; key_locked: number }>(
+        const scope = await tx.getFirstAsync<{ status: string; key_locked: number }>(
           "SELECT status, key_locked FROM entitlement_scopes WHERE scope_id = ?",
           ch.scope_id
         );
@@ -749,16 +757,16 @@ export class SyncStore {
                 : String(payload.deleted_at),
             updated_at: String(payload.updated_at ?? ch.occurred_at),
           };
-          await this.upsertServerTripInTx(trip);
+          await this.upsertServerTripInTx(tx, trip);
         } else {
           // Explicit tombstone: preserve tombstone marker in server_trips so overlay hides entity.
-          const existing = await this.db.getFirstAsync<TripRecord>(
+          const existing = await tx.getFirstAsync<TripRecord>(
             "SELECT id, scope_id, title, destination, notes, version, deleted_at, updated_at " +
               "FROM server_trips WHERE id = ?",
             ch.entity_id
           );
           const deletedAt = String(ch.payload.deleted_at ?? ch.occurred_at);
-          await this.upsertServerTripInTx({
+          await this.upsertServerTripInTx(tx, {
             id: ch.entity_id,
             scope_id: ch.scope_id,
             title: existing?.title ?? "[deleted]",
@@ -772,23 +780,23 @@ export class SyncStore {
 
         // Pull-before-ACK reconciliation: if this server change originated from our pending op,
         // remove it and rebase any remaining dependent pending op in the same transaction.
-        const matched = await this.db.getFirstAsync<{ operation_id: string }>(
+        const matched = await tx.getFirstAsync<{ operation_id: string }>(
           "SELECT operation_id FROM pending_operations WHERE operation_id = ?",
           ch.origin_operation_id
         );
         if (matched) {
-          await this.db.runAsync(
+          await tx.runAsync(
             "DELETE FROM pending_operations WHERE operation_id = ?",
             ch.origin_operation_id
           );
-          await this.rebaseNextPendingOpInTx(ch.entity_id, ch.entity_version);
+          await this.rebaseNextPendingOpInTx(tx, ch.entity_id, ch.entity_version);
         }
       }
 
       // 3. Advance domain cursor atomically with all applied changes.
-      const currentCursor = await this.getCursor();
+      const currentCursor = await this.getCursor(tx);
       if (compareCursor(params.nextCursor, currentCursor) > 0) {
-        await this.setMeta("cursor", params.nextCursor);
+        await this.setMeta("cursor", params.nextCursor, tx);
       }
     });
   }
@@ -804,8 +812,8 @@ export class SyncStore {
     detail: string;
     recordedAtIso: string;
   }): Promise<void> {
-    await this.db.withTransactionAsync(async () => {
-      const op = await this.db.getFirstAsync<RawPendingRow>(
+    await this.db.withTransactionAsync(async (tx) => {
+      const op = await tx.getFirstAsync<RawPendingRow>(
         "SELECT seq, operation_id, entity_id, scope_id, command_type, base_version, payload_json, " +
           "client_created_at, status, error_code, error_detail, retry_count " +
           "FROM pending_operations WHERE operation_id = ?",
@@ -814,13 +822,13 @@ export class SyncStore {
       if (!op) {
         return;
       }
-      await this.db.runAsync(
+      await tx.runAsync(
         "UPDATE pending_operations SET status = 'CONFLICT', error_code = 'VERSION_CONFLICT', " +
           "error_detail = ? WHERE operation_id = ?",
         params.detail,
         params.operationId
       );
-      await this.db.runAsync(
+      await tx.runAsync(
         "INSERT INTO sync_conflicts " +
           "(operation_id, entity_id, scope_id, local_draft_json, server_snapshot_json, server_version, created_at) " +
           "VALUES (?, ?, ?, ?, ?, ?, ?) " +
@@ -837,7 +845,7 @@ export class SyncStore {
         params.recordedAtIso
       );
       if (params.serverSnapshot) {
-        await this.upsertServerTripInTx(params.serverSnapshot);
+        await this.upsertServerTripInTx(tx, params.serverSnapshot);
       }
     });
   }
@@ -870,10 +878,10 @@ export class SyncStore {
       );
     }
 
-    await this.db.withTransactionAsync(async () => {
-      await this.db.runAsync("DELETE FROM staging_snapshot_trips");
+    await this.db.withTransactionAsync(async (tx) => {
+      await tx.runAsync("DELETE FROM staging_snapshot_trips");
       for (const item of snapshot.items) {
-        await this.db.runAsync(
+        await tx.runAsync(
           "INSERT INTO staging_snapshot_trips " +
             "(id, scope_id, title, destination, notes, version, deleted_at, updated_at) " +
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -890,7 +898,7 @@ export class SyncStore {
       // Stage minimal tombstone deletion versions so replayed older UPSERTs during catch-up
       // cannot resurrect deleted trips even across paginated or interrupted pulls.
       for (const tombstone of snapshot.tombstones ?? []) {
-        await this.db.runAsync(
+        await tx.runAsync(
           "INSERT INTO staging_snapshot_trips " +
             "(id, scope_id, title, destination, notes, version, deleted_at, updated_at) " +
             "VALUES (?, ?, '[deleted]', '[deleted]', '', ?, ?, ?) " +
@@ -914,18 +922,18 @@ export class SyncStore {
       const authorizedSet = new Set(snapshot.authorized_scopes.map((s) => s.scope_id));
 
       // Any previously server-known active scope absent from authorized_scopes is revoked and purged.
-      const priorScopes = await this.listScopes();
+      const priorScopes = await this.listScopes(tx);
       for (const prior of priorScopes) {
         if (!authorizedSet.has(prior.scope_id)) {
           if (prior.status === "REVOKED" && prior.key_locked === 1) {
-            await this.db.runAsync("DELETE FROM server_trips WHERE scope_id = ?", prior.scope_id);
-            await this.db.runAsync("DELETE FROM sync_conflicts WHERE scope_id = ?", prior.scope_id);
-            await this.db.runAsync(
+            await tx.runAsync("DELETE FROM server_trips WHERE scope_id = ?", prior.scope_id);
+            await tx.runAsync("DELETE FROM sync_conflicts WHERE scope_id = ?", prior.scope_id);
+            await tx.runAsync(
               "DELETE FROM pending_operations WHERE scope_id = ?",
               prior.scope_id
             );
           } else {
-            await this.purgeRevokedScopeInTx({
+            await this.purgeRevokedScopeInTx(tx, {
               scopeId: prior.scope_id,
               scopeVersion: prior.scope_version + 1,
               keyEpoch: prior.key_epoch + 1,
@@ -937,7 +945,7 @@ export class SyncStore {
 
       // Upsert currently authorized scopes.
       for (const scope of snapshot.authorized_scopes) {
-        await this.db.runAsync(
+        await tx.runAsync(
           "INSERT INTO entitlement_scopes (scope_id, scope_version, key_epoch, status, key_locked, updated_at) " +
             "VALUES (?, ?, ?, 'ACTIVE', 0, ?) " +
             "ON CONFLICT(scope_id) DO UPDATE SET " +
@@ -954,19 +962,19 @@ export class SyncStore {
       }
 
       // Atomic swap from staging_snapshot_trips into server_trips.
-      await this.db.runAsync("DELETE FROM server_trips");
-      await this.db.runAsync(
+      await tx.runAsync("DELETE FROM server_trips");
+      await tx.runAsync(
         "INSERT INTO server_trips (id, scope_id, title, destination, notes, version, deleted_at, updated_at) " +
           "SELECT id, scope_id, title, destination, notes, version, deleted_at, updated_at " +
           "FROM staging_snapshot_trips"
       );
-      await this.db.runAsync("DELETE FROM staging_snapshot_trips");
+      await tx.runAsync("DELETE FROM staging_snapshot_trips");
 
       // Advance cursors atomically (strictly anchored below snapshot xmin by server).
-      await this.setMeta("cursor", snapshot.snapshot_cursor);
-      const currentControl = await this.getControlCursor();
+      await this.setMeta("cursor", snapshot.snapshot_cursor, tx);
+      const currentControl = await this.getControlCursor(tx);
       if (compareCursor(snapshot.latest_control_cursor, currentControl) > 0) {
-        await this.setMeta("control_cursor", snapshot.latest_control_cursor);
+        await this.setMeta("control_cursor", snapshot.latest_control_cursor, tx);
       }
     });
   }

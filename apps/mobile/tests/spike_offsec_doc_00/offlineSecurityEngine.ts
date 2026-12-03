@@ -446,9 +446,9 @@ export async function recoverPendingWipes(
       if (fs.existsSync(dbPath) && entry.scopeHash) {
         const db = await RealSqliteBridgeAdapter.open(dbPath);
         try {
-          await db.withTransactionAsync(async () => {
-            await db.runAsync("DELETE FROM encrypted_records WHERE scope_hash = ?", entry.scopeHash);
-            await db.runAsync(
+          await db.withTransactionAsync(async (tx) => {
+            await tx.runAsync("DELETE FROM encrypted_records WHERE scope_hash = ?", entry.scopeHash);
+            await tx.runAsync(
               "DELETE FROM encrypted_cache_index WHERE scope_hash = ?",
               entry.scopeHash
             );
@@ -1061,9 +1061,9 @@ export class EncryptedLocalVaultStore {
       throw new SimulatedCrashError("MID_FILE_PURGE", wipeId);
     }
 
-    await db.withTransactionAsync(async () => {
-      await db.runAsync("DELETE FROM encrypted_records WHERE scope_hash = ?", sHash);
-      await db.runAsync("DELETE FROM encrypted_cache_index WHERE scope_hash = ?", sHash);
+    await db.withTransactionAsync(async (tx) => {
+      await tx.runAsync("DELETE FROM encrypted_records WHERE scope_hash = ?", sHash);
+      await tx.runAsync("DELETE FROM encrypted_cache_index WHERE scope_hash = ?", sHash);
     });
 
     for (const relPath of targetBlobRelPaths) {
