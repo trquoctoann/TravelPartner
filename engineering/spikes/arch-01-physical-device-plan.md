@@ -117,7 +117,7 @@ To keep the proof strictly isolated from production features and avoid polluting
 | `AC-AD-05` | Disabling Airplane Mode and restoring `adb reverse tcp:8000 tcp:8000` syncs the Trip (`POST /_spike/sync/commands`, `GET /_spike/sync/changes`) into PostgreSQL 17 under `tp_app` RLS and transitions the device UI to `Synced`. | Live device run + PostgreSQL 17 query |
 | `AC-AD-06` | Removing API forwarding again (`adb reverse --remove tcp:8000`, keeping Metro `tcp:8081` separate), re-enabling Airplane Mode, verifying failed API connectivity and **0** backend requests, then force-stopping + cold-relaunching reads the synced Trip strictly offline from native `expo-sqlite`. | Live device run + `adb reverse --list` + backend request-count delta `0` |
 | `AC-AD-07` | Structured JSON server logs and `/metrics` show matched `X-Request-ID` / `X-Correlation-ID` headers; `adb logcat -d` and server logs contain `0` raw Bearer JWT substrings. | Log/metric capture + redaction grep |
-| `AC-AD-08` | TalkBack navigation and `200%` Android font-scale sanity pass completed on-device; isolated `apps/mobile/android/` cleaned, `travel_partner` dev DB untouched, Docker restored stopped. | Device accessibility checklist + DB/Docker teardown check |
+| `AC-AD-08` | `200%` Android font-scale sanity pass completed on-device; isolated `apps/mobile/android/` cleaned, `travel_partner` dev DB untouched, Docker restored stopped. *(Owner scope amendment `2026-12-03`: TalkBack screen-reader verification explicitly removed from `AC-AD-08` and mobile app scope by product-owner decision.)* | Device font-scale check + DB/Docker teardown check |
 
 ## 6. Execution & Reporting Discipline
 
