@@ -28,9 +28,9 @@
 | `AC-AD-01` | Host preflight verifies JDK 17+, Android SDK Platform 35, Build-Tools 35.x, `adb`, Expo config, and >= 1 authorized physical Android device | **BLOCKED** | `node apps/mobile/tests/spike_arch_sync_01/check-android-device-prereqs.mjs --strict` exited `2`: `blocking_codes: ["ANDROID_SDK_MISSING", "ADB_MISSING", "NO_PHYSICAL_ANDROID_DEVICE"]`. JDK `17.0.12` and Expo config (`com.travelpartner.mobile`) are ready; Android SDK, `adb`, `eas`, and physical USB device are absent. |
 | `AC-AD-02` | Native Android debug APK (`com.travelpartner.mobile`) built and installed on physical Android hardware | **NOT RUN (BLOCKED)** | Blocked by `AC-AD-01` (`ANDROID_SDK_MISSING`, `ADB_MISSING`, `NO_PHYSICAL_ANDROID_DEVICE`). Metro JS bundle export does **not** satisfy this check. |
 | `AC-AD-03` | Real Android Keystore (`expo-secure-store`) Bearer JWT auth against `server_runner.py` over `adb reverse tcp:8000 tcp:8000` | **NOT RUN (BLOCKED)** | Blocked by `AC-AD-01`. |
-| `AC-AD-04` | Offline Trip creation under Airplane Mode + `adb shell am force-stop com.travelpartner.mobile` + cold relaunch persistence in native `expo-sqlite` (`Pending sync`) | **NOT RUN (BLOCKED)** | Blocked by `AC-AD-01`. |
-| `AC-AD-05` | Online reconnect sync into PostgreSQL 17 under `tp_app` RLS -> `Synced` | **NOT RUN (BLOCKED)** | Blocked by `AC-AD-01`. |
-| `AC-AD-06` | Second Airplane Mode + force-stop + cold relaunch offline read from native `expo-sqlite` | **NOT RUN (BLOCKED)** | Blocked by `AC-AD-01`. |
+| `AC-AD-04` | Remove API forwarding (`adb reverse --remove tcp:8000`, Metro `tcp:8081` separate), enable Airplane Mode, verify failed API connectivity & **0** backend requests, then offline Trip creation + `adb shell am force-stop com.travelpartner.mobile` + cold relaunch persists in native `expo-sqlite` (`Pending sync`) | **NOT RUN (BLOCKED)** | Blocked by `AC-AD-01`. |
+| `AC-AD-05` | Disable Airplane Mode and restore `adb reverse tcp:8000 tcp:8000` -> online sync into PostgreSQL 17 under `tp_app` RLS -> `Synced` | **NOT RUN (BLOCKED)** | Blocked by `AC-AD-01`. |
+| `AC-AD-06` | Remove API forwarding again (`adb reverse --remove tcp:8000`, Metro `tcp:8081` separate), enable Airplane Mode, verify failed API connectivity & **0** backend requests, then force-stop + cold relaunch reads synced Trip strictly offline from native `expo-sqlite` | **NOT RUN (BLOCKED)** | Blocked by `AC-AD-01`. |
 | `AC-AD-07` | Server JSON logs + `/metrics` matched `X-Request-ID` / `X-Correlation-ID` + `0` JWT leaks in `adb logcat -d` and server logs | **NOT RUN (BLOCKED)** | Blocked by `AC-AD-01`. |
 | `AC-AD-08` | TalkBack navigation + `200%` font-scale sanity pass on physical Android + clean workspace/DB/Docker teardown | **NOT RUN (BLOCKED)** | Blocked by `AC-AD-01`. |
 
@@ -56,6 +56,7 @@
 | `application_id` | `com.travelpartner.mobile` (configured in `apps/mobile/app.json`; APK not built) |
 | `apk_sha256` | `NOT RUN` |
 | `expo_sdk` / `react_native` / `expo_sqlite` / `expo_secure_store` | `52.0.49` / `0.76.9` / `~15.1.4` / `~17.0.8` (locked in `apps/mobile/pnpm-lock.yaml`) |
+| `api_forwarding_removed_during_offline_phases` / `offline_phase_backend_request_count` | `NOT RUN` |
 | `logcat_jwt_leak_count` / `server_log_jwt_leak_count` | `NOT RUN` |
 | `matched_correlation_ids` | `NOT RUN` |
 | `talkback_verified` / `font_scale_200_verified` | `NOT RUN` |

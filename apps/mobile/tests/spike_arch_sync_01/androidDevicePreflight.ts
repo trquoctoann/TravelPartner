@@ -70,6 +70,8 @@ export interface PhysicalDeviceEvidenceRecord {
   readonly applicationId: string;
   readonly apkSha256: string;
   readonly keystoreAuthVerified: boolean;
+  readonly apiForwardingRemovedDuringOfflinePhases: boolean;
+  readonly offlinePhaseBackendRequestCount: number;
   readonly offlineCreateColdRestartVerified: boolean;
   readonly onlineSyncRlsVerified: boolean;
   readonly offlineReadAfterColdRestartVerified: boolean;
@@ -284,6 +286,12 @@ export function validatePhysicalDeviceEvidenceRecord(
   }
   if (!record.keystoreAuthVerified) {
     errors.push("KEYSTORE_AUTH_NOT_VERIFIED");
+  }
+  if (!record.apiForwardingRemovedDuringOfflinePhases) {
+    errors.push("OFFLINE_API_FORWARDING_NOT_REMOVED");
+  }
+  if (record.offlinePhaseBackendRequestCount !== 0) {
+    errors.push("OFFLINE_PHASE_BACKEND_REQUESTS_DETECTED");
   }
   if (!record.offlineCreateColdRestartVerified) {
     errors.push("OFFLINE_CREATE_COLD_RESTART_NOT_VERIFIED");

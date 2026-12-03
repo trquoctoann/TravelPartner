@@ -36,7 +36,7 @@ The Windows host (`win32`) was rechecked directly (outside sandbox restrictions 
    - Does `apps/mobile/src/bootstrap/config.ts` (`http://127.0.0.1:8000`) work over `adb reverse tcp:8000 tcp:8000` in Android debug builds without weakening release cleartext HTTP protections?
 2. **Real Android Keystore & native `expo-sqlite` cold-restart offline persistence**:
    - Does `SecureTokenStore` persist and retrieve a Bearer JWT via real Android Keystore (`expo-secure-store`) across app force-stop (`adb shell am force-stop com.travelpartner.mobile`) and cold relaunch without logging the raw token in `adb logcat`?
-   - Does an isolated `ARCH-01` Walking Skeleton run on native `expo-sqlite` (bound to `SyncStore` / `SyncCoordinator` from `apps/mobile/tests/spike_arch_sync_01/` in an isolated spike build — never merged into production R1 UI before `GATE-A-PASSED`) survive Airplane Mode creation -> force-stop -> cold restart (`Pending sync`) -> reconnect -> FastAPI + PostgreSQL 17 (`tp_app` RLS) sync (`Synced`) -> Airplane Mode -> force-stop -> cold restart offline read?
+   - Does an isolated `ARCH-01` Walking Skeleton run on native `expo-sqlite` (bound to `SyncStore` / `SyncCoordinator` from `apps/mobile/tests/spike_arch_sync_01/` in an isolated spike build — never merged into production R1 UI before `GATE-A-PASSED`) survive true offline creation (Airplane Mode ON **and** `adb reverse --remove tcp:8000` with failed API connectivity and zero backend requests) -> force-stop -> cold restart (`Pending sync`) -> restore `adb reverse tcp:8000 tcp:8000` & reconnect -> FastAPI + PostgreSQL 17 (`tp_app` RLS) sync (`Synced`) -> remove `adb reverse --remove tcp:8000` & Airplane Mode ON -> force-stop -> cold restart offline read with zero backend requests?
 3. **End-to-end telemetry, correlation, and accessibility baseline**:
    - Do structured JSON API logs and `/metrics` from `server_runner.py` record matching `X-Request-ID` / `X-Correlation-ID` headers from the physical Android device with zero leaked Bearer tokens in server logs or `adb logcat`?
    - Does the shell remain readable and operable on physical Android under TalkBack navigation and `200%` font scale (`maxFontSizeMultiplier={2}`)?
@@ -83,8 +83,29 @@ To keep the proof strictly isolated from production features and avoid polluting
    corepack pnpm --dir apps/mobile exec expo prebuild --platform android --clean
    corepack pnpm --dir apps/mobile exec expo run:android --device <SERIAL>
    ```
-5. **Run physical-device Walking Skeleton & capture evidence**:
-   - Capture device properties (`adb -s <SERIAL> shell getprop ro.product.manufacturer / ro.product.model / ro.build.version.release / ro.build.version.sdk / ro.build.fingerprint`), APK SHA-256 (`apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk`), `adb logcat -d` token-redaction check, force-stop cold restart (`adb -s <SERIAL> shell am force-stop com.travelpartner.mobile`), Airplane Mode offline reads, server JSON logs + `/metrics`, TalkBack + `200%` font scale verification, then clean up generated `apps/mobile/android/` and stop Docker.
+5. **Run physical-device Walking Skeleton with strict offline isolation & capture evidence**:
+   > [!WARNING]
+   > **USB `adb reverse` loopback hazard**: Android Airplane Mode disables cellular/Wi-Fi radios but does **not** tear down USB `adb reverse tcp:8000 tcp:8000` loopback forwarding. Leaving `tcp:8000` forwarded during an "offline" phase allows `http://127.0.0.1:8000` to reach the host API over USB and produces invalid offline evidence. Always manage API forwarding (`tcp:8000`) separately from Metro (`tcp:8081`, when running a Metro debug build; never run `adb reverse --remove-all` if Metro `tcp:8081` is required, or run a release-like embedded JS bundle).
+
+   - **Online sign-in (`AC-AD-03`)**: With `adb -s <SERIAL> reverse tcp:8000 tcp:8000` active, sign in via `SecureTokenStore` (`expo-secure-store`) and verify `GET /api/v1/me` against `server_runner.py`.
+   - **Offline Phase 1 — Create & Cold Restart (`AC-AD-04`)**:
+     ```powershell
+     adb -s <SERIAL> reverse --remove tcp:8000
+     adb -s <SERIAL> reverse --list   # Confirm tcp:8000 is absent (Metro tcp:8081 stays separate if used)
+     ```
+     Enable Airplane Mode, record current backend request count (`http_requests_total`), confirm API connectivity fails in-app (transport error / offline state), create the Trip locally (`Pending sync`), force-stop (`adb -s <SERIAL> shell am force-stop com.travelpartner.mobile`) and cold-relaunch, verify the Trip persists in native `expo-sqlite` with `Pending sync`, and confirm **zero** new backend requests occurred during the offline window.
+   - **Online Phase — Sync (`AC-AD-05`)**:
+     ```powershell
+     adb -s <SERIAL> reverse tcp:8000 tcp:8000
+     ```
+     Disable Airplane Mode, sync the Trip (`POST /_spike/sync/commands`, `GET /_spike/sync/changes`), confirm `Synced` status in-app and committed row under `tp_app` RLS in PostgreSQL 17.
+   - **Offline Phase 2 — Cold-Restart Offline Read (`AC-AD-06`)**:
+     ```powershell
+     adb -s <SERIAL> reverse --remove tcp:8000
+     adb -s <SERIAL> reverse --list   # Confirm tcp:8000 is absent (keep Metro tcp:8081 separate if used)
+     ```
+     Enable Airplane Mode, record backend request count (or stop `server_runner.py`), verify failed API connectivity, force-stop (`adb -s <SERIAL> shell am force-stop com.travelpartner.mobile`) and cold-relaunch, verify the synced Trip reads strictly offline from native `expo-sqlite`, and confirm **zero** backend requests occurred during the offline window.
+   - **Capture & teardown (`AC-AD-02`, `AC-AD-07`, `AC-AD-08`)**: Record `adb -s <SERIAL> shell getprop` device identity (`ro.product.manufacturer`, `ro.product.model`, `ro.build.version.release`, `ro.build.version.sdk`, `ro.build.fingerprint`), APK SHA-256 (`apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk`), `adb logcat -d` token-redaction check (`0` raw JWTs), server JSON logs + `/metrics` matched correlation IDs, TalkBack + `200%` font-scale sanity pass, then clean generated `apps/mobile/android/` and stop Docker.
 
 ### Path B — EAS Internal Development Build (Alternative Without Local Gradle Build)
 
@@ -97,9 +118,9 @@ To keep the proof strictly isolated from production features and avoid polluting
 | `AC-AD-01` | Host preflight verifies JDK 17+, Android SDK Platform 35, Build-Tools 35.x, `adb`, Expo config, and at least one **authorized physical** (non-emulator) Android device (`adb devices -l`). | `node apps/mobile/tests/spike_arch_sync_01/check-android-device-prereqs.mjs --strict` |
 | `AC-AD-02` | Native Android APK (`com.travelpartner.mobile`) compiles and installs cleanly on the physical Android device (recording APK SHA-256, build tool versions, and device `getprop` fingerprint). | `expo run:android --device <SERIAL>` (or EAS APK + `adb install -r`) |
 | `AC-AD-03` | Bearer JWT stored via real Android Keystore (`expo-secure-store`) authenticates `GET /api/v1/me` against `server_runner.py` over `adb reverse tcp:8000 tcp:8000` (`JwksTokenVerifier` + `tp_app` RLS). | Live device run + server JSON logs |
-| `AC-AD-04` | Offline Trip creation with device Airplane Mode ON persists in native `expo-sqlite` across `adb shell am force-stop com.travelpartner.mobile` + cold relaunch with `Pending sync` status. | Live device run + cold-restart check |
-| `AC-AD-05` | Disabling Airplane Mode syncs the Trip (`POST /_spike/sync/commands`, `GET /_spike/sync/changes`) into PostgreSQL 17 under `tp_app` RLS and transitions the device UI to `Synced`. | Live device run + PostgreSQL 17 query |
-| `AC-AD-06` | Re-enabling Airplane Mode + force-stop + cold relaunch reads the synced Trip strictly offline from native `expo-sqlite`. | Live device run |
+| `AC-AD-04` | Before offline creation, API forwarding is removed (`adb reverse --remove tcp:8000`, keeping Metro `tcp:8081` separate), Airplane Mode is enabled, API unreachability is confirmed with **0** backend requests, and the locally created Trip persists in native `expo-sqlite` across `adb shell am force-stop com.travelpartner.mobile` + cold relaunch with `Pending sync`. | Live device run + `adb reverse --list` + backend request-count delta `0` + cold-restart check |
+| `AC-AD-05` | Disabling Airplane Mode and restoring `adb reverse tcp:8000 tcp:8000` syncs the Trip (`POST /_spike/sync/commands`, `GET /_spike/sync/changes`) into PostgreSQL 17 under `tp_app` RLS and transitions the device UI to `Synced`. | Live device run + PostgreSQL 17 query |
+| `AC-AD-06` | Removing API forwarding again (`adb reverse --remove tcp:8000`, keeping Metro `tcp:8081` separate), re-enabling Airplane Mode, verifying failed API connectivity and **0** backend requests, then force-stopping + cold-relaunching reads the synced Trip strictly offline from native `expo-sqlite`. | Live device run + `adb reverse --list` + backend request-count delta `0` |
 | `AC-AD-07` | Structured JSON server logs and `/metrics` show matched `X-Request-ID` / `X-Correlation-ID` headers; `adb logcat -d` and server logs contain `0` raw Bearer JWT substrings. | Log/metric capture + redaction grep |
 | `AC-AD-08` | TalkBack navigation and `200%` Android font-scale sanity pass completed on-device; isolated `apps/mobile/android/` cleaned, `travel_partner` dev DB untouched, Docker restored stopped. | Device accessibility checklist + DB/Docker teardown check |
 
