@@ -3,14 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 
-import type { SqliteAdapter } from "@/platform/database/sqlite";
+import type { SpikeSqliteAdapter } from "./sqliteTypes";
 
-export interface SpikeSqliteAdapter extends SqliteAdapter {
-  getAllAsync<T>(source: string, ...params: unknown[]): Promise<T[]>;
-  withTransactionAsync<T>(fn: () => Promise<T>): Promise<T>;
-  integrityCheck(): Promise<string>;
-  simulateHardCrashMidTransaction(sql: string, ...params: unknown[]): Promise<void>;
-}
+export type { SpikeSqliteAdapter };
 
 interface BridgeResponse {
   readonly id: number;

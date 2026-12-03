@@ -86,18 +86,22 @@ def validate_closure_database_targets(app_db_url: str, migrator_db_url: str) -> 
 
 
 class CombinedClosureAuthorizer:
-    """Routes sync actions to SyncCommandAuthorizer and Vault/storage actions to VaultAuthorizer."""
+    """Enforces session revocation globally before delegating Vault/storage or sync actions."""
 
     def __init__(
         self,
         *,
+        sessions: SessionRegistry,
         sync_authorizer: Authorizer,
         vault_authorizer: VaultObjectAuthorizer,
     ) -> None:
+        self._sessions = sessions
         self._sync = sync_authorizer
         self._vault = vault_authorizer
 
     async def authorize(self, request: AuthorizationRequest) -> AuthorizationDecision:
+        if not self._sessions.is_principal_active(request.principal):
+            return AuthorizationDecision(allowed=False, reason="Session has been revoked.")
         if request.action.startswith(("storage.object.", "vault.document.")):
             return await self._vault.authorize(request)
         return await self._sync.authorize(request)
@@ -404,6 +408,7 @@ async def _run_server(args: argparse.Namespace) -> None:
     vault_registry = VaultRegistry()
     vault_authorizer = VaultObjectAuthorizer(registry=vault_registry, sessions=sessions)
     combined_authorizer = CombinedClosureAuthorizer(
+        sessions=sessions,
         sync_authorizer=SyncCommandAuthorizer(),
         vault_authorizer=vault_authorizer,
     )

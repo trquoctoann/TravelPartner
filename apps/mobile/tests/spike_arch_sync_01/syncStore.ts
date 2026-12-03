@@ -1,6 +1,5 @@
-import crypto from "node:crypto";
-
-import type { SpikeSqliteAdapter } from "./realSqliteAdapter";
+import { sha256HexPure } from "../spike_android_closure/nativeSafePrimitives";
+import type { SpikeSqliteAdapter } from "./sqliteTypes";
 
 export type SyncBadge = "Pending sync" | "Synced" | "Conflict" | "Sync failed";
 export type SyncCommandType = "trip.create" | "trip.update" | "trip.delete";
@@ -199,7 +198,7 @@ export function computeSnapshotChecksum(snapshot: {
       version: tombstone.version,
     })),
   });
-  return crypto.createHash("sha256").update(canonical, "utf-8").digest("hex");
+  return sha256HexPure(canonical);
 }
 
 const SYNC_SCHEMA_DDL = `

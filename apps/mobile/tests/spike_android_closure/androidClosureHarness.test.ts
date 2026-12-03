@@ -7,8 +7,9 @@ import { compileModsAsync } from "@expo/config-plugins";
 import type { ExpoConfig } from "@expo/config-types";
 import type { SecureStoreOptions } from "expo-secure-store";
 
-import { RealSqliteBridgeAdapter, type SpikeSqliteAdapter } from "../spike_arch_sync_01/realSqliteAdapter";
-import { OfflineSecurityError, SimulatedCrashError } from "../spike_offsec_doc_00/offlineSecurityEngine";
+import { RealSqliteBridgeAdapter } from "../spike_arch_sync_01/realSqliteAdapter";
+import type { SpikeSqliteAdapter } from "../spike_arch_sync_01/sqliteTypes";
+import { OfflineSecurityError, SimulatedCrashError } from "../spike_offsec_doc_00/securityContracts";
 import {
   type CombinedAndroidClosureEvidenceRecord,
   validateCombinedAndroidClosureEvidence,
@@ -21,10 +22,19 @@ import {
   ExpoSecureStoreKeyVault,
   ExpoSqlCipherAdapter,
   type ExpoSqliteDatabasePort,
+  type ExpoSqliteTransactionPort,
   type SecureStoreModulePort,
   runNativeClosureWorkflow,
   utf8Bytes,
 } from "./nativeAdapters";
+import {
+  base64ToBytes,
+  bytesToBase64,
+  bytesToHex,
+  sha256HexPure,
+  utf8Decode,
+  utf8Encode,
+} from "./nativeSafePrimitives";
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const withAndroidClosureSecurity = require("./withAndroidClosureSecurity.cjs") as (
@@ -337,19 +347,30 @@ class MainActivity : ReactActivity() {
       code: "KEY_VAULT_PAYLOAD_TOO_LARGE",
     });
 
-    // Concurrent setItemIfAbsent must converge on ONE winning key.
-    const [r1, r2] = await Promise.all([
+    // Concurrent setItemIfAbsent on SAME wrapper AND across TWO SEPARATE wrapper instances
+    // sharing the same SecureStore namespace must converge on ONE winning key (no overwrite).
+    const keyVaultSibling = new ExpoSecureStoreKeyVault(secureStore, { isHardwareBacked: true });
+    const [r1, r2, r3] = await Promise.all([
       keyVault.setItemIfAbsent("tp.offsec.v1.device_root_key", "key-winner-aaa"),
-      keyVault.setItemIfAbsent("tp.offsec.v1.device_root_key", "key-loser-bbb"),
+      keyVaultSibling.setItemIfAbsent("tp.offsec.v1.device_root_key", "key-loser-bbb"),
+      keyVaultSibling.setItemIfAbsent("tp.offsec.v1.device_root_key", "key-loser-ccc"),
     ]);
     expect(r1.value).toBe(r2.value);
-    expect(r1.created !== r2.created).toBe(true);
+    expect(r2.value).toBe(r3.value);
+    expect([r1.created, r2.created, r3.created].filter(Boolean)).toHaveLength(1);
+    expect(secureStore.store.get("tp.offsec.v1.device_root_key")).toBe(r1.value);
     expect(secureStore.observedOptions.every((o) => o.keychainAccessible === 6)).toBe(true);
 
-    // SQLCipher adapter rejects invalid/SQL-injection keys and runs PRAGMA key FIRST.
+    // SQLCipher adapter rejects invalid/SQL-injection keys, runs PRAGMA key FIRST, routes all
+    // writes strictly through the transaction connection (`txn`), and rolls back cleanly on throw.
     const executedSql: string[] = [];
+    let committedRows: string[] = [];
+    let outerWritesDuringTxn = 0;
+    let inTxn = false;
+
     const fakeSqliteDb: ExpoSqliteDatabasePort = {
       execAsync: async (sql: string) => {
+        if (inTxn) outerWritesDuringTxn += 1;
         executedSql.push(sql);
       },
       getFirstAsync: async <T>(sql: string): Promise<T | null> => {
@@ -362,10 +383,52 @@ class MainActivity : ReactActivity() {
         }
         return null;
       },
-      getAllAsync: async <T>(): Promise<T[]> => [],
-      runAsync: async () => ({ changes: 1, lastInsertRowId: 1 }),
+      getAllAsync: async <T>(): Promise<T[]> => committedRows.map((v) => ({ v }) as T),
+      runAsync: async (_sql: string, ...params: unknown[]) => {
+        // Direct write on outer `db` bypasses txn rollback and MUST NOT be called inside a txn.
+        if (inTxn) {
+          outerWritesDuringTxn += 1;
+        }
+        committedRows.push(String(params[0] ?? ""));
+        return { changes: 1, lastInsertRowId: committedRows.length };
+      },
       withExclusiveTransactionAsync: async (task) => {
-        await task(fakeSqliteDb as unknown as Parameters<typeof task>[0]);
+        inTxn = true;
+        let staged = [...committedRows];
+        const savepoints = new Map<string, string[]>();
+        const txn: ExpoSqliteTransactionPort = {
+          execAsync: async (sql: string) => {
+            executedSql.push(`TXN:${sql}`);
+            const spCreate = /^SAVEPOINT\s+(\w+);?$/i.exec(sql.trim());
+            if (spCreate?.[1]) {
+              savepoints.set(spCreate[1], [...staged]);
+              return;
+            }
+            const spRollback = /^ROLLBACK\s+TO\s+SAVEPOINT\s+(\w+)/i.exec(sql.trim());
+            if (spRollback?.[1]) {
+              staged = [...(savepoints.get(spRollback[1]) ?? staged)];
+              savepoints.delete(spRollback[1]);
+              return;
+            }
+            const spRelease = /^RELEASE\s+SAVEPOINT\s+(\w+)/i.exec(sql.trim());
+            if (spRelease?.[1]) {
+              savepoints.delete(spRelease[1]);
+            }
+          },
+          getFirstAsync: async <T>(): Promise<T | null> =>
+            (staged.length > 0 ? { v: staged[staged.length - 1] } : null) as T | null,
+          getAllAsync: async <T>(): Promise<T[]> => staged.map((v) => ({ v }) as T),
+          runAsync: async (_sql: string, ...params: unknown[]) => {
+            staged.push(String(params[0] ?? ""));
+            return { changes: 1, lastInsertRowId: staged.length };
+          },
+        };
+        try {
+          await task(txn);
+          committedRows = staged;
+        } finally {
+          inTxn = false;
+        }
       },
       closeAsync: async () => undefined,
     };
@@ -388,8 +451,73 @@ class MainActivity : ReactActivity() {
     expect(executedSql[0]).toBe(`PRAGMA key = "x'${validHex}'";`);
     expect(executedSql[1]).toBe("PRAGMA cipher_compatibility = 4;");
     expect(await adapter.integrityCheck()).toBe("ok");
+
+    // Failed transaction MUST route through `txn` and roll back all writes completely.
+    await expect(
+      adapter.withTransactionAsync(async () => {
+        await adapter.runAsync("INSERT INTO t VALUES (?)", "rolled-back-row");
+        expect(await adapter.getAllAsync<{ v: string }>("SELECT v FROM t")).toEqual([
+          { v: "rolled-back-row" },
+        ]);
+        throw new Error("Simulated mid-transaction abort");
+      })
+    ).rejects.toThrow("Simulated mid-transaction abort");
+    expect(outerWritesDuringTxn).toBe(0);
+    expect(committedRows).toEqual([]);
+
+    // Successful transaction with a rolled-back nested SAVEPOINT commits only outer write.
+    await adapter.withTransactionAsync(async () => {
+      await adapter.runAsync("INSERT INTO t VALUES (?)", "outer-committed-row");
+      await expect(
+        adapter.withTransactionAsync(async () => {
+          await adapter.runAsync("INSERT INTO t VALUES (?)", "inner-rolled-back-row");
+          throw new Error("Inner failure");
+        })
+      ).rejects.toThrow("Inner failure");
+    });
+    expect(outerWritesDuringTxn).toBe(0);
+    expect(committedRows).toEqual(["outer-committed-row"]);
+
     await adapter.closeAsync();
     await expect(adapter.integrityCheck()).rejects.toMatchObject({ code: "VAULT_LOCKED" });
+  });
+
+  it("verifies pure-TS nativeSafePrimitives parity against Node crypto/Buffer with zero node:* leaks", () => {
+    const samples = [
+      "",
+      "abc",
+      "The quick brown fox jumps over the lazy dog",
+      "Tiếng Việt — 東京 — ✈️".repeat(12),
+      "x".repeat(256),
+    ];
+    for (const sample of samples) {
+      const expectedSha = crypto.createHash("sha256").update(sample, "utf-8").digest("hex");
+      expect(sha256HexPure(sample)).toBe(expectedSha);
+
+      const encodedBytes = utf8Encode(sample);
+      expect(Buffer.from(encodedBytes).equals(Buffer.from(sample, "utf-8"))).toBe(true);
+      expect(utf8Decode(encodedBytes)).toBe(sample);
+      expect(bytesToHex(encodedBytes)).toBe(Buffer.from(sample, "utf-8").toString("hex"));
+
+      const b64 = bytesToBase64(encodedBytes);
+      expect(b64).toBe(Buffer.from(sample, "utf-8").toString("base64"));
+      expect(Buffer.from(base64ToBytes(b64)).equals(Buffer.from(sample, "utf-8"))).toBe(true);
+    }
+
+    // Static check: native-bundle modules must contain zero `node:` imports or `Buffer.` calls.
+    const nativeFiles = [
+      path.join(__dirname, "nativeSafePrimitives.ts"),
+      path.join(__dirname, "nativeAdapters.ts"),
+      path.join(__dirname, "nativeHarnessEntry.ts"),
+      path.resolve(__dirname, "../spike_arch_sync_01/syncStore.ts"),
+      path.resolve(__dirname, "../spike_arch_sync_01/syncCoordinator.ts"),
+      path.resolve(__dirname, "../spike_offsec_doc_00/securityContracts.ts"),
+    ];
+    for (const filePath of nativeFiles) {
+      const src = fs.readFileSync(filePath, "utf-8");
+      expect(src).not.toMatch(/["']node:[^"']+["']/);
+      expect(src).not.toMatch(/\bBuffer\./);
+    }
   });
 
   it("verifies ExpoEncryptedFileVault account isolation, wipe-journal crash recovery, and combined ARCH-01/OFFSEC-01/DOC-00 workflow", async () => {

@@ -13,11 +13,19 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 from tests.integration.spike_android_closure.closure_server_runner import (
+    CombinedClosureAuthorizer,
     attach_closure_vault_and_telemetry,
     validate_closure_database_targets,
 )
+from tests.integration.spike_arch_sync_01.prototype import SyncCommandAuthorizer
+from tests.unit.spike_offsec_doc_00.doc00_prototype import (
+    SessionRegistry,
+    VaultObjectAuthorizer,
+    VaultRegistry,
+)
 from travel_partner.bootstrap.app import create_app
 from travel_partner.bootstrap.config import load_app_settings
+from travel_partner.core.auth import AuthorizationRequest, Principal
 from travel_partner.core.clock import FixedClock
 from travel_partner.platform.identity.jwks import JwksTokenVerifier
 
@@ -138,3 +146,95 @@ async def test_closure_server_mounts_vault_and_tracks_non_admin_request_count(
             assert after.json()["client_request_count"] == 2
     finally:
         await jwks_http.aclose()
+
+
+async def test_combined_authorizer_blocks_sync_and_vault_after_session_revocation() -> None:
+    sessions = SessionRegistry()
+    vault_registry = VaultRegistry()
+    authorizer = CombinedClosureAuthorizer(
+        sessions=sessions,
+        sync_authorizer=SyncCommandAuthorizer(),
+        vault_authorizer=VaultObjectAuthorizer(registry=vault_registry, sessions=sessions),
+    )
+
+    # Simulate principals as enriched by sync routes (with internal_account_id) and as seen on
+    # Vault routes (without internal_account_id) sharing the same external (issuer, subject).
+    principal_a_active = Principal(
+        issuer=ISSUER,
+        subject="closure-user-a",
+        scopes=frozenset({"trips:read", "trips:write", "vault:read", "vault:write"}),
+        token_id="jti-a-active",
+        internal_account_id="acct-uuid-a",
+    )
+    principal_a_unseen = Principal(
+        issuer=ISSUER,
+        subject="closure-user-a",
+        scopes=frozenset({"trips:read", "trips:write", "vault:read", "vault:write"}),
+        token_id="jti-a-unseen",
+        internal_account_id="acct-uuid-a",
+    )
+    principal_b = Principal(
+        issuer=ISSUER,
+        subject="closure-user-b",
+        scopes=frozenset({"trips:read", "trips:write", "vault:read", "vault:write"}),
+        token_id="jti-b-active",
+        internal_account_id="acct-uuid-b",
+    )
+
+    session_key_a = SessionRegistry.session_key_for_principal(principal_a_active)
+    session_key_b = SessionRegistry.session_key_for_principal(principal_b)
+    sessions.register_session_token(session_key_a, "jti-a-active")
+    sessions.register_session_token(session_key_a, "jti-a-unseen")
+    sessions.register_session_token(session_key_b, "jti-b-active")
+
+    sync_requests_a = [
+        AuthorizationRequest(
+            principal=principal_a_active,
+            action="sync.feed.read",
+            resource_type="sync_feed",
+        ),
+        AuthorizationRequest(
+            principal=principal_a_active,
+            action="sync.snapshot.read",
+            resource_type="sync_snapshot",
+        ),
+        AuthorizationRequest(
+            principal=principal_a_active,
+            action="sync.command.trip.create",
+            resource_type="trip",
+            resource_id="trip-1",
+            owner_account_id="acct-uuid-a",
+        ),
+    ]
+
+    # Before revocation, Account A's sync actions are allowed.
+    for req in sync_requests_a:
+        decision = await authorizer.authorize(req)
+        assert decision.allowed is True
+
+    # Revoke all sessions for Account A (as triggered by POST /_spike/v1/vault/sessions/revoke-all).
+    sessions.revoke_all_sessions(session_key_a)
+
+    # After revocation, ALL sync actions are immediately denied for both active & unseen tokens.
+    for req in sync_requests_a:
+        decision = await authorizer.authorize(req)
+        assert decision.allowed is False
+
+    unseen_decision = await authorizer.authorize(
+        AuthorizationRequest(
+            principal=principal_a_unseen,
+            action="sync.feed.read",
+            resource_type="sync_feed",
+        )
+    )
+    assert unseen_decision.allowed is False
+
+    # Account B's sync session remains unaffected and allowed.
+    b_decision = await authorizer.authorize(
+        AuthorizationRequest(
+            principal=principal_b,
+            action="sync.feed.read",
+            resource_type="sync_feed",
+        )
+    )
+    assert b_decision.allowed is True

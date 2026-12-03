@@ -16,7 +16,7 @@
 import type { SecureStoreOptions } from "expo-secure-store";
 import type { SQLiteDatabase } from "expo-sqlite";
 
-import type { SpikeSqliteAdapter } from "../spike_arch_sync_01/realSqliteAdapter";
+import type { SpikeSqliteAdapter } from "../spike_arch_sync_01/sqliteTypes";
 import { SyncCoordinator } from "../spike_arch_sync_01/syncCoordinator";
 import { SyncStore, type VisibleTripView } from "../spike_arch_sync_01/syncStore";
 import {
@@ -27,7 +27,15 @@ import {
   SimulatedCrashError,
   type WipeRecoveryReport,
   redactMobileLogPayload,
-} from "../spike_offsec_doc_00/offlineSecurityEngine";
+} from "../spike_offsec_doc_00/securityContracts";
+import {
+  base64ToBytes,
+  bytesToBase64,
+  bytesToHex,
+  utf8ByteLength,
+  utf8Decode,
+  utf8Encode,
+} from "./nativeSafePrimitives";
 
 const KEY_VAULT_MAX_VALUE_BYTES = 512;
 const SECURE_STORE_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;
@@ -64,15 +72,15 @@ export interface ExpoFileSystemPort {
   readDirectoryAsync(fileUri: string): Promise<string[]>;
 }
 
-export type ExpoSqliteDatabasePort = Pick<
+export type ExpoSqliteTransactionPort = Pick<
   SQLiteDatabase,
-  | "execAsync"
-  | "getFirstAsync"
-  | "getAllAsync"
-  | "runAsync"
-  | "withExclusiveTransactionAsync"
-  | "closeAsync"
+  "execAsync" | "getFirstAsync" | "getAllAsync" | "runAsync"
 >;
+
+export interface ExpoSqliteDatabasePort extends ExpoSqliteTransactionPort {
+  withExclusiveTransactionAsync(task: (txn: ExpoSqliteTransactionPort) => Promise<void>): Promise<void>;
+  closeAsync(): Promise<void>;
+}
 
 export interface AeadCipherPort {
   randomBytes(length: number): Uint8Array;
@@ -81,24 +89,35 @@ export interface AeadCipherPort {
   decryptAes256Gcm(key: Uint8Array, envelope: Uint8Array, aad: string): Uint8Array;
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString("base64");
-}
+const DEFAULT_SECURE_STORE_NAMESPACE = "__default__";
+const secureStoreNamespaceQueues = new WeakMap<
+  SecureStoreModulePort,
+  Map<string, Promise<void>>
+>();
 
-function base64ToBytes(encoded: string): Uint8Array {
-  return new Uint8Array(Buffer.from(encoded, "base64"));
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString("hex");
-}
-
-function utf8Bytes(text: string): Uint8Array {
-  return new Uint8Array(Buffer.from(text, "utf-8"));
-}
-
-function utf8String(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString("utf-8");
+function runSerializedForSecureStoreNamespace<T>(
+  secureStore: SecureStoreModulePort,
+  namespace: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  let byNamespace = secureStoreNamespaceQueues.get(secureStore);
+  if (byNamespace === undefined) {
+    byNamespace = new Map<string, Promise<void>>();
+    secureStoreNamespaceQueues.set(secureStore, byNamespace);
+  }
+  const previous = byNamespace.get(namespace) ?? Promise.resolve();
+  const next = previous.then(fn, fn);
+  const settled = next.then(
+    () => undefined,
+    () => undefined
+  );
+  byNamespace.set(namespace, settled);
+  void settled.finally(() => {
+    if (byNamespace?.get(namespace) === settled) {
+      byNamespace.delete(namespace);
+    }
+  });
+  return next;
 }
 
 /**
@@ -108,14 +127,15 @@ function utf8String(bytes: Uint8Array): string {
  * - Android Keystore / iOS Keychain `WHEN_UNLOCKED_THIS_DEVICE_ONLY` accessibility.
  * - Strict `<= 512` byte payload ceiling (small key material only, never documents).
  * - Valid SecureStore key character set (`[A-Za-z0-9._-]`).
- * - Atomic `setItemIfAbsent` + serialized operations so concurrent key creation never overwrites
+ * - Shared namespace-level serialization across separate wrapper instances backed by the same
+ *   SecureStore module + `keychainService`, so concurrent `setItemIfAbsent` calls never overwrite
  *   an already-persisted key across `device_root_key`, `account_kek`, or `scope_dek`.
  */
 export class ExpoSecureStoreKeyVault implements KeyVaultPort {
   readonly runtimeKind: "HARDWARE_KEYSTORE" | "HOST_SIMULATED_KEY_VAULT";
   readonly isHardwareBacked: boolean;
 
-  private opQueue: Promise<void> = Promise.resolve();
+  private readonly namespaceKey: string;
   private readonly storeOptions: SecureStoreOptions;
 
   constructor(
@@ -127,6 +147,7 @@ export class ExpoSecureStoreKeyVault implements KeyVaultPort {
   ) {
     this.isHardwareBacked = options?.isHardwareBacked ?? true;
     this.runtimeKind = this.isHardwareBacked ? "HARDWARE_KEYSTORE" : "HOST_SIMULATED_KEY_VAULT";
+    this.namespaceKey = options?.keychainService ?? DEFAULT_SECURE_STORE_NAMESPACE;
     this.storeOptions = {
       keychainAccessible: secureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
       ...(options?.keychainService ? { keychainService: options.keychainService } : {}),
@@ -134,12 +155,7 @@ export class ExpoSecureStoreKeyVault implements KeyVaultPort {
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.opQueue.then(fn, fn);
-    this.opQueue = next.then(
-      () => undefined,
-      () => undefined
-    );
-    return next;
+    return runSerializedForSecureStoreNamespace(this.secureStore, this.namespaceKey, fn);
   }
 
   private assertValidKey(key: string): void {
@@ -152,7 +168,7 @@ export class ExpoSecureStoreKeyVault implements KeyVaultPort {
   }
 
   private assertSmallKeyPayload(value: string): void {
-    if (Buffer.byteLength(value, "utf-8") > KEY_VAULT_MAX_VALUE_BYTES) {
+    if (utf8ByteLength(value) > KEY_VAULT_MAX_VALUE_BYTES) {
       throw new OfflineSecurityError(
         "KEY_VAULT_PAYLOAD_TOO_LARGE",
         `SecureStore KeyVaultPort only stores small key material (<= ${KEY_VAULT_MAX_VALUE_BYTES} bytes).`
@@ -253,6 +269,10 @@ export class ExpoSecureStoreKeyVault implements KeyVaultPort {
  */
 export class ExpoSqlCipherAdapter implements SpikeSqliteAdapter {
   private closed = false;
+  private activeTxn: ExpoSqliteTransactionPort | null = null;
+  private txnDepth = 0;
+  private savepointSeq = 0;
+  private outerTxnQueue: Promise<void> = Promise.resolve();
 
   private constructor(
     readonly dbName: string,
@@ -316,38 +336,77 @@ export class ExpoSqlCipherAdapter implements SpikeSqliteAdapter {
     }
   }
 
-  async execAsync(source: string): Promise<void> {
+  private currentExecutor(): ExpoSqliteTransactionPort {
     this.assertOpen();
-    await this.db.execAsync(source);
+    return this.activeTxn ?? this.db;
+  }
+
+  async execAsync(source: string): Promise<void> {
+    await this.currentExecutor().execAsync(source);
   }
 
   async getFirstAsync<T>(source: string, ...params: unknown[]): Promise<T | null> {
-    this.assertOpen();
-    return this.db.getFirstAsync<T>(source, ...(params as []));
+    return this.currentExecutor().getFirstAsync<T>(source, ...(params as []));
   }
 
   async getAllAsync<T>(source: string, ...params: unknown[]): Promise<T[]> {
-    this.assertOpen();
-    return this.db.getAllAsync<T>(source, ...(params as []));
+    return this.currentExecutor().getAllAsync<T>(source, ...(params as []));
   }
 
   async runAsync(source: string, ...params: unknown[]): Promise<unknown> {
-    this.assertOpen();
-    return this.db.runAsync(source, ...(params as []));
+    return this.currentExecutor().runAsync(source, ...(params as []));
   }
 
   async withTransactionAsync<T>(fn: () => Promise<T>): Promise<T> {
     this.assertOpen();
-    let result!: T;
-    await this.db.withExclusiveTransactionAsync(async () => {
-      result = await fn();
-    });
-    return result;
+    // Nested call inside an active transaction uses a SQLite SAVEPOINT on the same `txn`.
+    if (this.activeTxn !== null) {
+      const txn = this.activeTxn;
+      this.savepointSeq += 1;
+      const spName = `tp_sp_${this.savepointSeq}`;
+      await txn.execAsync(`SAVEPOINT ${spName};`);
+      this.txnDepth += 1;
+      try {
+        const nestedResult = await fn();
+        await txn.execAsync(`RELEASE SAVEPOINT ${spName};`);
+        return nestedResult;
+      } catch (err) {
+        await txn.execAsync(`ROLLBACK TO SAVEPOINT ${spName}; RELEASE SAVEPOINT ${spName};`);
+        throw err;
+      } finally {
+        this.txnDepth -= 1;
+      }
+    }
+
+    // Serialize outer transactions so `activeTxn` always belongs exclusively to one transaction.
+    const runExclusive = async (): Promise<T> => {
+      this.assertOpen();
+      let result!: T;
+      await this.db.withExclusiveTransactionAsync(async (txn) => {
+        this.activeTxn = txn;
+        this.txnDepth = 1;
+        try {
+          result = await fn();
+        } finally {
+          this.activeTxn = null;
+          this.txnDepth = 0;
+        }
+      });
+      return result;
+    };
+
+    const next = this.outerTxnQueue.then(runExclusive, runExclusive);
+    this.outerTxnQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
   }
 
   async integrityCheck(): Promise<string> {
-    this.assertOpen();
-    const row = await this.db.getFirstAsync<{ integrity_check?: string }>("PRAGMA integrity_check;");
+    const row = await this.currentExecutor().getFirstAsync<{ integrity_check?: string }>(
+      "PRAGMA integrity_check;"
+    );
     return row?.integrity_check ?? "unknown";
   }
 
@@ -964,6 +1023,7 @@ export async function runNativeClosureWorkflow(params: {
       // DOC-00 private passport upload -> short-lived grant -> download -> encrypted file cache ->
       // cross-account IDOR 403 -> immediate revocation + local cryptographic wipe.
       const sha256 = params.cipher.sha256Hex(params.syntheticPdfBytes);
+      const uploadBody = params.syntheticPdfBytes.slice().buffer;
       const uploadRes = await params.fetchImpl(`${params.baseUrl}/_spike/v1/vault/documents`, {
         method: "POST",
         headers: {
@@ -973,7 +1033,7 @@ export async function runNativeClosureWorkflow(params: {
           "X-Document-Category": "PASSPORT",
           "X-Content-SHA256": sha256,
         },
-        body: Buffer.from(params.syntheticPdfBytes),
+        body: uploadBody,
       });
       if (uploadRes.status !== 201) {
         throw new Error(`Vault upload failed with status ${uploadRes.status}`);
@@ -1022,7 +1082,7 @@ export async function runNativeClosureWorkflow(params: {
         cacheId: cached.cacheId,
         expectedSha256: cached.sha256,
       });
-      if (utf8String(verifiedRead) !== utf8String(params.syntheticPdfBytes)) {
+      if (utf8Decode(verifiedRead) !== utf8Decode(params.syntheticPdfBytes)) {
         throw new Error("Decrypted cached passport bytes mismatch.");
       }
 
@@ -1096,4 +1156,4 @@ export async function runNativeClosureWorkflow(params: {
   };
 }
 
-export { utf8Bytes, utf8String };
+export { utf8Encode as utf8Bytes, utf8Decode as utf8String };

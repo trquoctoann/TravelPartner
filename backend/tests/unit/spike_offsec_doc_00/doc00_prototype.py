@@ -24,6 +24,7 @@ from travel_partner.core.auth import (
     AuthorizationRequest,
     Principal,
     derive_actor_key,
+    derive_external_identity_hash,
     require_authorized,
 )
 from travel_partner.core.clock import Clock
@@ -118,11 +119,19 @@ class VaultDocument:
 
 
 class SessionRegistry:
-    """Tracks per-account session epochs and token bindings for immediate remote logout."""
+    """Tracks per-account session epochs and token bindings for immediate remote logout.
+
+    Keys sessions by canonical `(issuer, subject)` external identity hash so principals match
+    identically whether or not a route enriches `internal_account_id` (e.g. RLS sync routes).
+    """
 
     def __init__(self) -> None:
         self._epochs: dict[str, int] = {}
         self._token_bindings: dict[str, tuple[str, int]] = {}
+
+    @staticmethod
+    def session_key_for_principal(principal: Principal) -> str:
+        return derive_external_identity_hash(principal.issuer, principal.subject)
 
     def current_epoch(self, account_id: str) -> int:
         return self._epochs.get(account_id, 1)
@@ -133,17 +142,17 @@ class SessionRegistry:
         return epoch
 
     def is_principal_active(self, principal: Principal) -> bool:
-        account_id = derive_actor_key(principal)
-        active_epoch = self.current_epoch(account_id)
+        session_key = self.session_key_for_principal(principal)
+        active_epoch = self.current_epoch(session_key)
         if principal.token_id is None:
             return active_epoch == 1
         binding = self._token_bindings.get(principal.token_id)
         if binding is None:
             if active_epoch > 1:
                 return False
-            self._token_bindings[principal.token_id] = (account_id, 1)
+            self._token_bindings[principal.token_id] = (session_key, 1)
             return True
-        return binding == (account_id, active_epoch)
+        return binding == (session_key, active_epoch)
 
     def revoke_all_sessions(self, account_id: str) -> int:
         next_epoch = self.current_epoch(account_id) + 1
