@@ -16,6 +16,10 @@ import {
   redactMobileLogPayload,
   sanitizeMobileLogString,
 } from "../spike_offsec_doc_00/securityContracts";
+import {
+  runFailClosedClosureBootstrap,
+  writeDiagnosticReportAtomically,
+} from "./closureStartupBootstrap";
 import { validateCombinedAndroidClosureEvidence } from "./combinedEvidenceValidator";
 import {
   ExpoEncryptedFileVault,
@@ -47,6 +51,8 @@ export const NATIVE_ANDROID_CLOSURE_HARNESS_EXPORTS = {
   redactMobileLogPayload,
   sanitizeMobileLogString,
   validateCombinedAndroidClosureEvidence,
+  runFailClosedClosureBootstrap,
+  writeDiagnosticReportAtomically,
   sha256HexPure,
   utf8Encode,
   utf8Decode,

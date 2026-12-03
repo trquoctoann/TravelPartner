@@ -94,6 +94,7 @@ const CLOSURE_CRYPTO_MODULE_KT = `package com.travelpartner.mobile
 
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
@@ -291,9 +292,15 @@ class ClosureCryptoModule(
 
       val windowFlags = currentActivity?.window?.attributes?.flags ?: 0
       val flagSecureOn = (windowFlags and WindowManager.LayoutParams.FLAG_SECURE) != 0
+      val bootCount = try {
+        Settings.Global.getInt(reactCtx.contentResolver, Settings.Global.BOOT_COUNT, -1)
+      } catch (_: Throwable) {
+        -1
+      }
 
       val result = Arguments.createMap().apply {
         putInt("apiLevel", Build.VERSION.SDK_INT)
+        putInt("deviceBootCount", bootCount)
         putBoolean("hasHardwareKeystoreFeature", hasHwKeystore)
         putBoolean("hasStrongBoxFeature", hasStrongBox)
         putString("probeKeyAlias", probeAlias)

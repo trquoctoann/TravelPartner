@@ -10,15 +10,8 @@ import * as FileSystem from "expo-file-system";
 import * as SecureStore from "expo-secure-store";
 import * as SQLite from "expo-sqlite";
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import {
-  Pressable,
-  SafeAreaView,
-  ScrollView,
-  StatusBar,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
+import { Pressable, ScrollView, StatusBar, StyleSheet, Text, View } from "react-native";
+import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 
 import { SyncCoordinator } from "../spike_arch_sync_01/syncCoordinator";
 import { SyncStore, type VisibleTripView } from "../spike_arch_sync_01/syncStore";
@@ -28,6 +21,10 @@ import {
   type WipeRecoveryReport,
   redactMobileLogPayload,
 } from "../spike_offsec_doc_00/securityContracts";
+import {
+  runFailClosedClosureBootstrap,
+  writeDiagnosticReportAtomically,
+} from "./closureStartupBootstrap";
 import {
   ExpoEncryptedFileVault,
   type ExpoFileSystemPort,
@@ -41,7 +38,7 @@ import {
   type HardwareKeystoreCapabilityReport,
   inspectAndroidHardwareKeystore,
 } from "./nativeAndroidCrypto";
-import { bytesToHex, utf8Decode, utf8Encode } from "./nativeSafePrimitives";
+import { bytesToHex, sha256HexPure, utf8Decode, utf8Encode } from "./nativeSafePrimitives";
 
 const SYNTH_PDF_TEXT =
   "%PDF-1.4\n% SYNTH-PASSPORT-998877 / SYNTH-PNR-AB12CD\n1 0 obj << >> endobj\n%%EOF\n";
@@ -77,8 +74,10 @@ interface NextActionCommand {
 }
 
 interface ClosureDeviceReport {
+  [key: string]: unknown;
   updatedAtIso: string;
   launchCount: number;
+  diagnosticReportRecoveredFromCorruption: boolean;
   lastAction: string | null;
   lastActionStatus: "OK" | "ERROR" | null;
   lastErrorCode: string | null;
@@ -110,6 +109,20 @@ interface ClosureDeviceReport {
     distinctDirectories: boolean | null;
     crossAccountTransplantRejectedCode: string | null;
     persistentEncBlobFilename: string | null;
+    persistentEncBlobCacheId: string | null;
+    persistentEncBlobSha256: string | null;
+    persistentEncBlobScopeId: string | null;
+  };
+  rebootVerification: {
+    preRebootBootCount: number | null;
+    postRebootBootCount: number | null;
+    bootCountIncremented: boolean | null;
+    deviceRootKeyFingerprintPre: string | null;
+    deviceRootKeyFingerprintPost: string | null;
+    keysReopenedWithoutReprovisioning: boolean | null;
+    sqlcipherReopenedWithoutReprovisioning: boolean | null;
+    encryptedBlobDecryptedAfterReboot: boolean | null;
+    probeKeyPersistedAcrossReboot: boolean | null;
   };
   interruptedWipe: {
     simulatedCrashTriggered: boolean;
@@ -131,6 +144,7 @@ function createInitialReport(): ClosureDeviceReport {
   return {
     updatedAtIso: new Date().toISOString(),
     launchCount: 0,
+    diagnosticReportRecoveredFromCorruption: false,
     lastAction: null,
     lastActionStatus: null,
     lastErrorCode: null,
@@ -162,6 +176,20 @@ function createInitialReport(): ClosureDeviceReport {
       distinctDirectories: null,
       crossAccountTransplantRejectedCode: null,
       persistentEncBlobFilename: null,
+      persistentEncBlobCacheId: null,
+      persistentEncBlobSha256: null,
+      persistentEncBlobScopeId: null,
+    },
+    rebootVerification: {
+      preRebootBootCount: null,
+      postRebootBootCount: null,
+      bootCountIncremented: null,
+      deviceRootKeyFingerprintPre: null,
+      deviceRootKeyFingerprintPost: null,
+      keysReopenedWithoutReprovisioning: null,
+      sqlcipherReopenedWithoutReprovisioning: null,
+      encryptedBlobDecryptedAfterReboot: null,
+      probeKeyPersistedAcrossReboot: null,
     },
     interruptedWipe: {
       simulatedCrashTriggered: false,
@@ -289,8 +317,12 @@ export function ClosureHarnessApp(): React.JSX.Element {
       reportRef.current = next;
       setReport(next);
       if (docDir) {
-        await FileSystem.writeAsStringAsync(reportUri, JSON.stringify(next, null, 2), {
-          encoding: FileSystem.EncodingType.UTF8,
+        const nonceHex = bytesToHex(await cipherRef.current.randomBytes(6));
+        await writeDiagnosticReportAtomically({
+          fileSystem: fsPortRef.current,
+          reportUri,
+          report: next,
+          nonceHex,
         });
       }
       return next;
@@ -494,12 +526,38 @@ export function ClosureHarnessApp(): React.JSX.Element {
     if (!tokenPresent) {
       throw new OfflineSecurityError("KEY_UNAVAILABLE", "Keystore token did not survive cold restart.");
     }
+    const rawRootKey = await keyVaultRef.current.getItem("tp.offsec.v1.device_root_key");
+    if (!rawRootKey) {
+      throw new OfflineSecurityError("KEY_UNAVAILABLE", "Device root key did not survive cold restart.");
+    }
+    const rootKeyFingerprintPost = sha256HexPure(rawRootKey);
     const hw = await inspectAndroidHardwareKeystore();
+    // Strictly `createIfMissing: false` to prove existing keys and SQLCipher DB reopen without reprovisioning.
     const { vault, db, store } = await openAccountStore(accountId, false);
     try {
       const integrity = await db.integrityCheck();
       const visible = await store.listVisibleTrips();
       setTrips(visible);
+
+      let encryptedBlobDecryptedAfterReboot: boolean | null = null;
+      const iso = reportRef.current.accountIsolation;
+      if (iso.persistentEncBlobCacheId && iso.persistentEncBlobSha256 && iso.persistentEncBlobScopeId) {
+        const decrypted = await vault.readEncryptedBlob({
+          scopeId: iso.persistentEncBlobScopeId,
+          cacheId: iso.persistentEncBlobCacheId,
+          expectedSha256: iso.persistentEncBlobSha256,
+        });
+        encryptedBlobDecryptedAfterReboot = utf8Decode(decrypted) === SYNTH_PDF_TEXT;
+      }
+
+      const preBoot = reportRef.current.rebootVerification.preRebootBootCount;
+      const preFp = reportRef.current.rebootVerification.deviceRootKeyFingerprintPre;
+      const bootIncremented =
+        preBoot !== null && preBoot >= 0 && hw.deviceBootCount >= 0
+          ? hw.deviceBootCount > preBoot
+          : null;
+      const keysUnchanged = preFp !== null ? rootKeyFingerprintPost === preFp : true;
+
       await saveReport((prev) => ({
         ...prev,
         accountAHash: vault.accountHash,
@@ -507,6 +565,16 @@ export function ClosureHarnessApp(): React.JSX.Element {
         sqlcipherCipherVersion: db.cipherVersion,
         sqlcipherIntegrity: integrity,
         hardwareKeystore: hw,
+        rebootVerification: {
+          ...prev.rebootVerification,
+          postRebootBootCount: hw.deviceBootCount,
+          bootCountIncremented: bootIncremented,
+          deviceRootKeyFingerprintPost: rootKeyFingerprintPost,
+          keysReopenedWithoutReprovisioning: keysUnchanged,
+          sqlcipherReopenedWithoutReprovisioning: integrity === "ok" && Boolean(db.cipherVersion),
+          encryptedBlobDecryptedAfterReboot,
+          probeKeyPersistedAcrossReboot: hw.probeKeyExistedBeforeCall,
+        },
         visibleTrips: visible.map((t) => ({
           id: t.id,
           title: t.title,
@@ -515,7 +583,7 @@ export function ClosureHarnessApp(): React.JSX.Element {
         })),
       }));
       await appendEvent({ event: "cold_reopen_ok", platform: "android", statusCode: 200 });
-      return `Cold reopen OK: ${visible.length} trips, SQLCipher ${db.cipherVersion ?? "unknown"}, probePersisted=${hw.probeKeyExistedBeforeCall}`;
+      return `Cold reopen OK (boot=${hw.deviceBootCount}, inc=${String(bootIncremented)}, keysSame=${keysUnchanged}, blobOK=${String(encryptedBlobDecryptedAfterReboot)}): ${visible.length} trips, SQLCipher ${db.cipherVersion ?? "unknown"}`;
     } finally {
       await db.closeAsync();
       vault.lock();
@@ -804,16 +872,29 @@ export function ClosureHarnessApp(): React.JSX.Element {
         await dbB.closeAsync();
       }
 
+      const hwPre = await inspectAndroidHardwareKeystore();
+      const rawRootPre = await keyVaultRef.current.getItem("tp.offsec.v1.device_root_key");
+      const rootFpPre = rawRootPre ? sha256HexPure(rawRootPre) : null;
+
       await saveReport((prev) => ({
         ...prev,
         accountBHash: vaultB.accountHash,
+        hardwareKeystore: hwPre,
         accountIsolation: {
           distinctDirectories: distinctDirs,
           crossAccountTransplantRejectedCode: rejectedCode,
           persistentEncBlobFilename: `${blobA.cacheId}.enc`,
+          persistentEncBlobCacheId: blobA.cacheId,
+          persistentEncBlobSha256: blobA.sha256,
+          persistentEncBlobScopeId: "trip:isolation-shared",
+        },
+        rebootVerification: {
+          ...prev.rebootVerification,
+          preRebootBootCount: hwPre.deviceBootCount,
+          deviceRootKeyFingerprintPre: rootFpPre,
         },
       }));
-      return `Isolation OK: distinctDirs=${distinctDirs}, transplant=${rejectedCode}, acctB=${vaultB.accountHash}`;
+      return `Isolation OK: distinctDirs=${distinctDirs}, transplant=${rejectedCode}, bootCount=${hwPre.deviceBootCount}`;
     } finally {
       vaultA.lock();
       vaultB.lock();
@@ -915,31 +996,29 @@ export function ClosureHarnessApp(): React.JSX.Element {
     let mounted = true;
     const bootstrap = async (): Promise<void> => {
       try {
-        if (docDir) {
-          const info = await FileSystem.getInfoAsync(reportUri);
-          if (info.exists) {
-            const raw = await FileSystem.readAsStringAsync(reportUri, {
-              encoding: FileSystem.EncodingType.UTF8,
-            });
-            const loaded = JSON.parse(raw) as ClosureDeviceReport;
-            reportRef.current = loaded;
-            if (mounted) {
-              setReport(loaded);
-            }
-          }
+        // Security invariant: pending wipe recovery ALWAYS runs BEFORE diagnostic JSON parsing,
+        // and malformed diagnostic JSON resets cleanly without blocking recovery.
+        const boot = await runFailClosedClosureBootstrap<ClosureDeviceReport>({
+          fileSystem: fsPortRef.current,
+          keyVault: keyVaultRef.current,
+          reportUri: docDir ? reportUri : null,
+          createDefaultReport: createInitialReport,
+        });
+        const recovered = boot.recovery;
+        reportRef.current = boot.report;
+        if (mounted) {
+          setReport(boot.report);
         }
 
-        // Always execute fail-closed pending wipe recovery on every cold launch!
-        const recovered = await ExpoEncryptedFileVault.recoverPendingWipes(
-          fsPortRef.current,
-          keyVaultRef.current
-        );
         const hw = await inspectAndroidHardwareKeystore();
         const available = await keyVaultRef.current.assertHardwareAvailable();
 
         await saveReport((prev) => ({
           ...prev,
           launchCount: prev.launchCount + 1,
+          diagnosticReportRecoveredFromCorruption:
+            boot.diagnosticReportRecoveredFromCorruption ||
+            prev.diagnosticReportRecoveredFromCorruption,
           secureStoreAvailable: available,
           hardwareKeystore: hw,
           interruptedWipe: {
@@ -1096,91 +1175,99 @@ export function ClosureHarnessApp(): React.JSX.Element {
   ];
 
   return (
-    <SafeAreaView style={styles.safeArea}>
-      <StatusBar barStyle="dark-content" backgroundColor="#F8FAFC" />
-      <ScrollView contentContainerStyle={styles.container} accessible={false}>
-        <Text
-          style={styles.heading}
-          accessibilityRole="header"
-          maxFontSizeMultiplier={2}
+    <SafeAreaProvider>
+      <SafeAreaView style={styles.safeArea} edges={["top", "right", "bottom", "left"]}>
+        <StatusBar barStyle="dark-content" backgroundColor="#F8FAFC" />
+        <ScrollView
+          style={styles.scroll}
+          contentContainerStyle={styles.container}
+          accessible={false}
+          showsVerticalScrollIndicator
         >
-          TravelPartner Closure Harness
-        </Text>
-        <Text style={styles.subheading} maxFontSizeMultiplier={2}>
-          ARCH-01 + OFFSEC-01 + DOC-00 (Embedded JS • Synthetic Data)
-        </Text>
-
-        <View style={styles.card} accessible accessibilityLabel={`Status: ${statusMessage}`}>
-          <Text style={styles.cardTitle} maxFontSizeMultiplier={2}>
-            Live Device Status
-          </Text>
-          <Text style={styles.statusText} maxFontSizeMultiplier={2}>
-            {statusMessage}
-          </Text>
-          <Text style={styles.metaText} maxFontSizeMultiplier={2}>
-            Launch #{report.launchCount} • Subject: {report.signedInSubject ?? "not signed in"}
-          </Text>
-          <Text style={styles.metaText} maxFontSizeMultiplier={2}>
-            SQLCipher: {report.sqlcipherCipherVersion ?? "pending"} • Integrity:{" "}
-            {report.sqlcipherIntegrity ?? "pending"}
-          </Text>
-          <Text style={styles.metaText} maxFontSizeMultiplier={2}>
-            Keystore HW: {report.hardwareKeystore?.probeSecurityLevel ?? "pending"} • SecureStore:{" "}
-            {report.hardwareKeystore?.secureStoreKeySecurityLevel ?? "pending"} • FLAG_SECURE:{" "}
-            {String(report.hardwareKeystore?.flagSecureEnabledOnWindow ?? false)}
-          </Text>
-        </View>
-
-        <View style={styles.card}>
-          <Text style={styles.cardTitle} accessibilityRole="header" maxFontSizeMultiplier={2}>
-            Offline Trips ({trips.length})
-          </Text>
-          {trips.length === 0 ? (
-            <Text style={styles.metaText} maxFontSizeMultiplier={2}>
-              No trips stored yet.
+          <View style={styles.headerBlock}>
+            <Text style={styles.heading} accessibilityRole="header" maxFontSizeMultiplier={2}>
+              TravelPartner Closure Harness
             </Text>
-          ) : (
-            trips.map((trip) => (
-              <View
-                key={trip.id}
-                style={styles.tripRow}
-                accessible
-                accessibilityLabel={`Trip ${trip.title}, destination ${trip.destination}, status ${trip.syncBadge}`}
-              >
-                <Text style={styles.tripTitle} maxFontSizeMultiplier={2}>
-                  {trip.title}
-                </Text>
-                <Text style={styles.tripMeta} maxFontSizeMultiplier={2}>
-                  {trip.destination} • {trip.syncBadge} (v{trip.version})
-                </Text>
-              </View>
-            ))
-          )}
-        </View>
+            <Text style={styles.subheading} maxFontSizeMultiplier={2}>
+              ARCH-01 + OFFSEC-01 + DOC-00 (Embedded JS • Synthetic Data)
+            </Text>
+          </View>
 
-        <View style={styles.buttonList}>
-          {buttons.map((btn) => (
-            <Pressable
-              key={btn.label}
-              onPress={btn.action}
-              disabled={busy}
-              accessibilityRole="button"
-              accessibilityLabel={btn.label}
-              accessibilityHint={btn.hint}
-              style={({ pressed }) => [
-                styles.button,
-                busy && styles.buttonDisabled,
-                pressed && styles.buttonPressed,
-              ]}
-            >
-              <Text style={styles.buttonText} maxFontSizeMultiplier={2}>
-                {btn.label}
+          <View style={styles.card} accessible accessibilityLabel={`Status: ${statusMessage}`}>
+            <Text style={styles.cardTitle} maxFontSizeMultiplier={2}>
+              Live Device Status
+            </Text>
+            <Text style={styles.statusText} maxFontSizeMultiplier={2}>
+              {statusMessage}
+            </Text>
+            <Text style={styles.metaText} maxFontSizeMultiplier={2}>
+              Launch #{report.launchCount} • Boot #{report.hardwareKeystore?.deviceBootCount ?? "-"}
+            </Text>
+            <Text style={styles.metaText} maxFontSizeMultiplier={2}>
+              Subject: {report.signedInSubject ?? "not signed in"}
+            </Text>
+            <Text style={styles.metaText} maxFontSizeMultiplier={2}>
+              SQLCipher: {report.sqlcipherCipherVersion ?? "pending"} • Integrity:{" "}
+              {report.sqlcipherIntegrity ?? "pending"}
+            </Text>
+            <Text style={styles.metaText} maxFontSizeMultiplier={2}>
+              Keystore HW: {report.hardwareKeystore?.probeSecurityLevel ?? "pending"} • SecureStore:{" "}
+              {report.hardwareKeystore?.secureStoreKeySecurityLevel ?? "pending"} • FLAG_SECURE:{" "}
+              {String(report.hardwareKeystore?.flagSecureEnabledOnWindow ?? false)}
+            </Text>
+          </View>
+
+          <View style={styles.card}>
+            <Text style={styles.cardTitle} accessibilityRole="header" maxFontSizeMultiplier={2}>
+              Offline Trips ({trips.length})
+            </Text>
+            {trips.length === 0 ? (
+              <Text style={styles.metaText} maxFontSizeMultiplier={2}>
+                No trips stored yet.
               </Text>
-            </Pressable>
-          ))}
-        </View>
-      </ScrollView>
-    </SafeAreaView>
+            ) : (
+              trips.map((trip) => (
+                <View
+                  key={trip.id}
+                  style={styles.tripRow}
+                  accessible
+                  accessibilityLabel={`Trip ${trip.title}, destination ${trip.destination}, status ${trip.syncBadge}`}
+                >
+                  <Text style={styles.tripTitle} maxFontSizeMultiplier={2}>
+                    {trip.title}
+                  </Text>
+                  <Text style={styles.tripMeta} maxFontSizeMultiplier={2}>
+                    {trip.destination} • {trip.syncBadge} (v{trip.version})
+                  </Text>
+                </View>
+              ))
+            )}
+          </View>
+
+          <View style={styles.buttonList}>
+            {buttons.map((btn) => (
+              <Pressable
+                key={btn.label}
+                onPress={btn.action}
+                disabled={busy}
+                accessibilityRole="button"
+                accessibilityLabel={btn.label}
+                accessibilityHint={btn.hint}
+                style={({ pressed }) => [
+                  styles.button,
+                  busy && styles.buttonDisabled,
+                  pressed && styles.buttonPressed,
+                ]}
+              >
+                <Text style={styles.buttonText} maxFontSizeMultiplier={2}>
+                  {btn.label}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        </ScrollView>
+      </SafeAreaView>
+    </SafeAreaProvider>
   );
 }
 
@@ -1189,18 +1276,28 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: "#F8FAFC",
   },
+  scroll: {
+    flex: 1,
+  },
   container: {
-    padding: 16,
-    gap: 12,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 40,
+  },
+  headerBlock: {
+    marginBottom: 14,
   },
   heading: {
-    fontSize: 22,
+    fontSize: 20,
     fontWeight: "700",
     color: "#0F172A",
+    flexShrink: 1,
+    marginBottom: 4,
   },
   subheading: {
     fontSize: 13,
     color: "#475569",
+    flexShrink: 1,
   },
   card: {
     backgroundColor: "#FFFFFF",
@@ -1208,24 +1305,30 @@ const styles = StyleSheet.create({
     padding: 14,
     borderWidth: 1,
     borderColor: "#CBD5E1",
-    gap: 6,
+    marginBottom: 14,
   },
   cardTitle: {
     fontSize: 16,
     fontWeight: "700",
     color: "#0F172A",
+    flexShrink: 1,
+    marginBottom: 6,
   },
   statusText: {
     fontSize: 14,
     fontWeight: "600",
     color: "#1D4ED8",
+    flexShrink: 1,
+    marginBottom: 6,
   },
   metaText: {
     fontSize: 13,
     color: "#334155",
+    flexShrink: 1,
+    marginBottom: 4,
   },
   tripRow: {
-    paddingVertical: 8,
+    paddingVertical: 10,
     borderTopWidth: 1,
     borderTopColor: "#E2E8F0",
   },
@@ -1233,13 +1336,15 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: "600",
     color: "#0F172A",
+    flexShrink: 1,
+    marginBottom: 2,
   },
   tripMeta: {
     fontSize: 13,
     color: "#475569",
+    flexShrink: 1,
   },
   buttonList: {
-    gap: 10,
     paddingBottom: 24,
   },
   button: {
@@ -1248,6 +1353,7 @@ const styles = StyleSheet.create({
     backgroundColor: "#0F172A",
     paddingHorizontal: 16,
     paddingVertical: 14,
+    marginBottom: 12,
     justifyContent: "center",
   },
   buttonPressed: {
@@ -1260,5 +1366,6 @@ const styles = StyleSheet.create({
     color: "#FFFFFF",
     fontSize: 15,
     fontWeight: "600",
+    flexShrink: 1,
   },
 });

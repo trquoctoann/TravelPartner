@@ -45,6 +45,7 @@ export interface CombinedAndroidClosureEvidenceRecord
   readonly hardwareKeystoreSecurityLevel: HardwareKeystoreSecurityLevel;
   readonly keystoreInsideSecureHardware: boolean;
   readonly keystoreKeySurvivedForceStop: boolean;
+  readonly keystoreKeySurvivedColdReboot: boolean;
   readonly sqlcipherCipherVersion: string;
   readonly sqlcipherHeaderNotPlaintextSqlite: boolean;
   readonly sqlcipherPlaintextLeakCount: number;
@@ -109,6 +110,9 @@ export function validateCombinedAndroidClosureEvidence(
   }
   if (!record.keystoreKeySurvivedForceStop) {
     errors.push("AC-HD-01:KEYSTORE_KEY_FORCE_STOP_NOT_VERIFIED");
+  }
+  if (!record.keystoreKeySurvivedColdReboot) {
+    errors.push("AC-HD-01:KEYSTORE_KEY_COLD_REBOOT_NOT_VERIFIED");
   }
 
   // AC-HD-02: Native SQLCipher binary database encryption.

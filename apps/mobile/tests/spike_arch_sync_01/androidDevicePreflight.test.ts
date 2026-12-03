@@ -156,6 +156,22 @@ describe("ARCH-01 Physical Android Preflight & Evidence Guard", () => {
     const valid = makeCompletePhysicalEvidence();
     expect(validatePhysicalDeviceEvidenceRecord(valid)).toEqual({ valid: true, errors: [] });
 
+    // Explicit owner scope amendment waiving TalkBack is accepted while keeping fontScale200 strict.
+    expect(
+      validatePhysicalDeviceEvidenceRecord({
+        ...valid,
+        talkBackVerified: false,
+        talkBackRemovedByOwnerDecision: true,
+      })
+    ).toEqual({ valid: true, errors: [] });
+    expect(
+      validatePhysicalDeviceEvidenceRecord({
+        ...valid,
+        talkBackVerified: false,
+        talkBackRemovedByOwnerDecision: false,
+      }).errors
+    ).toContain("TALKBACK_SANITY_NOT_VERIFIED");
+
     const hostOnly = validatePhysicalDeviceEvidenceRecord({
       ...valid,
       executionMode: "HOST_JEST_ONLY",

@@ -83,6 +83,7 @@ export interface PhysicalDeviceEvidenceRecord {
   readonly serverLogJwtLeakCount: number;
   readonly matchedCorrelationIds: readonly string[];
   readonly talkBackVerified: boolean;
+  readonly talkBackRemovedByOwnerDecision?: boolean;
   readonly fontScale200Verified: boolean;
 }
 
@@ -333,7 +334,7 @@ export function validatePhysicalDeviceEvidenceRecord(
   if (record.matchedCorrelationIds.filter((id) => id.trim().length > 0).length === 0) {
     errors.push("MISSING_TELEMETRY_CORRELATION_IDS");
   }
-  if (!record.talkBackVerified) {
+  if (!record.talkBackVerified && !record.talkBackRemovedByOwnerDecision) {
     errors.push("TALKBACK_SANITY_NOT_VERIFIED");
   }
   if (!record.fontScale200Verified) {

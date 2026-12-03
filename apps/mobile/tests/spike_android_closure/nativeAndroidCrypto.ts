@@ -14,6 +14,7 @@ import { base64ToBytes, bytesToBase64, sha256HexPure } from "./nativeSafePrimiti
 
 export interface HardwareKeystoreCapabilityReport {
   readonly apiLevel: number;
+  readonly deviceBootCount: number;
   readonly hasHardwareKeystoreFeature: boolean;
   readonly hasStrongBoxFeature: boolean;
   readonly probeKeyAlias: string;

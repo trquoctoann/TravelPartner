@@ -12,6 +12,10 @@ import { RealSqliteBridgeAdapter } from "../spike_arch_sync_01/realSqliteAdapter
 import type { SpikeSqliteAdapter } from "../spike_arch_sync_01/sqliteTypes";
 import { OfflineSecurityError, SimulatedCrashError } from "../spike_offsec_doc_00/securityContracts";
 import {
+  runFailClosedClosureBootstrap,
+  writeDiagnosticReportAtomically,
+} from "./closureStartupBootstrap";
+import {
   type CombinedAndroidClosureEvidenceRecord,
   validateCombinedAndroidClosureEvidence,
 } from "./combinedEvidenceValidator";
@@ -663,6 +667,7 @@ class MainActivity : ReactActivity() {
     const nativeFiles = [
       path.join(__dirname, "nativeSafePrimitives.ts"),
       path.join(__dirname, "nativeAdapters.ts"),
+      path.join(__dirname, "closureStartupBootstrap.ts"),
       path.join(__dirname, "nativeHarnessEntry.ts"),
       path.resolve(__dirname, "../spike_arch_sync_01/syncStore.ts"),
       path.resolve(__dirname, "../spike_arch_sync_01/syncCoordinator.ts"),
@@ -682,7 +687,7 @@ class MainActivity : ReactActivity() {
     const secureStore = new InMemorySecureStorePort();
     const keyVault = new ExpoSecureStoreKeyVault(secureStore, { isHardwareBacked: false });
 
-    // 1. Test interrupted-wipe crash recovery on ExpoFileSystem port.
+    // 1. Test interrupted-wipe crash recovery when diagnostic report JSON is truncated/corrupt.
     const crashVault = new ExpoEncryptedFileVault(fsPort, "acct-crash-test", keyVault, cipher);
     await crashVault.unlock({ createIfMissing: true });
     const blob = await crashVault.writeEncryptedBlob({
@@ -708,13 +713,43 @@ class MainActivity : ReactActivity() {
     await expect(crashVault.unlock({ createIfMissing: false })).rejects.toMatchObject({
       code: "WIPE_PENDING_ACCESS_DENIED",
     });
-    const recovered = await ExpoEncryptedFileVault.recoverPendingWipes(fsPort, keyVault);
-    expect(recovered.recoveredWipeIds).toHaveLength(1);
-    expect(recovered.remainingPendingWipes).toBe(0);
+
+    // Simulate abrupt force-stop leaving malformed diagnostic JSON alongside pending wipe journal.
+    const corruptReportUri = `${fsPort.documentDirectory}closure_device_report.json`;
+    await fsPort.writeAsStringAsync(corruptReportUri, '{"launchCount": 3, "lastAct', {
+      encoding: "utf8",
+    });
+
+    const boot = await runFailClosedClosureBootstrap({
+      fileSystem: fsPort,
+      keyVault,
+      reportUri: corruptReportUri,
+      createDefaultReport: () => ({ launchCount: 0, ok: true }),
+    });
+    expect(boot.recovery.recoveredWipeIds).toHaveLength(1);
+    expect(boot.recovery.remainingPendingWipes).toBe(0);
+    expect(boot.diagnosticReportRecoveredFromCorruption).toBe(true);
+    expect(boot.report).toEqual({ launchCount: 0, ok: true });
     expect(fs.existsSync(crashVault.accountRootUri.replace(/^file:\/\//, ""))).toBe(false);
     expect(fs.existsSync(crashDbBase)).toBe(false);
     expect(fs.existsSync(`${crashDbBase}-wal`)).toBe(false);
     expect(fs.existsSync(`${crashDbBase}-shm`)).toBe(false);
+
+    // Atomic diagnostic report persistence writes cleanly via staging + rename.
+    await writeDiagnosticReportAtomically({
+      fileSystem: fsPort,
+      reportUri: corruptReportUri,
+      report: { launchCount: 1, ok: true },
+      nonceHex: "abcdef012345",
+    });
+    const cleanBoot = await runFailClosedClosureBootstrap({
+      fileSystem: fsPort,
+      keyVault,
+      reportUri: corruptReportUri,
+      createDefaultReport: () => ({ launchCount: 0, ok: false }),
+    });
+    expect(cleanBoot.diagnosticReportRecoveredFromCorruption).toBe(false);
+    expect(cleanBoot.report).toEqual({ launchCount: 1, ok: true });
 
     // 1b. Multi-account isolation on ExpoFileSystem port (distinct dirs & transplant rejection).
     const acctAVault = new ExpoEncryptedFileVault(fsPort, "acct-iso-a", keyVault, cipher);
@@ -970,6 +1005,7 @@ class MainActivity : ReactActivity() {
       hardwareKeystoreSecurityLevel: "TRUSTED_ENVIRONMENT",
       keystoreInsideSecureHardware: true,
       keystoreKeySurvivedForceStop: true,
+      keystoreKeySurvivedColdReboot: true,
       sqlcipherCipherVersion: "4.6.1 community",
       sqlcipherHeaderNotPlaintextSqlite: true,
       sqlcipherPlaintextLeakCount: 0,
@@ -1014,6 +1050,7 @@ class MainActivity : ReactActivity() {
       modeBGenuineOfflineVerified: false,
       hardwareKeystoreSecurityLevel: "SOFTWARE",
       keystoreInsideSecureHardware: false,
+      keystoreKeySurvivedColdReboot: false,
       sqlcipherHeaderNotPlaintextSqlite: false,
       apkManifestAllowBackupFalse: false,
       flagSecureAppSwitcherVerified: false,
@@ -1024,6 +1061,7 @@ class MainActivity : ReactActivity() {
     expect(failedSecurity.errors).toContain("AC-AD-04:MODE_A_API_ISOLATION_NOT_VERIFIED");
     expect(failedSecurity.errors).toContain("AC-AD-04:MODE_B_GENUINE_AIRPLANE_OFFLINE_NOT_VERIFIED");
     expect(failedSecurity.errors).toContain("AC-HD-01:HARDWARE_KEYSTORE_NOT_VERIFIED:SOFTWARE");
+    expect(failedSecurity.errors).toContain("AC-HD-01:KEYSTORE_KEY_COLD_REBOOT_NOT_VERIFIED");
     expect(failedSecurity.errors).toContain("AC-HD-02:SQLITE_HEADER_STILL_PLAINTEXT");
     expect(failedSecurity.errors).toContain("AC-HD-05:APK_ALLOW_BACKUP_NOT_FALSE");
     expect(failedSecurity.errors).toContain("AC-HD-06:FLAG_SECURE_APP_SWITCHER_NOT_VERIFIED");
