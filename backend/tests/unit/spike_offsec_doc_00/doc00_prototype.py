@@ -669,7 +669,20 @@ def create_spike_vault_router(
         x_vault_grant: Annotated[str | None, Header(alias="X-Vault-Grant")] = None,
     ) -> Response:
         doc = registry.get(document_id)
-        if doc is None or x_vault_grant is None:
+        # Authorize document ownership BEFORE validating the stream grant so non-owners receive
+        # the exact same generic 403 error for existing vs. unknown document IDs (no oracle).
+        await require_authorized(
+            authorizer,
+            AuthorizationRequest(
+                principal=principal,
+                action="vault.document.read",
+                resource_type="vault_document",
+                resource_id=document_id,
+                owner_account_id=doc.owner_account_id if doc is not None else None,
+            ),
+        )
+        assert doc is not None
+        if x_vault_grant is None:
             raise AppError(
                 code=ErrorCode.FORBIDDEN,
                 detail="You do not have permission to perform this action.",
@@ -720,11 +733,19 @@ def create_spike_vault_router(
         ttl_seconds: Annotated[int, Query()] = 60,
     ) -> SignedUrlResponse:
         doc = registry.get(document_id)
-        if doc is None:
-            raise AppError(
-                code=ErrorCode.FORBIDDEN,
-                detail="You do not have permission to perform this action.",
-            )
+        # Authorize document ownership first so non-owners receive uniform 403 responses for
+        # existing vs. unknown document IDs regardless of TTL or storage provider.
+        await require_authorized(
+            authorizer,
+            AuthorizationRequest(
+                principal=principal,
+                action="vault.document.read",
+                resource_type="vault_document",
+                resource_id=document_id,
+                owner_account_id=doc.owner_account_id if doc is not None else None,
+            ),
+        )
+        assert doc is not None
         try:
             signed: SignedAccessUrl = await storage_service.create_signed_read_url(
                 principal=principal,

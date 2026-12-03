@@ -52,6 +52,11 @@ export interface KeyVaultPort {
   readonly isHardwareBacked: boolean;
   getItem(key: string): Promise<string | null>;
   setItem(key: string, value: string): Promise<void>;
+  /**
+   * Atomically persists `value` only when `key` does not yet exist and returns the winning
+   * persisted value so concurrent key provisioning never overwrites an existing key.
+   */
+  setItemIfAbsent(key: string, value: string): Promise<{ created: boolean; value: string }>;
   deleteItem(key: string): Promise<void>;
   listKeys(): Promise<string[]>;
 }
@@ -160,6 +165,77 @@ function decryptAead(key: Buffer, envelope: Buffer, aad: string): Buffer {
   }
 }
 
+const storePathMutexQueues = new Map<string, Promise<void>>();
+const inFlightKeyProvisions = new WeakMap<KeyVaultPort, Map<string, Promise<string>>>();
+
+async function runSerializedForPath<T>(storePath: string, fn: () => Promise<T> | T): Promise<T> {
+  const normalizedPath = path.resolve(storePath);
+  const previous = storePathMutexQueues.get(normalizedPath) ?? Promise.resolve();
+  let releaseCurrent: () => void = () => {};
+  const current = new Promise<void>((resolve) => {
+    releaseCurrent = resolve;
+  });
+  const chained = previous.then(() => current);
+  storePathMutexQueues.set(normalizedPath, chained);
+
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    releaseCurrent();
+    if (storePathMutexQueues.get(normalizedPath) === chained) {
+      storePathMutexQueues.delete(normalizedPath);
+    }
+  }
+}
+
+async function provisionKeyOnce(
+  keyVault: KeyVaultPort,
+  keyName: string,
+  buildCandidate: () => { encodedValue: string; zeroizeCandidate: () => void }
+): Promise<{ created: boolean; value: string }> {
+  let vaultFlights = inFlightKeyProvisions.get(keyVault);
+  if (vaultFlights === undefined) {
+    vaultFlights = new Map<string, Promise<string>>();
+    inFlightKeyProvisions.set(keyVault, vaultFlights);
+  }
+
+  const existingFlight = vaultFlights.get(keyName);
+  if (existingFlight !== undefined) {
+    return { created: false, value: await existingFlight };
+  }
+
+  let createdByThisCall = false;
+  const flight = (async (): Promise<string> => {
+    const existing = await keyVault.getItem(keyName);
+    if (existing !== null) {
+      return existing;
+    }
+    const candidate = buildCandidate();
+    try {
+      const result = await keyVault.setItemIfAbsent(keyName, candidate.encodedValue);
+      createdByThisCall = result.created;
+      if (!result.created) {
+        candidate.zeroizeCandidate();
+      }
+      return result.value;
+    } catch (error) {
+      candidate.zeroizeCandidate();
+      throw error;
+    }
+  })();
+
+  vaultFlights.set(keyName, flight);
+  try {
+    const winningValue = await flight;
+    return { created: createdByThisCall, value: winningValue };
+  } finally {
+    if (vaultFlights.get(keyName) === flight) {
+      vaultFlights.delete(keyName);
+    }
+  }
+}
+
 /**
  * Host-only persisted key vault simulation.
  *
@@ -190,33 +266,57 @@ export class HostSimulatedKeyVault implements KeyVaultPort {
     writeFileAtomically(this.storePath, JSON.stringify(entries, null, 2));
   }
 
-  async getItem(key: string): Promise<string | null> {
-    const entries = this.readAll();
-    return entries[key] ?? null;
-  }
-
-  async setItem(key: string, value: string): Promise<void> {
+  private assertPayloadWithinLimit(value: string): void {
     if (Buffer.byteLength(value, "utf-8") > KEY_VAULT_MAX_VALUE_BYTES) {
       throw new OfflineSecurityError(
         "KEY_VAULT_PAYLOAD_TOO_LARGE",
         `KeyVaultPort only stores small key material (<= ${KEY_VAULT_MAX_VALUE_BYTES} bytes).`
       );
     }
-    const entries = this.readAll();
-    entries[key] = value;
-    this.writeAll(entries);
+  }
+
+  async getItem(key: string): Promise<string | null> {
+    return runSerializedForPath(this.storePath, () => {
+      const entries = this.readAll();
+      return entries[key] ?? null;
+    });
+  }
+
+  async setItem(key: string, value: string): Promise<void> {
+    this.assertPayloadWithinLimit(value);
+    await runSerializedForPath(this.storePath, () => {
+      const entries = this.readAll();
+      entries[key] = value;
+      this.writeAll(entries);
+    });
+  }
+
+  async setItemIfAbsent(key: string, value: string): Promise<{ created: boolean; value: string }> {
+    this.assertPayloadWithinLimit(value);
+    return runSerializedForPath(this.storePath, () => {
+      const entries = this.readAll();
+      const existing = entries[key];
+      if (existing !== undefined) {
+        return { created: false, value: existing };
+      }
+      entries[key] = value;
+      this.writeAll(entries);
+      return { created: true, value };
+    });
   }
 
   async deleteItem(key: string): Promise<void> {
-    const entries = this.readAll();
-    if (Object.prototype.hasOwnProperty.call(entries, key)) {
-      delete entries[key];
-      this.writeAll(entries);
-    }
+    await runSerializedForPath(this.storePath, () => {
+      const entries = this.readAll();
+      if (Object.prototype.hasOwnProperty.call(entries, key)) {
+        delete entries[key];
+        this.writeAll(entries);
+      }
+    });
   }
 
   async listKeys(): Promise<string[]> {
-    return Object.keys(this.readAll()).sort();
+    return runSerializedForPath(this.storePath, () => Object.keys(this.readAll()).sort());
   }
 }
 
@@ -494,6 +594,7 @@ export class EncryptedLocalVaultStore {
 
   private db: RealSqliteBridgeAdapter | null = null;
   private unlocked = false;
+  private unlockInFlight: Promise<void> | null = null;
   private sessionEpoch: number;
   private deviceRootKey: Buffer | null = null;
   private accountKek: Buffer | null = null;
@@ -524,28 +625,48 @@ export class EncryptedLocalVaultStore {
   }
 
   async openAndUnlock(options?: { createIfMissing?: boolean }): Promise<void> {
-    if (hasPendingWipe(this.baseDir, this.accountId)) {
-      throw new OfflineSecurityError(
-        "WIPE_PENDING_ACCESS_DENIED",
-        "Account has an unfinished wipe journal entry; run recoverPendingWipes() before access."
-      );
+    if (this.unlockInFlight !== null) {
+      await this.unlockInFlight;
+      return;
     }
 
-    const createIfMissing = options?.createIfMissing ?? true;
-    const rootKey = await this.loadOrCreateDeviceRootKey(createIfMissing);
-    const kek = await this.loadOrCreateAccountKek(rootKey, createIfMissing);
+    const runUnlock = async (): Promise<void> => {
+      if (hasPendingWipe(this.baseDir, this.accountId)) {
+        throw new OfflineSecurityError(
+          "WIPE_PENDING_ACCESS_DENIED",
+          "Account has an unfinished wipe journal entry; run recoverPendingWipes() before access."
+        );
+      }
 
-    fs.mkdirSync(this.cacheDir, { recursive: true });
-    fs.mkdirSync(this.tmpDir, { recursive: true });
+      const createIfMissing = options?.createIfMissing ?? true;
+      const rootKey = await this.loadOrCreateDeviceRootKey(createIfMissing);
+      const kek = await this.loadOrCreateAccountKek(rootKey, createIfMissing);
 
-    if (this.db === null) {
-      this.db = await RealSqliteBridgeAdapter.open(this.dbPath);
-      await this.initializeSchema(this.db);
+      fs.mkdirSync(this.cacheDir, { recursive: true });
+      fs.mkdirSync(this.tmpDir, { recursive: true });
+
+      if (this.db === null) {
+        this.db = await runSerializedForPath(this.dbPath, async () => {
+          const opened = await RealSqliteBridgeAdapter.open(this.dbPath);
+          await this.initializeSchema(opened);
+          return opened;
+        });
+      }
+
+      this.deviceRootKey = rootKey;
+      this.accountKek = kek;
+      this.unlocked = true;
+    };
+
+    const promise = runUnlock();
+    this.unlockInFlight = promise;
+    try {
+      await promise;
+    } finally {
+      if (this.unlockInFlight === promise) {
+        this.unlockInFlight = null;
+      }
     }
-
-    this.deviceRootKey = rootKey;
-    this.accountKek = kek;
-    this.unlocked = true;
   }
 
   lock(): void {
@@ -633,9 +754,20 @@ export class EncryptedLocalVaultStore {
     if (!createIfMissing) {
       throw new OfflineSecurityError("KEY_UNAVAILABLE", "Device root key is not provisioned.");
     }
-    const freshKey = crypto.randomBytes(AES_KEY_BYTES);
-    await this.keyVault.setItem(DEVICE_ROOT_KEY_NAME, freshKey.toString("base64"));
-    return freshKey;
+    const provisioned = await provisionKeyOnce(this.keyVault, DEVICE_ROOT_KEY_NAME, () => {
+      const freshKey = crypto.randomBytes(AES_KEY_BYTES);
+      return {
+        encodedValue: freshKey.toString("base64"),
+        zeroizeCandidate: () => {
+          freshKey.fill(0);
+        },
+      };
+    });
+    const decoded = Buffer.from(provisioned.value, "base64");
+    if (decoded.length !== AES_KEY_BYTES) {
+      throw new OfflineSecurityError("KEY_UNAVAILABLE", "Corrupt device root key length.");
+    }
+    return decoded;
   }
 
   private async loadOrCreateAccountKek(
@@ -643,8 +775,8 @@ export class EncryptedLocalVaultStore {
     createIfMissing: boolean
   ): Promise<Buffer> {
     const keyName = accountKekKeyName(this.accountHash);
-    const wrappedB64 = await this.keyVault.getItem(keyName);
     const aad = `wrap-kek|v1|${this.accountId}`;
+    const wrappedB64 = await this.keyVault.getItem(keyName);
     if (wrappedB64 !== null) {
       return decryptAead(deviceRootKey, Buffer.from(wrappedB64, "base64"), aad);
     }
@@ -654,10 +786,18 @@ export class EncryptedLocalVaultStore {
         "Account KEK is unavailable (missing or destroyed)."
       );
     }
-    const freshKek = crypto.randomBytes(AES_KEY_BYTES);
-    const wrapped = encryptAead(deviceRootKey, freshKek, aad);
-    await this.keyVault.setItem(keyName, wrapped.toString("base64"));
-    return freshKek;
+    const provisioned = await provisionKeyOnce(this.keyVault, keyName, () => {
+      const freshKek = crypto.randomBytes(AES_KEY_BYTES);
+      const wrapped = encryptAead(deviceRootKey, freshKek, aad);
+      freshKek.fill(0);
+      return {
+        encodedValue: wrapped.toString("base64"),
+        zeroizeCandidate: () => {
+          wrapped.fill(0);
+        },
+      };
+    });
+    return decryptAead(deviceRootKey, Buffer.from(provisioned.value, "base64"), aad);
   }
 
   private async getOrCreateScopeDek(
@@ -674,10 +814,16 @@ export class EncryptedLocalVaultStore {
     }
 
     const keyName = scopeDekKeyName(this.accountHash, sHash, keyEpoch);
-    const wrappedB64 = await this.keyVault.getItem(keyName);
     const aad = `wrap-dek|v1|${this.accountId}|${scopeId}|${keyEpoch}`;
+    const wrappedB64 = await this.keyVault.getItem(keyName);
     if (wrappedB64 !== null) {
       const unwrapped = decryptAead(kek, Buffer.from(wrappedB64, "base64"), aad);
+      this.assertReadable(scopeId);
+      const alreadyCached = this.scopeDekCache.get(cacheKey);
+      if (alreadyCached !== undefined) {
+        unwrapped.fill(0);
+        return alreadyCached;
+      }
       this.scopeDekCache.set(cacheKey, unwrapped);
       return unwrapped;
     }
@@ -687,11 +833,29 @@ export class EncryptedLocalVaultStore {
         `Scope DEK unavailable for scope epoch ${keyEpoch}.`
       );
     }
-    const freshDek = crypto.randomBytes(AES_KEY_BYTES);
-    const wrapped = encryptAead(kek, freshDek, aad);
-    await this.keyVault.setItem(keyName, wrapped.toString("base64"));
-    this.scopeDekCache.set(cacheKey, freshDek);
-    return freshDek;
+
+    const provisioned = await provisionKeyOnce(this.keyVault, keyName, () => {
+      const freshDek = crypto.randomBytes(AES_KEY_BYTES);
+      const wrapped = encryptAead(kek, freshDek, aad);
+      freshDek.fill(0);
+      return {
+        encodedValue: wrapped.toString("base64"),
+        zeroizeCandidate: () => {
+          wrapped.fill(0);
+        },
+      };
+    });
+
+    // Re-check lock/wipe state after async key provisioning before unwrapping or caching.
+    const { kek: activeKek } = this.assertReadable(scopeId);
+    const winningDek = decryptAead(activeKek, Buffer.from(provisioned.value, "base64"), aad);
+    const alreadyCached = this.scopeDekCache.get(cacheKey);
+    if (alreadyCached !== undefined) {
+      winningDek.fill(0);
+      return alreadyCached;
+    }
+    this.scopeDekCache.set(cacheKey, winningDek);
+    return winningDek;
   }
 
   private currentEpochForScope(scopeId: string): number {
@@ -1080,66 +1244,102 @@ export function scanDirectoryForPlaintextLeaks(
   return findings;
 }
 
-const MOBILE_SENSITIVE_VALUE_RE =
-  /(Bearer\s+[A-Za-z0-9\-._~+/]+=*|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|((?:token|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|apikey|api_key|secret|password)=)[^&\s]+|SYNTH-(?:PASSPORT|PNR|QR)-[A-Za-z0-9-]+|(?:https?:\/\/[^\s?]+\?[^\s]*(?:token|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token)=[^\s]+))/gi;
+const MOBILE_SENSITIVE_VALUE_PATTERNS: readonly RegExp[] = [
+  /Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi,
+  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
+  /https?:\/\/[^\s?]+\?[^\s]*(?:token|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|apikey|api_key|secret)=[^\s]*/gi,
+  /((?:token|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|apikey|api_key|secret|password|grant|auth)=)[^&\s]+/gi,
+  /\bSYNTH-(?:PASSPORT|PNR|QR|DOC)-[A-Za-z0-9-]+\b/gi,
+  // Realistic travel document IDs (passport, visa, national ID, insurance policy numbers).
+  /\b((?:passport|visa|id[\s_-]?card|national[\s_-]?id|policy)(?:\s*(?:no\.?|num(?:ber)?))?(?:\s*[:=#]\s*|\s+))[A-Z0-9][A-Z0-9-]{4,19}\b/gi,
+  // Realistic booking / PNR / record locator / confirmation codes.
+  /\b((?:pnr|booking(?:[\s_-]*(?:code|ref(?:erence)?))?|confirmation(?:[\s_-]*(?:code|num(?:ber)?))?|record\s+locator)(?:\s*[:=#]\s*|\s+))[A-Z0-9]{5,10}\b/gi,
+  // QR / barcode / ICAO MRZ payloads.
+  /\b((?:qr(?:\s*(?:payload|code|data))?|barcode|mrz)\s*[:=#]\s*)[^\s,;]+/gi,
+  /\bP<[A-Z]{3}[A-Z<]{6,}\b/g,
+  // Document, image, encrypted blob, and local database filenames or filesystem paths.
+  /(?:[A-Za-z]:\\|\/(?:Users|home|var|data|storage|tmp)\/)[^\s,;]+/g,
+  /\b(file(?:name)?(?:\s*[:=#]\s*|\s+))[^,;\n]{1,120}\.(?:pdf|png|jpe?g|webp|heic|enc|db(?:-wal|-shm)?)\b/gi,
+  /\b[A-Za-z0-9._-]{1,120}\.(?:pdf|png|jpe?g|webp|heic|enc|db(?:-wal|-shm)?)\b/gi,
+];
 
-const BLOCKED_MOBILE_LOG_KEYS = new Set([
-  "authorization",
-  "accesstoken",
-  "refreshtoken",
-  "signedurl",
-  "signed_url",
-  "granttoken",
-  "grant_token",
-  "passportnumber",
-  "passport_number",
-  "bookingcode",
-  "booking_code",
-  "pnr",
-  "qrpayload",
-  "qr_payload",
-  "originalfilename",
-  "original_filename",
-  "rawbytes",
-  "raw_bytes",
+/**
+ * Strict allowlist of safe structured mobile telemetry fields (mirrors backend JsonLogFormatter
+ * `ALLOWED_LOG_FIELDS`). Arbitrary free-text fields (`detail`, `message`, `error`, `body`,
+ * `originalFilename`, `passportNumber`, `pnr`, `signedUrl`, etc.) are dropped by default.
+ */
+export const ALLOWED_MOBILE_LOG_FIELDS: ReadonlySet<string> = new Set([
+  "event",
+  "route",
+  "method",
+  "statusCode",
+  "status_code",
+  "errorCode",
+  "error_code",
+  "requestId",
+  "request_id",
+  "correlationId",
+  "correlation_id",
+  "durationMs",
+  "duration_ms",
+  "retryCount",
+  "retry_count",
+  "count",
+  "platform",
+  "appVersion",
+  "app_version",
+  "environment",
+  "wipePhase",
+  "wipe_phase",
+  "reason",
+  "documentCategory",
+  "document_category",
+  "storageProvider",
+  "storage_provider",
 ]);
 
+const SAFE_ROUTE_TEMPLATE_RE = /^\/[A-Za-z0-9_./{}-]{0,160}$/;
+
 export function sanitizeMobileLogString(value: string): string {
-  return value.replace(MOBILE_SENSITIVE_VALUE_RE, (match, _full, paramPrefix?: string) => {
-    if (paramPrefix) {
-      return `${paramPrefix}[REDACTED]`;
-    }
-    return "[REDACTED]";
-  });
+  let sanitized = value;
+  for (const pattern of MOBILE_SENSITIVE_VALUE_PATTERNS) {
+    sanitized = sanitized.replace(pattern, (...args: unknown[]) => {
+      const capturedPrefix = typeof args[1] === "string" ? args[1] : undefined;
+      return capturedPrefix !== undefined ? `${capturedPrefix}[REDACTED]` : "[REDACTED]";
+    });
+  }
+  return sanitized;
+}
+
+function sanitizeRouteTemplate(route: string): string {
+  const withoutQuery = route.split("?")[0]?.split("#")[0] ?? "";
+  const scrubbed = sanitizeMobileLogString(withoutQuery);
+  if (!SAFE_ROUTE_TEMPLATE_RE.test(scrubbed) || scrubbed.includes("[REDACTED]")) {
+    return "/[REDACTED]";
+  }
+  return scrubbed;
 }
 
 /**
- * Redacts structured mobile diagnostic payloads before logging or crash telemetry emission.
- * Drops known sensitive keys and scrubs tokens, signed URLs, and synthetic Vault secrets.
+ * Emits a strict allowlisted mobile diagnostic payload safe for logging and crash telemetry.
+ * Non-allowlisted keys (including arbitrary free-text `detail`/`message` and nested objects) are
+ * dropped completely so realistic document secrets can never leak through unstructured text.
  */
 export function redactMobileLogPayload(payload: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(payload)) {
-    if (BLOCKED_MOBILE_LOG_KEYS.has(key.toLowerCase())) {
-      out[key] = "[REDACTED]";
+    if (!ALLOWED_MOBILE_LOG_FIELDS.has(key)) {
+      continue;
+    }
+    if (value === null || value === undefined) {
+      continue;
+    }
+    if (typeof value === "number" || typeof value === "boolean") {
+      out[key] = value;
       continue;
     }
     if (typeof value === "string") {
-      out[key] = sanitizeMobileLogString(value);
-    } else if (Array.isArray(value)) {
-      out[key] = value.map((item) => {
-        if (typeof item === "string") {
-          return sanitizeMobileLogString(item);
-        }
-        if (item !== null && typeof item === "object") {
-          return redactMobileLogPayload(item as Record<string, unknown>);
-        }
-        return item;
-      });
-    } else if (value !== null && typeof value === "object") {
-      out[key] = redactMobileLogPayload(value as Record<string, unknown>);
-    } else {
-      out[key] = value;
+      out[key] = key === "route" ? sanitizeRouteTemplate(value) : sanitizeMobileLogString(value);
     }
   }
   return out;

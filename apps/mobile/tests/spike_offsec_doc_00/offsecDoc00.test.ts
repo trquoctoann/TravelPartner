@@ -7,11 +7,13 @@ import {
   type CrashPoint,
   EncryptedLocalVaultStore,
   HostSimulatedKeyVault,
+  type KeyVaultPort,
   OfflineSecurityError,
   SimulatedCrashError,
   readPendingWipeJournal,
   recoverPendingWipes,
   redactMobileLogPayload,
+  sanitizeMobileLogString,
   scanDirectoryForPlaintextLeaks,
 } from "./offlineSecurityEngine";
 
@@ -44,6 +46,48 @@ async function expectSecurityError(
   } catch (err) {
     expect(err).toBeInstanceOf(OfflineSecurityError);
     expect((err as OfflineSecurityError).code).toBe(expectedCode);
+  }
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Wraps a KeyVaultPort with explicit async IPC latency to deterministically expose non-atomic
+ * concurrent read-then-write races during key provisioning.
+ */
+class DelayedKeyVaultWrapper implements KeyVaultPort {
+  readonly runtimeKind = "HOST_SIMULATED_KEY_VAULT" as const;
+  readonly isHardwareBacked = false as const;
+
+  constructor(
+    private readonly inner: KeyVaultPort,
+    private readonly readDelayMs: number,
+    private readonly writeDelayMs: number
+  ) {}
+
+  async getItem(key: string): Promise<string | null> {
+    await delayMs(this.readDelayMs);
+    return this.inner.getItem(key);
+  }
+
+  async setItem(key: string, value: string): Promise<void> {
+    await delayMs(this.writeDelayMs);
+    await this.inner.setItem(key, value);
+  }
+
+  async setItemIfAbsent(key: string, value: string): Promise<{ created: boolean; value: string }> {
+    await delayMs(this.writeDelayMs);
+    return this.inner.setItemIfAbsent(key, value);
+  }
+
+  async deleteItem(key: string): Promise<void> {
+    await this.inner.deleteItem(key);
+  }
+
+  async listKeys(): Promise<string[]> {
+    return this.inner.listKeys();
   }
 }
 
@@ -262,7 +306,7 @@ describe("OFFSEC-01 host-runnable offline security & encrypted vault boundary", 
       await restarted.close();
     }
 
-    // Missing account KEK fails closed on unlock when createIfMissing=false.
+      // Missing account KEK fails closed on unlock when createIfMissing=false.
     const kekKey = (await keyVault.listKeys()).find((k) => k.endsWith(".kek"));
     expect(kekKey).toBeDefined();
     if (kekKey) {
@@ -273,6 +317,135 @@ describe("OFFSEC-01 host-runnable offline security & encrypted vault boundary", 
       () => missingKeyInstance.openAndUnlock({ createIfMissing: false }),
       "KEY_UNAVAILABLE"
     );
+  });
+
+  it("AC-OS-01/03 (concurrency): atomic key provisioning prevents data loss under concurrent first writes and parallel account init", async () => {
+    const { baseDir } = createWorkspace();
+    const keystorePath = path.join(baseDir, "keystore.sim.json");
+
+    // Use two distinct KeyVault wrappers with asymmetric async delays pointing to the same file
+    // so both in-process coalescing and atomic setItemIfAbsent persistence are exercised.
+    const vaultA = new DelayedKeyVaultWrapper(new HostSimulatedKeyVault(keystorePath), 15, 25);
+    const vaultB = new DelayedKeyVaultWrapper(new HostSimulatedKeyVault(keystorePath), 10, 5);
+
+    const storeA = new EncryptedLocalVaultStore(baseDir, "acct-race-alpha", vaultA);
+    const storeB = new EncryptedLocalVaultStore(baseDir, "acct-race-bravo", vaultB);
+
+    let docA1CacheId = "";
+    let docA2CacheId = "";
+    let docB1CacheId = "";
+    try {
+      // 1. Parallel initialization of two accounts on an empty keystore must converge on ONE root key.
+      await Promise.all([storeA.openAndUnlock(), storeB.openAndUnlock()]);
+
+      // 2. Concurrent first writes to the same brand-new scope on storeA must converge on ONE scope DEK.
+      const [, , docA1, docA2] = await Promise.all([
+        storeA.putEncryptedRecord("trip-concurrent", "rec-1", "TRIP_NOTE", {
+          pnr: "AB12CD",
+          seq: 1,
+        }),
+        storeA.putEncryptedRecord("trip-concurrent", "rec-2", "TRIP_NOTE", {
+          pnr: "EF34GH",
+          seq: 2,
+        }),
+        storeA.cacheEncryptedDocument({
+          scopeId: "trip-concurrent",
+          documentId: "doc-race-1",
+          mimeType: "application/pdf",
+          originalFilename: "race-1.pdf",
+          sensitivity: "PRIVATE",
+          content: SYNTH_PDF_BYTES,
+        }),
+        storeA.cacheEncryptedDocument({
+          scopeId: "trip-concurrent",
+          documentId: "doc-race-2",
+          mimeType: "image/png",
+          originalFilename: "race-2.png",
+          sensitivity: "PRIVATE",
+          content: SYNTH_PNG_BYTES,
+        }),
+      ]);
+      docA1CacheId = docA1.cacheId;
+      docA2CacheId = docA2.cacheId;
+
+      const docB1 = await storeB.cacheEncryptedDocument({
+        scopeId: "trip-bravo",
+        documentId: "doc-b-race",
+        mimeType: "image/png",
+        originalFilename: "bravo-race.png",
+        sensitivity: "PRIVATE",
+        content: SYNTH_PNG_BYTES,
+      });
+      docB1CacheId = docB1.cacheId;
+    } finally {
+      await storeA.close();
+      await storeB.close();
+    }
+
+    // 3. Cold reopen with fresh instances (createIfMissing=false) must decrypt EVERY concurrent item.
+    const freshVault = new HostSimulatedKeyVault(keystorePath);
+    const reopenedA = new EncryptedLocalVaultStore(baseDir, "acct-race-alpha", freshVault);
+    const reopenedB = new EncryptedLocalVaultStore(baseDir, "acct-race-bravo", freshVault);
+    try {
+      await Promise.all([
+        reopenedA.openAndUnlock({ createIfMissing: false }),
+        reopenedB.openAndUnlock({ createIfMissing: false }),
+      ]);
+      const r1 = await reopenedA.readEncryptedRecord<{ pnr: string; seq: number }>(
+        "trip-concurrent",
+        "rec-1"
+      );
+      const r2 = await reopenedA.readEncryptedRecord<{ pnr: string; seq: number }>(
+        "trip-concurrent",
+        "rec-2"
+      );
+      expect(r1).toEqual({ pnr: "AB12CD", seq: 1 });
+      expect(r2).toEqual({ pnr: "EF34GH", seq: 2 });
+
+      const c1 = await reopenedA.readCachedDocument("trip-concurrent", docA1CacheId);
+      const c2 = await reopenedA.readCachedDocument("trip-concurrent", docA2CacheId);
+      expect(c1.content.equals(SYNTH_PDF_BYTES)).toBe(true);
+      expect(c2.content.equals(SYNTH_PNG_BYTES)).toBe(true);
+
+      const cb1 = await reopenedB.readCachedDocument("trip-bravo", docB1CacheId);
+      expect(cb1.content.equals(SYNTH_PNG_BYTES)).toBe(true);
+    } finally {
+      await reopenedA.close();
+      await reopenedB.close();
+    }
+
+    // 4. Parallel openAndUnlock calls for the SAME account on fresh keystore converge on ONE account KEK.
+    const { baseDir: sameAcctDir } = createWorkspace();
+    const sameAcctKs = path.join(sameAcctDir, "keystore.sim.json");
+    const sameV1 = new DelayedKeyVaultWrapper(new HostSimulatedKeyVault(sameAcctKs), 15, 20);
+    const sameV2 = new DelayedKeyVaultWrapper(new HostSimulatedKeyVault(sameAcctKs), 10, 5);
+    const inst1 = new EncryptedLocalVaultStore(sameAcctDir, "acct-same-race", sameV1);
+    const inst2 = new EncryptedLocalVaultStore(sameAcctDir, "acct-same-race", sameV2);
+    try {
+      await Promise.all([inst1.openAndUnlock(), inst2.openAndUnlock()]);
+      await inst1.putEncryptedRecord("trip-same", "rec-same-1", "TRIP_NOTE", { ok: true });
+      await inst2.putEncryptedRecord("trip-same", "rec-same-2", "TRIP_NOTE", { ok: true });
+    } finally {
+      await inst1.close();
+      await inst2.close();
+    }
+
+    const instVerify = new EncryptedLocalVaultStore(
+      sameAcctDir,
+      "acct-same-race",
+      new HostSimulatedKeyVault(sameAcctKs)
+    );
+    try {
+      await instVerify.openAndUnlock({ createIfMissing: false });
+      expect(
+        await instVerify.readEncryptedRecord<{ ok: boolean }>("trip-same", "rec-same-1")
+      ).toEqual({ ok: true });
+      expect(
+        await instVerify.readEncryptedRecord<{ ok: boolean }>("trip-same", "rec-same-2")
+      ).toEqual({ ok: true });
+    } finally {
+      await instVerify.close();
+    }
   });
 
   it("AC-OS-04: selective scope revocation destroys scope DEK first, purges revoked blobs/rows, and preserves other scopes", async () => {
@@ -542,7 +715,7 @@ describe("OFFSEC-01 host-runnable offline security & encrypted vault boundary", 
     }
   );
 
-  it("AC-DC-05 (mobile): redacts Bearer JWTs, signed URLs, passport numbers, PNRs, QR payloads, and filenames from mobile logs", () => {
+  it("AC-DC-05 (mobile): enforces allowlisted telemetry fields and scrubs realistic passport, PNR, filename, JWT, and signed URL secrets", () => {
     const fakeJwt = `eyJhbGciOiJSUzI1NiJ9.${crypto.randomBytes(12).toString("base64url")}.${crypto.randomBytes(12).toString("base64url")}`;
     const signedUrl =
       "https://vault.s3.amazonaws.com/v1/vault/abc123?X-Amz-Expires=60&X-Amz-Signature=super-secret-sig-value";
@@ -550,30 +723,81 @@ describe("OFFSEC-01 host-runnable offline security & encrypted vault boundary", 
     const rawPayload = {
       event: "vault_download_failed",
       route: "/_spike/v1/vault/documents/{document_id}/download",
+      errorCode: "FORBIDDEN",
+      count: 2,
+      // Non-allowlisted structured and free-text fields MUST be dropped completely.
       authorization: `Bearer ${fakeJwt}`,
       signedUrl,
       passportNumber: SYNTH_PASSPORT_NUMBER,
       bookingCode: SYNTH_PNR_CODE,
       qrPayload: SYNTH_QR_PAYLOAD,
       originalFilename: SYNTH_ORIGINAL_FILENAME,
-      detail: `Failed fetching ${signedUrl} with Bearer ${fakeJwt} for ${SYNTH_PASSPORT_NUMBER} (${SYNTH_PNR_CODE} / ${SYNTH_QR_PAYLOAD})`,
+      detail: "Passport B1234567, PNR AB12CD, file passport.pdf",
+      message: `Visa #JP884422 booking ref: 7K9M2P failed fetching ${signedUrl} with Bearer ${fakeJwt}`,
       nested: {
         tokenQuery: "/object/sign/vault/key?token=ephemeral-secret-token&other=1",
-        safeCount: 2,
+        realisticSecret: "Passport B1234567",
       },
     };
 
     const redacted = redactMobileLogPayload(rawPayload);
     const serialized = JSON.stringify(redacted);
 
-    expect(serialized).not.toContain(fakeJwt);
-    expect(serialized).not.toContain("super-secret-sig-value");
-    expect(serialized).not.toContain("ephemeral-secret-token");
-    expect(serialized).not.toContain(SYNTH_PASSPORT_NUMBER);
-    expect(serialized).not.toContain(SYNTH_PNR_CODE);
-    expect(serialized).not.toContain(SYNTH_QR_PAYLOAD);
-    expect(serialized).not.toContain(SYNTH_ORIGINAL_FILENAME);
-    expect(redacted.event).toBe("vault_download_failed");
-    expect((redacted.nested as { safeCount: number }).safeCount).toBe(2);
+    // Safe allowlisted fields remain intact; free-text & sensitive fields are dropped.
+    expect(redacted).toEqual({
+      event: "vault_download_failed",
+      route: "/_spike/v1/vault/documents/{document_id}/download",
+      errorCode: "FORBIDDEN",
+      count: 2,
+    });
+    for (const forbidden of [
+      fakeJwt,
+      "super-secret-sig-value",
+      "ephemeral-secret-token",
+      SYNTH_PASSPORT_NUMBER,
+      SYNTH_PNR_CODE,
+      SYNTH_QR_PAYLOAD,
+      SYNTH_ORIGINAL_FILENAME,
+      "B1234567",
+      "AB12CD",
+      "passport.pdf",
+      "JP884422",
+      "7K9M2P",
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+
+    // Even if realistic secrets are smuggled into an allowlisted field or passed to
+    // sanitizeMobileLogString directly, all realistic travel secrets are scrubbed.
+    const smuggled = redactMobileLogPayload({
+      event: "vault_error",
+      route: "/_spike/v1/vault/documents/passport.pdf?token=secret-token-123",
+      reason: "Passport B1234567, PNR AB12CD, file passport.pdf",
+    });
+    expect(smuggled.route).toBe("/[REDACTED]");
+    expect(JSON.stringify(smuggled)).not.toContain("B1234567");
+    expect(JSON.stringify(smuggled)).not.toContain("AB12CD");
+    expect(JSON.stringify(smuggled)).not.toContain("passport.pdf");
+    expect(JSON.stringify(smuggled)).not.toContain("secret-token-123");
+
+    const sanitizedText = sanitizeMobileLogString(
+      `Passport B1234567, PNR AB12CD, file passport.pdf, Visa #JP884422, booking ref: 7K9M2P, ` +
+        `QR: M1DOE/JANE_EAB12CD, P<VTNDOE<<JANE<<<<<<<<<<<<, C:\\Users\\Admin\\passport.pdf, ` +
+        `${signedUrl}, Bearer ${fakeJwt}`
+    );
+    for (const forbidden of [
+      "B1234567",
+      "AB12CD",
+      "passport.pdf",
+      "JP884422",
+      "7K9M2P",
+      "M1DOE/JANE_EAB12CD",
+      "P<VTNDOE<<JANE",
+      "C:\\Users\\Admin",
+      "super-secret-sig-value",
+      fakeJwt,
+    ]) {
+      expect(sanitizedText).not.toContain(forbidden);
+    }
   });
 });

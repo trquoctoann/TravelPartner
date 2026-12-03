@@ -35,7 +35,7 @@ TravelPartner stores high-sensitivity travel documents (passports, visas, nation
 ## 3. Architectural Decisions (Host-Verified; Pending Physical-Device Closure)
 
 ### 3.1 Three-Tier Local Key Hierarchy & Account Isolation (`OFFSEC-01`)
-- Platform key storage (`KeyVaultPort`, mapped to `expo-secure-store` on Android/iOS) stores **only small key material** (`<= 512` bytes per entry; never raw documents or SQLite files):
+- Platform key storage (`KeyVaultPort`, mapped to `expo-secure-store` on Android/iOS) stores **only small key material** (`<= 512` bytes per entry; never raw documents or SQLite files) and MUST provision keys atomically (`setItemIfAbsent` + in-flight single-flight coalescing across all three key levels) so concurrent first writes or parallel account initialization never overwrite an existing persisted key:
   - `device_root_key` (256-bit random key)
   - `account_kek` per account, wrapped with `device_root_key` via `AES-256-GCM` (`AAD = wrap-kek|v1|<accountId>`)
   - `scope_dek(accountId, scopeId, keyEpoch)` per trip/vault scope epoch, wrapped with `account_kek` via `AES-256-GCM` (`AAD = wrap-dek|v1|<accountId>|<scopeId>|<keyEpoch>`)
@@ -68,7 +68,7 @@ TravelPartner stores high-sensitivity travel documents (passports, visas, nation
   - `Content-Disposition: attachment; filename="document.bin"` (opaque; never echoes original filename)
   - `X-Content-SHA256: <verified_sha256>`
 - **Immediate Revocation**: Revoking a document increments `access_epoch` (and optionally deletes the backing object via `AuthorizedStorageService.delete`); revoking sessions increments `session_epoch` and invalidates all active and previously unseen pre-revocation tokens for that account. Both immediately invalidate even unexpired download grants (`403`) without affecting other accounts.
-- **Log Redaction**: Backend logs MUST emit exclusively through foundation `JsonLogFormatter` (`ALLOWED_LOG_FIELDS`) + `sanitize_log_text` using route templates (never raw object keys, original filenames, JWTs, signed URLs, or document content). `SignedAccessUrl` omits the URL from `repr()`. Mobile diagnostics MUST pass through a redaction filter (`redactMobileLogPayload` pattern) stripping Bearer tokens, JWTs, signed URL query parameters, passport numbers, PNRs, QR payloads, and filenames.
+- **Log Redaction**: Backend logs MUST emit exclusively through foundation `JsonLogFormatter` (`ALLOWED_LOG_FIELDS`) + `sanitize_log_text` using route templates (never raw object keys, original filenames, JWTs, signed URLs, or document content). `SignedAccessUrl` omits the URL from `repr()`. Mobile diagnostics MUST use a strict field allowlist (`ALLOWED_MOBILE_LOG_FIELDS` via `redactMobileLogPayload`, dropping unstructured free-text fields like `detail`/`message` by default) paired with pattern scrubbing (`sanitizeMobileLogString`) for Bearer tokens, JWTs, signed URLs, realistic passport/visa/PNR/QR/MRZ identifiers, and document filenames/paths.
 
 ## 4. Accepted Limitations and Explicit Security Boundaries
 

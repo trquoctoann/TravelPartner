@@ -549,33 +549,88 @@ async def test_ac_dc_02_cross_account_idor_denied_across_api_and_storage_service
 
         # Account B attempts every IDOR path against Account A's document -> generic 403.
         headers_b = {"Authorization": f"Bearer {token_b}"}
+        unknown_id = "doc-missing-99"
         meta_b = await client.get(f"/_spike/v1/vault/documents/{doc_id}", headers=headers_b)
         grant_b = await client.post(
-            f"/_spike/v1/vault/documents/{doc_id}/access-grant", headers=headers_b
+            f"/_spike/v1/vault/documents/{doc_id}/access-grant?ttl_seconds=999",
+            headers=headers_b,
         )
-        # Even with a stolen grant_a token, Account B's JWT does not match grant account -> 403!
+        # Even with a stolen grant_a token, invalid grant, or missing grant, Account B's responses
+        # MUST be identical to an unknown document ID (zero existence oracle).
         stolen_dl_b = await client.get(
             f"/_spike/v1/vault/documents/{doc_id}/download",
             headers={**headers_b, "X-Vault-Grant": grant_a},
         )
+        invalid_dl_b = await client.get(
+            f"/_spike/v1/vault/documents/{doc_id}/download",
+            headers={**headers_b, "X-Vault-Grant": "invalid.grant"},
+        )
+        missing_grant_dl_b = await client.get(
+            f"/_spike/v1/vault/documents/{doc_id}/download",
+            headers=headers_b,
+        )
         signed_b = await client.post(
-            f"/_spike/v1/vault/documents/{doc_id}/signed-url", headers=headers_b
+            f"/_spike/v1/vault/documents/{doc_id}/signed-url?ttl_seconds=999",
+            headers=headers_b,
         )
         revoke_b = await client.post(
             f"/_spike/v1/vault/documents/{doc_id}/revoke", headers=headers_b
         )
-        missing_b = await client.get("/_spike/v1/vault/documents/doc-missing-99", headers=headers_b)
 
-        for resp in (meta_b, grant_b, stolen_dl_b, signed_b, revoke_b, missing_b):
+        # Mirror probes against a non-existent document ID.
+        missing_meta_b = await client.get(
+            f"/_spike/v1/vault/documents/{unknown_id}", headers=headers_b
+        )
+        missing_grant_req_b = await client.post(
+            f"/_spike/v1/vault/documents/{unknown_id}/access-grant?ttl_seconds=999",
+            headers=headers_b,
+        )
+        missing_invalid_dl_b = await client.get(
+            f"/_spike/v1/vault/documents/{unknown_id}/download",
+            headers={**headers_b, "X-Vault-Grant": "invalid.grant"},
+        )
+        missing_signed_b = await client.post(
+            f"/_spike/v1/vault/documents/{unknown_id}/signed-url?ttl_seconds=999",
+            headers=headers_b,
+        )
+        missing_revoke_b = await client.post(
+            f"/_spike/v1/vault/documents/{unknown_id}/revoke", headers=headers_b
+        )
+
+        all_denied = (
+            meta_b,
+            grant_b,
+            stolen_dl_b,
+            invalid_dl_b,
+            missing_grant_dl_b,
+            signed_b,
+            revoke_b,
+            missing_meta_b,
+            missing_grant_req_b,
+            missing_invalid_dl_b,
+            missing_signed_b,
+            missing_revoke_b,
+        )
+        for resp in all_denied:
             assert resp.status_code == 403
             body_text = resp.text
             assert doc.locator.object_key not in body_text
             assert doc.owner_account_id not in body_text
 
-        # Non-existent and cross-account denied responses return identical error code & detail
-        # (no document existence oracle).
-        assert meta_b.json()["code"] == missing_b.json()["code"] == ErrorCode.FORBIDDEN.value
-        assert meta_b.json()["detail"] == missing_b.json()["detail"]
+        # Existing vs. unknown document IDs MUST return identical error code & detail across every
+        # endpoint, including /download with an invalid or stolen X-Vault-Grant header.
+        for existing_resp, unknown_resp in (
+            (meta_b, missing_meta_b),
+            (grant_b, missing_grant_req_b),
+            (stolen_dl_b, missing_invalid_dl_b),
+            (invalid_dl_b, missing_invalid_dl_b),
+            (missing_grant_dl_b, missing_invalid_dl_b),
+            (signed_b, missing_signed_b),
+            (revoke_b, missing_revoke_b),
+        ):
+            assert existing_resp.json()["code"] == unknown_resp.json()["code"]
+            assert existing_resp.json()["code"] == ErrorCode.FORBIDDEN.value
+            assert existing_resp.json()["detail"] == unknown_resp.json()["detail"]
 
         # Direct calls into foundation AuthorizedStorageService by Account B all fail closed.
         for coro in (
