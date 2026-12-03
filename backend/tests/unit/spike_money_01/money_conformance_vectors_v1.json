@@ -1,0 +1,700 @@
+{
+  "fixture_version": "money-conformance/v1",
+  "currency_registry_version": "iso4217-subset/v1",
+  "parse_and_format_vectors": [
+    {
+      "name": "vnd_zero_decimal_positive",
+      "raw": "1650000",
+      "currency": "VND",
+      "expected_minor_str": "1650000",
+      "expected_canonical": "1650000"
+    },
+    {
+      "name": "jpy_zero_decimal_negative_refund",
+      "raw": "-10000",
+      "currency": "JPY",
+      "expected_minor_str": "-10000",
+      "expected_canonical": "-10000"
+    },
+    {
+      "name": "usd_two_decimal_short_fraction_padded",
+      "raw": "12.5",
+      "currency": "USD",
+      "expected_minor_str": "1250",
+      "expected_canonical": "12.50"
+    },
+    {
+      "name": "usd_two_decimal_small_negative",
+      "raw": "-0.05",
+      "currency": "USD",
+      "expected_minor_str": "-5",
+      "expected_canonical": "-0.05"
+    },
+    {
+      "name": "usd_zero_canonical",
+      "raw": "0",
+      "currency": "USD",
+      "expected_minor_str": "0",
+      "expected_canonical": "0.00"
+    },
+    {
+      "name": "kwd_three_decimal_exact",
+      "raw": "1.250",
+      "currency": "KWD",
+      "expected_minor_str": "1250",
+      "expected_canonical": "1.250"
+    },
+    {
+      "name": "bhd_three_decimal_small_negative",
+      "raw": "-0.005",
+      "currency": "BHD",
+      "expected_minor_str": "-5",
+      "expected_canonical": "-0.005"
+    },
+    {
+      "name": "vnd_above_ieee754_max_safe_integer",
+      "raw": "9007199254740993",
+      "currency": "VND",
+      "expected_minor_str": "9007199254740993",
+      "expected_canonical": "9007199254740993"
+    },
+    {
+      "name": "vnd_excess_fraction_rejected",
+      "raw": "1650000.0",
+      "currency": "VND",
+      "expected_error_code": "INVALID_DECIMAL_SCALE"
+    },
+    {
+      "name": "usd_three_decimals_rejected",
+      "raw": "12.345",
+      "currency": "USD",
+      "expected_error_code": "INVALID_DECIMAL_SCALE"
+    },
+    {
+      "name": "negative_zero_rejected",
+      "raw": "-0.00",
+      "currency": "USD",
+      "expected_error_code": "INVALID_DECIMAL_STRING"
+    },
+    {
+      "name": "scientific_notation_rejected",
+      "raw": "1e5",
+      "currency": "VND",
+      "expected_error_code": "INVALID_DECIMAL_STRING"
+    },
+    {
+      "name": "unknown_currency_rejected",
+      "raw": "10.00",
+      "currency": "ZZZ",
+      "expected_error_code": "UNKNOWN_CURRENCY"
+    },
+    {
+      "name": "trailing_newline_rejected",
+      "raw": "12.34\n",
+      "currency": "USD",
+      "expected_error_code": "INVALID_DECIMAL_STRING"
+    }
+  ],
+  "fx_conversion_vectors": [
+    {
+      "name": "ac_07_8_jpy_to_vnd_exact",
+      "amount": "10000",
+      "base_currency": "JPY",
+      "quote_currency": "VND",
+      "rate": "165",
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "expected_minor_str": "1650000",
+      "expected_canonical": "1650000",
+      "expected_was_rounded": false
+    },
+    {
+      "name": "usd_to_kwd_2_to_3_decimal_exact",
+      "amount": "100.00",
+      "base_currency": "USD",
+      "quote_currency": "KWD",
+      "rate": "0.3065",
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "expected_minor_str": "30650",
+      "expected_canonical": "30.650",
+      "expected_was_rounded": false
+    },
+    {
+      "name": "kwd_to_usd_3_to_2_decimal_rounded",
+      "amount": "1.235",
+      "base_currency": "KWD",
+      "quote_currency": "USD",
+      "rate": "3.26",
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "expected_minor_str": "403",
+      "expected_canonical": "4.03",
+      "expected_was_rounded": true
+    },
+    {
+      "name": "vnd_to_kwd_0_to_3_decimal_exact",
+      "amount": "100000",
+      "base_currency": "VND",
+      "quote_currency": "KWD",
+      "rate": "0.00001205",
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "expected_minor_str": "1205",
+      "expected_canonical": "1.205",
+      "expected_was_rounded": false
+    },
+    {
+      "name": "tie_positive_even_round_half_even",
+      "amount": "5",
+      "base_currency": "JPY",
+      "quote_currency": "VND",
+      "rate": "0.5",
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "expected_minor_str": "2",
+      "expected_canonical": "2",
+      "expected_was_rounded": true
+    },
+    {
+      "name": "tie_positive_even_round_half_up",
+      "amount": "5",
+      "base_currency": "JPY",
+      "quote_currency": "VND",
+      "rate": "0.5",
+      "rounding_mode": "ROUND_HALF_UP",
+      "expected_minor_str": "3",
+      "expected_canonical": "3",
+      "expected_was_rounded": true
+    },
+    {
+      "name": "tie_positive_odd_round_half_even",
+      "amount": "7",
+      "base_currency": "JPY",
+      "quote_currency": "VND",
+      "rate": "0.5",
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "expected_minor_str": "4",
+      "expected_canonical": "4",
+      "expected_was_rounded": true
+    },
+    {
+      "name": "tie_positive_odd_round_down",
+      "amount": "7",
+      "base_currency": "JPY",
+      "quote_currency": "VND",
+      "rate": "0.5",
+      "rounding_mode": "ROUND_DOWN",
+      "expected_minor_str": "3",
+      "expected_canonical": "3",
+      "expected_was_rounded": true
+    },
+    {
+      "name": "tie_negative_even_refund_round_half_even",
+      "amount": "-5",
+      "base_currency": "JPY",
+      "quote_currency": "VND",
+      "rate": "0.5",
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "expected_minor_str": "-2",
+      "expected_canonical": "-2",
+      "expected_was_rounded": true
+    },
+    {
+      "name": "tie_negative_even_refund_round_half_up",
+      "amount": "-5",
+      "base_currency": "JPY",
+      "quote_currency": "VND",
+      "rate": "0.5",
+      "rounding_mode": "ROUND_HALF_UP",
+      "expected_minor_str": "-3",
+      "expected_canonical": "-3",
+      "expected_was_rounded": true
+    },
+    {
+      "name": "tie_negative_odd_refund_round_half_even",
+      "amount": "-7",
+      "base_currency": "JPY",
+      "quote_currency": "VND",
+      "rate": "0.5",
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "expected_minor_str": "-4",
+      "expected_canonical": "-4",
+      "expected_was_rounded": true
+    },
+    {
+      "name": "bigint_above_2p53_vnd_to_usd",
+      "amount": "9007199254740993",
+      "base_currency": "VND",
+      "quote_currency": "USD",
+      "rate": "0.00004",
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "expected_minor_str": "36028797018964",
+      "expected_canonical": "360287970189.64",
+      "expected_was_rounded": true
+    },
+    {
+      "name": "identity_non_unit_rate_rejected",
+      "amount": "10.00",
+      "base_currency": "USD",
+      "quote_currency": "USD",
+      "rate": "1.01",
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "expected_error_code": "IDENTITY_FX_RATE_MUST_BE_ONE"
+    },
+    {
+      "name": "zero_rate_rejected",
+      "amount": "10.00",
+      "base_currency": "USD",
+      "quote_currency": "VND",
+      "rate": "0",
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "expected_error_code": "NON_POSITIVE_FX_RATE"
+    },
+    {
+      "name": "rate_exceeding_numeric_24_12_integer_digits_rejected",
+      "amount": "1",
+      "base_currency": "USD",
+      "quote_currency": "VND",
+      "rate": "1000000000000",
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "expected_error_code": "FX_RATE_PRECISION_EXCEEDED"
+    }
+  ],
+  "split_vectors": [
+    {
+      "name": "equal_100_usd_3_way_payer_tie_break",
+      "mode": "EQUAL",
+      "total": "100.00",
+      "currency": "USD",
+      "payer_id": "u-b",
+      "participants": ["u-a", "u-b", "u-c"],
+      "expected_shares": {
+        "u-a": "33.33",
+        "u-b": "33.34",
+        "u-c": "33.33"
+      },
+      "expected_remainder_minor_str": "1",
+      "expected_remainder_recipients": ["u-b"]
+    },
+    {
+      "name": "equal_negative_refund_symmetry",
+      "mode": "EQUAL",
+      "total": "-100.00",
+      "currency": "USD",
+      "payer_id": "u-b",
+      "participants": ["u-a", "u-b", "u-c"],
+      "expected_shares": {
+        "u-a": "-33.33",
+        "u-b": "-33.34",
+        "u-c": "-33.33"
+      },
+      "expected_remainder_minor_str": "-1",
+      "expected_remainder_recipients": ["u-b"]
+    },
+    {
+      "name": "equal_200_usd_3_way_two_remainders",
+      "mode": "EQUAL",
+      "total": "200.00",
+      "currency": "USD",
+      "payer_id": "u-c",
+      "participants": ["u-a", "u-b", "u-c"],
+      "expected_shares": {
+        "u-a": "66.67",
+        "u-b": "66.66",
+        "u-c": "66.67"
+      },
+      "expected_remainder_minor_str": "2",
+      "expected_remainder_recipients": ["u-c", "u-a"]
+    },
+    {
+      "name": "equal_bigint_vnd_above_2p53",
+      "mode": "EQUAL",
+      "total": "9007199254740995",
+      "currency": "VND",
+      "payer_id": "u-a",
+      "participants": ["u-a", "u-b", "u-c"],
+      "expected_shares": {
+        "u-a": "3002399751580332",
+        "u-b": "3002399751580332",
+        "u-c": "3002399751580331"
+      },
+      "expected_remainder_minor_str": "2",
+      "expected_remainder_recipients": ["u-a", "u-b"]
+    },
+    {
+      "name": "weighted_largest_remainder_beats_payer",
+      "mode": "WEIGHTS",
+      "total": "100",
+      "currency": "VND",
+      "payer_id": "u-a",
+      "weights": {
+        "u-a": 1,
+        "u-b": 2,
+        "u-c": 4
+      },
+      "expected_shares": {
+        "u-a": "14",
+        "u-b": "29",
+        "u-c": "57"
+      },
+      "expected_remainder_minor_str": "1",
+      "expected_remainder_recipients": ["u-b"]
+    },
+    {
+      "name": "percentage_kwd_3_decimal_exact_100",
+      "mode": "PERCENTAGES",
+      "total": "10.001",
+      "currency": "KWD",
+      "payer_id": "u-c",
+      "percentages": {
+        "u-a": "33.34",
+        "u-b": "33.33",
+        "u-c": "33.33"
+      },
+      "expected_shares": {
+        "u-a": "3.335",
+        "u-b": "3.333",
+        "u-c": "3.333"
+      },
+      "expected_remainder_minor_str": "1",
+      "expected_remainder_recipients": ["u-a"]
+    },
+    {
+      "name": "zero_weight_payer_never_absorbs_remainder",
+      "mode": "WEIGHTS",
+      "total": "100.00",
+      "currency": "USD",
+      "payer_id": "u-a",
+      "weights": {
+        "u-a": 0,
+        "u-b": 1,
+        "u-c": 1,
+        "u-d": 1
+      },
+      "expected_shares": {
+        "u-a": "0.00",
+        "u-b": "33.34",
+        "u-c": "33.33",
+        "u-d": "33.33"
+      },
+      "expected_remainder_minor_str": "1",
+      "expected_remainder_recipients": ["u-b"]
+    },
+    {
+      "name": "ac_07_2_percentage_sum_90_rejected",
+      "mode": "PERCENTAGES",
+      "total": "100.00",
+      "currency": "USD",
+      "payer_id": "u-a",
+      "percentages": {
+        "u-a": "60",
+        "u-b": "30"
+      },
+      "expected_error_code": "PERCENTAGE_SUM_NOT_100"
+    }
+  ],
+  "route_rollup_vectors": [
+    {
+      "name": "multi_currency_included_main_ticket_and_room_scaling",
+      "route_id": "route-jp-5d",
+      "trip_currency": "VND",
+      "travelers": 3,
+      "total_days": 5,
+      "lines": [
+        {
+          "line_id": "line-ticket",
+          "level": "TRIP_LEVEL",
+          "source_ref_id": "trip-1",
+          "category": "MAIN_TICKET",
+          "unit_basis": "PER_PERSON",
+          "unit_amount": "5000000",
+          "currency": "VND",
+          "rate": "1",
+          "included_in_main_ticket": false
+        },
+        {
+          "line_id": "line-boundary-out",
+          "level": "TRIP_LEVEL",
+          "source_ref_id": "boundary-start",
+          "category": "INTER_LEG_TRANSIT",
+          "unit_basis": "PER_PERSON",
+          "unit_amount": "3000000",
+          "currency": "VND",
+          "rate": "1",
+          "included_in_main_ticket": true
+        },
+        {
+          "line_id": "line-internal-flight",
+          "level": "INTERNAL_TRANSIT",
+          "source_ref_id": "transit-tyo-osa",
+          "category": "INTER_LEG_TRANSIT",
+          "unit_basis": "PER_PERSON",
+          "unit_amount": "2000000",
+          "currency": "VND",
+          "rate": "1",
+          "included_in_main_ticket": true
+        },
+        {
+          "line_id": "line-hotel",
+          "level": "DESTINATION_MAIN_STOP",
+          "source_ref_id": "stop-tokyo",
+          "category": "LODGING",
+          "unit_basis": "PER_ROOM_PER_NIGHT",
+          "unit_amount": "10000",
+          "currency": "JPY",
+          "rate": "165",
+          "nights_applied": 4,
+          "room_capacity": 2,
+          "included_in_main_ticket": false
+        },
+        {
+          "line_id": "line-food",
+          "level": "DESTINATION_MAIN_STOP",
+          "source_ref_id": "stop-tokyo",
+          "category": "FOOD",
+          "unit_basis": "PER_PERSON_PER_DAY",
+          "unit_amount": "3000",
+          "currency": "JPY",
+          "rate": "165",
+          "days_applied": 5,
+          "included_in_main_ticket": false
+        },
+        {
+          "line_id": "line-visa",
+          "level": "COUNTRY_VISA",
+          "source_ref_id": "JP",
+          "category": "VISA_DOCS",
+          "unit_basis": "PER_PERSON",
+          "unit_amount": "35.00",
+          "currency": "USD",
+          "rate": "25000",
+          "country_code": "JP",
+          "included_in_main_ticket": false
+        }
+      ],
+      "expected": {
+        "destination_total_minor_str": "20625000",
+        "internal_transit_total_minor_str": "0",
+        "country_visa_total_minor_str": "2625000",
+        "trip_level_total_minor_str": "15000000",
+        "group_total_minor_str": "38250000",
+        "per_person_minor_str": "12750000",
+        "per_person_per_day_minor_str": "2550000",
+        "included_in_main_ticket_line_ids": ["line-boundary-out", "line-internal-flight"]
+      }
+    },
+    {
+      "name": "duplicate_base_country_visa_rejected",
+      "route_id": "route-dup-visa",
+      "trip_currency": "VND",
+      "travelers": 1,
+      "total_days": 3,
+      "lines": [
+        {
+          "line_id": "v1",
+          "level": "COUNTRY_VISA",
+          "source_ref_id": "JP",
+          "category": "VISA_DOCS",
+          "unit_basis": "PER_PERSON",
+          "unit_amount": "750000",
+          "currency": "VND",
+          "rate": "1",
+          "country_code": "JP",
+          "included_in_main_ticket": false
+        },
+        {
+          "line_id": "v2",
+          "level": "COUNTRY_VISA",
+          "source_ref_id": "JP",
+          "category": "VISA_DOCS",
+          "unit_basis": "PER_PERSON",
+          "unit_amount": "750000",
+          "currency": "VND",
+          "rate": "1",
+          "country_code": "JP",
+          "included_in_main_ticket": false
+        }
+      ],
+      "expected_error_code": "DUPLICATE_COUNTRY_VISA_LINE"
+    },
+    {
+      "name": "day_trip_lodging_rejected",
+      "route_id": "route-dt-lodging",
+      "trip_currency": "VND",
+      "travelers": 1,
+      "total_days": 3,
+      "lines": [
+        {
+          "line_id": "dt-bad",
+          "level": "DESTINATION_DAY_TRIP",
+          "source_ref_id": "dt-nikko",
+          "category": "LODGING",
+          "unit_basis": "PER_ROOM_PER_NIGHT",
+          "unit_amount": "1000000",
+          "currency": "VND",
+          "rate": "1",
+          "nights_applied": 1,
+          "included_in_main_ticket": false
+        }
+      ],
+      "expected_error_code": "DAY_TRIP_LODGING_FORBIDDEN"
+    },
+    {
+      "name": "included_in_main_ticket_on_destination_rejected",
+      "route_id": "route-bad-inc",
+      "trip_currency": "VND",
+      "travelers": 1,
+      "total_days": 3,
+      "lines": [
+        {
+          "line_id": "dest-bad",
+          "level": "DESTINATION_MAIN_STOP",
+          "source_ref_id": "stop-tokyo",
+          "category": "LODGING",
+          "unit_basis": "GROUP_FLAT",
+          "unit_amount": "1000000",
+          "currency": "VND",
+          "rate": "1",
+          "included_in_main_ticket": true
+        }
+      ],
+      "expected_error_code": "INVALID_INCLUDED_IN_MAIN_TICKET_LEVEL"
+    }
+  ],
+  "three_view_budget_vectors": [
+    {
+      "name": "ac_07_7_booking_replaces_estimate_expense_not_double_counted",
+      "trip_currency": "VND",
+      "baseline_status": "SET",
+      "initial_target_budget_minor_str": "5000000",
+      "estimates": [
+        {
+          "estimate_id": "est-transit",
+          "amount_minor_str": "5000000",
+          "included_in_main_ticket": false,
+          "is_active": true
+        }
+      ],
+      "bookings": [
+        {
+          "booking_id": "bk-transit",
+          "linked_estimate_id": "est-transit",
+          "amount_minor_str": "4500000",
+          "status": "CONFIRMED"
+        }
+      ],
+      "expenses": [
+        {
+          "expense_id": "exp-transit",
+          "entry_kind": "EXPENSE",
+          "trip_amount_minor_str": "4500000",
+          "linked_booking_id": "bk-transit",
+          "deleted": false
+        }
+      ],
+      "expected": {
+        "baseline_status": "SET",
+        "initial_target_budget_decimal": "5000000",
+        "current_forecast_decimal": "4500000",
+        "actual_net_decimal": "4500000",
+        "variance_forecast_vs_baseline_minor_str": "-500000",
+        "variance_actual_vs_baseline_minor_str": "-500000",
+        "variance_actual_vs_baseline_bps": -1000,
+        "progress_vs_forecast_bps": 10000,
+        "progress_alert_status": "EXCEEDED_100"
+      }
+    },
+    {
+      "name": "ec_01_1_shortcut_unset_baseline_no_fake_variance",
+      "trip_currency": "VND",
+      "baseline_status": "UNSET",
+      "initial_target_budget_minor_str": null,
+      "estimates": [],
+      "bookings": [],
+      "expenses": [],
+      "expected": {
+        "baseline_status": "UNSET",
+        "initial_target_budget_decimal": null,
+        "current_forecast_decimal": "0",
+        "actual_net_decimal": "0",
+        "variance_forecast_vs_baseline_minor_str": null,
+        "variance_actual_vs_baseline_minor_str": null,
+        "variance_actual_vs_baseline_bps": null,
+        "progress_vs_forecast_bps": null,
+        "progress_alert_status": "UNAVAILABLE"
+      }
+    },
+    {
+      "name": "ec_07_2_exact_80_percent_warning_boundary",
+      "trip_currency": "USD",
+      "baseline_status": "SET",
+      "initial_target_budget_minor_str": "100000",
+      "estimates": [
+        {
+          "estimate_id": "est-trip",
+          "amount_minor_str": "100000",
+          "included_in_main_ticket": false,
+          "is_active": true
+        }
+      ],
+      "bookings": [],
+      "expenses": [
+        {
+          "expense_id": "exp-800",
+          "entry_kind": "EXPENSE",
+          "trip_amount_minor_str": "80000",
+          "linked_booking_id": null,
+          "deleted": false
+        }
+      ],
+      "expected": {
+        "baseline_status": "SET",
+        "initial_target_budget_decimal": "1000.00",
+        "current_forecast_decimal": "1000.00",
+        "actual_net_decimal": "800.00",
+        "variance_forecast_vs_baseline_minor_str": "0",
+        "variance_actual_vs_baseline_minor_str": "-20000",
+        "variance_actual_vs_baseline_bps": -2000,
+        "progress_vs_forecast_bps": 8000,
+        "progress_alert_status": "WARNING_80"
+      }
+    },
+    {
+      "name": "booking_linked_to_included_transit_rejected",
+      "trip_currency": "VND",
+      "baseline_status": "SET",
+      "initial_target_budget_minor_str": "0",
+      "estimates": [
+        {
+          "estimate_id": "est-inc",
+          "amount_minor_str": "2000000",
+          "included_in_main_ticket": true,
+          "is_active": true
+        }
+      ],
+      "bookings": [
+        {
+          "booking_id": "bk-bad",
+          "linked_estimate_id": "est-inc",
+          "amount_minor_str": "1500000",
+          "status": "CONFIRMED"
+        }
+      ],
+      "expenses": [],
+      "expected_error_code": "BOOKING_LINKED_TO_INCLUDED_TRANSIT"
+    },
+    {
+      "name": "booking_linked_to_missing_estimate_rejected",
+      "trip_currency": "VND",
+      "baseline_status": "UNSET",
+      "initial_target_budget_minor_str": null,
+      "estimates": [],
+      "bookings": [
+        {
+          "booking_id": "bk-missing",
+          "linked_estimate_id": "est-does-not-exist",
+          "amount_minor_str": "1500000",
+          "status": "CONFIRMED"
+        }
+      ],
+      "expenses": [],
+      "expected_error_code": "BOOKING_LINKED_ESTIMATE_MISSING"
+    }
+  ]
+}
