@@ -2757,3 +2757,148 @@ def test_promoted_day_trip_booking_reattaches_when_selected_timeline_keeps_day_v
     assert rev_bks["hb-kyo-d3"].status == "NEEDS_REVIEW"
     assert rev_bks["bk-kyo-soft"].status == "NEEDS_REVIEW"
     assert reviewed.schedule_items[0].status == "NEEDS_REVIEW"
+
+
+def test_remove_leg_promoting_orphan_day_trip_moves_activities_and_reattaches_booking() -> None:
+    """Regression for P2 (re-review of 85e0f55): BR-04.17 moves activities on PROMOTE_TO_LEG."""
+    plan = TripPlan(
+        plan_id="plan-orphan-promo",
+        plan_revision=1,
+        plan_revision_id="plan-orphan-promo-rev-1",
+        trip_state="PLANNING",
+        total_days=7,
+        expected_travelers=1,
+        legs=(
+            TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", start_day=1, end_day=3, nights=2),
+            TripLeg("leg-osa", "OSA", "JP", "Asia/Tokyo", start_day=3, end_day=5, nights=2),
+            TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", start_day=5, end_day=7, nights=2),
+        ),
+        inter_leg_transits=(
+            InterLegTransit("ilt-to", "leg-tyo", "leg-osa", status="UNSPECIFIED", departure_day=3),
+            InterLegTransit("ilt-ok", "leg-osa", "leg-kyo", status="UNSPECIFIED", departure_day=5),
+        ),
+        day_trips=(
+            DayTripDestination(
+                "dt-nara",
+                "leg-osa",
+                "NARA",
+                "JP",
+                scheduled_day=3,
+                place_ids=("pl-todaiji",),
+            ),
+        ),
+        bookings=(
+            BookingRecord("hb-nara", "Todai-ji Timed Entry", True, "DAY_TRIP", "dt-nara", 3),
+        ),
+        schedule_items=(
+            ScheduleItemRecord(
+                "it-nara-hb",
+                "leg-osa",
+                "dt-nara",
+                "Todai-ji Hall",
+                3,
+                600,
+                720,
+                "HARD_BOOKING",
+                booking_id="hb-nara",
+            ),
+            ScheduleItemRecord(
+                "it-nara-flex",
+                "leg-osa",
+                "dt-nara",
+                "Nara Deer Park",
+                3,
+                780,
+                900,
+                "FLEXIBLE",
+            ),
+            ScheduleItemRecord(
+                "it-osa-flex",
+                "leg-osa",
+                None,
+                "Dotonbori Dinner",
+                4,
+                1080,
+                1200,
+                "FLEXIBLE",
+            ),
+        ),
+    )
+
+    rem_cmd = RemoveTripLegCommand("leg-osa")
+    prev = preview_structure_change(plan, rem_cmd, now_utc=NOW_UTC)
+    assert prev.can_proceed_with_decisions
+    assert prev.orphaned_day_trip_ids == ("dt-nara",)
+    assert prev.affected_hard_booking_ids == ("hb-nara",)
+
+    # 1. PROMOTE_TO_LEG + REATTACH_IF_VALID moves BOTH booking AND activities to leg-nara!
+    promoted = apply_structure_change(
+        plan,
+        rem_cmd,
+        prev,
+        decisions=StructureChangeDecisions(
+            day_trip_actions=(
+                (
+                    "dt-nara",
+                    DayTripDecision(
+                        "PROMOTE_TO_LEG",
+                        promoted_leg_id="leg-nara",
+                        promoted_timezone="Asia/Tokyo",
+                    ),
+                ),
+            ),
+            hard_booking_actions=(("hb-nara", "REATTACH_IF_VALID"),),
+        ),
+        now_utc=NOW_UTC,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day) for leg in promoted.legs] == [
+        ("leg-tyo", 1, 3),
+        ("leg-nara", 3, 3),
+        ("leg-kyo", 3, 5),
+    ]
+    assert promoted.day_trips == ()
+    bk = promoted.bookings[0]
+    assert (bk.target_kind, bk.target_id, bk.status) == ("LEG", "leg-nara", "ACTIVE")
+    items = {it.item_id: it for it in promoted.schedule_items}
+    assert (items["it-nara-hb"].leg_id, items["it-nara-hb"].day_trip_id) == ("leg-nara", None)
+    assert (items["it-nara-hb"].day_index, items["it-nara-hb"].status) == (3, "SCHEDULED")
+    assert (items["it-nara-flex"].leg_id, items["it-nara-flex"].day_trip_id) == ("leg-nara", None)
+    assert (items["it-nara-flex"].day_index, items["it-nara-flex"].status) == (3, "SCHEDULED")
+    assert (items["it-osa-flex"].leg_id, items["it-osa-flex"].day_trip_id) == (None, None)
+    assert items["it-osa-flex"].status == "UNSCHEDULED"
+
+    # 2. Removing the Day-Trip clears day_trip_id on unscheduled flexible items (no dangling refs).
+    removed_dt = apply_structure_change(
+        plan,
+        rem_cmd,
+        prev,
+        decisions=StructureChangeDecisions(
+            day_trip_actions=(("dt-nara", DayTripDecision("MOVE_PLACES_TO_WISHLIST")),),
+            hard_booking_actions=(("hb-nara", "KEEP_IN_NEEDS_REVIEW"),),
+        ),
+        now_utc=NOW_UTC,
+    )
+    rem_items = {it.item_id: it for it in removed_dt.schedule_items}
+    assert (rem_items["it-nara-flex"].leg_id, rem_items["it-nara-flex"].day_trip_id) == (None, None)
+    assert rem_items["it-nara-flex"].status == "UNSCHEDULED"
+    assert rem_items["it-nara-hb"].status == "NEEDS_REVIEW"
+
+    # 3. Reassigning the Day-Trip to leg-kyo re-anchors its unscheduled flexible item to leg-kyo.
+    reassigned = apply_structure_change(
+        plan,
+        rem_cmd,
+        prev,
+        decisions=StructureChangeDecisions(
+            day_trip_actions=(
+                ("dt-nara", DayTripDecision("REASSIGN_LEG", target_leg_id="leg-kyo")),
+            ),
+            hard_booking_actions=(("hb-nara", "KEEP_IN_NEEDS_REVIEW"),),
+        ),
+        now_utc=NOW_UTC,
+    )
+    reas_items = {it.item_id: it for it in reassigned.schedule_items}
+    assert (reas_items["it-nara-flex"].leg_id, reas_items["it-nara-flex"].day_trip_id) == (
+        "leg-kyo",
+        "dt-nara",
+    )
+    assert reas_items["it-nara-flex"].status == "UNSCHEDULED"

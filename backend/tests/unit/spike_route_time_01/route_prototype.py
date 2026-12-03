@@ -939,6 +939,18 @@ def assert_plan_invariants(plan: TripPlan) -> None:
                     )
 
     for it in plan.schedule_items:
+        if it.status in ("SCHEDULED", "UNSCHEDULED"):
+            if it.leg_id is not None and it.leg_id not in leg_by_id:
+                raise RouteInvariantError(
+                    "ORPHAN_SCHEDULE_ITEM_LEG",
+                    f"Schedule item {it.item_id} ({it.status}) references unknown leg {it.leg_id}.",
+                )
+            if it.day_trip_id is not None and it.day_trip_id not in day_trip_by_id:
+                raise RouteInvariantError(
+                    "ORPHAN_SCHEDULE_ITEM_DAY_TRIP",
+                    f"Schedule item {it.item_id} ({it.status}) references unknown "
+                    f"day_trip {it.day_trip_id}.",
+                )
         if (
             it.fixity == "HARD_BOOKING"
             and it.status == "SCHEDULED"
@@ -3495,6 +3507,7 @@ def apply_structure_change(
     new_total_days = fresh_preview.resulting_total_days
     merged_leg_redirects: dict[str, str] = {}
     promoted_day_trip_targets: dict[str, str] = {}
+    promoted_item_origin_day: dict[str, int] = {}
     removed_leg_ids: set[str] = set()
     removed_day_trip_hard_items: list[ScheduleItemRecord] = []
     leg_structure_changed = False
@@ -3527,6 +3540,8 @@ def apply_structure_change(
         # Handle orphaned Day-Trips strictly per explicit user decision (EC-04.10).
         rebuilt_day_trips: list[DayTripDestination] = []
         promoted_from_removed: list[TripLeg] = []
+        reassigned_day_trip_targets: dict[str, str] = {}
+        promoted_dt_scheduled_day: dict[str, int | None] = {}
         for dt in new_day_trips:
             if dt.base_leg_id != command.leg_id:
                 rebuilt_day_trips.append(dt)
@@ -3547,12 +3562,14 @@ def apply_structure_change(
                         "INVALID_DAY_TRIP_REASSIGN_TARGET",
                         "Reassignment target leg does not exist after removal.",
                     )
+                reassigned_day_trip_targets[dt.day_trip_id] = dt_decision.target_leg_id
                 rebuilt_day_trips.append(
                     replace(dt, base_leg_id=dt_decision.target_leg_id, scheduled_day=None)
                 )
             elif dt_decision.action == "PROMOTE_TO_LEG":
                 promo_id = dt_decision.promoted_leg_id or f"leg-from-{dt.day_trip_id}"
                 promoted_day_trip_targets[dt.day_trip_id] = promo_id
+                promoted_dt_scheduled_day[dt.day_trip_id] = dt.scheduled_day
                 promoted_from_removed.append(
                     TripLeg(
                         leg_id=promo_id,
@@ -3593,17 +3610,43 @@ def apply_structure_change(
                 for dt in new_day_trips
             ]
 
-        # Move non-HardBooking items of removed leg to UNSCHEDULED (never silently delete).
+        # Remap promoted/reassigned Day-Trip activities BEFORE generic removed-leg handling
+        # (BR-04.17), and move remaining non-HardBooking items to UNSCHEDULED with zero
+        # dangling leg/Day-Trip references.
         updated_items: list[ScheduleItemRecord] = []
         for item in new_items:
-            if item.leg_id == command.leg_id:
+            if item.day_trip_id is not None and item.day_trip_id in promoted_day_trip_targets:
+                promo_leg_id = promoted_day_trip_targets[item.day_trip_id]
+                resolved_promo_leg = merged_leg_redirects.get(promo_leg_id, promo_leg_id)
+                orig_dt_day = promoted_dt_scheduled_day.get(item.day_trip_id)
+                if orig_dt_day is not None:
+                    promoted_item_origin_day[item.item_id] = orig_dt_day
+                updated_items.append(replace(item, leg_id=resolved_promo_leg, day_trip_id=None))
+            elif item.day_trip_id is not None and item.day_trip_id in reassigned_day_trip_targets:
+                target_base = reassigned_day_trip_targets[item.day_trip_id]
+                resolved_base = merged_leg_redirects.get(target_base, target_base)
+                if item.fixity == "HARD_BOOKING":
+                    if item.status == "SCHEDULED":
+                        removed_day_trip_hard_items.append(item)
+                    updated_items.append(replace(item, leg_id=resolved_base, status="NEEDS_REVIEW"))
+                else:
+                    updated_items.append(
+                        replace(item, leg_id=resolved_base, day_index=None, status="UNSCHEDULED")
+                    )
+            elif item.leg_id == command.leg_id:
                 if item.fixity == "HARD_BOOKING":
                     if item.status == "SCHEDULED":
                         removed_day_trip_hard_items.append(item)
                     updated_items.append(replace(item, status="NEEDS_REVIEW"))
                 else:
                     updated_items.append(
-                        replace(item, leg_id=None, day_index=None, status="UNSCHEDULED")
+                        replace(
+                            item,
+                            leg_id=None,
+                            day_trip_id=None,
+                            day_index=None,
+                            status="UNSCHEDULED",
+                        )
                     )
             elif item.leg_id in merged_leg_redirects:
                 updated_items.append(replace(item, leg_id=merged_leg_redirects[item.leg_id]))
@@ -3890,7 +3933,9 @@ def apply_structure_change(
                 reconciled_items.append(it)
                 continue
             n_start, n_end = new_ranges[it.leg_id]
-            o_start = old_ranges.get(it.leg_id, (n_start, n_end))[0]
+            o_start = promoted_item_origin_day.get(
+                it.item_id, old_ranges.get(it.leg_id, (n_start, n_end))[0]
+            )
             if it.fixity == "HARD_BOOKING":
                 if not (n_start <= it.day_index <= n_end):
                     if it.status == "SCHEDULED":
