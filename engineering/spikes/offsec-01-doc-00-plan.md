@@ -36,12 +36,12 @@ Zero new Python or npm dependencies are added (`backend/uv.lock` and `apps/mobil
   - `SupabaseObjectStorage` (`backend/src/travel_partner/platform/storage/supabase.py`, tested over `httpx.MockTransport`)
   - `S3ObjectStorage` (`backend/src/travel_partner/platform/storage/s3.py`, tested over an in-memory boto3 stub client)
   - `InMemoryLogicalKeyRegistry`, `ObjectLocator`, `SignedAccessUrl`, `StorageProviderKind` (`backend/src/travel_partner/core/storage.py`)
-  - `create_app`, `JwksTokenVerifier`, `Principal`, `Authorizer`, `AuthorizationError` (`travel_partner.bootstrap.app`, `travel_partner.core.auth`)
+  - `create_app`, `JwksTokenVerifier`, `Principal`, `Authorizer`, `require_authorized` (`travel_partner.bootstrap.app`, `travel_partner.core.auth`)
   - `JsonLogFormatter`, `configure_logging`, `log_event`, `sanitize_log_text` (`travel_partner.platform.observability`)
   - `cryptography.hazmat.primitives.ciphers.aead.AESGCM` (already installed in `backend/.venv`)
 - **Mobile isolated test runtime**:
   - Node.js `v21.4.0` stdlib `node:crypto` (`aes-256-gcm`), `node:fs`, `node:path`
-  - Existing isolated real on-disk SQLite 3 test bridge (`apps/mobile/tests/spike_arch_sync_01/realSqliteBridge.ts`)
+  - Existing isolated real on-disk SQLite 3 test bridge (`apps/mobile/tests/spike_arch_sync_01/realSqliteAdapter.ts`)
 
 ## 3. Host-Runnable vs. Physical-Hardware Verification Split
 
