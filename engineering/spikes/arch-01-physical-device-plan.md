@@ -55,57 +55,52 @@ To keep the proof strictly isolated from production features and avoid polluting
 
 ## 4. Reproducible Execution Procedure (Two Supported Build Paths)
 
-### Path A — Local USB Android Debug Build (Recommended; Zero Cloud Account Required)
+### Path A — Local Android Debug Build (Wireless ADB TLS or USB; Zero Cloud Account Required)
 
 1. **Provision Android SDK & Platform-Tools**:
-   - Install Android Command-Line Tools (or Android Studio), set `ANDROID_HOME=%LOCALAPPDATA%\Android\Sdk`, add `%ANDROID_HOME%\platform-tools` and `%ANDROID_HOME%\cmdline-tools\latest\bin` to `PATH`.
-   - Install required SDK packages for Expo SDK 52 / RN 0.76:
+   - Install Android Command-Line Tools into a permitted local SDK directory (e.g. `D:\Android\Sdk` or `%LOCALAPPDATA%\Android\Sdk`).
+   - Accept licenses and install required SDK packages for Expo SDK 52 / RN 0.76 + SQLCipher:
      ```powershell
-     sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+     sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;26.1.10909125"
      ```
-2. **Attach physical Android device (Android 11+ / API 30+)**:
-   - Enable Developer Options + USB Debugging, connect via USB, accept RSA prompt, and verify preflight passes:
+2. **Connect physical Android device (Android 11+ / API 30+) via Wireless ADB (`WIRELESS_ADB`, required when USB is prohibited) or USB**:
+   - For **Android 11+ TLS Wireless Debugging (`WIRELESS_ADB`)**: enable Developer Options -> Wireless debugging -> Pair device with pairing code (pairing port and main connection port are distinct values; never commit pairing codes):
      ```powershell
-     node apps/mobile/tests/spike_arch_sync_01/check-android-device-prereqs.mjs --strict
+     adb pair <DEVICE_IP>:<PAIRING_PORT>
+     adb connect <DEVICE_IP>:<CONNECT_PORT>
+     adb devices -l
+     node apps/mobile/tests/spike_android_closure/run-android-closure.mjs --strict
      ```
+   - Select the actual authorized physical serial (`<SELECTED_SERIAL>`) from `adb devices -l` and pass `-s <SELECTED_SERIAL>` on every subsequent `adb` command.
 3. **Start isolated backend harness & reverse loopback port**:
    ```powershell
-   docker compose -f infra/docker-compose.yml up -d --wait postgres
+   docker compose -f docker-compose.yml up -d --wait postgres
    uv --project backend run python backend/scripts/bootstrap_test_db.py
-   uv --project backend run python backend/tests/integration/spike_arch_sync_01/server_runner.py --port 8000 --ready-file .local/arch01-device-ready.json
-   adb -s <SERIAL> reverse tcp:8000 tcp:8000
+   uv --project backend run python backend/tests/integration/spike_android_closure/closure_server_runner.py --port 8000 --ready-file .local/android-closure-ready.json
+   adb -s <SELECTED_SERIAL> reverse tcp:8000 tcp:8000
    ```
-4. **Build, install, and launch native Android debug APK on physical hardware**:
-   ```powershell
-   $env:EXPO_NO_TELEMETRY='1'
-   $env:EXPO_PUBLIC_ENVIRONMENT='local'
-   $env:EXPO_PUBLIC_API_BASE_URL='http://127.0.0.1:8000'
-   corepack pnpm --dir apps/mobile exec expo prebuild --platform android --clean
-   corepack pnpm --dir apps/mobile exec expo run:android --device <SERIAL>
-   ```
-5. **Run physical-device Walking Skeleton with strict offline isolation & capture evidence**:
+4. **Build and install isolated debuggable internal APK with embedded JavaScript**:
+   - Build an isolated debuggable APK (`android:debuggable="true"` so `adb run-as` inspection works) with **embedded JS (`assets/index.android.bundle`, `debuggableVariants = []`)** so the app cold-launches without Metro even when Wi-Fi and Wireless ADB are disconnected:
+     ```powershell
+     node apps/mobile/tests/spike_android_closure/build-closure-apk.mjs
+     adb -s <SELECTED_SERIAL> install -r .local/closure-apk/app-debug.apk
+     ```
+5. **Run physical-device Walking Skeleton under BOTH clearly distinguished offline modes**:
    > [!WARNING]
-   > **USB `adb reverse` loopback hazard**: Android Airplane Mode disables cellular/Wi-Fi radios but does **not** tear down USB `adb reverse tcp:8000 tcp:8000` loopback forwarding. Leaving `tcp:8000` forwarded during an "offline" phase allows `http://127.0.0.1:8000` to reach the host API over USB and produces invalid offline evidence. Always manage API forwarding (`tcp:8000`) separately from Metro (`tcp:8081`, when running a Metro debug build; never run `adb reverse --remove-all` if Metro `tcp:8081` is required, or run a release-like embedded JS bundle).
+   > **ADB `reverse` loopback hazard**: Both USB ADB and Wireless ADB `reverse tcp:8000 tcp:8000` forward device `127.0.0.1:8000` to the host backend while ADB stays connected. Always separate **Mode A (API isolation with Wireless ADB connected)** from **Mode B (genuine Airplane Mode / Wi-Fi-off offline operation)** and record their evidence independently.
 
-   - **Online sign-in (`AC-AD-03`)**: With `adb -s <SERIAL> reverse tcp:8000 tcp:8000` active, sign in via `SecureTokenStore` (`expo-secure-store`) and verify `GET /api/v1/me` against `server_runner.py`.
-   - **Offline Phase 1 — Create & Cold Restart (`AC-AD-04`)**:
+   - **Online sign-in (`AC-AD-03`)**: With `adb -s <SELECTED_SERIAL> reverse tcp:8000 tcp:8000` active, sign in via `expo-secure-store` (Android Keystore) and verify `GET /api/v1/me` against `closure_server_runner.py`.
+   - **Mode A — API Isolation while Wireless ADB remains connected (`AC-AD-04` / `AC-AD-06`)**:
      ```powershell
-     adb -s <SERIAL> reverse --remove tcp:8000
-     adb -s <SERIAL> reverse --list   # Confirm tcp:8000 is absent (Metro tcp:8081 stays separate if used)
+     adb -s <SELECTED_SERIAL> reverse --remove tcp:8000
+     adb -s <SELECTED_SERIAL> reverse --list   # Confirm tcp:8000 is absent (keep Metro separate if used)
      ```
-     Enable Airplane Mode, record current backend request count (`http_requests_total`), confirm API connectivity fails in-app (transport error / offline state), create the Trip locally (`Pending sync`), force-stop (`adb -s <SERIAL> shell am force-stop com.travelpartner.mobile`) and cold-relaunch, verify the Trip persists in native `expo-sqlite` with `Pending sync`, and confirm **zero** new backend requests occurred during the offline window.
+     Keep Wi-Fi and Wireless ADB connected, record `/_spike/admin/request-count`, confirm API probe fails in-app (`OFFLINE`), create a Trip locally (`Pending sync`), run `adb -s <SELECTED_SERIAL> shell am force-stop com.travelpartner.mobile` and cold-relaunch, verify the Trip persists in native SQLCipher with `Pending sync`, and confirm backend client-request-count delta is **0**.
+   - **Mode B — Genuine Offline Device Operation (Airplane Mode / Wi-Fi OFF, embedded JS) (`AC-AD-04` / `AC-AD-06`)**:
+     Record `/_spike/admin/request-count`, enable Airplane Mode / turn Wi-Fi OFF on the phone (expect Wireless ADB to disconnect), create/read a Trip offline in-app, perform a genuine force-stop / cold launch using the APK's embedded JavaScript, verify offline persistence (`Pending sync` or `Synced`), restore Wi-Fi, reconnect Wireless ADB (`adb connect <DEVICE_IP>:<CONNECT_PORT>`), confirm backend client-request-count delta stayed **0**, and restore `adb -s <SELECTED_SERIAL> reverse tcp:8000 tcp:8000` for online sync.
    - **Online Phase — Sync (`AC-AD-05`)**:
-     ```powershell
-     adb -s <SERIAL> reverse tcp:8000 tcp:8000
-     ```
-     Disable Airplane Mode, sync the Trip (`POST /_spike/sync/commands`, `GET /_spike/sync/changes`), confirm `Synced` status in-app and committed row under `tp_app` RLS in PostgreSQL 17.
-   - **Offline Phase 2 — Cold-Restart Offline Read (`AC-AD-06`)**:
-     ```powershell
-     adb -s <SERIAL> reverse --remove tcp:8000
-     adb -s <SERIAL> reverse --list   # Confirm tcp:8000 is absent (keep Metro tcp:8081 separate if used)
-     ```
-     Enable Airplane Mode, record backend request count (or stop `server_runner.py`), verify failed API connectivity, force-stop (`adb -s <SERIAL> shell am force-stop com.travelpartner.mobile`) and cold-relaunch, verify the synced Trip reads strictly offline from native `expo-sqlite`, and confirm **zero** backend requests occurred during the offline window.
-   - **Capture & teardown (`AC-AD-02`, `AC-AD-07`, `AC-AD-08`)**: Record `adb -s <SERIAL> shell getprop` device identity (`ro.product.manufacturer`, `ro.product.model`, `ro.build.version.release`, `ro.build.version.sdk`, `ro.build.fingerprint`), APK SHA-256 (`apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk`), `adb logcat -d` token-redaction check (`0` raw JWTs), server JSON logs + `/metrics` matched correlation IDs, TalkBack + `200%` font-scale sanity pass, then clean generated `apps/mobile/android/` and stop Docker.
+     With `adb -s <SELECTED_SERIAL> reverse tcp:8000 tcp:8000` active, sync all offline Trips (`POST /_spike/sync/commands`, `GET /_spike/sync/changes`), confirm `Synced` status in-app and committed rows under `tp_app` RLS in PostgreSQL 17.
+   - **Capture & teardown (`AC-AD-02`, `AC-AD-07`, `AC-AD-08`)**: Record `adb -s <SELECTED_SERIAL> shell getprop` device identity (`ro.product.manufacturer`, `ro.product.model`, `ro.build.version.release`, `ro.build.version.sdk`, `ro.build.fingerprint`), APK SHA-256, app-scoped `adb logcat -d` token-redaction check (`0` raw JWTs), server JSON logs + `/metrics` matched correlation IDs, TalkBack + `200%` font-scale sanity pass, then clean temporary native build dirs and stop Docker.
 
 ### Path B — EAS Internal Development Build (Alternative Without Local Gradle Build)
 
