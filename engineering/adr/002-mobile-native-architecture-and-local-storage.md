@@ -2,14 +2,14 @@
 
 | Attribute | Value |
 | --- | --- |
-| Date / Version | `2026-12-03` / `v0.1 (Draft — Blocked Pending Physical Android Device Closure)` |
-| Status | **Draft / Blocked (`ARCH-01` host layer passed at `383c111`; physical Android execution `BLOCKED` pending Android SDK, `adb`, and physical device — DO NOT ACCEPT OR FINALIZE YET)** |
+| Date / Version | `2026-12-03` / `v0.2 (Draft — Blocked Pending Physical Android Device Closure)` |
+| Status | **Draft / Blocked (`ARCH-01` host layer passed at `383c111`; isolated native Android closure harness built; physical Android execution `BLOCKED` pending Android SDK, `adb`, and physical device — DO NOT ACCEPT OR FINALIZE YET)** |
 | Owners | Mobile + Tech Lead + QA |
-| Spikes / Evidence | `ARCH-01` — [ARCH-01 & SYNC-01 Host Evidence](../spikes/arch-01-sync-01-evidence.md), [Physical Android Closure Plan](../spikes/arch-01-physical-device-plan.md), [Physical Android Closure Evidence](../spikes/arch-01-physical-device-evidence.md) |
-| Related | [ADR-003](003-postgres-rls-and-data-access.md), [ADR-004](004-sync-protocol-and-offline-engine.md), [ADR-005](005-route-time-and-money-invariants.md), upcoming `OFFSEC-01` / `DOC-00` (`ADR-006`) |
+| Spikes / Evidence | `ARCH-01` — [ARCH-01 & SYNC-01 Host Evidence](../spikes/arch-01-sync-01-evidence.md), [Physical Android Closure Plan](../spikes/arch-01-physical-device-plan.md), [ARCH-01 Prior Evidence](../spikes/arch-01-physical-device-evidence.md), [Combined Physical Android Closure Evidence](../spikes/android-physical-closure-evidence.md) |
+| Related | [ADR-003](003-postgres-rls-and-data-access.md), [ADR-004](004-sync-protocol-and-offline-engine.md), [ADR-005](005-route-time-and-money-invariants.md), [ADR-006 (Draft / Partial)](006-offline-security-and-private-vault-storage.md) |
 
 > [!CAUTION]
-> **This ADR is a working draft and MUST NOT be accepted or treated as Gate A satisfied.** Live host preflight (`2026-12-03 09:17 +07:00`) confirmed `ANDROID_SDK_MISSING`, `ADB_MISSING`, and `NO_PHYSICAL_ANDROID_DEVICE`. Host Jest suites and Metro/Hermes JS bundle exports do **not** satisfy native physical-device verification (`AC-AD-01`–`AC-AD-08`).
+> **This ADR is a working draft and MUST NOT be accepted or treated as Gate A satisfied.** Live host rechecks (`2026-12-03 09:17 +07:00` and `2026-12-03 10:38 +07:00`) confirmed `ANDROID_SDK_MISSING`, `ADB_MISSING`, and `NO_PHYSICAL_ANDROID_DEVICE`. Host Jest suites, Expo config-plugin compilation, and Metro/Hermes JS bundle exports do **not** satisfy native physical-device verification (`AC-AD-01`–`AC-AD-08`).
 
 ## 1. Context and Decision Drivers
 
@@ -37,11 +37,11 @@ TravelPartner is mobile-first and must remain usable offline while traveling (`A
 
 ## 4. Current Evidence & Blocking Gaps (`2026-12-03`)
 
-- **Verified (host layer only — does NOT close `ADR-002`)**:
-  - Cross-process host Walking Skeleton E2E (`383c111`), `52/52` mobile Jest tests (`8` suites including `androidDevicePreflight.test.ts`), `tsc --noEmit`, `check:api-drift`, Expo config validation (`sdkVersion: 52.0.0`), and unchanged Android Metro/Hermes JS bundle (`1196 modules`, hash `a9fa0893586a31aa69cb685d09b2fbec`).
+- **Verified (host & isolated harness layer only — does NOT close `ADR-002`)**:
+  - Cross-process host Walking Skeleton E2E (`383c111`), isolated native closure harness (`apps/mobile/tests/spike_android_closure/`: `withAndroidClosureSecurity.cjs`, `nativeAdapters.ts`, `combinedEvidenceValidator.ts`, `run-android-closure.mjs`, `androidClosureHarness.test.ts`), unified backend closure server (`backend/tests/integration/spike_android_closure/closure_server_runner.py` with `/_spike/admin/request-count`), `69/69` mobile Jest tests (`10` suites), `232` backend fast tests, `tsc --noEmit`, `check:api-drift`, Expo config validation (`sdkVersion: 52.0.0`), and unchanged Android Metro/Hermes JS bundle (`1196 modules`, hash `a9fa0893586a31aa69cb685d09b2fbec`).
 - **Blocked (required before accepting `ADR-002`)**:
-  - `check-android-device-prereqs.mjs --strict` exited `2` on `2026-12-03 09:17 +07:00`: **`ANDROID_SDK_MISSING`**, **`ADB_MISSING`**, **`NO_PHYSICAL_ANDROID_DEVICE`** (`eas` CLI / `eas.json` / `expo-dev-client` also absent).
-  - Native APK build/install, Android Keystore, native `expo-sqlite` cold restart, `adb logcat` redaction, and physical-device TalkBack / `200%` font-scale checks (`AC-AD-02`–`AC-AD-08`) remain **`NOT RUN — BLOCKED`**.
+  - Live `run-android-closure.mjs --strict` recheck exited `2` on `2026-12-03 10:38 +07:00`: **`ANDROID_SDK_MISSING`**, **`ADB_MISSING`**, **`NO_PHYSICAL_ANDROID_DEVICE`** (`eas` CLI / `eas.json` / `expo-dev-client` also absent; local Android USB build path selected).
+  - Native APK build/install, Android Keystore, native `expo-sqlite` / SQLCipher cold restart, corrected `adb reverse --remove tcp:8000` offline verification, `adb logcat` redaction, and physical-device TalkBack / `200%` font-scale checks (`AC-AD-02`–`AC-AD-08`) remain **`NOT RUN — BLOCKED`** (see [Combined Physical Android Closure Evidence](../spikes/android-physical-closure-evidence.md)).
   - iOS physical-device validation remains deferred to macOS / EAS + physical iOS hardware.
 
 ## 5. Consequences & Rollback Path
