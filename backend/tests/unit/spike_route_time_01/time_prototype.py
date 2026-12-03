@@ -10,10 +10,13 @@ or third-party framework imports.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
+from pathlib import Path
 from typing import Literal, Protocol
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
+from zoneinfo import TZPATH, ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from tests.unit.spike_route_time_01.route_prototype import compute_jcs_sha256
 
@@ -79,16 +82,63 @@ class TzProvider(Protocol):
     def get_tzinfo(self, iana_timezone: str) -> tzinfo: ...
 
 
-def detect_runtime_tzdb_version() -> str:
-    """Return explicit IANA tzdb release string when tzdata is available."""
-    try:
-        import tzdata  # type: ignore[import-untyped]
+_TZDB_TOKEN_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 
-        version = getattr(tzdata, "IANA_VERSION", None)
-        if isinstance(version, str) and version:
-            return f"iana-{version}"
-    except ImportError:
+
+def _read_tzdb_version_from_dir(tz_dir: Path) -> str | None:
+    """Read an IANA release version from standard Linux/macOS zoneinfo metadata files."""
+    tzdata_zi = tz_dir / "tzdata.zi"
+    try:
+        if tzdata_zi.is_file():
+            with tzdata_zi.open("r", encoding="utf-8", errors="ignore") as handle:
+                first_line = handle.readline().strip()
+            if first_line.lower().startswith("# version "):
+                parts = first_line.split()
+                if len(parts) >= 3 and _TZDB_TOKEN_RE.fullmatch(parts[2]):
+                    return f"iana-{parts[2]}"
+    except OSError:
         pass
+
+    plus_version = tz_dir / "+VERSION"
+    try:
+        if plus_version.is_file():
+            with plus_version.open("r", encoding="utf-8", errors="ignore") as handle:
+                first_line = handle.readline().strip()
+            token = first_line.split()[0] if first_line else ""
+            if token and _TZDB_TOKEN_RE.fullmatch(token):
+                return f"iana-{token}"
+    except OSError:
+        pass
+
+    return None
+
+
+def detect_runtime_tzdb_version(
+    *,
+    tzpath: Sequence[str | Path] | None = None,
+    allow_tzdata_package: bool = True,
+) -> str:
+    """Return explicit IANA tzdb release string matching zoneinfo search precedence.
+
+    Follows PEP 615 precedence: checks system `zoneinfo.TZPATH` metadata (`tzdata.zi`
+    on Linux / `+VERSION` on macOS & BSD) before falling back to the `tzdata` package
+    (used on Windows or containers without system zoneinfo), and finally `"system-tzdb"`.
+    """
+    search_paths = TZPATH if tzpath is None else tzpath
+    for entry in search_paths:
+        detected = _read_tzdb_version_from_dir(Path(entry))
+        if detected is not None:
+            return detected
+
+    if allow_tzdata_package:
+        try:
+            import tzdata  # type: ignore[import-untyped]
+
+            version = getattr(tzdata, "IANA_VERSION", None)
+            if isinstance(version, str) and version:
+                return f"iana-{version}"
+        except ImportError:
+            pass
     return "system-tzdb"
 
 

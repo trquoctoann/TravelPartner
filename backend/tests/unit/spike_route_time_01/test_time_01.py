@@ -30,6 +30,7 @@ from tests.unit.spike_route_time_01.time_prototype import (
     apply_materialize_trip_dates,
     audit_tzdb_upgrade,
     compute_effective_trip_state,
+    detect_runtime_tzdb_version,
     format_utc_iso,
     preview_materialize_trip_dates,
     probe_local_time,
@@ -53,6 +54,41 @@ class _SimulatedTzdbUpgradeProvider:
         if iana_timezone in self._fixed_overrides:
             return timezone(timedelta(seconds=self._fixed_overrides[iana_timezone]))
         return DEFAULT_TZ_PROVIDER.get_tzinfo(iana_timezone)
+
+
+def test_detect_runtime_tzdb_version_cross_platform(tmp_path: Path) -> None:
+    linux_zoneinfo = tmp_path / "linux_zoneinfo"
+    linux_zoneinfo.mkdir()
+    (linux_zoneinfo / "tzdata.zi").write_text(
+        "# version 2025b\n# This file is in the public domain.\n",
+        encoding="utf-8",
+    )
+    assert (
+        detect_runtime_tzdb_version(tzpath=(linux_zoneinfo,), allow_tzdata_package=False)
+        == "iana-2025b"
+    )
+    # System TZPATH takes precedence over tzdata package (matches PEP 615 zoneinfo search order).
+    assert (
+        detect_runtime_tzdb_version(tzpath=(linux_zoneinfo,), allow_tzdata_package=True)
+        == "iana-2025b"
+    )
+
+    macos_zoneinfo = tmp_path / "macos_zoneinfo"
+    macos_zoneinfo.mkdir()
+    (macos_zoneinfo / "+VERSION").write_text("2026a\n", encoding="utf-8")
+    assert (
+        detect_runtime_tzdb_version(tzpath=(macos_zoneinfo,), allow_tzdata_package=False)
+        == "iana-2026a"
+    )
+
+    # Malformed or empty zoneinfo directory falls back cleanly without raising.
+    empty_zoneinfo = tmp_path / "empty_zoneinfo"
+    empty_zoneinfo.mkdir()
+    (empty_zoneinfo / "tzdata.zi").write_text("# malformed header\n", encoding="utf-8")
+    assert (
+        detect_runtime_tzdb_version(tzpath=(empty_zoneinfo,), allow_tzdata_package=False)
+        == "system-tzdb"
+    )
 
 
 def test_time_prototype_has_zero_framework_imports() -> None:
@@ -90,7 +126,8 @@ def test_three_time_bases_plus_calendar_recurring_and_audit_types() -> None:
     assert flight.time_basis == "FIXED_INSTANT"
     assert format_utc_iso(flight.utc_instant) == "2026-05-10T07:30:00Z"
     assert flight.offset_at_confirmation_seconds == 7 * 3600
-    assert flight.tzdb_version.startswith("iana-")
+    assert flight.tzdb_version == DEFAULT_TZ_PROVIDER.tzdb_version
+    assert flight.tzdb_version == "system-tzdb" or flight.tzdb_version.startswith("iana-")
 
     # 2. FIXED_LOCAL (midnight-crossing activity: 23:00 for 150m -> 01:30 +1 day, BR-04.6)
     izakaya = FixedLocalEvent.create(
