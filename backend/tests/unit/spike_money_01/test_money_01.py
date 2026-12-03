@@ -1083,7 +1083,21 @@ def test_deterministic_splits_exact_amounts_percentages_and_property_suite() -> 
         )
     assert pct_err.value.code == "PERCENTAGE_SUM_NOT_100"
 
-    # 1,000 seeded randomized split property tests: conservation, quota bound, negation symmetry
+    # BR-07.7 default: 1 cent at payer 20% / other 80% assigns the cent to the payer
+    res_br077 = split_by_percentages(
+        Money.from_decimal_str("0.01", "USD"),
+        {"u-payer": "20", "u-other": "80"},
+        payer_id="u-payer",
+    )
+    assert {s.participant_id: s.amount.to_decimal_str() for s in res_br077.shares} == {
+        "u-payer": "0.01",
+        "u-other": "0.00",
+    }
+    assert res_br077.remainder_recipient_ids == ("u-payer",)
+    assert res_br077.total_remainder_minor == 1
+
+    # 1,000 seeded randomized split property tests:
+    # conservation, sign consistency, negation symmetry, BR-07.7 payer-absorbs-remainder
     rng = random.Random(2026120307)  # noqa: S311 - deterministic property-test seed
     currencies = ("VND", "USD", "KWD")
     for idx in range(1_000):
@@ -1107,17 +1121,35 @@ def test_deterministic_splits_exact_amounts_percentages_and_property_suite() -> 
         assert sum(s.amount.amount_minor for s in res_pos.shares) == total_minor
         assert sum(s.amount.amount_minor for s in res_neg.shares) == -total_minor
 
-        # 2. Exact refund negation symmetry: split(-X) == -split(X)
+        # 2. Sign consistency & exact refund negation symmetry: split(-X) == -split(X)
         pos_map = {s.participant_id: s.amount.amount_minor for s in res_pos.shares}
         neg_map = {s.participant_id: s.amount.amount_minor for s in res_neg.shares}
+        rem_map = {s.participant_id: s.received_remainder_minor for s in res_pos.shares}
         for pid in pids:
             assert pos_map[pid] + neg_map[pid] == 0
+            if total_minor > 0:
+                assert pos_map[pid] >= 0
+            elif total_minor < 0:
+                assert pos_map[pid] <= 0
 
-        # 3. Quota bound: every share within < 1 minor unit of exact rational share
+        # 3. BR-07.7 remainder attribution & bounded error invariants
         total_w = sum(weights.values())
-        for pid in pids:
-            diff_scaled = abs(pos_map[pid] * total_w - total_minor * weights[pid])
-            assert diff_scaled < total_w
+        payer_participates = weights.get(payer, 0) > 0
+        if payer_participates:
+            if res_pos.total_remainder_minor != 0:
+                assert res_pos.remainder_recipient_ids == (payer,)
+                assert rem_map[payer] == res_pos.total_remainder_minor
+            for pid in pids:
+                if pid != payer:
+                    assert rem_map[pid] == 0
+                    diff_scaled = abs(pos_map[pid] * total_w - total_minor * weights[pid])
+                    assert diff_scaled < total_w
+            assert abs(res_pos.total_remainder_minor) < n_part
+        else:
+            # External or 0-weight payer fallback: every eligible share within < 1 minor unit
+            for pid in pids:
+                diff_scaled = abs(pos_map[pid] * total_w - total_minor * weights[pid])
+                assert diff_scaled < total_w
 
 
 # ---------------------------------------------------------------------------
@@ -1405,6 +1437,12 @@ def test_python_matches_all_shared_money_conformance_vectors() -> None:
             with pytest.raises(MoneyDomainError) as exc:
                 if mode == "PERCENTAGES":
                     split_by_percentages(total, vec["percentages"], payer_id=vec["payer_id"])
+                elif mode == "EXACT":
+                    exact_shares = {
+                        pid: Money.from_decimal_str(entry["amount"], entry["currency"])
+                        for pid, entry in vec["exact_shares"].items()
+                    }
+                    split_by_exact_amounts(total, exact_shares, payer_id=vec["payer_id"])
                 else:
                     raise AssertionError(f"Unexpected error mode {mode}")
             assert exc.value.code == vec["expected_error_code"], vec["name"]
@@ -1415,9 +1453,16 @@ def test_python_matches_all_shared_money_conformance_vectors() -> None:
                 res = split_by_weights(total, vec["weights"], payer_id=vec["payer_id"])
             elif mode == "PERCENTAGES":
                 res = split_by_percentages(total, vec["percentages"], payer_id=vec["payer_id"])
+            elif mode == "EXACT":
+                exact_shares = {
+                    pid: Money.from_decimal_str(entry["amount"], entry["currency"])
+                    for pid, entry in vec["exact_shares"].items()
+                }
+                res = split_by_exact_amounts(total, exact_shares, payer_id=vec["payer_id"])
             else:
                 raise AssertionError(f"Unknown split mode {mode}")
             actual_shares = {s.participant_id: s.amount.to_decimal_str() for s in res.shares}
+            actual_rem_map = {s.participant_id: str(s.received_remainder_minor) for s in res.shares}
             assert actual_shares == vec["expected_shares"], vec["name"]
             assert str(res.total_remainder_minor) == vec["expected_remainder_minor_str"], vec[
                 "name"
@@ -1425,9 +1470,11 @@ def test_python_matches_all_shared_money_conformance_vectors() -> None:
             assert list(res.remainder_recipient_ids) == vec["expected_remainder_recipients"], vec[
                 "name"
             ]
+            assert actual_rem_map == vec["expected_remainder_by_participant"], vec["name"]
 
     # 4. Route rollup vectors
     for vec in doc["route_rollup_vectors"]:
+        route_rounding = cast(RoundingMode, vec.get("rounding_mode", "ROUND_HALF_EVEN"))
         lines = tuple(
             RouteCostLineInput(
                 line_id=ln["line_id"],
@@ -1441,6 +1488,7 @@ def test_python_matches_all_shared_money_conformance_vectors() -> None:
                     vec["trip_currency"],
                     ln["rate"],
                     snapshot_id=f"fx-{ln['line_id']}",
+                    rounding_mode=cast(RoundingMode, ln.get("rounding_mode", "ROUND_HALF_EVEN")),
                 ),
                 days_applied=ln.get("days_applied", 1),
                 nights_applied=ln.get("nights_applied", 0),
@@ -1461,6 +1509,7 @@ def test_python_matches_all_shared_money_conformance_vectors() -> None:
                         travelers=vec["travelers"],
                         total_days=vec["total_days"],
                         lines=lines,
+                        rounding_mode=route_rounding,
                     )
                 )
             assert exc.value.code == vec["expected_error_code"], vec["name"]
@@ -1472,6 +1521,7 @@ def test_python_matches_all_shared_money_conformance_vectors() -> None:
                 travelers=vec["travelers"],
                 total_days=vec["total_days"],
                 lines=lines,
+                rounding_mode=route_rounding,
             )
         )
         exp = vec["expected"]

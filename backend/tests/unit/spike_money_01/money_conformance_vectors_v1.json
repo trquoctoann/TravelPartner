@@ -258,7 +258,28 @@
   ],
   "split_vectors": [
     {
-      "name": "equal_100_usd_3_way_payer_tie_break",
+      "name": "br_07_7_one_cent_payer_20_other_80_goes_to_payer",
+      "mode": "PERCENTAGES",
+      "total": "0.01",
+      "currency": "USD",
+      "payer_id": "u-a",
+      "percentages": {
+        "u-a": "20",
+        "u-b": "80"
+      },
+      "expected_shares": {
+        "u-a": "0.01",
+        "u-b": "0.00"
+      },
+      "expected_remainder_minor_str": "1",
+      "expected_remainder_recipients": ["u-a"],
+      "expected_remainder_by_participant": {
+        "u-a": "1",
+        "u-b": "0"
+      }
+    },
+    {
+      "name": "equal_100_usd_3_way_payer_absorbs",
       "mode": "EQUAL",
       "total": "100.00",
       "currency": "USD",
@@ -270,7 +291,12 @@
         "u-c": "33.33"
       },
       "expected_remainder_minor_str": "1",
-      "expected_remainder_recipients": ["u-b"]
+      "expected_remainder_recipients": ["u-b"],
+      "expected_remainder_by_participant": {
+        "u-a": "0",
+        "u-b": "1",
+        "u-c": "0"
+      }
     },
     {
       "name": "equal_negative_refund_symmetry",
@@ -285,40 +311,55 @@
         "u-c": "-33.33"
       },
       "expected_remainder_minor_str": "-1",
-      "expected_remainder_recipients": ["u-b"]
+      "expected_remainder_recipients": ["u-b"],
+      "expected_remainder_by_participant": {
+        "u-a": "0",
+        "u-b": "-1",
+        "u-c": "0"
+      }
     },
     {
-      "name": "equal_200_usd_3_way_two_remainders",
+      "name": "equal_200_usd_3_way_payer_absorbs_two_cents",
       "mode": "EQUAL",
       "total": "200.00",
       "currency": "USD",
       "payer_id": "u-c",
       "participants": ["u-a", "u-b", "u-c"],
       "expected_shares": {
-        "u-a": "66.67",
+        "u-a": "66.66",
         "u-b": "66.66",
-        "u-c": "66.67"
+        "u-c": "66.68"
       },
       "expected_remainder_minor_str": "2",
-      "expected_remainder_recipients": ["u-c", "u-a"]
+      "expected_remainder_recipients": ["u-c"],
+      "expected_remainder_by_participant": {
+        "u-a": "0",
+        "u-b": "0",
+        "u-c": "2"
+      }
     },
     {
-      "name": "equal_bigint_vnd_above_2p53",
+      "name": "equal_bigint_vnd_above_2p53_payer_absorbs",
       "mode": "EQUAL",
       "total": "9007199254740995",
       "currency": "VND",
       "payer_id": "u-a",
       "participants": ["u-a", "u-b", "u-c"],
       "expected_shares": {
-        "u-a": "3002399751580332",
-        "u-b": "3002399751580332",
+        "u-a": "3002399751580333",
+        "u-b": "3002399751580331",
         "u-c": "3002399751580331"
       },
       "expected_remainder_minor_str": "2",
-      "expected_remainder_recipients": ["u-a", "u-b"]
+      "expected_remainder_recipients": ["u-a"],
+      "expected_remainder_by_participant": {
+        "u-a": "2",
+        "u-b": "0",
+        "u-c": "0"
+      }
     },
     {
-      "name": "weighted_largest_remainder_beats_payer",
+      "name": "weighted_payer_absorbs_remainder_by_default",
       "mode": "WEIGHTS",
       "total": "100",
       "currency": "VND",
@@ -329,15 +370,20 @@
         "u-c": 4
       },
       "expected_shares": {
-        "u-a": "14",
-        "u-b": "29",
+        "u-a": "15",
+        "u-b": "28",
         "u-c": "57"
       },
       "expected_remainder_minor_str": "1",
-      "expected_remainder_recipients": ["u-b"]
+      "expected_remainder_recipients": ["u-a"],
+      "expected_remainder_by_participant": {
+        "u-a": "1",
+        "u-b": "0",
+        "u-c": "0"
+      }
     },
     {
-      "name": "percentage_kwd_3_decimal_exact_100",
+      "name": "percentage_kwd_3_decimal_payer_absorbs",
       "mode": "PERCENTAGES",
       "total": "10.001",
       "currency": "KWD",
@@ -348,15 +394,20 @@
         "u-c": "33.33"
       },
       "expected_shares": {
-        "u-a": "3.335",
+        "u-a": "3.334",
         "u-b": "3.333",
-        "u-c": "3.333"
+        "u-c": "3.334"
       },
       "expected_remainder_minor_str": "1",
-      "expected_remainder_recipients": ["u-a"]
+      "expected_remainder_recipients": ["u-c"],
+      "expected_remainder_by_participant": {
+        "u-a": "0",
+        "u-b": "0",
+        "u-c": "1"
+      }
     },
     {
-      "name": "zero_weight_payer_never_absorbs_remainder",
+      "name": "zero_weight_payer_fallback_largest_remainder",
       "mode": "WEIGHTS",
       "total": "100.00",
       "currency": "USD",
@@ -374,7 +425,37 @@
         "u-d": "33.33"
       },
       "expected_remainder_minor_str": "1",
-      "expected_remainder_recipients": ["u-b"]
+      "expected_remainder_recipients": ["u-b"],
+      "expected_remainder_by_participant": {
+        "u-a": "0",
+        "u-b": "1",
+        "u-c": "0",
+        "u-d": "0"
+      }
+    },
+    {
+      "name": "external_payer_fallback_largest_remainder",
+      "mode": "WEIGHTS",
+      "total": "100",
+      "currency": "VND",
+      "payer_id": "u-external",
+      "weights": {
+        "u-b": 2,
+        "u-c": 4,
+        "u-d": 1
+      },
+      "expected_shares": {
+        "u-b": "29",
+        "u-c": "57",
+        "u-d": "14"
+      },
+      "expected_remainder_minor_str": "1",
+      "expected_remainder_recipients": ["u-b"],
+      "expected_remainder_by_participant": {
+        "u-b": "1",
+        "u-c": "0",
+        "u-d": "0"
+      }
     },
     {
       "name": "ac_07_2_percentage_sum_90_rejected",
@@ -387,6 +468,117 @@
         "u-b": "30"
       },
       "expected_error_code": "PERCENTAGE_SUM_NOT_100"
+    },
+    {
+      "name": "exact_100_usd_valid",
+      "mode": "EXACT",
+      "total": "100.00",
+      "currency": "USD",
+      "payer_id": "u-a",
+      "exact_shares": {
+        "u-a": { "amount": "60.00", "currency": "USD" },
+        "u-b": { "amount": "40.00", "currency": "USD" }
+      },
+      "expected_shares": {
+        "u-a": "60.00",
+        "u-b": "40.00"
+      },
+      "expected_remainder_minor_str": "0",
+      "expected_remainder_recipients": [],
+      "expected_remainder_by_participant": {
+        "u-a": "0",
+        "u-b": "0"
+      }
+    },
+    {
+      "name": "exact_negative_refund_kwd_valid",
+      "mode": "EXACT",
+      "total": "-10.000",
+      "currency": "KWD",
+      "payer_id": "u-a",
+      "exact_shares": {
+        "u-a": { "amount": "-6.250", "currency": "KWD" },
+        "u-b": { "amount": "-3.750", "currency": "KWD" }
+      },
+      "expected_shares": {
+        "u-a": "-6.250",
+        "u-b": "-3.750"
+      },
+      "expected_remainder_minor_str": "0",
+      "expected_remainder_recipients": [],
+      "expected_remainder_by_participant": {
+        "u-a": "0",
+        "u-b": "0"
+      }
+    },
+    {
+      "name": "exact_bigint_vnd_above_2p53_valid",
+      "mode": "EXACT",
+      "total": "9007199254740995",
+      "currency": "VND",
+      "payer_id": "u-a",
+      "exact_shares": {
+        "u-a": { "amount": "5000000000000000", "currency": "VND" },
+        "u-b": { "amount": "4007199254740995", "currency": "VND" }
+      },
+      "expected_shares": {
+        "u-a": "5000000000000000",
+        "u-b": "4007199254740995"
+      },
+      "expected_remainder_minor_str": "0",
+      "expected_remainder_recipients": [],
+      "expected_remainder_by_participant": {
+        "u-a": "0",
+        "u-b": "0"
+      }
+    },
+    {
+      "name": "exact_sum_mismatch_rejected",
+      "mode": "EXACT",
+      "total": "100.00",
+      "currency": "USD",
+      "payer_id": "u-a",
+      "exact_shares": {
+        "u-a": { "amount": "60.00", "currency": "USD" },
+        "u-b": { "amount": "39.99", "currency": "USD" }
+      },
+      "expected_error_code": "EXACT_SPLIT_SUM_MISMATCH"
+    },
+    {
+      "name": "exact_negative_share_in_positive_expense_rejected",
+      "mode": "EXACT",
+      "total": "100.00",
+      "currency": "USD",
+      "payer_id": "u-a",
+      "exact_shares": {
+        "u-a": { "amount": "110.00", "currency": "USD" },
+        "u-b": { "amount": "-10.00", "currency": "USD" }
+      },
+      "expected_error_code": "INVALID_EXACT_SHARE_SIGN"
+    },
+    {
+      "name": "exact_positive_share_in_negative_refund_rejected",
+      "mode": "EXACT",
+      "total": "-100.00",
+      "currency": "USD",
+      "payer_id": "u-a",
+      "exact_shares": {
+        "u-a": { "amount": "-110.00", "currency": "USD" },
+        "u-b": { "amount": "10.00", "currency": "USD" }
+      },
+      "expected_error_code": "INVALID_EXACT_SHARE_SIGN"
+    },
+    {
+      "name": "exact_currency_mismatch_rejected",
+      "mode": "EXACT",
+      "total": "100.00",
+      "currency": "USD",
+      "payer_id": "u-a",
+      "exact_shares": {
+        "u-a": { "amount": "60.00", "currency": "USD" },
+        "u-b": { "amount": "40.00", "currency": "EUR" }
+      },
+      "expected_error_code": "CURRENCY_MISMATCH"
     }
   ],
   "route_rollup_vectors": [
@@ -477,6 +669,166 @@
         "per_person_minor_str": "12750000",
         "per_person_per_day_minor_str": "2550000",
         "included_in_main_ticket_line_ids": ["line-boundary-out", "line-internal-flight"]
+      }
+    },
+    {
+      "name": "line_fx_tie_usd_0_01_x_50_jpy_round_half_up",
+      "route_id": "route-fx-tie-half-up",
+      "trip_currency": "JPY",
+      "travelers": 1,
+      "total_days": 1,
+      "rounding_mode": "ROUND_HALF_UP",
+      "lines": [
+        {
+          "line_id": "line-tie",
+          "level": "DESTINATION_MAIN_STOP",
+          "source_ref_id": "stop-1",
+          "category": "FOOD",
+          "unit_basis": "GROUP_FLAT",
+          "unit_amount": "0.01",
+          "currency": "USD",
+          "rate": "50",
+          "rounding_mode": "ROUND_HALF_UP",
+          "included_in_main_ticket": false
+        }
+      ],
+      "expected": {
+        "destination_total_minor_str": "1",
+        "internal_transit_total_minor_str": "0",
+        "country_visa_total_minor_str": "0",
+        "trip_level_total_minor_str": "0",
+        "group_total_minor_str": "1",
+        "per_person_minor_str": "1",
+        "per_person_per_day_minor_str": "1",
+        "included_in_main_ticket_line_ids": []
+      }
+    },
+    {
+      "name": "line_fx_tie_usd_0_01_x_50_jpy_round_half_even",
+      "route_id": "route-fx-tie-half-even",
+      "trip_currency": "JPY",
+      "travelers": 1,
+      "total_days": 1,
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "lines": [
+        {
+          "line_id": "line-tie",
+          "level": "DESTINATION_MAIN_STOP",
+          "source_ref_id": "stop-1",
+          "category": "FOOD",
+          "unit_basis": "GROUP_FLAT",
+          "unit_amount": "0.01",
+          "currency": "USD",
+          "rate": "50",
+          "rounding_mode": "ROUND_HALF_EVEN",
+          "included_in_main_ticket": false
+        }
+      ],
+      "expected": {
+        "destination_total_minor_str": "0",
+        "internal_transit_total_minor_str": "0",
+        "country_visa_total_minor_str": "0",
+        "trip_level_total_minor_str": "0",
+        "group_total_minor_str": "0",
+        "per_person_minor_str": "0",
+        "per_person_per_day_minor_str": "0",
+        "included_in_main_ticket_line_ids": []
+      }
+    },
+    {
+      "name": "route_per_person_tie_5_jpy_2_pax_round_half_up",
+      "route_id": "route-pp-half-up",
+      "trip_currency": "JPY",
+      "travelers": 2,
+      "total_days": 1,
+      "rounding_mode": "ROUND_HALF_UP",
+      "lines": [
+        {
+          "line_id": "line-flat",
+          "level": "TRIP_LEVEL",
+          "source_ref_id": "trip-1",
+          "category": "OTHER",
+          "unit_basis": "GROUP_FLAT",
+          "unit_amount": "5",
+          "currency": "JPY",
+          "rate": "1",
+          "rounding_mode": "ROUND_HALF_UP",
+          "included_in_main_ticket": false
+        }
+      ],
+      "expected": {
+        "destination_total_minor_str": "0",
+        "internal_transit_total_minor_str": "0",
+        "country_visa_total_minor_str": "0",
+        "trip_level_total_minor_str": "5",
+        "group_total_minor_str": "5",
+        "per_person_minor_str": "3",
+        "per_person_per_day_minor_str": "3",
+        "included_in_main_ticket_line_ids": []
+      }
+    },
+    {
+      "name": "route_per_person_tie_5_jpy_2_pax_round_half_even",
+      "route_id": "route-pp-half-even",
+      "trip_currency": "JPY",
+      "travelers": 2,
+      "total_days": 1,
+      "rounding_mode": "ROUND_HALF_EVEN",
+      "lines": [
+        {
+          "line_id": "line-flat",
+          "level": "TRIP_LEVEL",
+          "source_ref_id": "trip-1",
+          "category": "OTHER",
+          "unit_basis": "GROUP_FLAT",
+          "unit_amount": "5",
+          "currency": "JPY",
+          "rate": "1",
+          "rounding_mode": "ROUND_HALF_EVEN",
+          "included_in_main_ticket": false
+        }
+      ],
+      "expected": {
+        "destination_total_minor_str": "0",
+        "internal_transit_total_minor_str": "0",
+        "country_visa_total_minor_str": "0",
+        "trip_level_total_minor_str": "5",
+        "group_total_minor_str": "5",
+        "per_person_minor_str": "2",
+        "per_person_per_day_minor_str": "2",
+        "included_in_main_ticket_line_ids": []
+      }
+    },
+    {
+      "name": "route_per_person_tie_7_jpy_2_pax_round_down",
+      "route_id": "route-pp-down",
+      "trip_currency": "JPY",
+      "travelers": 2,
+      "total_days": 1,
+      "rounding_mode": "ROUND_DOWN",
+      "lines": [
+        {
+          "line_id": "line-flat",
+          "level": "TRIP_LEVEL",
+          "source_ref_id": "trip-1",
+          "category": "OTHER",
+          "unit_basis": "GROUP_FLAT",
+          "unit_amount": "7",
+          "currency": "JPY",
+          "rate": "1",
+          "rounding_mode": "ROUND_DOWN",
+          "included_in_main_ticket": false
+        }
+      ],
+      "expected": {
+        "destination_total_minor_str": "0",
+        "internal_transit_total_minor_str": "0",
+        "country_visa_total_minor_str": "0",
+        "trip_level_total_minor_str": "7",
+        "group_total_minor_str": "7",
+        "per_person_minor_str": "3",
+        "per_person_per_day_minor_str": "3",
+        "included_in_main_ticket_line_ids": []
       }
     },
     {

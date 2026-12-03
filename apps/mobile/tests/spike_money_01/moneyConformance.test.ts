@@ -15,6 +15,7 @@ import {
   formatMoneyDecimalTs,
   parseMoneyDecimalTs,
   rollupCandidateRouteTs,
+  splitByExactAmountsTs,
   splitByPercentagesTs,
   splitByWeightsTs,
   splitEqualTs,
@@ -45,16 +46,18 @@ interface MoneyConformanceDoc {
   }>;
   split_vectors: Array<{
     name: string;
-    mode: "EQUAL" | "WEIGHTS" | "PERCENTAGES";
+    mode: "EQUAL" | "WEIGHTS" | "PERCENTAGES" | "EXACT";
     total: string;
     currency: string;
     payer_id: string;
     participants?: string[];
     weights?: Record<string, number>;
     percentages?: Record<string, string>;
+    exact_shares?: Record<string, { amount: string; currency: string }>;
     expected_shares?: Record<string, string>;
     expected_remainder_minor_str?: string;
     expected_remainder_recipients?: string[];
+    expected_remainder_by_participant?: Record<string, string>;
     expected_error_code?: string;
   }>;
   route_rollup_vectors: Array<{
@@ -63,6 +66,7 @@ interface MoneyConformanceDoc {
     trip_currency: string;
     travelers: number;
     total_days: number;
+    rounding_mode?: RoundingMode;
     lines: RouteCostLineDto[];
     expected?: {
       destination_total_minor_str: string;
@@ -190,13 +194,23 @@ describe("MONEY-01 Python <-> TypeScript BigInt Conformance", () => {
     }
   });
 
-  it("matches all deterministic split_vectors with conservation and negation symmetry", () => {
+  it("matches all deterministic split_vectors including BR-07.7 payer default and EXACT parity", () => {
     for (const vec of doc.split_vectors) {
       const total = parseMoneyDecimalTs(vec.total, vec.currency);
+      const parseExactShares = (): Record<string, ReturnType<typeof parseMoneyDecimalTs>> =>
+        Object.fromEntries(
+          Object.entries(vec.exact_shares ?? {}).map(([pid, entry]) => [
+            pid,
+            parseMoneyDecimalTs(entry.amount, entry.currency),
+          ])
+        );
       if (vec.expected_error_code) {
         expectDomainError(() => {
           if (vec.mode === "PERCENTAGES" && vec.percentages) {
             return splitByPercentagesTs(total, vec.percentages, vec.payer_id);
+          }
+          if (vec.mode === "EXACT" && vec.exact_shares) {
+            return splitByExactAmountsTs(total, parseExactShares(), vec.payer_id);
           }
           throw new Error(`Unexpected error split mode: ${vec.mode}`);
         }, vec.expected_error_code);
@@ -212,23 +226,28 @@ describe("MONEY-01 Python <-> TypeScript BigInt Conformance", () => {
                   ),
                   vec.payer_id
                 )
-              : splitByPercentagesTs(total, vec.percentages ?? {}, vec.payer_id);
+              : vec.mode === "PERCENTAGES"
+                ? splitByPercentagesTs(total, vec.percentages ?? {}, vec.payer_id)
+                : splitByExactAmountsTs(total, parseExactShares(), vec.payer_id);
 
         const formatted: Record<string, string> = {};
+        const remFormatted: Record<string, string> = {};
         let runningSum = BigInt(0);
         for (const [pid, m] of Object.entries(res.shares)) {
           formatted[pid] = formatMoneyDecimalTs(m);
           runningSum += m.amountMinor;
+          remFormatted[pid] = (res.remainderByParticipant[pid] ?? BigInt(0)).toString();
         }
         expect(runningSum).toBe(total.amountMinor);
         expect(formatted).toEqual(vec.expected_shares);
         expect(res.totalRemainderMinor.toString()).toBe(vec.expected_remainder_minor_str);
         expect(res.remainderRecipientIds).toEqual(vec.expected_remainder_recipients);
+        expect(remFormatted).toEqual(vec.expected_remainder_by_participant);
       }
     }
   });
 
-  it("matches all route_rollup_vectors and three_view_budget_vectors", () => {
+  it("matches all route_rollup_vectors (including line/route rounding ties) and three_view_budget_vectors", () => {
     for (const vec of doc.route_rollup_vectors) {
       if (vec.expected_error_code) {
         expectDomainError(
@@ -238,6 +257,7 @@ describe("MONEY-01 Python <-> TypeScript BigInt Conformance", () => {
               travelers: vec.travelers,
               totalDays: vec.total_days,
               lines: vec.lines,
+              roundingMode: vec.rounding_mode,
             }),
           vec.expected_error_code
         );
@@ -252,6 +272,7 @@ describe("MONEY-01 Python <-> TypeScript BigInt Conformance", () => {
         travelers: vec.travelers,
         totalDays: vec.total_days,
         lines: vec.lines,
+        roundingMode: vec.rounding_mode,
       });
       expect(rollup.destinationTotalMinor.toString()).toBe(expected.destination_total_minor_str);
       expect(rollup.internalTransitTotalMinor.toString()).toBe(

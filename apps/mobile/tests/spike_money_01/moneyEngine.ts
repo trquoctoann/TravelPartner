@@ -266,6 +266,23 @@ export interface FxRateSnapshotTs {
   readonly currencyRegistryVersion: string;
 }
 
+function assertValidRoundingModeTs(mode: unknown): RoundingMode {
+  if (mode !== "ROUND_HALF_EVEN" && mode !== "ROUND_HALF_UP" && mode !== "ROUND_DOWN") {
+    throw new MoneyDomainErrorTs("INVALID_ROUNDING_MODE", `Unsupported mode: ${String(mode)}`);
+  }
+  return mode;
+}
+
+function requireParticipantIdTs(value: unknown, fieldName: string): string {
+  if (typeof value !== "string" || value.length === 0 || value.trim() !== value) {
+    throw new MoneyDomainErrorTs(
+      "INVALID_PARTICIPANT",
+      `${fieldName} must be a non-empty trimmed string`
+    );
+  }
+  return value;
+}
+
 export function createFxSnapshotTs(params: {
   snapshotId: string;
   baseCurrency: string;
@@ -275,7 +292,7 @@ export function createFxSnapshotTs(params: {
   currencyRegistryVersion?: string;
 }): FxRateSnapshotTs {
   const regVersion = params.currencyRegistryVersion ?? CURRENCY_REGISTRY_VERSION;
-  const roundingMode = params.roundingMode ?? "ROUND_HALF_EVEN";
+  const roundingMode = assertValidRoundingModeTs(params.roundingMode ?? "ROUND_HALF_EVEN");
   getCurrencySpecTs(params.baseCurrency, regVersion);
   getCurrencySpecTs(params.quoteCurrency, regVersion);
 
@@ -349,6 +366,7 @@ export function convertMoneyTs(money: MoneyTs, snapshot: FxRateSnapshotTs): Conv
 
 export interface SplitResultTs {
   readonly shares: Readonly<Record<string, MoneyTs>>;
+  readonly remainderByParticipant: Readonly<Record<string, bigint>>;
   readonly totalRemainderMinor: bigint;
   readonly remainderRecipientIds: readonly string[];
 }
@@ -358,12 +376,14 @@ export function splitByWeightsTs(
   weights: Readonly<Record<string, bigint>>,
   payerId: string
 ): SplitResultTs {
+  requireParticipantIdTs(payerId, "payerId");
   const pids = Object.keys(weights).sort();
   if (pids.length === 0) {
     throw new MoneyDomainErrorTs("EMPTY_PARTICIPANTS", "At least one participant is required");
   }
   let totalWeight = ZERO;
   for (const pid of pids) {
+    requireParticipantIdTs(pid, "participant_id");
     const w = weights[pid];
     if (w === undefined || w < ZERO) {
       throw new MoneyDomainErrorTs("NEGATIVE_SPLIT_WEIGHT", `Invalid weight for ${pid}`);
@@ -391,35 +411,44 @@ export function splitByWeightsTs(
   }
 
   const leftover = absTotal - floorSum;
-  const eligible = pids.filter((pid) => (weights[pid] ?? ZERO) > ZERO);
-  eligible.sort((a, b) => {
-    const remA = remNumerators[a] ?? ZERO;
-    const remB = remNumerators[b] ?? ZERO;
-    if (remA !== remB) {
-      return remB > remA ? 1 : -1;
-    }
-    const payerRankA = a === payerId ? 0 : 1;
-    const payerRankB = b === payerId ? 0 : 1;
-    if (payerRankA !== payerRankB) {
-      return payerRankA - payerRankB;
-    }
-    return a < b ? -1 : a > b ? 1 : 0;
-  });
+  const extraByPid: Record<string, bigint> = {};
+  let recipients: string[] = [];
 
-  const leftoverCount = Number(leftover);
-  const recipients = eligible.slice(0, leftoverCount);
-  const recipientSet = new Set(recipients);
+  if (leftover > ZERO) {
+    if ((weights[payerId] ?? ZERO) > ZERO) {
+      extraByPid[payerId] = leftover;
+      recipients = [payerId];
+    } else {
+      const eligible = pids.filter((pid) => (weights[pid] ?? ZERO) > ZERO);
+      eligible.sort((a, b) => {
+        const remA = remNumerators[a] ?? ZERO;
+        const remB = remNumerators[b] ?? ZERO;
+        if (remA !== remB) {
+          return remB > remA ? 1 : -1;
+        }
+        return a < b ? -1 : a > b ? 1 : 0;
+      });
+      const leftoverCount = Number(leftover);
+      recipients = eligible.slice(0, leftoverCount);
+      for (const pid of recipients) {
+        extraByPid[pid] = ONE;
+      }
+    }
+  }
 
   const shares: Record<string, MoneyTs> = {};
+  const remainderByParticipant: Record<string, bigint> = {};
   for (const pid of pids) {
-    const extra = recipientSet.has(pid) ? ONE : ZERO;
-    const absShare = (floors[pid] ?? ZERO) + extra;
+    const extraAbs = extraByPid[pid] ?? ZERO;
+    const absShare = (floors[pid] ?? ZERO) + extraAbs;
     const signedShare = isNeg ? -absShare : absShare;
     shares[pid] = createMoneyTs(signedShare, total.currency, total.currencyRegistryVersion);
+    remainderByParticipant[pid] = isNeg ? -extraAbs : extraAbs;
   }
 
   return {
     shares,
+    remainderByParticipant,
     totalRemainderMinor: isNeg ? -leftover : leftover,
     remainderRecipientIds: recipients,
   };
@@ -435,6 +464,7 @@ export function splitEqualTs(
   }
   const weights: Record<string, bigint> = {};
   for (const pid of participants) {
+    requireParticipantIdTs(pid, "participant_id");
     if (Object.prototype.hasOwnProperty.call(weights, pid)) {
       throw new MoneyDomainErrorTs("DUPLICATE_PARTICIPANT", `Duplicate participant ${pid}`);
     }
@@ -455,6 +485,7 @@ export function splitByPercentagesTs(
   const parsed: Array<{ pid: string; scaled: bigint; scale: number }> = [];
   let maxScale = 0;
   for (const pid of pids) {
+    requireParticipantIdTs(pid, "participant_id");
     const raw = percentages[pid];
     const { scaled, scale } = parseUnsignedDecimalTs(raw, "INVALID_PERCENTAGE");
     if (scale > MAX_PERCENTAGE_FRACTIONAL_DIGITS) {
@@ -482,6 +513,65 @@ export function splitByPercentagesTs(
   return splitByWeightsTs(total, weights, payerId);
 }
 
+export function splitByExactAmountsTs(
+  total: MoneyTs,
+  exactShares: Readonly<Record<string, MoneyTs>>,
+  payerId: string
+): SplitResultTs {
+  requireParticipantIdTs(payerId, "payerId");
+  const pids = Object.keys(exactShares).sort();
+  if (pids.length === 0) {
+    throw new MoneyDomainErrorTs("EMPTY_PARTICIPANTS", "At least one participant is required");
+  }
+
+  let running = createMoneyTs(ZERO, total.currency, total.currencyRegistryVersion);
+  const shares: Record<string, MoneyTs> = {};
+  const remainderByParticipant: Record<string, bigint> = {};
+
+  for (const pid of pids) {
+    requireParticipantIdTs(pid, "participant_id");
+    const shareMoney = exactShares[pid];
+    if (!shareMoney) {
+      throw new MoneyDomainErrorTs("INVALID_MONEY_OPERAND", `Missing share for ${pid}`);
+    }
+    running = addMoneyTs(running, shareMoney);
+    if (total.amountMinor > ZERO && shareMoney.amountMinor < ZERO) {
+      throw new MoneyDomainErrorTs(
+        "INVALID_EXACT_SHARE_SIGN",
+        `Positive expense cannot have negative share for ${pid}`
+      );
+    }
+    if (total.amountMinor < ZERO && shareMoney.amountMinor > ZERO) {
+      throw new MoneyDomainErrorTs(
+        "INVALID_EXACT_SHARE_SIGN",
+        `Negative refund cannot have positive share for ${pid}`
+      );
+    }
+    if (total.amountMinor === ZERO && shareMoney.amountMinor !== ZERO) {
+      throw new MoneyDomainErrorTs(
+        "INVALID_EXACT_SHARE_SIGN",
+        `Zero total cannot have non-zero share for ${pid}`
+      );
+    }
+    shares[pid] = shareMoney;
+    remainderByParticipant[pid] = ZERO;
+  }
+
+  if (running.amountMinor !== total.amountMinor) {
+    throw new MoneyDomainErrorTs(
+      "EXACT_SPLIT_SUM_MISMATCH",
+      `Exact split sum (${formatMoneyDecimalTs(running)}) does not equal total (${formatMoneyDecimalTs(total)})`
+    );
+  }
+
+  return {
+    shares,
+    remainderByParticipant,
+    totalRemainderMinor: ZERO,
+    remainderRecipientIds: [],
+  };
+}
+
 export interface RouteCostLineDto {
   readonly line_id: string;
   readonly level: CostLevel;
@@ -491,6 +581,7 @@ export interface RouteCostLineDto {
   readonly unit_amount: string;
   readonly currency: string;
   readonly rate: string;
+  readonly rounding_mode?: RoundingMode;
   readonly days_applied?: number;
   readonly nights_applied?: number;
   readonly room_capacity?: number;
@@ -528,8 +619,10 @@ export function rollupCandidateRouteTs(params: {
   travelers: number;
   totalDays: number;
   lines: readonly RouteCostLineDto[];
+  roundingMode?: RoundingMode;
 }): RouteRollupResultTs {
   getCurrencySpecTs(params.tripCurrency);
+  const routeRoundingMode = assertValidRoundingModeTs(params.roundingMode ?? "ROUND_HALF_EVEN");
   const travelers = requireSafeIntTs(params.travelers, "travelers", "INVALID_ROUTE_PARAMETERS");
   const totalDays = requireSafeIntTs(params.totalDays, "totalDays", "INVALID_ROUTE_PARAMETERS");
   if (travelers < 1 || totalDays < 1) {
@@ -588,6 +681,14 @@ export function rollupCandidateRouteTs(params: {
         seenBaseVisaCountries.add(line.country_code);
       }
     }
+
+    const snap = createFxSnapshotTs({
+      snapshotId: `fx-${line.line_id}`,
+      baseCurrency: line.currency,
+      quoteCurrency: params.tripCurrency,
+      rate: line.rate,
+      roundingMode: line.rounding_mode ?? "ROUND_HALF_EVEN",
+    });
 
     if (line.included_in_main_ticket) {
       if (line.level !== "INTERNAL_TRANSIT" && line.level !== "TRIP_LEVEL") {
@@ -660,12 +761,6 @@ export function rollupCandidateRouteTs(params: {
       unitMoney.currency,
       unitMoney.currencyRegistryVersion
     );
-    const snap = createFxSnapshotTs({
-      snapshotId: `fx-${line.line_id}`,
-      baseCurrency: line.currency,
-      quoteCurrency: params.tripCurrency,
-      rate: line.rate,
-    });
     const converted = convertMoneyTs(sourceTotal, snap).converted.amountMinor;
     if (line.level === "DESTINATION_MAIN_STOP" || line.level === "DESTINATION_DAY_TRIP") {
       destMinor += converted;
@@ -679,11 +774,11 @@ export function rollupCandidateRouteTs(params: {
   }
 
   const groupTotal = destMinor + transitMinor + visaMinor + tripLevelMinor;
-  const perPerson = roundRationalTs(groupTotal, travelersBig, "ROUND_HALF_EVEN");
+  const perPerson = roundRationalTs(groupTotal, travelersBig, routeRoundingMode);
   const perPersonPerDay = roundRationalTs(
     groupTotal,
     travelersBig * totalDaysBig,
-    "ROUND_HALF_EVEN"
+    routeRoundingMode
   );
 
   return {

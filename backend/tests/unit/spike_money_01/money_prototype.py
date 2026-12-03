@@ -1879,12 +1879,22 @@ def split_by_weights(
     *,
     payer_id: str,
 ) -> SplitResult:
-    """Deterministic largest-remainder allocation with payer-first tie-breaking.
+    """Deterministic BR-07.7 split assigning rounding remainders to the payer by default.
+
+    Algorithm on `abs(total.amount_minor)` with sign restored at the end:
+    1. Each participant receives `floor(|total| * weight / total_weight)`.
+    2. Residual `leftover = |total| - sum(floors)` (`0 <= leftover < len(eligible)`):
+       - Default (`BR-07.7`): if `payer_id` participates with `weight > 0`, the full
+         rounding discrepancy `leftover` is added to `payer_id`'s share and surfaced via
+         `total_remainder_minor` / `remainder_recipient_ids` for preview before saving.
+       - Fallback (payer paid externally or has `weight == 0`): distribute `+1` minor unit
+         each to the top `leftover` eligible (`weight > 0`) participants ranked by
+         `(descending fractional remainder, ascending participant_id)`.
 
     Guarantees:
-    1. Exact conservation: sum(share.amount.amount_minor) == total.amount_minor.
-    2. Quota bound: every share is within < 1 minor unit of its exact rational share.
-    3. Exact refund negation symmetry: split(-total) == -split(total).
+    1. Exact conservation: `sum(share.amount.amount_minor) == total.amount_minor`.
+    2. Sign consistency: positive expenses never produce negative shares (and vice versa).
+    3. Exact refund negation symmetry: `split(-total) == -split(total)`.
     """
     if not isinstance(total, Money):
         raise MoneyDomainError("INVALID_MONEY_OPERAND", "total must be a Money instance")
@@ -1893,6 +1903,7 @@ def split_by_weights(
         raise MoneyDomainError("EMPTY_PARTICIPANTS", "At least one participant is required")
 
     validated_weights: list[tuple[str, int]] = []
+    weight_map: dict[str, int] = {}
     total_weight = 0
     for pid, weight in sorted(weights.items()):
         _require_non_empty_str(pid, "INVALID_PARTICIPANT", "participant_id")
@@ -1900,6 +1911,7 @@ def split_by_weights(
         if weight < 0:
             raise MoneyDomainError("NEGATIVE_SPLIT_WEIGHT", f"Weight for {pid} cannot be negative")
         validated_weights.append((pid, weight))
+        weight_map[pid] = weight
         total_weight += weight
 
     if total_weight <= 0:
@@ -1919,16 +1931,25 @@ def split_by_weights(
         floor_sum += q
 
     leftover = abs_total - floor_sum
-    ranked = sorted(
-        (pid for pid, weight in validated_weights if weight > 0),
-        key=lambda pid: (-rem_numerators[pid], 0 if pid == payer_id else 1, pid),
-    )
-    recipient_ids = tuple(ranked[:leftover])
-    recipient_set = set(recipient_ids)
+    extra_by_pid: dict[str, int] = {}
+    if leftover > 0:
+        if weight_map.get(payer_id, 0) > 0:
+            extra_by_pid[payer_id] = leftover
+            recipient_ids: tuple[str, ...] = (payer_id,)
+        else:
+            ranked = sorted(
+                (pid for pid, weight in validated_weights if weight > 0),
+                key=lambda pid: (-rem_numerators[pid], pid),
+            )
+            recipient_ids = tuple(ranked[:leftover])
+            for pid in recipient_ids:
+                extra_by_pid[pid] = 1
+    else:
+        recipient_ids = ()
 
     shares: list[SplitShare] = []
     for pid, _ in validated_weights:
-        extra_abs = 1 if pid in recipient_set else 0
+        extra_abs = extra_by_pid.get(pid, 0)
         final_minor = sign * (floors[pid] + extra_abs)
         shares.append(
             SplitShare(
