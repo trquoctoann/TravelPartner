@@ -39,7 +39,11 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const withAndroidClosureSecurity = require("./withAndroidClosureSecurity.cjs") as (
   config: ExpoConfig,
-  options?: { allowDebugLoopbackCleartext?: boolean }
+  options?: {
+    allowDebugLoopbackCleartext?: boolean;
+    embedClosureApp?: boolean;
+    abiFilter?: string;
+  }
 ) => ExpoConfig;
 
 const SYNTH_PDF = utf8Bytes(
@@ -344,6 +348,60 @@ class MainActivity : ReactActivity() {
     expect(
       fs.existsSync(path.join(relMain, "res", "xml", "tp_debug_network_security_config.xml"))
     ).toBe(false);
+
+    // Verify embedClosureApp mode injects ClosureCryptoModule/Package, disables dev-server
+    // dependency for offline cold-start, strips debug-manifest global cleartext, and embeds JS.
+    const embedRoot = makeTempDir("tp-expo-plugin-embed-");
+    const embAndroid = path.join(embedRoot, "android");
+    const embMain = path.join(embAndroid, "app", "src", "main");
+    const embDebug = path.join(embAndroid, "app", "src", "debug");
+    const embJava = path.join(embMain, "java", "com", "travelpartner", "mobile");
+    fs.mkdirSync(embJava, { recursive: true });
+    fs.mkdirSync(embDebug, { recursive: true });
+    fs.writeFileSync(path.join(embAndroid, "gradle.properties"), "org.gradle.jvmargs=-Xmx2048m\n");
+    fs.writeFileSync(
+      path.join(embAndroid, "app", "build.gradle"),
+      `apply plugin: "com.android.application"\nreact {\n    entryFile = file("index.js")\n}\n`,
+      "utf-8"
+    );
+    fs.writeFileSync(
+      path.join(embMain, "AndroidManifest.xml"),
+      `<?xml version="1.0" encoding="utf-8"?>\n<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n  <application android:name=".MainApplication" android:allowBackup="true" />\n</manifest>\n`,
+      "utf-8"
+    );
+    fs.writeFileSync(
+      path.join(embDebug, "AndroidManifest.xml"),
+      `<?xml version="1.0" encoding="utf-8"?>\n<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">\n  <application android:usesCleartextTraffic="true" tools:replace="android:usesCleartextTraffic" />\n</manifest>\n`,
+      "utf-8"
+    );
+    fs.writeFileSync(
+      path.join(embJava, "MainActivity.kt"),
+      `package com.travelpartner.mobile\nimport android.os.Bundle\nimport com.facebook.react.ReactActivity\nclass MainActivity : ReactActivity() {\n  override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(null) }\n}\n`,
+      "utf-8"
+    );
+    fs.writeFileSync(
+      path.join(embJava, "MainApplication.kt"),
+      `package com.travelpartner.mobile\nclass MainApplication {\n  fun getPackages() {\n    val packages = PackageList(this).packages\n    return packages\n  }\n  override fun getUseDeveloperSupport(): Boolean = BuildConfig.DEBUG\n}\n`,
+      "utf-8"
+    );
+    const embedCfg = withAndroidClosureSecurity(
+      { name: "TravelPartner", slug: "travel-partner", android: { package: "com.travelpartner.mobile" } },
+      { allowDebugLoopbackCleartext: true, embedClosureApp: true, abiFilter: "arm64-v8a" }
+    );
+    await compileModsAsync(embedCfg, { projectRoot: embedRoot, platforms: ["android"] });
+    expect(fs.readFileSync(path.join(embAndroid, "gradle.properties"), "utf-8")).toContain(
+      "reactNativeArchitectures=arm64-v8a"
+    );
+    expect(fs.existsSync(path.join(embJava, "ClosureCryptoModule.kt"))).toBe(true);
+    expect(fs.existsSync(path.join(embJava, "ClosureCryptoPackage.kt"))).toBe(true);
+    const embMainApp = fs.readFileSync(path.join(embJava, "MainApplication.kt"), "utf-8");
+    expect(embMainApp).toContain("packages.add(ClosureCryptoPackage())");
+    expect(embMainApp).toContain("override fun getUseDeveloperSupport(): Boolean = false");
+    const embGradle = fs.readFileSync(path.join(embAndroid, "app", "build.gradle"), "utf-8");
+    expect(embGradle).toContain("debuggableVariants = []");
+    expect(embGradle).toContain("closureAppEntry.ts");
+    const embDebugManifest = fs.readFileSync(path.join(embDebug, "AndroidManifest.xml"), "utf-8");
+    expect(embDebugManifest).not.toContain("usesCleartextTraffic");
   });
 
   it("enforces ExpoSecureStoreKeyVault cross-alias serialization and ExpoSqlCipherAdapter keyed transaction isolation", async () => {
@@ -883,17 +941,23 @@ class MainActivity : ReactActivity() {
   it("fail-closed combined evidence validator rejects host/prebuild/emulator records and missing hardware security checks", () => {
     const completePhysicalRecord: CombinedAndroidClosureEvidenceRecord = {
       executionMode: "PHYSICAL_ANDROID_DEVICE",
-      deviceSerial: "R5CR123456A",
-      manufacturer: "Samsung",
-      model: "SM-S911B",
+      transport: "WIRELESS_ADB",
+      deviceSerial: "10.4.4.246:45957",
+      manufacturer: "Xiaomi",
+      model: "23090RA98G",
       androidRelease: "14",
       apiLevel: 34,
-      buildFingerprint: "samsung/dm1qxxx/dm1q:14/UP1A/S911BXXU:user/release-keys",
+      buildFingerprint: "Redmi/zircon_global/zircon:14/UP1A/OS1.0:user/release-keys",
       applicationId: "com.travelpartner.mobile",
       apkSha256: "a".repeat(64),
+      embeddedDebugJsBundleVerified: true,
       keystoreAuthVerified: true,
       apiForwardingRemovedDuringOfflinePhases: true,
       offlinePhaseBackendRequestCount: 0,
+      modeAApiIsolationVerified: true,
+      modeAApiIsolationBackendRequestCount: 0,
+      modeBGenuineOfflineVerified: true,
+      modeBOfflineBackendRequestCount: 0,
       offlineCreateColdRestartVerified: true,
       onlineSyncRlsVerified: true,
       offlineReadAfterColdRestartVerified: true,
@@ -903,6 +967,8 @@ class MainActivity : ReactActivity() {
       talkBackVerified: true,
       fontScale200Verified: true,
       secureStoreHardwareAvailable: true,
+      hardwareKeystoreSecurityLevel: "TRUSTED_ENVIRONMENT",
+      keystoreInsideSecureHardware: true,
       keystoreKeySurvivedForceStop: true,
       sqlcipherCipherVersion: "4.6.1 community",
       sqlcipherHeaderNotPlaintextSqlite: true,
@@ -940,15 +1006,24 @@ class MainActivity : ReactActivity() {
       expect(check.errors).toContain(`NON_PHYSICAL_DEVICE_EVIDENCE_REJECTED:${badMode}`);
     }
 
-    // Rejects plaintext SQLite header, missing allowBackup=false, missing FLAG_SECURE, and logcat leaks.
+    // Rejects software-only keystore, missing Mode A/B checks, plaintext SQLite header, missing allowBackup=false, missing FLAG_SECURE, and logcat leaks.
     const failedSecurity = validateCombinedAndroidClosureEvidence({
       ...completePhysicalRecord,
+      embeddedDebugJsBundleVerified: false,
+      modeAApiIsolationVerified: false,
+      modeBGenuineOfflineVerified: false,
+      hardwareKeystoreSecurityLevel: "SOFTWARE",
+      keystoreInsideSecureHardware: false,
       sqlcipherHeaderNotPlaintextSqlite: false,
       apkManifestAllowBackupFalse: false,
       flagSecureAppSwitcherVerified: false,
       logcatSensitiveSecretLeakCount: 1,
     });
     expect(failedSecurity.valid).toBe(false);
+    expect(failedSecurity.errors).toContain("AC-AD-02:EMBEDDED_DEBUG_JS_BUNDLE_NOT_VERIFIED");
+    expect(failedSecurity.errors).toContain("AC-AD-04:MODE_A_API_ISOLATION_NOT_VERIFIED");
+    expect(failedSecurity.errors).toContain("AC-AD-04:MODE_B_GENUINE_AIRPLANE_OFFLINE_NOT_VERIFIED");
+    expect(failedSecurity.errors).toContain("AC-HD-01:HARDWARE_KEYSTORE_NOT_VERIFIED:SOFTWARE");
     expect(failedSecurity.errors).toContain("AC-HD-02:SQLITE_HEADER_STILL_PLAINTEXT");
     expect(failedSecurity.errors).toContain("AC-HD-05:APK_ALLOW_BACKUP_NOT_FALSE");
     expect(failedSecurity.errors).toContain("AC-HD-06:FLAG_SECURE_APP_SWITCHER_NOT_VERIFIED");

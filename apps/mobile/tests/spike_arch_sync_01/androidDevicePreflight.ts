@@ -14,9 +14,12 @@ export type AdbDeviceState =
   | "recovery"
   | "unknown";
 
+export type AdbTransportType = "WIRELESS_ADB" | "USB_ADB" | "UNKNOWN";
+
 export interface AdbDeviceEntry {
   readonly serial: string;
   readonly state: AdbDeviceState;
+  readonly transport: AdbTransportType;
   readonly isEmulator: boolean;
   readonly product: string | null;
   readonly model: string | null;
@@ -61,6 +64,7 @@ export type EvidenceExecutionMode =
 
 export interface PhysicalDeviceEvidenceRecord {
   readonly executionMode: EvidenceExecutionMode;
+  readonly transport?: AdbTransportType;
   readonly deviceSerial: string;
   readonly manufacturer: string;
   readonly model: string;
@@ -119,6 +123,19 @@ function isEmulatorIdentifier(
   return EMULATOR_MARKERS.some((marker) => combined.includes(marker));
 }
 
+function detectAdbTransport(serial: string, extraTokens: readonly string[]): AdbTransportType {
+  if (serial.includes("._adb-tls-connect._tcp") || serial.includes("._adb-tls-pairing._tcp")) {
+    return "WIRELESS_ADB";
+  }
+  if (/^(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]):\d{1,5}$/.test(serial)) {
+    return "WIRELESS_ADB";
+  }
+  if (extraTokens.some((token) => token.startsWith("usb:"))) {
+    return "USB_ADB";
+  }
+  return serial.toLowerCase().startsWith("emulator-") ? "UNKNOWN" : "USB_ADB";
+}
+
 export function parseAdbDevicesOutput(raw: string): AdbDeviceEntry[] {
   const entries: AdbDeviceEntry[] = [];
   for (const rawLine of raw.split(/\r?\n/)) {
@@ -146,7 +163,8 @@ export function parseAdbDevicesOutput(raw: string): AdbDeviceEntry[] {
     let model: string | null = null;
     let device: string | null = null;
     let transportId: string | null = null;
-    for (const token of tokens.slice(isNoPermissions ? 3 : 2)) {
+    const extraTokens = tokens.slice(isNoPermissions ? 3 : 2);
+    for (const token of extraTokens) {
       const idx = token.indexOf(":");
       if (idx <= 0) {
         continue;
@@ -167,6 +185,7 @@ export function parseAdbDevicesOutput(raw: string): AdbDeviceEntry[] {
     entries.push({
       serial,
       state,
+      transport: detectAdbTransport(serial, extraTokens),
       isEmulator: isEmulatorIdentifier(serial, product, model, device),
       product,
       model,
@@ -257,6 +276,9 @@ export function validatePhysicalDeviceEvidenceRecord(
 
   if (record.executionMode !== "PHYSICAL_ANDROID_DEVICE") {
     errors.push(`HOST_OR_EMULATOR_EVIDENCE_REJECTED:${record.executionMode}`);
+  }
+  if (record.transport !== undefined && record.transport !== "WIRELESS_ADB" && record.transport !== "USB_ADB") {
+    errors.push(`UNSUPPORTED_ADB_TRANSPORT:${record.transport}`);
   }
   if (!record.deviceSerial.trim()) {
     errors.push("MISSING_DEVICE_SERIAL");

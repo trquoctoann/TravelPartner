@@ -105,6 +105,19 @@ function listDirSafe(dirPath) {
   }
 }
 
+function detectTransport(serial, extraTokens) {
+  if (serial.includes("._adb-tls-connect._tcp") || serial.includes("._adb-tls-pairing._tcp")) {
+    return "WIRELESS_ADB";
+  }
+  if (/^(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9a-fA-F:]+\]):\d{1,5}$/.test(serial)) {
+    return "WIRELESS_ADB";
+  }
+  if (extraTokens.some((token) => token.startsWith("usb:"))) {
+    return "USB_ADB";
+  }
+  return serial.toLowerCase().startsWith("emulator-") ? "UNKNOWN" : "USB_ADB";
+}
+
 function parseAdbDevices(raw) {
   const devices = [];
   for (const rawLine of raw.split(/\r?\n/)) {
@@ -123,7 +136,9 @@ function parseAdbDevices(raw) {
     let product = null;
     let model = null;
     let device = null;
-    for (const token of tokens.slice(isNoPermissions ? 3 : 2)) {
+    let transportId = null;
+    const extraTokens = tokens.slice(isNoPermissions ? 3 : 2);
+    for (const token of extraTokens) {
       const idx = token.indexOf(":");
       if (idx <= 0) {
         continue;
@@ -133,12 +148,23 @@ function parseAdbDevices(raw) {
       if (key === "product") product = val;
       if (key === "model") model = val;
       if (key === "device") device = val;
+      if (key === "transport_id") transportId = val;
     }
     const combined = `${product ?? ""} ${model ?? ""} ${device ?? ""}`.toLowerCase();
     const isEmulator =
       serial.toLowerCase().startsWith("emulator-") ||
       EMULATOR_MARKERS.some((m) => combined.includes(m));
-    devices.push({ serial, state, is_emulator: isEmulator, product, model, device });
+    const transport = detectTransport(serial, extraTokens);
+    devices.push({
+      serial,
+      state,
+      transport,
+      is_emulator: isEmulator,
+      product,
+      model,
+      device,
+      transport_id: transportId,
+    });
   }
   return devices;
 }
@@ -147,15 +173,20 @@ function probeDeviceProps(adbPath, serial) {
   const propKeys = [
     "ro.product.manufacturer",
     "ro.product.model",
+    "ro.product.marketname",
+    "ro.product.device",
     "ro.build.version.release",
     "ro.build.version.sdk",
+    "ro.build.version.incremental",
+    "ro.build.display.id",
+    "ro.miui.ui.version.name",
     "ro.build.fingerprint",
     "ro.product.cpu.abi",
   ];
   const props = {};
   for (const key of propKeys) {
     const res = runCmd(adbPath, ["-s", serial, "shell", "getprop", key]);
-    props[key] = res.ok ? res.stdout : null;
+    props[key] = res.ok && res.stdout ? res.stdout : null;
   }
   return props;
 }

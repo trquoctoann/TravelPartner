@@ -2,10 +2,11 @@
  * Isolated Physical Android Closure Runner (`ARCH-01` + `OFFSEC-01` + `DOC-00`).
  *
  * Usage:
- *   node apps/mobile/tests/spike_android_closure/run-android-closure.mjs [--strict] [--json]
+ *   node apps/mobile/tests/spike_android_closure/run-android-closure.mjs [--strict] [--json] [--transport=wireless|usb]
  *
- * Enforces the local Android USB build path without polluting production `apps/mobile/app.json`,
- * `apps/mobile/src/`, `apps/mobile/app/`, or the production Android Metro/Hermes JS bundle.
+ * Supports Android 11+ TLS Wireless Debugging (`WIRELESS_ADB`, default for USB-restricted hosts)
+ * and USB ADB without polluting production `apps/mobile/app.json`, `apps/mobile/src/`,
+ * `apps/mobile/app/`, or the production Android Metro/Hermes JS bundle.
  * Exits with code 2 under `--strict` whenever JDK 17+, Android SDK (API 35 / Build-Tools 35),
  * `adb`, or an authorized physical (non-emulator) Android device is missing.
  */
@@ -40,64 +41,78 @@ function runPreflight() {
   return JSON.parse(raw);
 }
 
-function buildExecutionPlan(serial) {
-  const s = serial ?? "<SERIAL>";
+function buildExecutionPlan(serial, transport) {
+  const s = serial ?? "<SELECTED_SERIAL>";
+  const isWireless = transport === "WIRELESS_ADB";
   return {
-    local_build_path: "LOCAL_USB_ANDROID_GRADLE",
+    transport,
+    local_build_path: isWireless ? "LOCAL_WIRELESS_ADB_EMBEDDED_JS_APK" : "LOCAL_USB_ANDROID_GRADLE",
     isolated_security_plugin: path.relative(REPO_ROOT, SECURITY_PLUGIN).replace(/\\/g, "/"),
     unified_backend_server:
       "backend/tests/integration/spike_android_closure/closure_server_runner.py",
     steps: [
+      ...(isWireless
+        ? [
+            {
+              id: "0_wireless_adb_pair_and_connect",
+              description:
+                "Pair and connect physical Android 11+ device over TLS Wireless Debugging (pairing port and connection port are separate values; select actual authorized serial from adb devices -l)",
+              commands: [
+                "adb pair <DEVICE_IP>:<PAIRING_PORT>",
+                "adb connect <DEVICE_IP>:<CONNECT_PORT>",
+                "adb devices -l",
+              ],
+            },
+          ]
+        : []),
       {
         id: "1_backend_start",
         description: "Start isolated PostgreSQL 17 test DB and unified ARCH-01 + DOC-00 closure server",
         commands: [
-          "docker compose -f infra/docker-compose.yml up -d --wait postgres",
+          "docker compose -f docker-compose.yml up -d --wait postgres",
           "uv --project backend run python backend/scripts/bootstrap_test_db.py",
           "uv --project backend run python backend/tests/integration/spike_android_closure/closure_server_runner.py --port 8000 --ready-file .local/android-closure-ready.json",
         ],
       },
       {
-        id: "2_isolated_native_build",
+        id: "2_isolated_embedded_js_apk_build_and_install",
         description:
-          "On a disposable spike branch, wrap app.json with withAndroidClosureSecurity.cjs (SQLCipher, allowBackup=false, data_extraction_rules.xml, debug-only loopback networkSecurityConfig, FLAG_SECURE), build local debug APK, and install on physical Android",
+          "Build isolated debuggable internal APK with embedded JavaScript (no Metro required for offline cold-start), SQLCipher, allowBackup=false, data_extraction_rules.xml, debug-only loopback networkSecurityConfig, KeyInfo hardware-keystore probe, and FLAG_SECURE; install wirelessly via adb -s",
         commands: [
+          "node apps/mobile/tests/spike_android_closure/build-closure-apk.mjs",
+          `adb -s ${s} install -r .local/closure-apk/app-debug.apk`,
           `adb -s ${s} reverse tcp:8000 tcp:8000`,
-          "$env:EXPO_NO_TELEMETRY='1'; $env:EXPO_PUBLIC_ENVIRONMENT='local'; $env:EXPO_PUBLIC_API_BASE_URL='http://127.0.0.1:8000'",
-          "corepack pnpm --dir apps/mobile exec expo prebuild --platform android --clean",
-          `corepack pnpm --dir apps/mobile exec expo run:android --device ${s}`,
         ],
       },
       {
-        id: "3_arch01_offline_phase_1",
+        id: "3a_arch01_mode_a_api_isolation",
         description:
-          "Corrected API isolation: remove tcp:8000 forwarding (keep Metro tcp:8081 separate), enable Airplane Mode, verify 0 backend requests, create Trip offline, force-stop & cold restart",
+          "Mode A (API isolation with Wireless ADB connected): keep Wi-Fi/wireless ADB active, remove tcp:8000 forwarding, verify adb reverse --list omits tcp:8000, confirm API failure and client-request-count delta == 0, create Trip offline, force-stop & cold restart",
         commands: [
           `adb -s ${s} reverse --remove tcp:8000`,
           `adb -s ${s} reverse --list`,
           `adb -s ${s} shell am force-stop com.travelpartner.mobile`,
+        ],
+      },
+      {
+        id: "3b_arch01_mode_b_genuine_airplane_offline",
+        description:
+          "Mode B (genuine offline device operation): enable Airplane Mode / Wi-Fi OFF (wireless ADB disconnects), create Trip offline and cold-relaunch using embedded JS, restore Wi-Fi, reconnect wireless ADB, restore tcp:8000 forwarding, sync to PostgreSQL 17 RLS, then repeat Airplane Mode cold-relaunch offline read",
+        commands: [
+          "adb connect <DEVICE_IP>:<CONNECT_PORT>",
+          `adb -s ${s} reverse tcp:8000 tcp:8000`,
         ],
       },
       {
         id: "4_online_sync_and_doc00",
         description:
-          "Restore tcp:8000 forwarding, disable Airplane Mode, sync Trip to PostgreSQL 17 RLS, verify DOC-00 private upload/grant/download/IDOR-403/revoke & encrypted cache wipe",
+          "With tcp:8000 forwarding restored, sync offline Trips to PostgreSQL 17 RLS and run DOC-00 private upload, cross-account IDOR 403, short-lived X-Vault-Grant download, encrypted .enc cache, immediate revocation 403, and local cache cleanup",
         commands: [`adb -s ${s} reverse tcp:8000 tcp:8000`],
       },
       {
-        id: "5_arch01_offline_phase_2",
+        id: "5_hardware_security_audit",
         description:
-          "Remove tcp:8000 forwarding again, enable Airplane Mode, verify 0 backend requests, force-stop & cold restart, read synced Trip strictly offline from SQLCipher DB",
-        commands: [
-          `adb -s ${s} reverse --remove tcp:8000`,
-          `adb -s ${s} reverse --list`,
-          `adb -s ${s} shell am force-stop com.travelpartner.mobile`,
-        ],
-      },
-      {
-        id: "6_hardware_security_audit",
-        description:
-          "Verify SQLCipher binary header != 'SQLite format 3', encrypted .enc blobs, allowBackup=false, FLAG_SECURE app-switcher protection, interrupted-wipe recovery, and 0 secrets in adb logcat",
+          "Verify Android KeyInfo hardware security level (StrongBox/TEE) across force-stop, SQLCipher cipher_version + binary header != 'SQLite format 3' + zero plaintext secrets in .db/.db-wal, encrypted .enc blobs, multi-account & interrupted-wipe recovery, built APK manifest backup exclusion, FLAG_SECURE app-switcher privacy, and zero secrets in app-scoped adb logcat",
         commands: [
           `adb -s ${s} shell "run-as com.travelpartner.mobile head -c 16 files/SQLite/tp_acct_*.db | od -An -tx1"`,
           `adb -s ${s} logcat -d | Select-String -Pattern "eyJ|Bearer |SYNTH-PASSPORT|SYNTH-PNR|X-Amz-Signature|passport.pdf"`,
@@ -109,18 +124,30 @@ function buildExecutionPlan(serial) {
 
 function main() {
   const strict = process.argv.includes("--strict");
+  const transportArg = process.argv.find((a) => a.startsWith("--transport="))?.split("=")[1];
   const preflight = runPreflight();
-  const serial = preflight.devices?.authorized_physical_devices?.[0]?.serial ?? null;
+  const selectedDevice = preflight.devices?.authorized_physical_devices?.[0] ?? null;
+  const serial = selectedDevice?.serial ?? null;
+  const transport =
+    transportArg === "usb"
+      ? "USB_ADB"
+      : transportArg === "wireless"
+        ? "WIRELESS_ADB"
+        : selectedDevice?.transport === "USB_ADB"
+          ? "USB_ADB"
+          : "WIRELESS_ADB";
   const blocked = preflight.overall_status !== "READY_FOR_PHYSICAL_DEVICE";
 
   const report = {
     timestamp_utc: new Date().toISOString(),
     closure_scope: ["ARCH-01", "OFFSEC-01", "DOC-00"],
-    build_path: "LOCAL_ANDROID_USB",
+    transport,
+    build_path:
+      transport === "WIRELESS_ADB" ? "LOCAL_ANDROID_WIRELESS_ADB" : "LOCAL_ANDROID_USB",
     execution_status: blocked ? "BLOCKED_ON_PREREQUISITES" : "READY_TO_EXECUTE",
     blocking_codes: preflight.blocking_codes,
     preflight,
-    execution_plan: buildExecutionPlan(serial),
+    execution_plan: buildExecutionPlan(serial, transport),
     blocked_criteria: blocked
       ? [
           "AC-AD-01",

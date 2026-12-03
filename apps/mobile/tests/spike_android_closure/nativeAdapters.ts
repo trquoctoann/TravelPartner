@@ -81,11 +81,13 @@ export interface ExpoSqliteDatabasePort extends ExpoSqliteTransactionPort {
   closeAsync(): Promise<void>;
 }
 
+export type MaybePromise<T> = T | Promise<T>;
+
 export interface AeadCipherPort {
-  randomBytes(length: number): Uint8Array;
+  randomBytes(length: number): MaybePromise<Uint8Array>;
   sha256Hex(data: Uint8Array | string): string;
-  encryptAes256Gcm(key: Uint8Array, plaintext: Uint8Array, aad: string): Uint8Array;
-  decryptAes256Gcm(key: Uint8Array, envelope: Uint8Array, aad: string): Uint8Array;
+  encryptAes256Gcm(key: Uint8Array, plaintext: Uint8Array, aad: string): MaybePromise<Uint8Array>;
+  decryptAes256Gcm(key: Uint8Array, envelope: Uint8Array, aad: string): MaybePromise<Uint8Array>;
 }
 
 const secureStoreQueues = new WeakMap<SecureStoreModulePort, Promise<void>>();
@@ -381,7 +383,8 @@ export class ExpoSqlCipherAdapter implements SpikeSqliteAdapter {
 
   private constructor(
     readonly dbName: string,
-    private readonly db: ExpoSqliteDatabasePort
+    private readonly db: ExpoSqliteDatabasePort,
+    readonly cipherVersion: string | null
   ) {}
 
   static async openEncrypted(options: {
@@ -402,6 +405,7 @@ export class ExpoSqlCipherAdapter implements SpikeSqliteAdapter {
       // PRAGMA key MUST be the very first statement executed on an encrypted SQLCipher DB.
       await db.execAsync(`PRAGMA key = "x'${options.rawKeyHex.toLowerCase()}'";`);
       await db.execAsync("PRAGMA cipher_compatibility = 4;");
+      let detectedCipherVersion: string | null = null;
       if (options.verifyCipherVersion) {
         const cipherRow = await db.getFirstAsync<{ cipher_version?: string }>(
           "PRAGMA cipher_version;"
@@ -412,6 +416,7 @@ export class ExpoSqlCipherAdapter implements SpikeSqliteAdapter {
             "Native SQLCipher runtime is not active (`PRAGMA cipher_version` returned empty)."
           );
         }
+        detectedCipherVersion = cipherRow.cipher_version;
       }
       await db.execAsync("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
       const check = await db.getFirstAsync<{ integrity_check?: string }>("PRAGMA integrity_check;");
@@ -421,7 +426,7 @@ export class ExpoSqlCipherAdapter implements SpikeSqliteAdapter {
           "SQLCipher database failed integrity_check on open."
         );
       }
-      return new ExpoSqlCipherAdapter(options.dbName, db);
+      return new ExpoSqlCipherAdapter(options.dbName, db, detectedCipherVersion);
     } catch (error) {
       await db.closeAsync();
       if (error instanceof OfflineSecurityError) {
@@ -614,7 +619,7 @@ export class ExpoEncryptedFileVault {
     await this.fileSystem.makeDirectoryAsync(this.vaultRootUri, { intermediates: true });
     const tmpUri = joinUri(
       this.vaultRootUri,
-      `.${WIPE_JOURNAL_FILENAME}.${bytesToHex(this.cipher.randomBytes(6))}.tmp`
+      `.${WIPE_JOURNAL_FILENAME}.${bytesToHex(await this.cipher.randomBytes(6))}.tmp`
     );
     await this.fileSystem.writeAsStringAsync(
       tmpUri,
@@ -681,7 +686,11 @@ export class ExpoEncryptedFileVault {
     const aad = `wrap-dbkey|v1|${this.accountId}`;
     const existing = await this.keyVault.getItem(keyName);
     if (existing !== null) {
-      const raw = this.cipher.decryptAes256Gcm(this.accountKek, base64ToBytes(existing), aad);
+      const raw = await this.cipher.decryptAes256Gcm(
+        this.accountKek,
+        base64ToBytes(existing),
+        aad
+      );
       const hex = bytesToHex(raw);
       raw.fill(0);
       return hex;
@@ -689,11 +698,15 @@ export class ExpoEncryptedFileVault {
     if (!createIfMissing) {
       throw new OfflineSecurityError("KEY_UNAVAILABLE", "SQLCipher DB key is unavailable.");
     }
-    const candidate = this.cipher.randomBytes(32);
-    const wrapped = this.cipher.encryptAes256Gcm(this.accountKek, candidate, aad);
+    const candidate = await this.cipher.randomBytes(32);
+    const wrapped = await this.cipher.encryptAes256Gcm(this.accountKek, candidate, aad);
     candidate.fill(0);
     const stored = await this.keyVault.setItemIfAbsent(keyName, bytesToBase64(wrapped));
-    const winning = this.cipher.decryptAes256Gcm(this.accountKek, base64ToBytes(stored.value), aad);
+    const winning = await this.cipher.decryptAes256Gcm(
+      this.accountKek,
+      base64ToBytes(stored.value),
+      aad
+    );
     const hex = bytesToHex(winning);
     winning.fill(0);
     return hex;
@@ -707,7 +720,7 @@ export class ExpoEncryptedFileVault {
     if (!createIfMissing) {
       throw new OfflineSecurityError("KEY_UNAVAILABLE", "Device root key unavailable.");
     }
-    const candidate = this.cipher.randomBytes(32);
+    const candidate = await this.cipher.randomBytes(32);
     const encoded = bytesToBase64(candidate);
     candidate.fill(0);
     const stored = await this.keyVault.setItemIfAbsent(DEVICE_ROOT_KEY_NAME, encoded);
@@ -727,8 +740,8 @@ export class ExpoEncryptedFileVault {
     if (!createIfMissing) {
       throw new OfflineSecurityError("KEY_UNAVAILABLE", "Account KEK unavailable.");
     }
-    const candidate = this.cipher.randomBytes(32);
-    const wrapped = this.cipher.encryptAes256Gcm(rootKey, candidate, aad);
+    const candidate = await this.cipher.randomBytes(32);
+    const wrapped = await this.cipher.encryptAes256Gcm(rootKey, candidate, aad);
     candidate.fill(0);
     const stored = await this.keyVault.setItemIfAbsent(keyName, bytesToBase64(wrapped));
     return this.cipher.decryptAes256Gcm(rootKey, base64ToBytes(stored.value), aad);
@@ -759,18 +772,26 @@ export class ExpoEncryptedFileVault {
     const aad = `wrap-dek|v1|${this.accountId}|${scopeId}|${keyEpoch}`;
     const existing = await this.keyVault.getItem(keyName);
     if (existing !== null) {
-      const unwrapped = this.cipher.decryptAes256Gcm(this.accountKek, base64ToBytes(existing), aad);
+      const unwrapped = await this.cipher.decryptAes256Gcm(
+        this.accountKek,
+        base64ToBytes(existing),
+        aad
+      );
       this.scopeDeks.set(cacheKey, unwrapped);
       return unwrapped;
     }
     if (!createIfMissing) {
       throw new OfflineSecurityError("KEY_UNAVAILABLE", "Scope DEK unavailable.");
     }
-    const candidate = this.cipher.randomBytes(32);
-    const wrapped = this.cipher.encryptAes256Gcm(this.accountKek, candidate, aad);
+    const candidate = await this.cipher.randomBytes(32);
+    const wrapped = await this.cipher.encryptAes256Gcm(this.accountKek, candidate, aad);
     candidate.fill(0);
     const stored = await this.keyVault.setItemIfAbsent(keyName, bytesToBase64(wrapped));
-    const winning = this.cipher.decryptAes256Gcm(this.accountKek, base64ToBytes(stored.value), aad);
+    const winning = await this.cipher.decryptAes256Gcm(
+      this.accountKek,
+      base64ToBytes(stored.value),
+      aad
+    );
     const alreadyCached = this.scopeDeks.get(cacheKey);
     if (alreadyCached !== undefined) {
       winning.fill(0);
@@ -788,10 +809,10 @@ export class ExpoEncryptedFileVault {
   }): Promise<{ readonly cacheId: string; readonly blobUri: string; readonly sha256: string }> {
     const keyEpoch = input.keyEpoch ?? 1;
     const dek = await this.getOrCreateScopeDek(input.scopeId, keyEpoch, true);
-    const cacheId = bytesToHex(this.cipher.randomBytes(16));
+    const cacheId = bytesToHex(await this.cipher.randomBytes(16));
     const sha256 = this.cipher.sha256Hex(input.content);
     const aad = `vault-blob|v1|${this.accountId}|${input.scopeId}|${cacheId}|${keyEpoch}|${sha256}`;
-    const encrypted = this.cipher.encryptAes256Gcm(dek, input.content, aad);
+    const encrypted = await this.cipher.encryptAes256Gcm(dek, input.content, aad);
 
     const stageUri = joinUri(this.tmpDirUri, `${cacheId}.part`);
     const finalUri = joinUri(this.cacheDirUri, `${cacheId}.enc`);
@@ -819,7 +840,7 @@ export class ExpoEncryptedFileVault {
     }
     const rawB64 = await this.fileSystem.readAsStringAsync(finalUri, { encoding: "base64" });
     const aad = `vault-blob|v1|${this.accountId}|${input.scopeId}|${input.cacheId}|${keyEpoch}|${input.expectedSha256}`;
-    const plaintext = this.cipher.decryptAes256Gcm(dek, base64ToBytes(rawB64), aad);
+    const plaintext = await this.cipher.decryptAes256Gcm(dek, base64ToBytes(rawB64), aad);
     if (this.cipher.sha256Hex(plaintext) !== input.expectedSha256) {
       throw new OfflineSecurityError(
         "DECRYPTION_OR_INTEGRITY_FAILED",
@@ -838,7 +859,7 @@ export class ExpoEncryptedFileVault {
     const cacheInfo = await this.fileSystem.getInfoAsync(this.cacheDirUri);
     const cacheFiles = cacheInfo.exists ? await this.fileSystem.readDirectoryAsync(this.cacheDirUri) : [];
     const targetBlobRelPaths = cacheFiles.sort().map((name) => `cache/${name}`);
-    const wipeId = `wipe-native-${bytesToHex(this.cipher.randomBytes(6))}`;
+    const wipeId = `wipe-native-${bytesToHex(await this.cipher.randomBytes(6))}`;
 
     const entry: PendingWipeEntry = {
       wipeId,
@@ -1070,9 +1091,11 @@ export async function runNativeClosureWorkflow(params: {
         getAccessToken: () => params.keyVault.getItem("tp.auth.access_token"),
         fetchImpl: params.fetchImpl,
       });
-      const offlineTripIdCandidate = `00000000-0000-4000-8000-${bytesToHex(params.cipher.randomBytes(6))}`;
+      const offlineTripIdCandidate = `00000000-0000-4000-8000-${bytesToHex(
+        await params.cipher.randomBytes(6)
+      )}`;
       await store1.queueCreateTrip({
-        operationId: `closure-op-${bytesToHex(params.cipher.randomBytes(8))}`,
+        operationId: `closure-op-${bytesToHex(await params.cipher.randomBytes(8))}`,
         tripId: offlineTripIdCandidate,
         title: "Kyoto Offline Closure Trip",
         destination: "Kyoto, JP",

@@ -11,6 +11,7 @@
  */
 
 import {
+  type AdbTransportType,
   type EvidenceValidationResult,
   type PhysicalDeviceEvidenceRecord,
   validatePhysicalDeviceEvidenceRecord,
@@ -23,11 +24,26 @@ export type CombinedExecutionMode =
   | "METRO_BUNDLE_EXPORT_ONLY"
   | "PREBUILD_CONFIG_ONLY";
 
+export type HardwareKeystoreSecurityLevel =
+  | "STRONGBOX"
+  | "TRUSTED_ENVIRONMENT"
+  | "SOFTWARE"
+  | "UNKNOWN";
+
 export interface CombinedAndroidClosureEvidenceRecord
-  extends Omit<PhysicalDeviceEvidenceRecord, "executionMode"> {
+  extends Omit<PhysicalDeviceEvidenceRecord, "executionMode" | "transport"> {
   readonly executionMode: CombinedExecutionMode;
+  readonly transport: Exclude<AdbTransportType, "UNKNOWN">;
+  readonly embeddedDebugJsBundleVerified: boolean;
+  // Separate Mode A (API isolation with wireless/USB ADB connected) vs Mode B (genuine Airplane Mode)
+  readonly modeAApiIsolationVerified: boolean;
+  readonly modeAApiIsolationBackendRequestCount: number;
+  readonly modeBGenuineOfflineVerified: boolean;
+  readonly modeBOfflineBackendRequestCount: number;
   // OFFSEC-01 & DOC-00 Hardware Checks (AC-HD-01 .. AC-HD-08)
   readonly secureStoreHardwareAvailable: boolean;
+  readonly hardwareKeystoreSecurityLevel: HardwareKeystoreSecurityLevel;
+  readonly keystoreInsideSecureHardware: boolean;
   readonly keystoreKeySurvivedForceStop: boolean;
   readonly sqlcipherCipherVersion: string;
   readonly sqlcipherHeaderNotPlaintextSqlite: boolean;
@@ -60,9 +76,36 @@ export function validateCombinedAndroidClosureEvidence(
     errors.push(...baseCheck.errors);
   }
 
-  // AC-HD-01: Hardware Android Keystore key protection.
+  // Embedded JS bundle & separated Mode A (API isolation) vs Mode B (genuine Airplane Mode) checks.
+  if (record.transport !== "WIRELESS_ADB" && record.transport !== "USB_ADB") {
+    errors.push(`AC-AD-01:INVALID_TRANSPORT:${String(record.transport)}`);
+  }
+  if (!record.embeddedDebugJsBundleVerified) {
+    errors.push("AC-AD-02:EMBEDDED_DEBUG_JS_BUNDLE_NOT_VERIFIED");
+  }
+  if (!record.modeAApiIsolationVerified) {
+    errors.push("AC-AD-04:MODE_A_API_ISOLATION_NOT_VERIFIED");
+  }
+  if (record.modeAApiIsolationBackendRequestCount !== 0) {
+    errors.push("AC-AD-04:MODE_A_BACKEND_REQUESTS_DETECTED");
+  }
+  if (!record.modeBGenuineOfflineVerified) {
+    errors.push("AC-AD-04:MODE_B_GENUINE_AIRPLANE_OFFLINE_NOT_VERIFIED");
+  }
+  if (record.modeBOfflineBackendRequestCount !== 0) {
+    errors.push("AC-AD-04:MODE_B_BACKEND_REQUESTS_DETECTED");
+  }
+
+  // AC-HD-01: Hardware Android Keystore key protection (distinguished from mere SecureStore API check).
   if (!record.secureStoreHardwareAvailable) {
     errors.push("AC-HD-01:SECURE_STORE_HARDWARE_UNAVAILABLE");
+  }
+  if (
+    !record.keystoreInsideSecureHardware ||
+    (record.hardwareKeystoreSecurityLevel !== "STRONGBOX" &&
+      record.hardwareKeystoreSecurityLevel !== "TRUSTED_ENVIRONMENT")
+  ) {
+    errors.push(`AC-HD-01:HARDWARE_KEYSTORE_NOT_VERIFIED:${record.hardwareKeystoreSecurityLevel}`);
   }
   if (!record.keystoreKeySurvivedForceStop) {
     errors.push("AC-HD-01:KEYSTORE_KEY_FORCE_STOP_NOT_VERIFIED");

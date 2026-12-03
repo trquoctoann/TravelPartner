@@ -45,33 +45,50 @@ describe("ARCH-01 Physical Android Preflight & Evidence Guard", () => {
     expect(parseJavaMajorVersion("not a java banner")).toBeNull();
   });
 
-  it("distinguishes authorized physical devices from emulators, unauthorized, and offline entries", () => {
+  it("distinguishes authorized physical devices (USB and Wireless ADB) from emulators, unauthorized, and offline entries", () => {
     const raw = [
       "List of devices attached",
       "emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:1",
       "R5CT90ABCDE            device usb:1-1 product:panther model:Pixel_7 device:panther transport_id:2",
+      "10.4.4.246:45957       device product:zircon_global model:23090RA98G device:zircon transport_id:6",
+      "adb-abcd1234-xyz._adb-tls-connect._tcp device product:zircon_global model:23090RA98G device:zircon transport_id:7",
       "ZY2244UNAUTH           unauthorized usb:1-2 transport_id:3",
       "RF8N11OFFLINE          offline usb:1-3 transport_id:4",
       "LNX99NOPERM            no permissions (verify udev rules) usb:1-4 transport_id:5",
     ].join("\n");
 
     const parsed = parseAdbDevicesOutput(raw);
-    expect(parsed).toHaveLength(5);
+    expect(parsed).toHaveLength(7);
     expect(parsed[0]).toMatchObject({
       serial: "emulator-5554",
       state: "device",
+      transport: "UNKNOWN",
       isEmulator: true,
       model: "sdk_gphone64_x86_64",
     });
     expect(parsed[1]).toMatchObject({
       serial: "R5CT90ABCDE",
       state: "device",
+      transport: "USB_ADB",
       isEmulator: false,
       model: "Pixel_7",
     });
-    expect(parsed[2]).toMatchObject({ serial: "ZY2244UNAUTH", state: "unauthorized", isEmulator: false });
-    expect(parsed[3]).toMatchObject({ serial: "RF8N11OFFLINE", state: "offline", isEmulator: false });
-    expect(parsed[4]).toMatchObject({ serial: "LNX99NOPERM", state: "no_permissions", isEmulator: false });
+    expect(parsed[2]).toMatchObject({
+      serial: "10.4.4.246:45957",
+      state: "device",
+      transport: "WIRELESS_ADB",
+      isEmulator: false,
+      model: "23090RA98G",
+    });
+    expect(parsed[3]).toMatchObject({
+      serial: "adb-abcd1234-xyz._adb-tls-connect._tcp",
+      state: "device",
+      transport: "WIRELESS_ADB",
+      isEmulator: false,
+    });
+    expect(parsed[4]).toMatchObject({ serial: "ZY2244UNAUTH", state: "unauthorized", isEmulator: false });
+    expect(parsed[5]).toMatchObject({ serial: "RF8N11OFFLINE", state: "offline", isEmulator: false });
+    expect(parsed[6]).toMatchObject({ serial: "LNX99NOPERM", state: "no_permissions", isEmulator: false });
   });
 
   it("blocks when Android SDK, adb, or physical device is missing, and rejects emulator-only runs", () => {
