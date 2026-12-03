@@ -767,27 +767,56 @@ describe("OFFSEC-01 host-runnable offline security & encrypted vault boundary", 
       expect(serialized).not.toContain(forbidden);
     }
 
-    // Even if realistic secrets are smuggled into an allowlisted field or passed to
-    // sanitizeMobileLogString directly, all realistic travel secrets are scrubbed.
+    // Approved diagnostic reason codes pass; arbitrary free-text in `reason` or any other
+    // allowlisted field (including `passport_number=B1234567 booking_code=AB12CD`) MUST be dropped.
+    const approvedReason = redactMobileLogPayload({
+      event: "vault_wipe_completed",
+      reason: "REMOTE_SESSION_REVOKED",
+      wipePhase: "RECOVERED",
+      platform: "android",
+    });
+    expect(approvedReason).toEqual({
+      event: "vault_wipe_completed",
+      reason: "REMOTE_SESSION_REVOKED",
+      wipePhase: "RECOVERED",
+      platform: "android",
+    });
+
     const smuggled = redactMobileLogPayload({
       event: "vault_error",
       route: "/_spike/v1/vault/documents/passport.pdf?token=secret-token-123",
-      reason: "Passport B1234567, PNR AB12CD, file passport.pdf",
+      reason: "passport_number=B1234567 booking_code=AB12CD",
+      errorCode: "Passport B1234567",
+      requestId: "passport_number=B1234567",
     });
-    expect(smuggled.route).toBe("/[REDACTED]");
+    expect(smuggled).toEqual({
+      event: "vault_error",
+      route: "/[REDACTED]",
+    });
+    expect(smuggled.reason).toBeUndefined();
     expect(JSON.stringify(smuggled)).not.toContain("B1234567");
     expect(JSON.stringify(smuggled)).not.toContain("AB12CD");
     expect(JSON.stringify(smuggled)).not.toContain("passport.pdf");
     expect(JSON.stringify(smuggled)).not.toContain("secret-token-123");
 
+    const smuggledProseReason = redactMobileLogPayload({
+      event: "vault_error",
+      reason: "Passport B1234567, PNR AB12CD, file passport.pdf",
+    });
+    expect(smuggledProseReason).toEqual({ event: "vault_error" });
+
+    // Direct string sanitizer also scrubs underscore-delimited key=value pairs and realistic secrets.
     const sanitizedText = sanitizeMobileLogString(
-      `Passport B1234567, PNR AB12CD, file passport.pdf, Visa #JP884422, booking ref: 7K9M2P, ` +
-        `QR: M1DOE/JANE_EAB12CD, P<VTNDOE<<JANE<<<<<<<<<<<<, C:\\Users\\Admin\\passport.pdf, ` +
-        `${signedUrl}, Bearer ${fakeJwt}`
+      `passport_number=B1234567 booking_code=AB12CD pnr_code=XY98Z1 qr_payload=M1DOE/JANE_EAB12CD, ` +
+        `Passport C9988776, PNR CD34EF, file passport.pdf, Visa #JP884422, booking ref: 7K9M2P, ` +
+        `P<VTNDOE<<JANE<<<<<<<<<<<<, C:\\Users\\Admin\\passport.pdf, ${signedUrl}, Bearer ${fakeJwt}`
     );
     for (const forbidden of [
       "B1234567",
       "AB12CD",
+      "XY98Z1",
+      "C9988776",
+      "CD34EF",
       "passport.pdf",
       "JP884422",
       "7K9M2P",
