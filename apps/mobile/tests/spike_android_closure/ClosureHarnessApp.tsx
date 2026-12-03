@@ -9,9 +9,22 @@
 import * as FileSystem from "expo-file-system";
 import * as SecureStore from "expo-secure-store";
 import * as SQLite from "expo-sqlite";
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Pressable, ScrollView, StatusBar, StyleSheet, Text, View } from "react-native";
-import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Platform,
+  Pressable,
+  ScrollView,
+  StatusBar,
+  type StyleProp,
+  StyleSheet,
+  Text,
+  type TextProps,
+  type TextStyle,
+  View,
+  type ViewStyle,
+  useWindowDimensions,
+} from "react-native";
+import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SyncCoordinator } from "../spike_arch_sync_01/syncCoordinator";
 import { SyncStore, type VisibleTripView } from "../spike_arch_sync_01/syncStore";
@@ -21,6 +34,12 @@ import {
   type WipeRecoveryReport,
   redactMobileLogPayload,
 } from "../spike_offsec_doc_00/securityContracts";
+import {
+  ANDROID_EXPLICIT_FONT_FAMILY,
+  CLOSURE_MAX_FONT_SCALE,
+  computeAdaptiveClosureLayout,
+  insertSoftBreakOpportunities,
+} from "./closureFontLayout";
 import {
   runFailClosedClosureBootstrap,
   writeDiagnosticReportAtomically,
@@ -290,7 +309,51 @@ async function readResponseBytes(res: Response): Promise<Uint8Array> {
   return utf8Encode(await res.text());
 }
 
+interface ScalableTextProps extends Omit<TextProps, "children"> {
+  readonly children: string;
+  readonly style?: StyleProp<TextStyle>;
+}
+
+/**
+ * Android 16 / HyperOS (`MiSans`) safe scalable text primitive for 200% font scale:
+ * - Explicit `fontFamily: "sans-serif"` on Android aligns Fabric measurement with draw metrics.
+ * - Omits fixed `lineHeight` so `CustomLineHeightSpan` never crops non-linearly scaled glyphs.
+ * - Uses `textBreakStrategy="simple"` and zero-width soft-break opportunities for long tokens.
+ * - Never applies `flexShrink: 1` along the column main axis or `numberOfLines` truncation.
+ */
+function ScalableText({ children, style, ...rest }: ScalableTextProps): React.JSX.Element {
+  const androidFontStyle: TextStyle | undefined =
+    Platform.OS === "android" ? { fontFamily: ANDROID_EXPLICIT_FONT_FAMILY } : undefined;
+  return (
+    <Text
+      {...rest}
+      allowFontScaling
+      maxFontSizeMultiplier={CLOSURE_MAX_FONT_SCALE}
+      textBreakStrategy="simple"
+      android_hyphenationFrequency="none"
+      style={[styles.baseText, androidFontStyle, style]}
+    >
+      {insertSoftBreakOpportunities(children)}
+    </Text>
+  );
+}
+
 export function ClosureHarnessApp(): React.JSX.Element {
+  return (
+    <SafeAreaProvider>
+      <ClosureHarnessContent />
+    </SafeAreaProvider>
+  );
+}
+
+export function ClosureHarnessContent(): React.JSX.Element {
+  const { width: windowWidthDp, fontScale } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const layout = useMemo(
+    () => computeAdaptiveClosureLayout(windowWidthDp, fontScale),
+    [windowWidthDp, fontScale]
+  );
+
   const [busy, setBusy] = useState(false);
   const [statusMessage, setStatusMessage] = useState("Initializing isolated Android closure harness...");
   const [report, setReport] = useState<ClosureDeviceReport>(createInitialReport);
@@ -1174,100 +1237,167 @@ export function ClosureHarnessApp(): React.JSX.Element {
     },
   ];
 
+  const statusFields: Array<{ readonly label: string; readonly value: string }> = [
+    {
+      label: "Launch / Boot",
+      value: `#${report.launchCount} (Boot #${report.hardwareKeystore?.deviceBootCount ?? "-"})`,
+    },
+    {
+      label: "Font Scale / Width",
+      value: `${layout.fontScalePercent}% (${Math.round(layout.windowWidthDp)}dp)`,
+    },
+    {
+      label: "Subject",
+      value: report.signedInSubject ?? "not signed in",
+    },
+    {
+      label: "SQLCipher",
+      value: `${report.sqlcipherCipherVersion ?? "pending"} (${report.sqlcipherIntegrity ?? "pending"})`,
+    },
+    {
+      label: "Keystore HW",
+      value: report.hardwareKeystore?.probeSecurityLevel ?? "pending",
+    },
+    {
+      label: "SecureStore",
+      value: report.hardwareKeystore?.secureStoreKeySecurityLevel ?? "pending",
+    },
+    {
+      label: "FLAG_SECURE",
+      value: String(report.hardwareKeystore?.flagSecureEnabledOnWindow ?? false),
+    },
+  ];
+
+  const cardDynamicStyle: ViewStyle = {
+    padding: layout.cardPadding,
+    marginBottom: layout.sectionMarginBottom,
+  };
+
   return (
-    <SafeAreaProvider>
-      <SafeAreaView style={styles.safeArea} edges={["top", "right", "bottom", "left"]}>
-        <StatusBar barStyle="dark-content" backgroundColor="#F8FAFC" />
-        <ScrollView
-          style={styles.scroll}
-          contentContainerStyle={styles.container}
-          accessible={false}
-          showsVerticalScrollIndicator
+    <View
+      testID="closure-root-container"
+      style={[
+        styles.safeArea,
+        {
+          paddingTop: insets.top,
+          paddingLeft: insets.left,
+          paddingRight: insets.right,
+        },
+      ]}
+    >
+      <StatusBar barStyle="dark-content" backgroundColor="#F8FAFC" />
+      <ScrollView
+        key={layout.layoutKey}
+        testID="closure-scroll-view"
+        style={styles.scroll}
+        contentContainerStyle={[
+          styles.container,
+          {
+            paddingHorizontal: layout.containerPaddingHorizontal,
+            paddingBottom: Math.max(48, insets.bottom + 32),
+          },
+        ]}
+        accessible={false}
+        overScrollMode="always"
+        showsVerticalScrollIndicator
+      >
+        <View style={[styles.headerBlock, { marginBottom: layout.sectionMarginBottom }]}>
+          <ScalableText
+            style={[styles.heading, { fontSize: layout.headingFontSize }]}
+            accessibilityRole="header"
+          >
+            TravelPartner Closure Harness
+          </ScalableText>
+          <ScalableText style={[styles.subheading, { fontSize: layout.subheadingFontSize }]}>
+            ARCH-01 + OFFSEC-01 + DOC-00 (Embedded JS • Synthetic Data)
+          </ScalableText>
+        </View>
+
+        <View
+          testID="closure-status-card"
+          style={[styles.card, cardDynamicStyle]}
+          accessible
+          accessibilityLabel={`Status: ${statusMessage}`}
         >
-          <View style={styles.headerBlock}>
-            <Text style={styles.heading} accessibilityRole="header" maxFontSizeMultiplier={2}>
-              TravelPartner Closure Harness
-            </Text>
-            <Text style={styles.subheading} maxFontSizeMultiplier={2}>
-              ARCH-01 + OFFSEC-01 + DOC-00 (Embedded JS • Synthetic Data)
-            </Text>
-          </View>
+          <ScalableText style={[styles.cardTitle, { fontSize: layout.cardTitleFontSize }]}>
+            Live Device Status
+          </ScalableText>
+          <ScalableText style={[styles.statusText, { fontSize: layout.statusFontSize }]}>
+            {statusMessage}
+          </ScalableText>
+          {statusFields.map((field) => (
+            <View
+              key={field.label}
+              style={[styles.metaField, { marginBottom: layout.fieldMarginBottom }]}
+            >
+              <ScalableText style={[styles.metaLabel, { fontSize: layout.labelFontSize }]}>
+                {field.label}
+              </ScalableText>
+              <ScalableText style={[styles.metaValue, { fontSize: layout.valueFontSize }]}>
+                {field.value}
+              </ScalableText>
+            </View>
+          ))}
+        </View>
 
-          <View style={styles.card} accessible accessibilityLabel={`Status: ${statusMessage}`}>
-            <Text style={styles.cardTitle} maxFontSizeMultiplier={2}>
-              Live Device Status
-            </Text>
-            <Text style={styles.statusText} maxFontSizeMultiplier={2}>
-              {statusMessage}
-            </Text>
-            <Text style={styles.metaText} maxFontSizeMultiplier={2}>
-              Launch #{report.launchCount} • Boot #{report.hardwareKeystore?.deviceBootCount ?? "-"}
-            </Text>
-            <Text style={styles.metaText} maxFontSizeMultiplier={2}>
-              Subject: {report.signedInSubject ?? "not signed in"}
-            </Text>
-            <Text style={styles.metaText} maxFontSizeMultiplier={2}>
-              SQLCipher: {report.sqlcipherCipherVersion ?? "pending"} • Integrity:{" "}
-              {report.sqlcipherIntegrity ?? "pending"}
-            </Text>
-            <Text style={styles.metaText} maxFontSizeMultiplier={2}>
-              Keystore HW: {report.hardwareKeystore?.probeSecurityLevel ?? "pending"} • SecureStore:{" "}
-              {report.hardwareKeystore?.secureStoreKeySecurityLevel ?? "pending"} • FLAG_SECURE:{" "}
-              {String(report.hardwareKeystore?.flagSecureEnabledOnWindow ?? false)}
-            </Text>
-          </View>
-
-          <View style={styles.card}>
-            <Text style={styles.cardTitle} accessibilityRole="header" maxFontSizeMultiplier={2}>
-              Offline Trips ({trips.length})
-            </Text>
-            {trips.length === 0 ? (
-              <Text style={styles.metaText} maxFontSizeMultiplier={2}>
-                No trips stored yet.
-              </Text>
-            ) : (
-              trips.map((trip) => (
-                <View
-                  key={trip.id}
-                  style={styles.tripRow}
-                  accessible
-                  accessibilityLabel={`Trip ${trip.title}, destination ${trip.destination}, status ${trip.syncBadge}`}
-                >
-                  <Text style={styles.tripTitle} maxFontSizeMultiplier={2}>
-                    {trip.title}
-                  </Text>
-                  <Text style={styles.tripMeta} maxFontSizeMultiplier={2}>
-                    {trip.destination} • {trip.syncBadge} (v{trip.version})
-                  </Text>
-                </View>
-              ))
-            )}
-          </View>
-
-          <View style={styles.buttonList}>
-            {buttons.map((btn) => (
-              <Pressable
-                key={btn.label}
-                onPress={btn.action}
-                disabled={busy}
-                accessibilityRole="button"
-                accessibilityLabel={btn.label}
-                accessibilityHint={btn.hint}
-                style={({ pressed }) => [
-                  styles.button,
-                  busy && styles.buttonDisabled,
-                  pressed && styles.buttonPressed,
-                ]}
+        <View testID="closure-trips-card" style={[styles.card, cardDynamicStyle]}>
+          <ScalableText
+            style={[styles.cardTitle, { fontSize: layout.cardTitleFontSize }]}
+            accessibilityRole="header"
+          >
+            {`Offline Trips (${trips.length})`}
+          </ScalableText>
+          {trips.length === 0 ? (
+            <ScalableText style={[styles.metaValue, { fontSize: layout.valueFontSize }]}>
+              No trips stored yet.
+            </ScalableText>
+          ) : (
+            trips.map((trip) => (
+              <View
+                key={trip.id}
+                style={styles.tripRow}
+                accessible
+                accessibilityLabel={`Trip ${trip.title}, destination ${trip.destination}, status ${trip.syncBadge}`}
               >
-                <Text style={styles.buttonText} maxFontSizeMultiplier={2}>
-                  {btn.label}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-        </ScrollView>
-      </SafeAreaView>
-    </SafeAreaProvider>
+                <ScalableText style={[styles.tripTitle, { fontSize: layout.tripTitleFontSize }]}>
+                  {trip.title}
+                </ScalableText>
+                <ScalableText style={[styles.tripMeta, { fontSize: layout.tripMetaFontSize }]}>
+                  {`${trip.destination} • ${trip.syncBadge} (v${trip.version})`}
+                </ScalableText>
+              </View>
+            ))
+          )}
+        </View>
+
+        <View testID="closure-button-list" style={styles.buttonList}>
+          {buttons.map((btn) => (
+            <Pressable
+              key={btn.label}
+              onPress={btn.action}
+              disabled={busy}
+              accessibilityRole="button"
+              accessibilityLabel={btn.label}
+              accessibilityHint={btn.hint}
+              style={({ pressed }) => [
+                styles.button,
+                {
+                  paddingHorizontal: layout.buttonPaddingHorizontal,
+                  paddingVertical: layout.buttonPaddingVertical,
+                  marginBottom: layout.sectionMarginBottom,
+                },
+                busy && styles.buttonDisabled,
+                pressed && styles.buttonPressed,
+              ]}
+            >
+              <ScalableText style={[styles.buttonText, { fontSize: layout.buttonFontSize }]}>
+                {btn.label}
+              </ScalableText>
+            </Pressable>
+          ))}
+        </View>
+      </ScrollView>
+    </View>
   );
 }
 
@@ -1280,80 +1410,82 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   container: {
-    paddingHorizontal: 16,
+    flexGrow: 1,
     paddingTop: 12,
-    paddingBottom: 40,
+  },
+  baseText: {
+    includeFontPadding: true,
+    alignSelf: "stretch",
+    width: "100%",
   },
   headerBlock: {
-    marginBottom: 14,
+    width: "100%",
   },
   heading: {
-    fontSize: 20,
     fontWeight: "700",
     color: "#0F172A",
-    flexShrink: 1,
     marginBottom: 4,
   },
   subheading: {
-    fontSize: 13,
+    fontWeight: "400",
     color: "#475569",
-    flexShrink: 1,
   },
   card: {
+    width: "100%",
     backgroundColor: "#FFFFFF",
     borderRadius: 12,
-    padding: 14,
     borderWidth: 1,
     borderColor: "#CBD5E1",
-    marginBottom: 14,
   },
   cardTitle: {
-    fontSize: 16,
     fontWeight: "700",
     color: "#0F172A",
-    flexShrink: 1,
-    marginBottom: 6,
+    marginBottom: 8,
   },
   statusText: {
-    fontSize: 14,
     fontWeight: "600",
     color: "#1D4ED8",
-    flexShrink: 1,
-    marginBottom: 6,
+    marginBottom: 10,
   },
-  metaText: {
-    fontSize: 13,
-    color: "#334155",
-    flexShrink: 1,
-    marginBottom: 4,
+  metaField: {
+    width: "100%",
+    paddingTop: 6,
+    borderTopWidth: 1,
+    borderTopColor: "#F1F5F9",
+  },
+  metaLabel: {
+    fontWeight: "700",
+    color: "#475569",
+    marginBottom: 2,
+  },
+  metaValue: {
+    fontWeight: "400",
+    color: "#0F172A",
   },
   tripRow: {
+    width: "100%",
     paddingVertical: 10,
     borderTopWidth: 1,
     borderTopColor: "#E2E8F0",
   },
   tripTitle: {
-    fontSize: 15,
     fontWeight: "600",
     color: "#0F172A",
-    flexShrink: 1,
-    marginBottom: 2,
+    marginBottom: 4,
   },
   tripMeta: {
-    fontSize: 13,
+    fontWeight: "400",
     color: "#475569",
-    flexShrink: 1,
   },
   buttonList: {
+    width: "100%",
     paddingBottom: 24,
   },
   button: {
-    minHeight: 52,
+    width: "100%",
+    minHeight: 48,
     borderRadius: 10,
     backgroundColor: "#0F172A",
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    marginBottom: 12,
     justifyContent: "center",
   },
   buttonPressed: {
@@ -1364,8 +1496,6 @@ const styles = StyleSheet.create({
   },
   buttonText: {
     color: "#FFFFFF",
-    fontSize: 15,
     fontWeight: "600",
-    flexShrink: 1,
   },
 });

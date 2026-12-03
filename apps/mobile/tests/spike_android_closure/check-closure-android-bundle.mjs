@@ -62,6 +62,8 @@ async function main() {
       "SyncStore",
       "redactMobileLogPayload",
       "sha256HexPure",
+      "computeAdaptiveClosureLayout",
+      "insertSoftBreakOpportunities",
     ]) {
       if (!code.includes(symbol)) {
         throw new Error(`Expected symbol ${symbol} missing from Android closure harness bundle.`);

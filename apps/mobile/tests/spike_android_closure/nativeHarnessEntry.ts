@@ -17,6 +17,13 @@ import {
   sanitizeMobileLogString,
 } from "../spike_offsec_doc_00/securityContracts";
 import {
+  ANDROID_EXPLICIT_FONT_FAMILY,
+  CLOSURE_MAX_FONT_SCALE,
+  computeAdaptiveClosureLayout,
+  findOverflowingTokensAtScale,
+  insertSoftBreakOpportunities,
+} from "./closureFontLayout";
+import {
   runFailClosedClosureBootstrap,
   writeDiagnosticReportAtomically,
 } from "./closureStartupBootstrap";
@@ -53,6 +60,11 @@ export const NATIVE_ANDROID_CLOSURE_HARNESS_EXPORTS = {
   validateCombinedAndroidClosureEvidence,
   runFailClosedClosureBootstrap,
   writeDiagnosticReportAtomically,
+  ANDROID_EXPLICIT_FONT_FAMILY,
+  CLOSURE_MAX_FONT_SCALE,
+  computeAdaptiveClosureLayout,
+  findOverflowingTokensAtScale,
+  insertSoftBreakOpportunities,
   sha256HexPure,
   utf8Encode,
   utf8Decode,

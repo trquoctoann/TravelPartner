@@ -12,6 +12,11 @@ import { RealSqliteBridgeAdapter } from "../spike_arch_sync_01/realSqliteAdapter
 import type { SpikeSqliteAdapter } from "../spike_arch_sync_01/sqliteTypes";
 import { OfflineSecurityError, SimulatedCrashError } from "../spike_offsec_doc_00/securityContracts";
 import {
+  computeAdaptiveClosureLayout,
+  findOverflowingTokensAtScale,
+  insertSoftBreakOpportunities,
+} from "./closureFontLayout";
+import {
   runFailClosedClosureBootstrap,
   writeDiagnosticReportAtomically,
 } from "./closureStartupBootstrap";
@@ -667,6 +672,7 @@ class MainActivity : ReactActivity() {
     const nativeFiles = [
       path.join(__dirname, "nativeSafePrimitives.ts"),
       path.join(__dirname, "nativeAdapters.ts"),
+      path.join(__dirname, "closureFontLayout.ts"),
       path.join(__dirname, "closureStartupBootstrap.ts"),
       path.join(__dirname, "nativeHarnessEntry.ts"),
       path.resolve(__dirname, "../spike_arch_sync_01/syncStore.ts"),
@@ -677,6 +683,58 @@ class MainActivity : ReactActivity() {
       const src = fs.readFileSync(filePath, "utf-8");
       expect(src).not.toMatch(/["']node:[^"']+["']/);
       expect(src).not.toMatch(/\bBuffer\./);
+    }
+
+    // 200% font-scale width & soft-break regression checks across compact (360dp) and Redmi (407dp) widths.
+    for (const widthDp of [360, 406.67]) {
+      const metrics = computeAdaptiveClosureLayout(widthDp, 2.0);
+      expect(metrics.isLargeFont).toBe(true);
+      expect(metrics.isExtraLargeFont).toBe(true);
+      expect(metrics.fontScalePercent).toBe(200);
+      expect(metrics.layoutKey).toBe(`closure-layout-200-${Math.round(widthDp)}`);
+
+      const statusSamples = [
+        "TRUSTED_ENVIRONMENT",
+        "DECRYPTION_OR_INTEGRITY_FAILED",
+        "WIPE_PENDING_ACCESS_DENIED",
+        "closure-alpha-91fa864c",
+        "Cold reopen OK (boot=94, inc=true, keysSame=true, blobOK=true): 2 trips, SQLCipher 4.6.0 community",
+        "ARCH-01 + OFFSEC-01 + DOC-00 (Embedded JS • Synthetic Data)",
+        "4.6.0 community (ok)",
+      ];
+      for (const sample of statusSamples) {
+        const displayText = insertSoftBreakOpportunities(sample);
+        const overflows = findOverflowingTokensAtScale({
+          displayText,
+          fontSizeSp: metrics.valueFontSize,
+          fontScale: 2.0,
+          maxWidthDp: metrics.cardInnerWidthDp,
+        });
+        expect(overflows).toEqual([]);
+      }
+
+      const buttonSamples = [
+        "1. Inspect Hardware Keystore",
+        "2. Sign In (Keystore + /api/v1/me)",
+        "3. Reopen From Keystore (Cold Check)",
+        "4. Create Offline Trip (Mode A)",
+        "5. Create Offline Trip (Mode B — Airplane)",
+        "6. Sync Online Now (Postgres RLS)",
+        "7. Run DOC-00 Vault Flow",
+        "8. Verify Account Isolation",
+        "9. Stage Interrupted Wipe Crash",
+        "10. Logout & Revoke Session",
+      ];
+      for (const label of buttonSamples) {
+        const displayText = insertSoftBreakOpportunities(label);
+        const overflows = findOverflowingTokensAtScale({
+          displayText,
+          fontSizeSp: metrics.buttonFontSize,
+          fontScale: 2.0,
+          maxWidthDp: metrics.buttonInnerWidthDp,
+        });
+        expect(overflows).toEqual([]);
+      }
     }
   });
 
