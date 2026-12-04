@@ -1,7 +1,7 @@
 import React from "react";
 import { StyleSheet, View } from "react-native";
-import { Button, Text } from "react-native-paper";
 
+import { ActionButton, ScalableText } from "./fontLayout";
 import { colors, radii, spacing, typography } from "./tokens";
 
 export type StateBannerTone = "info" | "success" | "warning" | "error";
@@ -82,31 +82,23 @@ export function StateBanner({
         accessibilityLabel={summaryLabel}
         style={styles.summary}
       >
-        <Text style={[styles.tag, { color: palette.text }]} maxFontSizeMultiplier={2}>
-          {palette.prefix}
-        </Text>
-        <Text style={[styles.title, { color: palette.text }]} maxFontSizeMultiplier={2}>
-          {title}
-        </Text>
-        <Text style={styles.message} maxFontSizeMultiplier={2}>
-          {message}
-        </Text>
+        <ScalableText style={[styles.tag, { color: palette.text }]}>{palette.prefix}</ScalableText>
+        <ScalableText style={[styles.title, { color: palette.text }]}>{title}</ScalableText>
+        <ScalableText style={styles.message}>{message}</ScalableText>
         {metadataLines?.map((line) => (
-          <Text key={line} style={styles.meta} maxFontSizeMultiplier={2}>
+          <ScalableText key={line} style={styles.meta}>
             {line}
-          </Text>
+          </ScalableText>
         ))}
       </View>
       {actionLabel && onAction ? (
         <View style={styles.actionRow}>
-          <Button
-            mode="outlined"
+          <ActionButton
+            variant="secondary"
+            label={actionLabel}
             onPress={onAction}
-            accessibilityRole="button"
             accessibilityLabel={actionLabel}
-          >
-            {actionLabel}
-          </Button>
+          />
         </View>
       ) : null}
     </View>

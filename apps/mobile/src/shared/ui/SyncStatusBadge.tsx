@@ -1,8 +1,8 @@
 import React from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
-import { Text } from "react-native-paper";
 
+import { ScalableText } from "./fontLayout";
 import { colors, radii, spacing, typography } from "./tokens";
 
 export type SyncStatus = "unavailable" | "pending" | "synced" | "conflict" | "failed";
@@ -86,9 +86,9 @@ export function SyncStatusBadge({ status, testID }: SyncStatusBadgeProps): React
         },
       ]}
     >
-      <Text style={[styles.text, { color: visual.text }]} maxFontSizeMultiplier={2}>
+      <ScalableText style={[styles.text, { color: visual.text }]}>
         {`${visual.symbol} ${label}`}
-      </Text>
+      </ScalableText>
     </View>
   );
 }
