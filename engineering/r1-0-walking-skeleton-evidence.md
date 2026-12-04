@@ -13,8 +13,8 @@
 | **`R1.0-B2`** | Migration `0004` (`trips`, `trip_memberships`, `sync_changes`, `entitlement_events`, `sync_watermarks`), `modules/trips/` & `modules/sync/` endpoints, composite ownership FK + acyclic RLS DAG, `xid8` commit-safe sync & idempotency tests, OpenAPI sync | `c1aa530` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B3`** | Mobile contracts, ordinary Supabase Auth client, encrypted storage promotion, crash-safe `auth_lock_marker.json` startup enforcement, Android security hardening plugin, pre-bundle privileged-key guard | `93d1d33` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B4`** | Production mobile sync engine (`SyncStore`, `SyncCoordinator`), single-flight refresh with session-bound dispatch & lifecycle fencing, durable write-ahead lock + `session-status` resolution, upfront two-phase logout/revocation cleanup recovery, backoff, and fault tests | `9385bff` | **ACCEPTED** | `2026-12-04` |
-| **`R1.0-B5`** | Native English R1.0 auth/Trip/session/conflict UI, `fontLayout.ts`, production runtime wiring, RNTL + mocked `200%` layout tests, and dev-only GoTrue/JWKS parity stub | *In progress* | **IN PROGRESS** | `2026-12-04` |
-| **`R1.0-B6`** | Physical Android E2E, live Supabase Auth staging smoke, and spike cleanup | *Pending* | **PENDING** | — |
+| **`R1.0-B5`** | Native English R1.0 auth/Trip/session/conflict UI, `fontLayout.ts`, production runtime wiring, RNTL + mocked `200%` layout tests, real Expo Router recovery deep-link routing, and dev-only GoTrue/JWKS parity stub | `5d462b0` | **ACCEPTED** | `2026-12-04` |
+| **`R1.0-B6`** | Production native Android APK build, device-independent verification, live Supabase Auth staging smoke, physical Android E2E, and post-E2E spike cleanup | *In progress (device-independent prep; physical & live Supabase pending)* | **IN PROGRESS** | `2026-12-04` |
 
 ## 2. `R1.0-B1` Verification Evidence (`0d6f1ff`)
 
@@ -90,7 +90,23 @@ Technical review of the B4 implementation (`586cdfc`–`d45711b`) and review-dri
 | Android Hermes bundle & Expo SDK 52 checks | `corepack pnpm run check:expo-deps`, `corepack pnpm run check:bundle:android` | `apps/mobile/` | `2026-12-04 14:02` | `Dependencies are up to date`; Android Hermes export passed (`1,207` modules, `3,718,016` bytes, zero `node:*`/`Buffer` in `apps/mobile/src/`) | **PASS** |
 | OpenAPI, TS drift, repo hygiene & operational handoff | `export_openapi.py --check`, `generate-api-types.mjs --check`, `check_repo_hygiene.py`, `pytest backend/tests/unit/test_operational_handoff.py -q`, `git diff --check` | repo root | `2026-12-04 14:00–14:02` | Zero contract drift, hygiene & diff checks passed, `3 passed` operational handoff checks | **PASS** |
 
-## 6. Open Deferred Items Carried Forward
+## 6. `R1.0-B5` Verification Evidence (`5d462b0`)
+
+Technical review of the B5 implementation (`79ae4b6`–`c19d634`) and review-driven hardening (`2124841`, `a6ae73f`, `5d462b0`) passed with **zero actionable findings**, accepting **`R1.0-B5`** at **`5d462b0`**.
+
+> [!NOTE]
+> The results below record the accepted `R1.0-B5` review baseline at `5d462b0` (separate from freshly executed `R1.0-B6` checks in §7). Host-side mocked `200%` RNTL tests verify layout/style invariants only and do **not** establish native Android Fabric `200%` glyph rendering.
+
+### 6.1. Accepted `R1.0-B5` Review Verification Matrix (`PASS`)
+
+| Category | Scope / Command | Observed Accepted Result (`5d462b0`) | Status |
+| --- | --- | --- | --- |
+| Mobile Jest RNTL, router & mocked `200%` suite | `corepack pnpm test` (`apps/mobile/`, default Windows env) | **`20 suites passed, 145 tests passed`** with **0 `act(...)` warnings** (strict `installActWarningGuard()` active across `r1.auth.ui.test.tsx`, `r1.trips.ui.test.tsx`, `r1.router.deeplink.test.tsx`, and `r1.fontlayout.200.test.tsx`; covers fail-closed revocation lock before cleanup, real `ExpoRoot` cold/warm `travelpartner://auth/callback` `+native-intent.ts` routing & recovery cancellation, dirty/post-submit/reload-invalidated `TripDetailScreen` edits, account-scoped cancellable `503` backoff retries, and mocked `200%` invariants across all 11 screens on `360dp` and `407dp`) | **PASS** *(accepted B5 review)* |
+| Mobile TypeScript & generated-contract drift | `tsc --noEmit`, `export_openapi.py --check`, `generate-api-types.mjs --check`, `expo install --check` | Zero TypeScript errors; zero OpenAPI/TS contract drift; Expo SDK 52 dependencies up to date | **PASS** *(accepted B5 review)* |
+| Android JS/Hermes bundle export | `corepack pnpm run check:bundle:android` | Succeeded (`1,243` modules, `3,984,904` bytes `.hbc`, zero `node:*`/`Buffer` in `apps/mobile/src/` and `apps/mobile/app/`) | **PASS** *(accepted B5 review)* |
+| Backend GoTrue parity stub & non-integration checks | `pytest -m "not integration"`, `ruff`, Linux/Windows `mypy` (`2124841` / `5d462b0` unchanged backend), operational handoff, repo hygiene, `git diff --check` | `250 passed` backend fast tests (including dev GoTrue/JWKS parity stub outside `backend/src/` and `3 passed` operational handoff tests); Ruff, Linux+Windows `mypy`, hygiene, and diff checks passed | **PASS** *(accepted B5 review)* |
+
+## 7. Open Deferred Items Carried Forward
 
 | Item | Status | Target Batch / Gate |
 | --- | --- | --- |
