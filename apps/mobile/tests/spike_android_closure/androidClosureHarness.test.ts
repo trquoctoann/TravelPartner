@@ -311,7 +311,23 @@ class MainActivity : ReactActivity() {
 
     const mainActivity = fs.readFileSync(path.join(javaDir, "MainActivity.kt"), "utf-8");
     expect(mainActivity).toContain("import android.view.WindowManager");
+    expect(mainActivity).toContain("import android.content.res.Configuration");
+    expect(mainActivity).toContain("import com.facebook.react.ReactApplication");
+    expect(mainActivity).toContain("import com.facebook.react.uimanager.DisplayMetricsHolder");
     expect(mainActivity).toContain("WindowManager.LayoutParams.FLAG_SECURE");
+    expect(mainActivity).toContain("DisplayMetricsHolder.initDisplayMetrics(this)");
+    expect(mainActivity).toContain("recordAndDetectFontScaleChange(resources.configuration.fontScale)");
+    expect(mainActivity).toContain("reloadReactHostForFontScaleChange()");
+    expect(mainActivity).toContain("override fun onConfigurationChanged(newConfig: Configuration)");
+    expect(mainActivity).toContain('host.reload("System fontScale changed")');
+    // Verify MainActivity transformation is idempotent when applied twice.
+    expect(
+      (
+        withAndroidClosureSecurity as unknown as {
+          injectFlagSecureIntoMainActivity: (src: string) => string;
+        }
+      ).injectFlagSecureIntoMainActivity(mainActivity)
+    ).toBe(mainActivity);
 
     // Verify release mode omits debug loopback networkSecurityConfig while retaining all protections.
     const releaseRoot = makeTempDir("tp-expo-plugin-release-");
@@ -685,7 +701,12 @@ class MainActivity : ReactActivity() {
       expect(src).not.toMatch(/\bBuffer\./);
     }
 
-    // 200% font-scale width & soft-break regression checks across compact (360dp) and Redmi (407dp) widths.
+    // 145% (HyperOS Display XXL) and 200% (Accessibility max) font-scale width & soft-break checks.
+    const hyperOsMax = computeAdaptiveClosureLayout(407, 1.45);
+    expect(hyperOsMax.isLargeFont).toBe(true);
+    expect(hyperOsMax.fontScalePercent).toBe(145);
+    expect(hyperOsMax.containerPaddingHorizontal).toBe(10);
+
     for (const widthDp of [360, 406.67]) {
       const metrics = computeAdaptiveClosureLayout(widthDp, 2.0);
       expect(metrics.isLargeFont).toBe(true);

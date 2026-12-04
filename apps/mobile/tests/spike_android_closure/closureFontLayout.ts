@@ -1,8 +1,8 @@
 /**
  * Pure Hermes-safe 200% font-scale layout helpers for the isolated Android closure harness.
  *
- * Addresses four concrete root causes observed on Android 16 / HyperOS (`MiSans`) under
- * React Native 0.76 Fabric (`newArchEnabled: true`) at `fontScale = 2.0`:
+ * Addresses five concrete root causes observed on Android 16 / HyperOS (`MiSans`) under
+ * React Native 0.76 Fabric (`newArchEnabled: true`) at elevated font scales (`145%`–`200%`):
  * 1. Explicit Android `fontFamily: "sans-serif"` ensures Fabric's `TextLayoutManager` attaches
  *    `CustomStyleSpan` for both measurement and drawing, eliminating the `Typeface.DEFAULT` vs
  *    OEM `MiSans` metric mismatch that clips trailing glyphs and wrapped lines.
@@ -14,6 +14,10 @@
  *    at 200% scale instead of overflowing horizontally.
  * 4. Re-keying the root `ScrollView` on `(fontScale, width)` forces clean Fabric/Yoga
  *    re-measurement when OS accessibility font settings change live.
+ * 5. Paired with `withAndroidClosureSecurity.cjs`'s `MainActivity.kt` `DisplayMetricsHolder`
+ *    refresh and `ReactHost.reload(...)` on process-wide `fontScale` delta, eliminating RN 0.76
+ *    Android Fabric's stale C++ `TextLayoutManager::textMeasureCache_` (`fontSizeMultiplier=1.0`)
+ *    when switching font size live in Android Settings without force-stopping the app.
  */
 
 export const ZERO_WIDTH_SPACE = "\u200B";
@@ -73,7 +77,7 @@ export function computeAdaptiveClosureLayout(
   const rawScale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
   const effectiveFontScale = Math.min(Math.max(rawScale, 1), CLOSURE_MAX_FONT_SCALE);
   const fontScalePercent = Math.round(rawScale * 100);
-  const isLargeFont = effectiveFontScale >= 1.5;
+  const isLargeFont = effectiveFontScale >= 1.35;
   const isExtraLargeFont = effectiveFontScale >= 1.8;
 
   const containerPaddingHorizontal = isLargeFont ? 10 : 16;

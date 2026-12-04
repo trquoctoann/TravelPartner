@@ -69,24 +69,99 @@ const TP_DEBUG_NETWORK_SECURITY_CONFIG_XML = `<?xml version="1.0" encoding="utf-
 </network-security-config>
 `;
 
+function ensureKotlinImport(contents, importStmt) {
+  if (contents.includes(importStmt)) {
+    return contents;
+  }
+  return contents.replace(/^(package\s+[^\r\n]+\r?\n)/m, `$1${importStmt}\n`);
+}
+
 function injectFlagSecureIntoMainActivity(contents) {
   let updated = contents;
-  if (!updated.includes("import android.view.WindowManager")) {
-    updated = updated.replace(
-      /^(package\s+[^\r\n]+\r?\n)/m,
-      "$1\nimport android.view.WindowManager\n"
-    );
+  for (const importStmt of [
+    "import android.content.res.Configuration",
+    "import android.view.WindowManager",
+    "import com.facebook.react.ReactApplication",
+    "import com.facebook.react.uimanager.DisplayMetricsHolder",
+    "import kotlin.math.abs",
+  ]) {
+    updated = ensureKotlinImport(updated, importStmt);
   }
-  const flagLine =
-    "    window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)";
+
   if (!updated.includes("WindowManager.LayoutParams.FLAG_SECURE")) {
-    const superOnCreateRe = /(super\.onCreate\([^\r\n]*\))/;
+    const superOnCreateRe = /(super\.onCreate\([^\r\n)]*\))/;
     if (superOnCreateRe.test(updated)) {
-      updated = updated.replace(superOnCreateRe, `$1\n${flagLine}`);
+      updated = updated.replace(
+        superOnCreateRe,
+        [
+          "",
+          "    DisplayMetricsHolder.initDisplayMetrics(this)",
+          "    val shouldReloadForFontScale = recordAndDetectFontScaleChange(resources.configuration.fontScale)",
+          "    $1",
+          "    window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)",
+          "    if (shouldReloadForFontScale) {",
+          "      reloadReactHostForFontScaleChange()",
+          "    }",
+          "  ",
+        ].join("\n")
+      );
     } else {
       throw new Error("Could not locate super.onCreate(...) in MainActivity to inject FLAG_SECURE.");
     }
   }
+
+  if (!updated.includes("recordAndDetectFontScaleChange(")) {
+    throw new Error("Could not inject fontScale sync hook into MainActivity.onCreate.");
+  }
+
+  if (!updated.includes("private fun reloadReactHostForFontScaleChange()")) {
+    const fontScaleHelpers = `
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    DisplayMetricsHolder.initDisplayMetrics(this)
+    if (recordAndDetectFontScaleChange(newConfig.fontScale)) {
+      reloadReactHostForFontScaleChange()
+    }
+  }
+
+  /**
+   * React Native 0.76 Android Fabric leaves C++ LayoutContext.fontSizeMultiplier at 1.0,
+   * so TextLayoutManager::textMeasureCache_ retains stale 1.0x text boxes across in-process
+   * MainActivity recreations when system fontScale changes live in Settings. Reloading
+   * ReactHost destroys the stale ReactInstance and remounts the attached surface cleanly.
+   */
+  private fun reloadReactHostForFontScaleChange() {
+    window.decorView.post {
+      val host = (application as? ReactApplication)?.reactHost
+      if (host?.currentReactContext != null) {
+        host.reload("System fontScale changed")
+      }
+    }
+  }
+
+  companion object {
+    private var lastAppliedFontScale: Float = Float.NaN
+
+    private fun recordAndDetectFontScaleChange(currentFontScale: Float): Boolean {
+      if (lastAppliedFontScale.isNaN()) {
+        lastAppliedFontScale = currentFontScale
+        return false
+      }
+      if (abs(currentFontScale - lastAppliedFontScale) > 0.001f) {
+        lastAppliedFontScale = currentFontScale
+        return true
+      }
+      return false
+    }
+  }
+}
+`;
+    if (!/\}\s*$/.test(updated)) {
+      throw new Error("Could not locate closing brace of MainActivity class.");
+    }
+    updated = updated.replace(/\}\s*$/, fontScaleHelpers);
+  }
+
   return updated;
 }
 

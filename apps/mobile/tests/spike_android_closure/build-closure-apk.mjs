@@ -104,6 +104,14 @@ function assertPrebuildApplied() {
     ["debuggableVariants = []", appBuildGradle.includes("debuggableVariants = []")],
     ["closureAppEntry.ts", appBuildGradle.includes("closureAppEntry.ts")],
     ["FLAG_SECURE in MainActivity.kt", mainActivity.includes("FLAG_SECURE")],
+    [
+      "DisplayMetricsHolder refresh in MainActivity.kt",
+      mainActivity.includes("DisplayMetricsHolder.initDisplayMetrics(this)"),
+    ],
+    [
+      "ReactHost fontScale cache invalidation in MainActivity.kt",
+      mainActivity.includes("reloadReactHostForFontScaleChange()"),
+    ],
     ["ClosureCryptoPackage in MainApplication.kt", mainApp.includes("ClosureCryptoPackage()")],
     [
       "getUseDeveloperSupport() = false in MainApplication.kt",
