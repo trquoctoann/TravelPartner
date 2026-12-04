@@ -12,8 +12,9 @@
 | **`R1.0-B1`** | Backend auth/error RFC 9457 extensions, `TP_AUTH_SESSION_ID_CLAIMS`, `JwksTokenVerifier` signed `session_id`/`iat`/bounded `180d` expiry mode, migration `0003` (`accounts`, `account_sessions`, `tp_app` RLS), `modules/accounts/` (8 endpoints including `session-status`), `R1PolicyAuthorizer`, OpenAPI + TS contract sync | `0d6f1ff` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B2`** | Migration `0004` (`trips`, `trip_memberships`, `sync_changes`, `entitlement_events`, `sync_watermarks`), `modules/trips/` & `modules/sync/` endpoints, composite ownership FK + acyclic RLS DAG, `xid8` commit-safe sync & idempotency tests, OpenAPI sync | `c1aa530` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B3`** | Mobile contracts, ordinary Supabase Auth client, encrypted storage promotion, crash-safe `auth_lock_marker.json` startup enforcement, Android security hardening plugin, pre-bundle privileged-key guard | `93d1d33` | **ACCEPTED** | `2026-12-04` |
-| **`R1.0-B4`** | Production mobile sync engine (`SyncStore`, `SyncCoordinator`), single-flight refresh, durable write-ahead lock + `session-status` resolution, revocation/logout wipes, backoff, and fault tests | *In progress* | **IN PROGRESS** | `2026-12-04` |
-| **`R1.0-B5`–`R1.0-B6`** | Native English R1.0 UI & dev auth stub, physical Android E2E & live Supabase Auth smoke | *Pending* | **PENDING** | — |
+| **`R1.0-B4`** | Production mobile sync engine (`SyncStore`, `SyncCoordinator`), single-flight refresh with session-bound dispatch & lifecycle fencing, durable write-ahead lock + `session-status` resolution, upfront two-phase logout/revocation cleanup recovery, backoff, and fault tests | `9385bff` | **ACCEPTED** | `2026-12-04` |
+| **`R1.0-B5`** | Native English R1.0 auth/Trip/session/conflict UI, `fontLayout.ts`, production runtime wiring, RNTL + mocked `200%` layout tests, and dev-only GoTrue/JWKS parity stub | *In progress* | **IN PROGRESS** | `2026-12-04` |
+| **`R1.0-B6`** | Physical Android E2E, live Supabase Auth staging smoke, and spike cleanup | *Pending* | **PENDING** | — |
 
 ## 2. `R1.0-B1` Verification Evidence (`0d6f1ff`)
 
@@ -76,7 +77,20 @@ Technical review of the B3 implementation (`7d6d9f0`–`3af5094`) and P2 securit
 | Expo SDK 52 dependency check | `corepack pnpm run check:expo-deps` | `apps/mobile/` | `2026-12-04 12:32` | `expo install --check` -> `Dependencies are up to date` (`expo-file-system@~18.0.12`) | **PASS** |
 | OpenAPI, TS drift, repo hygiene & operational handoff | `export_openapi.py --check`, `generate-api-types.mjs --check`, `check_repo_hygiene.py`, `pytest backend/tests/unit/test_operational_handoff.py -q`, `git diff --check` | repo root | `2026-12-04 12:32–12:34` | Zero contract drift, hygiene & diff checks passed, `3 passed` operational handoff checks (all 6 `EXPO_PUBLIC_*` vars synchronized with `engineering/operations-guide.md`) | **PASS** |
 
-## 5. Open Deferred Items Carried Forward
+## 5. `R1.0-B4` Verification Evidence (`9385bff`)
+
+Technical review of the B4 implementation (`586cdfc`–`d45711b`) and review-driven hardening (`1c83393`, `9385bff`) passed with **zero actionable findings**.
+
+### 5.1. Executed Verification Matrix (`PASS`)
+
+| Category | Exact Command | Working Directory | Actual Time (`+07:00`) | Observed Result | Status |
+| --- | --- | --- | --- | --- | --- |
+| Mobile TypeScript strict check | `corepack pnpm run typecheck` | `apps/mobile/` | `2026-12-04 14:01` | `tsc --noEmit` (`0` errors) | **PASS** |
+| Mobile Jest sync, auth & fault suite (default Windows env, `PYTHONUTF8` unset) | `corepack pnpm test` | `apps/mobile/` | `2026-12-04 14:01` | **`16 suites passed, 120 tests passed`** (`12.73s`) covering real SQLite 3 `SyncStore` (`user_version = 1`, cross-language Python/TS RFC 8785 JCS SHA-256 parity with Unicode/emoji, `ACK-before-pull` / `pull-before-ACK`, `ack.version` replay rebasing, blocking badge precedence `Conflict > Sync failed > Pending sync > Synced`, snapshot swap preserving unconfirmed offline creates), `AuthSessionManager` (session-bound dispatch, lifecycle generation fencing across account switches & delayed logout/`revoke-all`, global-logout expired-JWT lock -> simulated `SIGKILL` -> offline cold restart locked -> `session-status` `401 SESSION_REVOKED` wipe, upfront two-phase `pending_credential_cleanup.json` startup recovery), and `SyncCoordinator` (`401`/`403` deferred `RETRY_LATER` & `PARTIAL_PULL`/`409`/`410` cryptographic-erasure-first/`426`/backoff/triggers) | **PASS** |
+| Android Hermes bundle & Expo SDK 52 checks | `corepack pnpm run check:expo-deps`, `corepack pnpm run check:bundle:android` | `apps/mobile/` | `2026-12-04 14:02` | `Dependencies are up to date`; Android Hermes export passed (`1,207` modules, `3,718,016` bytes, zero `node:*`/`Buffer` in `apps/mobile/src/`) | **PASS** |
+| OpenAPI, TS drift, repo hygiene & operational handoff | `export_openapi.py --check`, `generate-api-types.mjs --check`, `check_repo_hygiene.py`, `pytest backend/tests/unit/test_operational_handoff.py -q`, `git diff --check` | repo root | `2026-12-04 14:00–14:02` | Zero contract drift, hygiene & diff checks passed, `3 passed` operational handoff checks | **PASS** |
+
+## 6. Open Deferred Items Carried Forward
 
 | Item | Status | Target Batch / Gate |
 | --- | --- | --- |
