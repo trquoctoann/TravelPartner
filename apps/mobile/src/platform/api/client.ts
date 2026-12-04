@@ -80,7 +80,7 @@ export interface TravelPartnerApiClient {
   checkLiveness(): Promise<{ status: "alive"; requestId?: string }>;
   checkReadiness(): Promise<{ status: "ready"; requestId?: string }>;
   checkBackendStatus(): Promise<BackendStatusSnapshot>;
-  getCurrentPrincipal(): Promise<VerifiedPrincipal>;
+  getCurrentPrincipal(accessTokenOverride?: string): Promise<VerifiedPrincipal>;
 
   // R1.0-B1 Accounts & Trusted Sessions
   bootstrapAccount(
@@ -88,19 +88,34 @@ export interface TravelPartnerApiClient {
     accessTokenOverride?: string
   ): Promise<BootstrapAccountResponseDto>;
   checkAccountSessionStatus(expiredAccessTokenOverride?: string): Promise<SessionStatusResponseDto>;
-  getCurrentAccount(): Promise<AccountProfileResponseDto>;
-  updateCurrentAccount(body: UpdateAccountRequestDto): Promise<AccountProfileResponseDto>;
-  listAccountSessions(): Promise<AccountSessionListResponseDto>;
-  revokeCurrentAccountSession(): Promise<RevokeSessionResponseDto>;
-  revokeAccountSession(sessionId: string): Promise<RevokeSessionResponseDto>;
-  revokeAllAccountSessions(): Promise<RevokeAllSessionsResponseDto>;
+  getCurrentAccount(accessTokenOverride?: string): Promise<AccountProfileResponseDto>;
+  updateCurrentAccount(
+    body: UpdateAccountRequestDto,
+    accessTokenOverride?: string
+  ): Promise<AccountProfileResponseDto>;
+  listAccountSessions(accessTokenOverride?: string): Promise<AccountSessionListResponseDto>;
+  revokeCurrentAccountSession(accessTokenOverride?: string): Promise<RevokeSessionResponseDto>;
+  revokeAccountSession(
+    sessionId: string,
+    accessTokenOverride?: string
+  ): Promise<RevokeSessionResponseDto>;
+  revokeAllAccountSessions(accessTokenOverride?: string): Promise<RevokeAllSessionsResponseDto>;
 
   // R1.0-B2 Solo Trips & Authoritative Sync Protocol
-  listTrips(query?: ListTripsQuery): Promise<TripListResponseDto>;
-  getTrip(tripId: string): Promise<TripResponseDto>;
-  executeSyncCommand(body: ExecuteSyncCommandRequestDto): Promise<SyncCommandResponseDto>;
-  pullSyncChanges(query?: PullSyncChangesQuery): Promise<SyncChangesResponseDto>;
-  getSyncSnapshot(query?: GetSyncSnapshotQuery): Promise<SyncSnapshotResponseDto>;
+  listTrips(query?: ListTripsQuery, accessTokenOverride?: string): Promise<TripListResponseDto>;
+  getTrip(tripId: string, accessTokenOverride?: string): Promise<TripResponseDto>;
+  executeSyncCommand(
+    body: ExecuteSyncCommandRequestDto,
+    accessTokenOverride?: string
+  ): Promise<SyncCommandResponseDto>;
+  pullSyncChanges(
+    query?: PullSyncChangesQuery,
+    accessTokenOverride?: string
+  ): Promise<SyncChangesResponseDto>;
+  getSyncSnapshot(
+    query?: GetSyncSnapshotQuery,
+    accessTokenOverride?: string
+  ): Promise<SyncSnapshotResponseDto>;
 }
 
 const CORRELATION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -287,8 +302,8 @@ export function createTravelPartnerApiClient(
     }
   }
 
-  async function getCurrentPrincipal(): Promise<VerifiedPrincipal> {
-    const headers = await buildAuthHeaders();
+  async function getCurrentPrincipal(accessTokenOverride?: string): Promise<VerifiedPrincipal> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () => client.GET("/api/v1/me", { headers }),
       isCurrentPrincipalPayload,
@@ -322,8 +337,10 @@ export function createTravelPartnerApiClient(
     return data;
   }
 
-  async function getCurrentAccount(): Promise<AccountProfileResponseDto> {
-    const headers = await buildAuthHeaders();
+  async function getCurrentAccount(
+    accessTokenOverride?: string
+  ): Promise<AccountProfileResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () => client.GET("/api/v1/account", { headers }),
       isAccountProfilePayload,
@@ -333,9 +350,10 @@ export function createTravelPartnerApiClient(
   }
 
   async function updateCurrentAccount(
-    body: UpdateAccountRequestDto
+    body: UpdateAccountRequestDto,
+    accessTokenOverride?: string
   ): Promise<AccountProfileResponseDto> {
-    const headers = await buildAuthHeaders();
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () => client.PATCH("/api/v1/account", { headers, body }),
       isAccountProfilePayload,
@@ -344,8 +362,10 @@ export function createTravelPartnerApiClient(
     return data;
   }
 
-  async function listAccountSessions(): Promise<AccountSessionListResponseDto> {
-    const headers = await buildAuthHeaders();
+  async function listAccountSessions(
+    accessTokenOverride?: string
+  ): Promise<AccountSessionListResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () => client.GET("/api/v1/account/sessions", { headers }),
       isAccountSessionListPayload,
@@ -354,8 +374,10 @@ export function createTravelPartnerApiClient(
     return data;
   }
 
-  async function revokeCurrentAccountSession(): Promise<RevokeSessionResponseDto> {
-    const headers = await buildAuthHeaders();
+  async function revokeCurrentAccountSession(
+    accessTokenOverride?: string
+  ): Promise<RevokeSessionResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () => client.POST("/api/v1/account/sessions/current/revoke", { headers }),
       isRevokeSessionPayload,
@@ -364,8 +386,11 @@ export function createTravelPartnerApiClient(
     return data;
   }
 
-  async function revokeAccountSession(sessionId: string): Promise<RevokeSessionResponseDto> {
-    const headers = await buildAuthHeaders();
+  async function revokeAccountSession(
+    sessionId: string,
+    accessTokenOverride?: string
+  ): Promise<RevokeSessionResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () =>
         client.POST("/api/v1/account/sessions/{session_id}/revoke", {
@@ -378,8 +403,10 @@ export function createTravelPartnerApiClient(
     return data;
   }
 
-  async function revokeAllAccountSessions(): Promise<RevokeAllSessionsResponseDto> {
-    const headers = await buildAuthHeaders();
+  async function revokeAllAccountSessions(
+    accessTokenOverride?: string
+  ): Promise<RevokeAllSessionsResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () => client.POST("/api/v1/account/sessions/revoke-all", { headers }),
       isRevokeAllSessionsPayload,
@@ -388,8 +415,11 @@ export function createTravelPartnerApiClient(
     return data;
   }
 
-  async function listTrips(query?: ListTripsQuery): Promise<TripListResponseDto> {
-    const headers = await buildAuthHeaders();
+  async function listTrips(
+    query?: ListTripsQuery,
+    accessTokenOverride?: string
+  ): Promise<TripListResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () =>
         client.GET("/api/v1/trips", {
@@ -407,8 +437,11 @@ export function createTravelPartnerApiClient(
     return data;
   }
 
-  async function getTrip(tripId: string): Promise<TripResponseDto> {
-    const headers = await buildAuthHeaders();
+  async function getTrip(
+    tripId: string,
+    accessTokenOverride?: string
+  ): Promise<TripResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () =>
         client.GET("/api/v1/trips/{trip_id}", {
@@ -422,9 +455,10 @@ export function createTravelPartnerApiClient(
   }
 
   async function executeSyncCommand(
-    body: ExecuteSyncCommandRequestDto
+    body: ExecuteSyncCommandRequestDto,
+    accessTokenOverride?: string
   ): Promise<SyncCommandResponseDto> {
-    const headers = await buildAuthHeaders();
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () => client.POST("/api/v1/sync/commands", { headers, body }),
       isSyncCommandPayload,
@@ -433,8 +467,11 @@ export function createTravelPartnerApiClient(
     return data;
   }
 
-  async function pullSyncChanges(query?: PullSyncChangesQuery): Promise<SyncChangesResponseDto> {
-    const headers = await buildAuthHeaders();
+  async function pullSyncChanges(
+    query?: PullSyncChangesQuery,
+    accessTokenOverride?: string
+  ): Promise<SyncChangesResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () =>
         client.GET("/api/v1/sync/changes", {
@@ -458,8 +495,11 @@ export function createTravelPartnerApiClient(
     return data;
   }
 
-  async function getSyncSnapshot(query?: GetSyncSnapshotQuery): Promise<SyncSnapshotResponseDto> {
-    const headers = await buildAuthHeaders();
+  async function getSyncSnapshot(
+    query?: GetSyncSnapshotQuery,
+    accessTokenOverride?: string
+  ): Promise<SyncSnapshotResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () =>
         client.GET("/api/v1/sync/snapshot", {

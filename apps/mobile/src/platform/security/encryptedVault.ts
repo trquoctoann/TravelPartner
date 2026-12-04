@@ -19,7 +19,7 @@ import {
   type PendingWipeEntry,
   type WipeRecoveryReport,
 } from "./contracts";
-import { base64ToBytes, bytesToBase64, bytesToHex } from "./primitives";
+import { base64ToBytes, bytesToBase64, bytesToHex, sha256HexPure } from "./primitives";
 
 export const DEVICE_ROOT_KEY_NAME = "tp.offsec.v1.device_root_key";
 export const WIPE_JOURNAL_FILENAME = "pending_wipe_journal.json";
@@ -533,6 +533,66 @@ export class EncryptedAccountVault {
     }
     await this.writeJournal(entries.filter((e) => e.wipeId !== wipeId));
     return { wipeId, keysDestroyed };
+  }
+
+  /**
+   * Cold-start offline cryptographic-erasure-first wipe for a known `accountId` (used by
+   * `runFailClosedBootstrap()` when recovering an interrupted logout/revocation whose
+   * `pending_credential_cleanup.json` was persisted before account wiping finished).
+   */
+  static async wipeAccountOffline(
+    fileSystem: ExpoFileSystemPort,
+    keyVault: KeyVaultPort,
+    accountId: string
+  ): Promise<{ readonly keysDeleted: number; readonly filesRemoved: number }> {
+    if (!fileSystem.documentDirectory) {
+      throw new OfflineSecurityError(
+        "KEY_UNAVAILABLE",
+        "Expo FileSystem documentDirectory is unavailable."
+      );
+    }
+    const accountHash = sha256HexPure(`acct|${accountId}`).slice(0, 16);
+    const prefix = `tp.offsec.v1.acct.${accountHash}.`;
+    const targetKeyNames = [
+      ...new Set([
+        `tp.offsec.v1.acct.${accountHash}.kek`,
+        `tp.offsec.v1.acct.${accountHash}.dbkey`,
+        ...(await keyVault.listKeys()).filter((k) => k.startsWith(prefix)),
+      ]),
+    ].sort();
+
+    let keysDeleted = 0;
+    for (const keyName of targetKeyNames) {
+      await keyVault.deleteItem(keyName);
+      keysDeleted += 1;
+    }
+
+    let filesRemoved = 0;
+    const accountRootUri = joinUri(
+      fileSystem.documentDirectory,
+      "tp_vault",
+      "accounts",
+      `acct_${accountHash}`
+    );
+    const rootInfo = await fileSystem.getInfoAsync(accountRootUri);
+    await fileSystem.deleteAsync(accountRootUri, { idempotent: true });
+    if (rootInfo.exists) {
+      filesRemoved += 1;
+    }
+    const sqliteBase = joinUri(
+      fileSystem.documentDirectory,
+      "SQLite",
+      `tp_acct_${accountHash}.db`
+    );
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const target = `${sqliteBase}${suffix}`;
+      const info = await fileSystem.getInfoAsync(target);
+      await fileSystem.deleteAsync(target, { idempotent: true });
+      if (info.exists) {
+        filesRemoved += 1;
+      }
+    }
+    return { keysDeleted, filesRemoved };
   }
 
   /**

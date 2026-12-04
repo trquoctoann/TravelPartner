@@ -38,6 +38,7 @@ export interface AuthLockMarker {
 export interface PendingCredentialCleanupMarker {
   readonly state: "PENDING_CREDENTIAL_CLEANUP";
   readonly reason: "LOGOUT" | "REMOTE_SESSION_REVOKED" | "ACCOUNT_SWITCH";
+  readonly target_account_id: string | null;
   readonly recorded_at_utc: string;
 }
 
@@ -105,13 +106,21 @@ function isValidPendingCredentialCleanupMarker(
     return false;
   }
   if (
+    c.target_account_id !== null &&
+    (typeof c.target_account_id !== "string" ||
+      !SAFE_ACCOUNT_ID_RE.test(c.target_account_id) ||
+      c.target_account_id.startsWith("eyJ"))
+  ) {
+    return false;
+  }
+  if (
     typeof c.recorded_at_utc !== "string" ||
     c.recorded_at_utc.trim().length < 10 ||
     Number.isNaN(Date.parse(c.recorded_at_utc))
   ) {
     return false;
   }
-  return Object.keys(c).length === 3;
+  return Object.keys(c).length === 4;
 }
 
 /**
@@ -150,6 +159,7 @@ export async function persistPendingCredentialCleanupAtomically(params: {
     {
       state: params.marker.state,
       reason: params.marker.reason,
+      target_account_id: params.marker.target_account_id,
       recorded_at_utc: params.marker.recorded_at_utc,
     },
     null,
@@ -362,6 +372,10 @@ export async function runFailClosedBootstrap(params: {
   readonly fileSystem: ExpoFileSystemPort;
   readonly keyVault: KeyVaultPort;
   readonly tokenStore: TokenStore;
+  readonly onRecoverAccountWipe?: (
+    accountId: string,
+    reason: "LOGOUT" | "REMOTE_SESSION_REVOKED" | "ACCOUNT_SWITCH"
+  ) => Promise<void>;
   readonly openProtectedStorage?: () => Promise<void>;
 }): Promise<FailClosedStartupBootstrapResult> {
   // Step A: Pending wipes ALWAYS run FIRST.
@@ -370,20 +384,69 @@ export async function runFailClosedBootstrap(params: {
     params.keyVault
   );
 
-  // Step A.5: Pending credential cleanup ALWAYS retried BEFORE opening SQLCipher.
-  // If SecureStore deletion failed during a prior logout/wipe, keep access fail-closed blocked
-  // until credentials are actually removed.
+  // Step A.5: Complete two-phase wipe + credential cleanup intent persisted BEFORE starting
+  // destructive logout/revocation. Recovers BOTH data wipe and credential deletion before
+  // clearing markers; if either fails, stays fail-closed LOCKED_REAUTH_REQUIRED.
   let pendingCredentialCleanupAttempted = false;
   let pendingCredentialCleanupSucceeded = false;
   const pendingCleanup = await readPendingCredentialCleanupFailClosed(params.fileSystem);
   if (pendingCleanup.pending) {
     pendingCredentialCleanupAttempted = true;
     try {
+      const cleanupReason = pendingCleanup.marker?.reason ?? "REMOTE_SESSION_REVOKED";
+      const lockSnapshot = await readAuthLockMarkerFailClosed(params.fileSystem);
+      const activeAccountId = isSessionTokenStore(params.tokenStore)
+        ? await params.tokenStore.getActiveAccountId().catch(() => null)
+        : null;
+      const targetAccountIds = [
+        ...new Set(
+          [
+            pendingCleanup.marker?.target_account_id ?? null,
+            lockSnapshot.marker && lockSnapshot.marker.account_id !== "unknown"
+              ? lockSnapshot.marker.account_id
+              : null,
+            activeAccountId,
+          ].filter((id): id is string => Boolean(id && id !== "unknown"))
+        ),
+      ];
+
+      // Phase 1: Ensure all targeted account keys, vault dirs, and SQLite DB files are wiped.
+      for (const accountId of targetAccountIds) {
+        if (params.onRecoverAccountWipe) {
+          await params.onRecoverAccountWipe(accountId, cleanupReason);
+        }
+        await EncryptedAccountVault.wipeAccountOffline(
+          params.fileSystem,
+          params.keyVault,
+          accountId
+        );
+      }
+
+      // If the cleanup marker itself was corrupt and no account ID could be read, sweep any
+      // lingering account keys/vault directories fail-closed before deleting credentials.
+      if (pendingCleanup.corrupt && targetAccountIds.length === 0) {
+        const allAccountKeys = (await params.keyVault.listKeys()).filter((k) =>
+          k.startsWith("tp.offsec.v1.acct.")
+        );
+        for (const keyName of allAccountKeys) {
+          await params.keyVault.deleteItem(keyName);
+        }
+        if (params.fileSystem.documentDirectory) {
+          await params.fileSystem.deleteAsync(
+            joinUri(params.fileSystem.documentDirectory, "tp_vault", "accounts"),
+            { idempotent: true }
+          );
+        }
+      }
+
+      // Phase 2: Delete all persisted session credentials.
       if (isSessionTokenStore(params.tokenStore)) {
         await params.tokenStore.clearSessionTokens();
       } else {
         await params.tokenStore.clearAccessToken();
       }
+
+      // Commit ONLY after BOTH data wipe and credential deletion succeeded.
       pendingCredentialCleanupSucceeded = true;
       await clearAuthLockMarker(params.fileSystem);
       await clearPendingCredentialCleanup(params.fileSystem);

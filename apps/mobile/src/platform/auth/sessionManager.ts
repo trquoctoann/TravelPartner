@@ -468,8 +468,8 @@ export class AuthSessionManager {
   private async executeLockedSessionStatusCheck(
     capturedGen: number
   ): Promise<LockedSessionResolution> {
-    // 1. If a prior wipe left durable pending_credential_cleanup.json due to SecureStore failure,
-    //    retry credential deletion first and keep access blocked until it succeeds.
+    // 1. If a prior wipe left durable pending_credential_cleanup.json due to crash or SecureStore
+    //    failure, recover BOTH data wipe and credential deletion before clearing markers.
     const cleanupOutcome = await this.withLifecycleMutex(
       async (): Promise<"NONE" | "COMPLETED" | "RETRY_PENDING" | "STALE"> => {
         if (this.lifecycleGeneration !== capturedGen) {
@@ -482,12 +482,30 @@ export class AuthSessionManager {
           return "NONE";
         }
         try {
+          const reason = pendingCleanup.marker?.reason ?? "REMOTE_SESSION_REVOKED";
+          const lockRead = await readAuthLockMarkerFailClosed(this.options.fileSystem);
+          const activeAccountId = await this.options.tokenStore
+            .getActiveAccountId()
+            .catch(() => null);
+          const targetIds = [
+            ...new Set(
+              [
+                pendingCleanup.marker?.target_account_id ?? null,
+                lockRead.marker && lockRead.marker.account_id !== "unknown"
+                  ? lockRead.marker.account_id
+                  : null,
+                activeAccountId,
+              ].filter((id): id is string => Boolean(id && id !== "unknown"))
+            ),
+          ];
+          for (const targetId of targetIds) {
+            await this.options.onWipeAccountData(targetId, reason);
+          }
           await this.options.tokenStore.clearSessionTokens();
           await clearAuthLockMarker(this.options.fileSystem);
           await clearPendingCredentialCleanup(this.options.fileSystem);
-          await this.options.onAfterWipeCleared?.(
-            pendingCleanup.marker?.reason ?? "REMOTE_SESSION_REVOKED"
-          );
+          this.lastWipedGeneration = capturedGen;
+          await this.options.onAfterWipeCleared?.(reason);
           return "COMPLETED";
         } catch {
           return "RETRY_PENDING";
@@ -621,10 +639,28 @@ export class AuthSessionManager {
       this.advanceLifecycleGeneration();
       this.lastWipedGeneration = null;
 
-      // If a previous wipe left pending credential cleanup, complete deletion BEFORE writing
-      // new credentials (fail closed if SecureStore still rejects deletion).
+      // If a previous wipe left pending cleanup intent, complete BOTH data wipe and credential
+      // deletion BEFORE writing new credentials (fail closed if either step fails).
       const pendingCleanup = await readPendingCredentialCleanupFailClosed(this.options.fileSystem);
       if (pendingCleanup.pending) {
+        const reason = pendingCleanup.marker?.reason ?? "REMOTE_SESSION_REVOKED";
+        const preLock = await readAuthLockMarkerFailClosed(this.options.fileSystem);
+        const preAccountId = await this.options.tokenStore.getActiveAccountId().catch(() => null);
+        const cleanupTargets = [
+          ...new Set(
+            [
+              pendingCleanup.marker?.target_account_id ?? null,
+              preLock.marker && preLock.marker.account_id !== "unknown"
+                ? preLock.marker.account_id
+                : null,
+              preAccountId,
+              ...(pendingCleanup.corrupt ? [bootstrap.account_id] : []),
+            ].filter((id): id is string => Boolean(id && id !== "unknown"))
+          ),
+        ];
+        for (const targetId of cleanupTargets) {
+          await this.options.onWipeAccountData(targetId, reason);
+        }
         await this.options.tokenStore.clearSessionTokens();
         await clearPendingCredentialCleanup(this.options.fileSystem);
       }
@@ -700,13 +736,15 @@ export class AuthSessionManager {
 
   /**
    * Executes an authenticated FastAPI operation with:
-   * - Lifecycle generation fencing across every async boundary
+   * - Session-bound access token dispatch verified synchronously against `lifecycleGeneration`
+   *   immediately before invoking `operation(boundAccessToken)` so a concurrent account switch
+   *   during token reads can never dispatch Account A's payload with Account B's credentials
    * - Proactive single-flight refresh when online & within 60s of `exp`
    * - Immediate full wipe (zero refresh) on `401 SESSION_REVOKED`
    * - Single-flight reactive refresh & single retry on `401 UNAUTHENTICATED`
    */
   async executeAuthorizedApiCall<T>(
-    operation: () => Promise<T>
+    operation: (boundAccessToken: string) => Promise<T>
   ): Promise<AuthorizedApiCallOutcome<T>> {
     const capturedGen = this.lifecycleGeneration;
 
@@ -731,6 +769,7 @@ export class AuthSessionManager {
       return { ok: false, outcome: "REAUTH_REQUIRED_OFFLINE" };
     }
 
+    let boundAccessToken = initialToken;
     const exp = decodeJwtExpEpochSec(initialToken);
     if (exp !== null && exp <= this.nowEpochSec() && this.isOfflineFn()) {
       return { ok: false, outcome: "REAUTH_REQUIRED_OFFLINE" };
@@ -750,20 +789,35 @@ export class AuthSessionManager {
       if (proactive.status === "LOCKED_REAUTH_REQUIRED") {
         return { ok: false, outcome: "LOCKED_REAUTH_REQUIRED" };
       }
-      if (proactive.status === "TRANSIENT_OFFLINE" || proactive.status === "NO_REFRESH_TOKEN") {
-        if (exp <= this.nowEpochSec()) {
-          return { ok: false, outcome: "REAUTH_REQUIRED_OFFLINE" };
-        }
+      if (proactive.status === "REFRESHED") {
+        boundAccessToken = proactive.tokens.accessToken;
+      } else if (
+        (proactive.status === "TRANSIENT_OFFLINE" || proactive.status === "NO_REFRESH_TOKEN") &&
+        exp <= this.nowEpochSec()
+      ) {
+        return { ok: false, outcome: "REAUTH_REQUIRED_OFFLINE" };
       }
     }
 
-    if (this.lifecycleGeneration !== capturedGen) {
+    // Re-read token only if proactive refresh did not already hand us the rotated token;
+    // then verify lifecycleGeneration & activeAccountId SYNCHRONOUSLY immediately before dispatch!
+    const currentAccountId = await this.options.tokenStore.getActiveAccountId();
+    const latestAccessToken = await this.options.tokenStore.getAccessToken();
+    if (
+      this.lifecycleGeneration !== capturedGen ||
+      (capturedAccountId !== null && currentAccountId !== capturedAccountId)
+    ) {
       return { ok: false, outcome: this.staleOutcomeFor(capturedGen) };
     }
+    boundAccessToken = latestAccessToken ?? boundAccessToken;
+    if (!boundAccessToken) {
+      return { ok: false, outcome: "REAUTH_REQUIRED_OFFLINE" };
+    }
 
-    const tokenUsedForAttempt = await this.options.tokenStore.getAccessToken();
+    const tokenUsedForAttempt = boundAccessToken;
     try {
-      const data = await operation();
+      // Zero awaits between the synchronous lifecycle check above and invoking operation(boundToken).
+      const data = await operation(tokenUsedForAttempt);
       if (this.lifecycleGeneration !== capturedGen) {
         return { ok: false, outcome: this.staleOutcomeFor(capturedGen) };
       }
@@ -815,10 +869,16 @@ export class AuthSessionManager {
 
       // 401 UNAUTHENTICATED: check if another concurrent caller already rotated the access token
       // to avoid burning a duplicate refresh_token call.
+      const post401AccountId = await this.options.tokenStore.getActiveAccountId();
       const latestToken = await this.options.tokenStore.getAccessToken();
-      if (this.lifecycleGeneration !== capturedGen) {
+      if (
+        this.lifecycleGeneration !== capturedGen ||
+        (capturedAccountId !== null && post401AccountId !== capturedAccountId)
+      ) {
         return { ok: false, outcome: this.staleOutcomeFor(capturedGen) };
       }
+
+      let retryAccessToken = latestToken;
       if (!latestToken || latestToken === tokenUsedForAttempt) {
         const refreshOutcome = await this.refreshAccessToken();
         if (refreshOutcome.status === "WIPED_SESSION_REVOKED") {
@@ -833,15 +893,19 @@ export class AuthSessionManager {
         if (refreshOutcome.status !== "REFRESHED") {
           return { ok: false, outcome: "REAUTH_REQUIRED_OFFLINE" };
         }
+        retryAccessToken = refreshOutcome.tokens.accessToken;
       }
 
       if (this.lifecycleGeneration !== capturedGen) {
         return { ok: false, outcome: this.staleOutcomeFor(capturedGen) };
       }
+      if (!retryAccessToken) {
+        return { ok: false, outcome: "REAUTH_REQUIRED_OFFLINE" };
+      }
 
-      // Retry the original request ONCE with the rotated access token.
+      // Retry the original request ONCE with the rotated session-bound access token.
       try {
-        const retried = await operation();
+        const retried = await operation(retryAccessToken);
         if (this.lifecycleGeneration !== capturedGen) {
           return { ok: false, outcome: this.staleOutcomeFor(capturedGen) };
         }
@@ -858,10 +922,13 @@ export class AuthSessionManager {
                 capturedAccountId ?? undefined,
                 capturedGen
               );
-              return {
-                ok: false,
-                outcome: wiped ? "WIPED_SESSION_REVOKED" : this.staleOutcomeFor(capturedGen),
-              };
+              if (wiped) {
+                return { ok: false, outcome: "WIPED_SESSION_REVOKED" };
+              }
+              if (await this.isProtectedDataLocked()) {
+                return { ok: false, outcome: "LOCKED_REAUTH_REQUIRED" };
+              }
+              return { ok: false, outcome: this.staleOutcomeFor(capturedGen) };
             } catch {
               return { ok: false, outcome: "LOCKED_REAUTH_REQUIRED" };
             }
@@ -936,24 +1003,32 @@ export class AuthSessionManager {
         ? lockRead.marker.account_id
         : null;
     const targetAccountId =
-      targetAccountIdOverride ?? markerAccountId ?? activeAccountId ?? knownCtx?.accountId;
+      targetAccountIdOverride ?? markerAccountId ?? activeAccountId ?? knownCtx?.accountId ?? null;
+    const safeTargetAccountId =
+      targetAccountId &&
+      /^[A-Za-z0-9_-]{1,128}$/.test(targetAccountId) &&
+      !targetAccountId.startsWith("eyJ")
+        ? targetAccountId
+        : null;
 
-    if (targetAccountId) {
-      await this.options.onWipeAccountData(targetAccountId, reason);
-    }
-
-    // Write-ahead durable pending-credential-cleanup marker BEFORE deleting credentials so
-    // any SecureStore failure or crash keeps access blocked and retries deletion on startup.
+    // Write-ahead durable cleanup intent BEFORE starting data wipe OR credential deletion so
+    // an interruption at ANY point (before wipe, after wipe clears its journal, or during token
+    // deletion) recovers BOTH phases on startup before clearing the intent.
     const nonceHex = await this.nonceFn();
     await persistPendingCredentialCleanupAtomically({
       fileSystem: this.options.fileSystem,
       marker: {
         state: "PENDING_CREDENTIAL_CLEANUP",
         reason,
+        target_account_id: safeTargetAccountId,
         recorded_at_utc: this.nowIso(),
       },
       nonceHex,
     });
+
+    if (targetAccountId) {
+      await this.options.onWipeAccountData(targetAccountId, reason);
+    }
 
     // Do NOT swallow credential deletion errors: retain durable cleanup & lock markers and
     // propagate failure so callers never report logout/wipe complete while tokens persist.
@@ -966,43 +1041,95 @@ export class AuthSessionManager {
 
   /**
    * Explicit current-device logout (and "Wipe Local Data & Sign Out" from LockedReauthScreen):
-   * fences out in-flight refreshes immediately, performs best-effort FastAPI `current/revoke`
-   * + best-effort Supabase Auth `logout?scope=local`, then unconditionally executes full local
-   * wipe (propagating failure if credential deletion fails so cleanup retries on startup).
+   * captures initiating `(logoutGen, targetAccountId, accessToken)` atomically before remote
+   * calls, performs best-effort FastAPI `current/revoke` + Supabase Auth `logout?scope=local`
+   * bound to that token, and fences destructive local wipe to `logoutGen` so a delayed logout
+   * resuming after another account signs in can never wipe the new account.
    */
   async logoutCurrentDevice(): Promise<void> {
-    this.advanceLifecycleGeneration();
-    const accessToken = await this.options.tokenStore.getAccessToken().catch(() => null);
-    if (accessToken && !this.isOfflineFn()) {
-      await this.options.apiClient.revokeCurrentAccountSession().catch(() => undefined);
+    const captured = await this.withLifecycleMutex(async () => {
+      const logoutGen = this.advanceLifecycleGeneration();
+      const accessToken = await this.options.tokenStore.getAccessToken().catch(() => null);
+      const lockRead = await readAuthLockMarkerFailClosed(this.options.fileSystem);
+      const knownCtx = await this.options.getKnownAccountContext().catch(() => null);
+      const activeAccountId = await this.options.tokenStore
+        .getActiveAccountId()
+        .catch(() => null);
+      const markerAccountId =
+        lockRead.marker && lockRead.marker.account_id !== "unknown"
+          ? lockRead.marker.account_id
+          : null;
+      const targetAccountId =
+        markerAccountId ?? activeAccountId ?? knownCtx?.accountId ?? undefined;
+      return { logoutGen, accessToken, targetAccountId };
+    });
+
+    if (captured.accessToken && !this.isOfflineFn()) {
+      await this.options.apiClient
+        .revokeCurrentAccountSession(captured.accessToken)
+        .catch(() => undefined);
+      if (this.lifecycleGeneration !== captured.logoutGen) {
+        return;
+      }
       await this.options.authClient
-        .signOut({ accessToken, scope: "local" })
+        .signOut({ accessToken: captured.accessToken, scope: "local" })
         .catch(() => undefined);
     }
-    await this.executeFullAccountWipe("LOGOUT");
+
+    await this.executeFullAccountWipeInternal(
+      "LOGOUT",
+      captured.targetAccountId,
+      captured.logoutGen
+    );
   }
 
   /**
    * Account-wide global revocation (`AC-NFR-10`):
-   * calls FastAPI `POST /api/v1/account/sessions/revoke-all` (through single-flight refresh if
-   * access token is near expiry), fences out concurrent refreshes, best-effort calls Supabase
-   * Auth `POST /logout?scope=global`, then unconditionally executes local `LOGOUT` wipe.
+   * calls FastAPI `POST /api/v1/account/sessions/revoke-all` (with session-bound credentials),
+   * fences destructive local wipe to the initiating account/generation through remote `logout?scope=global`,
+   * then unconditionally wipes only if still on the initiating lifecycle generation.
    */
   async revokeAllSessionsAndLogout(): Promise<RevokeAllOutcome> {
-    const authResult = await this.executeAuthorizedApiCall(() =>
-      this.options.apiClient.revokeAllAccountSessions()
+    const startGen = this.lifecycleGeneration;
+    const authResult = await this.executeAuthorizedApiCall((boundAccessToken) =>
+      this.options.apiClient.revokeAllAccountSessions(boundAccessToken)
     );
     if (!authResult.ok) {
       return { status: authResult.outcome };
     }
-    this.advanceLifecycleGeneration();
-    const accessToken = await this.options.tokenStore.getAccessToken().catch(() => null);
-    if (accessToken) {
+
+    const captured = await this.withLifecycleMutex(async () => {
+      if (this.lifecycleGeneration !== startGen) {
+        return { kind: "STALE" as const };
+      }
+      const logoutGen = this.advanceLifecycleGeneration();
+      const accessToken = await this.options.tokenStore.getAccessToken().catch(() => null);
+      const activeAccountId = await this.options.tokenStore
+        .getActiveAccountId()
+        .catch(() => null);
+      const knownCtx = await this.options.getKnownAccountContext().catch(() => null);
+      const targetAccountId = activeAccountId ?? knownCtx?.accountId ?? undefined;
+      return { kind: "OK" as const, logoutGen, accessToken, targetAccountId };
+    });
+
+    if (captured.kind === "STALE") {
+      return { status: this.staleOutcomeFor(startGen) };
+    }
+
+    if (captured.accessToken) {
       await this.options.authClient
-        .signOut({ accessToken, scope: "global" })
+        .signOut({ accessToken: captured.accessToken, scope: "global" })
         .catch(() => undefined);
     }
-    await this.executeFullAccountWipe("LOGOUT");
+
+    const wiped = await this.executeFullAccountWipeInternal(
+      "LOGOUT",
+      captured.targetAccountId,
+      captured.logoutGen
+    );
+    if (!wiped) {
+      return { status: "STALE_SESSION" };
+    }
     return { status: "REVOKED_AND_WIPED", response: authResult.data };
   }
 }

@@ -409,13 +409,17 @@ export class SyncCoordinator {
       const controlCursor = await this.options.store.getControlCursor();
 
       try {
-        const authOutcome = await this.options.authSessionManager.executeAuthorizedApiCall(() =>
-          this.options.apiClient.pullSyncChanges({
-            cursor,
-            controlCursor,
-            limit: this.pullPageLimit,
-            protocolVersion: this.protocolVersion,
-          })
+        const authOutcome = await this.options.authSessionManager.executeAuthorizedApiCall(
+          (accessToken) =>
+            this.options.apiClient.pullSyncChanges(
+              {
+                cursor,
+                controlCursor,
+                limit: this.pullPageLimit,
+                protocolVersion: this.protocolVersion,
+              },
+              accessToken
+            )
         );
 
         if (!authOutcome.ok) {
@@ -591,8 +595,12 @@ export class SyncCoordinator {
     readonly retryAfterSeconds?: number;
   }> {
     try {
-      const authOutcome = await this.options.authSessionManager.executeAuthorizedApiCall(() =>
-        this.options.apiClient.getSyncSnapshot({ protocolVersion: this.protocolVersion })
+      const authOutcome = await this.options.authSessionManager.executeAuthorizedApiCall(
+        (accessToken) =>
+          this.options.apiClient.getSyncSnapshot(
+            { protocolVersion: this.protocolVersion },
+            accessToken
+          )
       );
 
       if (!authOutcome.ok) {
@@ -711,17 +719,21 @@ export class SyncCoordinator {
       const parsedPayload = JSON.parse(nextOp.payloadJson) as SyncTripCommandPayloadDto;
 
       try {
-        const authOutcome = await this.options.authSessionManager.executeAuthorizedApiCall(() =>
-          this.options.apiClient.executeSyncCommand({
-            operation_id: nextOp.operationId,
-            command_type: nextOp.commandType,
-            entity_id: nextOp.entityId,
-            base_version: nextOp.baseVersion,
-            payload: parsedPayload,
-            client_created_at: nextOp.clientCreatedAt,
-            device_id: deviceId,
-            sync_protocol_version: this.protocolVersion,
-          })
+        const authOutcome = await this.options.authSessionManager.executeAuthorizedApiCall(
+          (accessToken) =>
+            this.options.apiClient.executeSyncCommand(
+              {
+                operation_id: nextOp.operationId,
+                command_type: nextOp.commandType,
+                entity_id: nextOp.entityId,
+                base_version: nextOp.baseVersion,
+                payload: parsedPayload,
+                client_created_at: nextOp.clientCreatedAt,
+                device_id: deviceId,
+                sync_protocol_version: this.protocolVersion,
+              },
+              accessToken
+            )
         );
 
         if (!authOutcome.ok) {

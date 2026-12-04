@@ -222,6 +222,15 @@ class InMemoryFileSystem implements ExpoFileSystemPort {
 
   async makeDirectoryAsync(fileUri: string): Promise<void> {
     const key = this.norm(fileUri);
+    const schemeEnd = key.indexOf("://");
+    const prefix = schemeEnd >= 0 ? key.slice(0, schemeEnd + 3) : "";
+    const rest = schemeEnd >= 0 ? key.slice(schemeEnd + 3) : key;
+    const parts = rest.split("/").filter(Boolean);
+    let current = prefix;
+    for (const part of parts) {
+      current = current.endsWith("://") ? `${current}/${part}` : `${current}/${part}`;
+      this.dirs.add(current);
+    }
     this.dirs.add(key);
   }
 
@@ -2241,6 +2250,409 @@ describe("R1.0-B4 SyncCoordinator & AuthSessionManager integration/fault suite",
       );
     } finally {
       await h4B.cleanup();
+    }
+  });
+
+  it("P1 regression: paused token read during account switch never dispatches Account A payload with Account B credentials", async () => {
+    const nowMs = Date.parse("2026-12-04T12:00:00Z");
+    const acctAJwt = makeJwtWithExp(Math.floor(nowMs / 1000) + 3600, "sub-alpha", "sid-alpha-1");
+    const acctBJwt = makeJwtWithExp(Math.floor(nowMs / 1000) + 3600, "sub-bravo", "sid-bravo-1");
+    const dispatchedAuthHeaders: string[] = [];
+
+    const apiFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url, headers } = await readFetchCall(input, init);
+      if (url.pathname === "/api/v1/account/bootstrap") {
+        return jsonResponse(
+          200,
+          makeBootstrapDto({ account_id: "acct-bravo-002", session_epoch: 1 })
+        );
+      }
+      if (url.pathname === "/api/v1/sync/commands") {
+        dispatchedAuthHeaders.push(headers.get("Authorization") ?? "");
+        return jsonResponse(201, {
+          operation_id: "op-a-cross-boundary",
+          replayed: false,
+          entity_id: "12121212-1212-4121-8121-121212121212",
+          scope_id: "trip:12121212-1212-4121-8121-121212121212",
+          version: 1,
+          change_seq: 1,
+          server_trip: makeTripDto({ id: "12121212-1212-4121-8121-121212121212", version: 1 }),
+          applied_at: "2026-12-04T12:00:00Z",
+        } satisfies SyncCommandResponseDto);
+      }
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    const h = await createB4Harness({ initialNowMs: nowMs, apiFetch });
+    try {
+      await h.tokenStore.setAccessToken(acctAJwt);
+
+      // Pause Account A's pre-dispatch getAccessToken() read (the 2nd read in executeAuthorizedApiCall)
+      // while Account B signs in and overwrites tokenStore with Account B's credentials!
+      const origGetAccessToken = h.tokenStore.getAccessToken.bind(h.tokenStore);
+      let readCount = 0;
+      let pauseReached!: () => void;
+      const pauseReachedPromise = new Promise<void>((r) => {
+        pauseReached = r;
+      });
+      let resumePausedRead!: () => void;
+      const resumePausedReadPromise = new Promise<void>((r) => {
+        resumePausedRead = r;
+      });
+
+      h.tokenStore.getAccessToken = async () => {
+        readCount += 1;
+        if (readCount === 2) {
+          pauseReached();
+          await resumePausedReadPromise;
+        }
+        return origGetAccessToken();
+      };
+
+      let operationInvoked = false;
+      const acctACallPromise = h.authSessionManager.executeAuthorizedApiCall((boundToken) => {
+        operationInvoked = true;
+        return h.apiClient.executeSyncCommand(
+          {
+            operation_id: "op-a-cross-boundary",
+            command_type: "trip.create",
+            entity_id: "12121212-1212-4121-8121-121212121212",
+            base_version: 0,
+            payload: { title: "Account A Private Trip", destination_summary: "Hanoi" },
+            client_created_at: "2026-12-04T12:00:00Z",
+            device_id: "device-alpha-2",
+            sync_protocol_version: 1,
+          },
+          boundToken
+        );
+      });
+
+      // Wait until Account A is paused right at the pre-dispatch token read
+      await pauseReachedPromise;
+
+      // Switch to Account B while Account A's token read is still pending!
+      h.tokenStore.getAccessToken = origGetAccessToken;
+      const switched = await h.authSessionManager.completeSignInBootstrap({
+        tokens: {
+          accessToken: acctBJwt,
+          refreshToken: "rt-bravo-fresh",
+          tokenType: "bearer",
+          expiresIn: 3600,
+          expiresAtEpochSec: Math.floor(nowMs / 1000) + 3600,
+        },
+      });
+      expect(switched.outcome).toBe("ACCOUNT_SWITCHED_AND_WIPED");
+      expect(await h.tokenStore.getAccessToken()).toBe(acctBJwt);
+
+      // Resume Account A's paused token read (which now sees Account B's token in tokenStore!)
+      resumePausedRead();
+      const outcome = await acctACallPromise;
+
+      // CRITICAL: Account A's stale call MUST be rejected BEFORE dispatch -> zero HTTP traffic!
+      expect(outcome).toEqual({ ok: false, outcome: "STALE_SESSION" });
+      expect(operationInvoked).toBe(false);
+      expect(dispatchedAuthHeaders).toHaveLength(0);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("P1 regression: delayed Account A logout and revoke-all resuming after Account B sign-in never wipe Account B", async () => {
+    const nowMs = Date.parse("2026-12-04T12:00:00Z");
+    const acctAJwt = makeJwtWithExp(Math.floor(nowMs / 1000) + 3600, "sub-alpha", "sid-alpha-1");
+    const acctBJwt = makeJwtWithExp(Math.floor(nowMs / 1000) + 3600, "sub-bravo", "sid-bravo-1");
+
+    // --- 2A: Paused logoutCurrentDevice() on Account A resumes AFTER Account B signs in ---
+    let revokeStarted!: () => void;
+    const revokeStartedPromise = new Promise<void>((r) => {
+      revokeStarted = r;
+    });
+    let releaseRevoke!: (resp: Response) => void;
+    const seenRevokeAuth: string[] = [];
+
+    const apiFetchLogout = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url, headers } = await readFetchCall(input, init);
+      if (url.pathname === "/api/v1/account/sessions/current/revoke") {
+        seenRevokeAuth.push(headers.get("Authorization") ?? "");
+        revokeStarted();
+        return new Promise<Response>((resolve) => {
+          releaseRevoke = resolve;
+        });
+      }
+      if (url.pathname === "/api/v1/account/bootstrap") {
+        return jsonResponse(
+          200,
+          makeBootstrapDto({ account_id: "acct-bravo-002", session_epoch: 1 })
+        );
+      }
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    const authFetchLogout = jest.fn(async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+
+    const hA = await createB4Harness({
+      initialNowMs: nowMs,
+      apiFetch: apiFetchLogout,
+      authFetch: authFetchLogout,
+    });
+    try {
+      await hA.tokenStore.setAccessToken(acctAJwt);
+
+      // Start Account A's logout -> pauses inside remote current/revoke
+      const delayedLogoutPromise = hA.authSessionManager.logoutCurrentDevice();
+      await revokeStartedPromise;
+      expect(seenRevokeAuth).toEqual([`Bearer ${acctAJwt}`]);
+
+      // Account B signs in while Account A's logout is paused!
+      const switched = await hA.authSessionManager.completeSignInBootstrap({
+        tokens: {
+          accessToken: acctBJwt,
+          refreshToken: "rt-bravo-active",
+          tokenType: "bearer",
+          expiresIn: 3600,
+          expiresAtEpochSec: Math.floor(nowMs / 1000) + 3600,
+        },
+      });
+      expect(switched.outcome).toBe("ACCOUNT_SWITCHED_AND_WIPED");
+
+      // Resume Account A's delayed logout -> MUST NOT wipe Account B!
+      releaseRevoke(
+        jsonResponse(200, {
+          session_id: "sess-internal-1",
+          status: "REVOKED",
+          revoked_at: "2026-12-04T12:00:05Z",
+        })
+      );
+      await delayedLogoutPromise;
+
+      expect(hA.wipeCalls).toEqual([
+        { targetAccountId: "acct-alpha-001", reason: "ACCOUNT_SWITCH" },
+      ]);
+      expect(await hA.tokenStore.getActiveAccountId()).toBe("acct-bravo-002");
+      expect(await hA.tokenStore.getAccessToken()).toBe(acctBJwt);
+      expect(await hA.tokenStore.getRefreshToken()).toBe("rt-bravo-active");
+      expect(await hA.authSessionManager.isProtectedDataLocked()).toBe(false);
+    } finally {
+      await hA.cleanup();
+    }
+
+    // --- 2B: Paused revokeAllSessionsAndLogout() on Account A resumes AFTER Account B signs in ---
+    let signOutStarted!: () => void;
+    const signOutStartedPromise = new Promise<void>((r) => {
+      signOutStarted = r;
+    });
+    let releaseSignOut!: (resp: Response) => void;
+
+    const apiFetchRevokeAll = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url } = await readFetchCall(input, init);
+      if (url.pathname === "/api/v1/account/sessions/revoke-all") {
+        return jsonResponse(200, {
+          session_epoch: 2,
+          revoked_before_utc: "2026-12-04T12:00:00Z",
+          revoked_count: 1,
+        });
+      }
+      if (url.pathname === "/api/v1/account/bootstrap") {
+        return jsonResponse(
+          200,
+          makeBootstrapDto({ account_id: "acct-bravo-002", session_epoch: 1 })
+        );
+      }
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    const authFetchRevokeAll = jest.fn(async () => {
+      signOutStarted();
+      return new Promise<Response>((resolve) => {
+        releaseSignOut = resolve;
+      });
+    }) as unknown as typeof fetch;
+
+    const hB = await createB4Harness({
+      initialNowMs: nowMs,
+      apiFetch: apiFetchRevokeAll,
+      authFetch: authFetchRevokeAll,
+    });
+    try {
+      await hB.tokenStore.setAccessToken(acctAJwt);
+
+      const delayedRevokeAllPromise = hB.authSessionManager.revokeAllSessionsAndLogout();
+      await signOutStartedPromise;
+
+      await hB.authSessionManager.completeSignInBootstrap({
+        tokens: {
+          accessToken: acctBJwt,
+          refreshToken: "rt-bravo-active-2",
+          tokenType: "bearer",
+          expiresIn: 3600,
+          expiresAtEpochSec: Math.floor(nowMs / 1000) + 3600,
+        },
+      });
+
+      releaseSignOut(new Response(null, { status: 204 }));
+      const revokeAllOutcome = await delayedRevokeAllPromise;
+
+      expect(revokeAllOutcome).toEqual({ status: "STALE_SESSION" });
+      expect(hB.wipeCalls).toEqual([
+        { targetAccountId: "acct-alpha-001", reason: "ACCOUNT_SWITCH" },
+      ]);
+      expect(await hB.tokenStore.getActiveAccountId()).toBe("acct-bravo-002");
+      expect(await hB.tokenStore.getAccessToken()).toBe(acctBJwt);
+      expect(await hB.tokenStore.getRefreshToken()).toBe("rt-bravo-active-2");
+    } finally {
+      await hB.cleanup();
+    }
+  });
+
+  it("P2 regression: upfront logout cleanup journal closes crash windows both before and after data wipe and recovers both phases on startup", async () => {
+    const nowMs = Date.parse("2026-12-04T12:00:00Z");
+    const apiFetchNoop = jest.fn(async () =>
+      jsonResponse(200, {
+        session_id: "sess-internal-1",
+        status: "REVOKED",
+        revoked_at: "2026-12-04T12:00:00Z",
+      })
+    ) as unknown as typeof fetch;
+    const authFetchNoop = jest.fn(async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+
+    // --- 3A: Crash RIGHT AFTER onWipeAccountData clears pending_wipe_journal.json, BEFORE clearSessionTokens() ---
+    const hPostWipeCrash = await createB4Harness({
+      initialNowMs: nowMs,
+      apiFetch: apiFetchNoop,
+      authFetch: authFetchNoop,
+    });
+    try {
+      let crashAfterDataWipe!: () => void;
+      const crashedPromise = new Promise<void>((r) => {
+        crashAfterDataWipe = r;
+      });
+      const origClearSessionTokens = hPostWipeCrash.tokenStore.clearSessionTokens.bind(
+        hPostWipeCrash.tokenStore
+      );
+      hPostWipeCrash.tokenStore.clearSessionTokens = () => {
+        // Simulate SIGKILL right after onWipeAccountData finished & cleared its wipe journal!
+        crashAfterDataWipe();
+        return new Promise<void>(() => {
+          // Process dies here before deleting any credentials.
+        });
+      };
+
+      void hPostWipeCrash.authSessionManager.logoutCurrentDevice();
+      await crashedPromise;
+
+      // Restore tokenStore for the cold-restarted process
+      hPostWipeCrash.tokenStore.clearSessionTokens = origClearSessionTokens;
+
+      // Verify state left on disk: pending_credential_cleanup.json IS ALREADY ON DISK,
+      // while all 3 credentials are still persisted in SecureTokenStore!
+      const cleanupRead = await readPendingCredentialCleanupFailClosed(hPostWipeCrash.fileSystem);
+      expect(cleanupRead.pending).toBe(true);
+      expect(cleanupRead.marker?.target_account_id).toBe(hPostWipeCrash.accountId);
+      expect(await hPostWipeCrash.tokenStore.getAccessToken()).not.toBeNull();
+      expect(await hPostWipeCrash.tokenStore.getRefreshToken()).not.toBeNull();
+
+      // Cold restart with SecureStore still failing -> MUST stay LOCKED (never READY!)
+      hPostWipeCrash.secureStore.failOnDeleteKey = "tp.auth.refresh_token";
+      let openedWhileBlocked = false;
+      const bootBlocked = await runFailClosedBootstrap({
+        fileSystem: hPostWipeCrash.fileSystem,
+        keyVault: hPostWipeCrash.keyVault,
+        tokenStore: hPostWipeCrash.tokenStore,
+        openProtectedStorage: async () => {
+          openedWhileBlocked = true;
+        },
+      });
+      expect(bootBlocked.status).toBe("LOCKED_REAUTH_REQUIRED");
+      expect(openedWhileBlocked).toBe(false);
+
+      // Cold restart once SecureStore works -> recovers credential deletion & clears marker!
+      hPostWipeCrash.secureStore.failOnDeleteKey = null;
+      const bootClean = await runFailClosedBootstrap({
+        fileSystem: hPostWipeCrash.fileSystem,
+        keyVault: hPostWipeCrash.keyVault,
+        tokenStore: hPostWipeCrash.tokenStore,
+      });
+      expect(bootClean.status).toBe("READY");
+      expect(bootClean.pendingCredentialCleanupAttempted).toBe(true);
+      expect(bootClean.pendingCredentialCleanupSucceeded).toBe(true);
+      expect(await hPostWipeCrash.tokenStore.getAccessToken()).toBeNull();
+      expect(await hPostWipeCrash.tokenStore.getRefreshToken()).toBeNull();
+      expect(await hPostWipeCrash.tokenStore.getActiveAccountId()).toBeNull();
+      expect((await readPendingCredentialCleanupFailClosed(hPostWipeCrash.fileSystem)).pending).toBe(
+        false
+      );
+    } finally {
+      await hPostWipeCrash.cleanup();
+    }
+
+    // --- 3B: Crash RIGHT AFTER pending_credential_cleanup.json is written, BEFORE onWipeAccountData starts ---
+    const hPreWipeCrash = await createB4Harness({
+      initialNowMs: nowMs,
+      apiFetch: apiFetchNoop,
+      authFetch: authFetchNoop,
+    });
+    try {
+      // Write an encrypted blob so vault dir + scope DEK + account KEK + dbkey all exist on disk!
+      await hPreWipeCrash.vault.writeEncryptedBlob({
+        scopeId: "trip:13131313-1313-4131-8131-131313131313",
+        keyEpoch: 1,
+        documentId: "pre-crash-blob",
+        content: new Uint8Array([9, 8, 7, 6]),
+      });
+      expect((await hPreWipeCrash.keyVault.listKeys()).some((k) => k.includes(hPreWipeCrash.vault.accountHash))).toBe(true);
+      expect((await hPreWipeCrash.fileSystem.getInfoAsync(hPreWipeCrash.vault.accountRootUri)).exists).toBe(true);
+
+      let crashBeforeWipe!: () => void;
+      const preWipeCrashed = new Promise<void>((r) => {
+        crashBeforeWipe = r;
+      });
+
+      const crashedManager = new AuthSessionManager({
+        authClient: hPreWipeCrash.authClient,
+        apiClient: hPreWipeCrash.apiClient,
+        tokenStore: hPreWipeCrash.tokenStore,
+        fileSystem: hPreWipeCrash.fileSystem,
+        nowMs: () => nowMs,
+        generateNonceHex: () => "deadbeef01",
+        getKnownAccountContext: async () => ({ accountId: hPreWipeCrash.accountId, sessionEpoch: 1 }),
+        onLockProtectedData: () => undefined,
+        onWipeAccountData: () => {
+          // Simulate SIGKILL right AFTER pending_credential_cleanup.json persisted, BEFORE wipe starts!
+          crashBeforeWipe();
+          return new Promise<void>(() => {
+            // Process dies before destroying any keys, files, or tokens.
+          });
+        },
+      });
+
+      void crashedManager.logoutCurrentDevice();
+      await preWipeCrashed;
+
+      // Verify BOTH account data AND credentials are still present on disk while cleanup intent IS durable!
+      const intent = await readPendingCredentialCleanupFailClosed(hPreWipeCrash.fileSystem);
+      expect(intent.pending).toBe(true);
+      expect(intent.marker?.target_account_id).toBe(hPreWipeCrash.accountId);
+      expect((await hPreWipeCrash.keyVault.listKeys()).some((k) => k.includes(hPreWipeCrash.vault.accountHash))).toBe(true);
+      expect(await hPreWipeCrash.tokenStore.getAccessToken()).not.toBeNull();
+
+      // Cold restart runFailClosedBootstrap() MUST recover BOTH Phase 1 (keys + vault files) AND Phase 2 (tokens)!
+      const recovered = await runFailClosedBootstrap({
+        fileSystem: hPreWipeCrash.fileSystem,
+        keyVault: hPreWipeCrash.keyVault,
+        tokenStore: hPreWipeCrash.tokenStore,
+      });
+      expect(recovered.status).toBe("READY");
+      expect(recovered.pendingCredentialCleanupAttempted).toBe(true);
+      expect(recovered.pendingCredentialCleanupSucceeded).toBe(true);
+      expect((await hPreWipeCrash.keyVault.listKeys()).filter((k) => k.includes(hPreWipeCrash.vault.accountHash))).toHaveLength(0);
+      expect((await hPreWipeCrash.fileSystem.getInfoAsync(hPreWipeCrash.vault.accountRootUri)).exists).toBe(false);
+      expect((await hPreWipeCrash.fileSystem.getInfoAsync(hPreWipeCrash.vault.cacheDirUri)).exists).toBe(false);
+      expect(await hPreWipeCrash.tokenStore.getAccessToken()).toBeNull();
+      expect(await hPreWipeCrash.tokenStore.getRefreshToken()).toBeNull();
+      expect(await hPreWipeCrash.tokenStore.getActiveAccountId()).toBeNull();
+      expect((await readPendingCredentialCleanupFailClosed(hPreWipeCrash.fileSystem)).pending).toBe(false);
+    } finally {
+      await hPreWipeCrash.cleanup();
     }
   });
 });
