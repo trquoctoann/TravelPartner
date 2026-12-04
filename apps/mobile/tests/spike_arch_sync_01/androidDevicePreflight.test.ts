@@ -156,7 +156,7 @@ describe("ARCH-01 Physical Android Preflight & Evidence Guard", () => {
     const valid = makeCompletePhysicalEvidence();
     expect(validatePhysicalDeviceEvidenceRecord(valid)).toEqual({ valid: true, errors: [] });
 
-    // Explicit owner scope amendment waiving TalkBack is accepted while keeping fontScale200 strict.
+    // Explicit owner scope amendment waiving TalkBack is accepted while keeping font scaling strict.
     expect(
       validatePhysicalDeviceEvidenceRecord({
         ...valid,
@@ -171,6 +171,38 @@ describe("ARCH-01 Physical Android Preflight & Evidence Guard", () => {
         talkBackRemovedByOwnerDecision: false,
       }).errors
     ).toContain("TALKBACK_SANITY_NOT_VERIFIED");
+
+    // Formalized OEM-maximum hardware font-scale acceptance (>= 1.45, e.g., Xiaomi HyperOS XXL)
+    // requires explicit acceptance and an observed scale >= 1.45; unaccepted or low scales fail closed.
+    expect(
+      validatePhysicalDeviceEvidenceRecord({
+        ...valid,
+        talkBackVerified: false,
+        talkBackRemovedByOwnerDecision: true,
+        fontScale200Verified: false,
+        fontScaleOemMaxVerified: true,
+        observedMaxFontScale: 1.45,
+        fontScaleOemCeilingAccepted: true,
+      })
+    ).toEqual({ valid: true, errors: [] });
+    expect(
+      validatePhysicalDeviceEvidenceRecord({
+        ...valid,
+        fontScale200Verified: false,
+        fontScaleOemMaxVerified: true,
+        observedMaxFontScale: 1.45,
+        fontScaleOemCeilingAccepted: false,
+      }).errors
+    ).toContain("FONT_SCALE_MAX_OR_200_NOT_VERIFIED");
+    expect(
+      validatePhysicalDeviceEvidenceRecord({
+        ...valid,
+        fontScale200Verified: false,
+        fontScaleOemMaxVerified: true,
+        observedMaxFontScale: 1.3,
+        fontScaleOemCeilingAccepted: true,
+      }).errors
+    ).toContain("FONT_SCALE_MAX_OR_200_NOT_VERIFIED");
 
     const hostOnly = validatePhysicalDeviceEvidenceRecord({
       ...valid,

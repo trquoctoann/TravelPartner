@@ -85,6 +85,9 @@ export interface PhysicalDeviceEvidenceRecord {
   readonly talkBackVerified: boolean;
   readonly talkBackRemovedByOwnerDecision?: boolean;
   readonly fontScale200Verified: boolean;
+  readonly fontScaleOemMaxVerified?: boolean;
+  readonly observedMaxFontScale?: number;
+  readonly fontScaleOemCeilingAccepted?: boolean;
 }
 
 export interface EvidenceValidationResult {
@@ -337,8 +340,14 @@ export function validatePhysicalDeviceEvidenceRecord(
   if (!record.talkBackVerified && !record.talkBackRemovedByOwnerDecision) {
     errors.push("TALKBACK_SANITY_NOT_VERIFIED");
   }
-  if (!record.fontScale200Verified) {
-    errors.push("FONT_SCALE_200_NOT_VERIFIED");
+  const oemMaxFontScaleAccepted =
+    record.fontScaleOemMaxVerified === true &&
+    record.fontScaleOemCeilingAccepted === true &&
+    typeof record.observedMaxFontScale === "number" &&
+    Number.isFinite(record.observedMaxFontScale) &&
+    record.observedMaxFontScale >= 1.45;
+  if (!record.fontScale200Verified && !oemMaxFontScaleAccepted) {
+    errors.push("FONT_SCALE_MAX_OR_200_NOT_VERIFIED");
   }
 
   return {

@@ -1106,6 +1106,22 @@ class MainActivity : ReactActivity() {
       errors: [],
     });
 
+    // Formalized Redmi HyperOS OEM-maximum (145%) acceptance record passes when explicitly accepted.
+    expect(
+      validateCombinedAndroidClosureEvidence({
+        ...completePhysicalRecord,
+        talkBackVerified: false,
+        talkBackRemovedByOwnerDecision: true,
+        fontScale200Verified: false,
+        fontScaleOemMaxVerified: true,
+        observedMaxFontScale: 1.45,
+        fontScaleOemCeilingAccepted: true,
+      })
+    ).toEqual({
+      valid: true,
+      errors: [],
+    });
+
     // Rejects PREBUILD_CONFIG_ONLY / HOST_JEST_ONLY / ANDROID_EMULATOR.
     for (const badMode of [
       "PREBUILD_CONFIG_ONLY",
