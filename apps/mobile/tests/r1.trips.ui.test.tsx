@@ -964,4 +964,172 @@ describe("R1.0-B5 Local-First Solo Trips, Sync States, and Conflict Resolution U
     );
     view.unmount();
   });
+
+  it("invalidates pending Save completion when Reload latest is pressed mid-save so newer typing is never overwritten", async () => {
+    const fixture = createTrackedFixture({ initialOffline: true });
+    await seedSignedInTokens(fixture);
+
+    const tripV1 = makeTestTripDto({
+      id: "trip-reload-save-race-1",
+      title: "Hanoi Initial",
+      destination_summary: "Hanoi, Vietnam",
+      notes: "Initial note",
+      base_currency: "VND",
+      expected_travelers: 1,
+      version: 1,
+      updated_at: "2026-12-04T01:00:00Z",
+    });
+    const tripV2 = makeTestTripDto({
+      ...tripV1,
+      title: "Hanoi Remote v2",
+      notes: "Remote v2 note",
+      version: 2,
+      updated_at: "2026-12-04T02:00:00Z",
+    });
+
+    await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "101:1",
+        changes: [makeUpsertSyncChange(tripV1, 1)],
+      });
+    });
+
+    fixture.apiClient.pullSyncChanges
+      .mockResolvedValueOnce({
+        protocol_version: 1,
+        changes: [makeUpsertSyncChange(tripV2, 2, "op-remote-reload-v2")],
+        next_cursor: "102:2",
+        entitlement_events: [],
+        next_control_cursor: ZERO_CURSOR,
+        has_more: false,
+        server_time: "2026-12-04T02:00:00Z",
+      })
+      .mockResolvedValue({
+        protocol_version: 1,
+        changes: [],
+        next_cursor: "102:2",
+        entitlement_events: [],
+        next_control_cursor: ZERO_CURSOR,
+        has_more: false,
+        server_time: "2026-12-04T02:00:01Z",
+      });
+
+    const submittedPatches: Record<string, unknown>[] = [];
+    let releaseFirstSave: (() => void) | null = null;
+    let firstSaveStarted = false;
+
+    const gatedOpenAccountStorage: typeof fixture.openAccountStorage = async (accountId) => {
+      const opened = await fixture.openAccountStorage(accountId);
+      const originalQueueUpdate = opened.store.queueUpdateTrip.bind(opened.store);
+      opened.store.queueUpdateTrip = async (params) => {
+        submittedPatches.push({ ...params.patch });
+        if (!firstSaveStarted) {
+          firstSaveStarted = true;
+          await new Promise<void>((resolve) => {
+            releaseFirstSave = resolve;
+          });
+        }
+        return originalQueueUpdate(params);
+      };
+      return opened;
+    };
+
+    const view = render(
+      <AppProviders
+        config={TEST_MOBILE_CONFIG}
+        apiClient={fixture.apiClient}
+        authClient={fixture.authClient}
+        tokenStore={fixture.tokenStore}
+        keyVault={fixture.keyVault}
+        fileSystem={fixture.fileSystem}
+        cipher={fixture.cipher}
+        localDb={fixture.localDb}
+        connectivityMonitor={fixture.connectivityMonitor}
+        queryClient={createTestQueryClient()}
+        openAccountStorage={gatedOpenAccountStorage}
+        wipeAccountStorage={fixture.wipeAccountStorage}
+      >
+        <MiniTripsApp />
+      </AppProviders>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("trip-card-trip-reload-save-race-1")).toBeTruthy();
+    });
+    fireEvent.press(screen.getByTestId("trip-card-trip-reload-save-race-1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("trip-detail-screen")).toBeTruthy();
+      expect(screen.getByTestId("trip-detail-title-input").props.value).toBe("Hanoi Initial");
+    });
+
+    // 1. Edit title while offline, then reconnect so remote v2 arrives and displays "Load latest version"
+    fireEvent.changeText(screen.getByTestId("trip-detail-title-input"), "Hanoi Updated Title");
+    act(() => {
+      fixture.connectivityMonitor.setOffline(false);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("trip-detail-remote-update-banner")).toBeTruthy();
+    });
+    // Stay offline for the save so local queue completes cleanly without racing remote push
+    act(() => {
+      fixture.connectivityMonitor.setOffline(true);
+    });
+
+    // 2. Start Save (gated asynchronously)
+    fireEvent.press(screen.getByTestId("trip-detail-save-button"));
+    await waitFor(() => {
+      expect(firstSaveStarted).toBe(true);
+      expect(screen.getByTestId("trip-detail-save-button").props.accessibilityState?.busy).toBe(
+        true
+      );
+    });
+
+    // 3. Press "Load latest version" while Save is pending, then type a newer title (single edit)
+    fireEvent.press(screen.getByLabelText("Load latest version"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("trip-detail-remote-update-banner")).toBeNull();
+      expect(screen.getByTestId("trip-detail-title-input").props.value).toBe("Hanoi Remote v2");
+    });
+
+    fireEvent.changeText(
+      screen.getByTestId("trip-detail-title-input"),
+      "New title typed after Reload"
+    );
+    expect(screen.getByTestId("trip-detail-title-input").props.value).toBe(
+      "New title typed after Reload"
+    );
+
+    // 4. Complete the pending Save -> newer title MUST NOT be overwritten and MUST stay dirty!
+    act(() => {
+      releaseFirstSave?.();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("trip-detail-save-button").props.accessibilityState?.busy).toBe(
+        false
+      );
+    });
+
+    expect(screen.getByTestId("trip-detail-title-input").props.value).toBe(
+      "New title typed after Reload"
+    );
+
+    // 5. Subsequent Save submits ONLY the newer title typed after Reload!
+    fireEvent.press(screen.getByTestId("trip-detail-save-button"));
+    await waitFor(() => {
+      expect(submittedPatches.length).toBe(2);
+      expect(screen.getByTestId("trip-detail-save-button").props.accessibilityState?.busy).toBe(
+        false
+      );
+    });
+    expect(submittedPatches).toEqual([
+      { title: "Hanoi Updated Title" },
+      { title: "New title typed after Reload" },
+    ]);
+    expect(screen.getByTestId("trip-detail-title-input").props.value).toBe(
+      "New title typed after Reload"
+    );
+    view.unmount();
+  });
 });

@@ -104,12 +104,30 @@ export function TripDetailScreen({
   const dirtyFieldsRef = useRef<DirtyFieldMap>(EMPTY_DIRTY_FIELDS);
   dirtyFieldsRef.current = dirtyFields;
 
-  // Monotonic per-field edit revisions so completing an async Save clears only fields
-  // unchanged since submission and preserves any typing entered while Save was pending.
+  // Strictly monotonic per-field edit revisions + form generation epoch so neither Reload
+  // nor switching trips can reuse a submitted revision or allow a stale Save to overwrite edits.
+  const nextRevisionSeqRef = useRef(0);
   const editRevRef = useRef<FieldRevisionMap>(ZERO_FIELD_REVISIONS);
+  const formEpochRef = useRef(0);
   const latestTripVersionRef = useRef<number | null>(trip?.version ?? null);
   latestTripVersionRef.current = trip?.version ?? null;
   const remoteArrivedDuringSaveRef = useRef(false);
+
+  const nextRevision = (): number => {
+    nextRevisionSeqRef.current += 1;
+    return nextRevisionSeqRef.current;
+  };
+
+  const bumpAllFieldRevisions = (): void => {
+    const rev = nextRevision();
+    editRevRef.current = {
+      title: rev,
+      destination: rev,
+      baseCurrency: rev,
+      travelersText: rev,
+      notes: rev,
+    };
+  };
 
   const baselineRef = useRef<{
     tripId: string | null;
@@ -134,7 +152,7 @@ export function TripDetailScreen({
   const updateField = (key: TripFormFieldKey, value: string): void => {
     editRevRef.current = {
       ...editRevRef.current,
-      [key]: editRevRef.current[key] + 1,
+      [key]: nextRevision(),
     };
     const nextForm: TripFormSnapshot = { ...formRef.current, [key]: value };
     formRef.current = nextForm;
@@ -154,10 +172,11 @@ export function TripDetailScreen({
     const incoming = tripToFormSnapshot(trip);
     const baseline = baselineRef.current;
 
-    // Different trip selected (or initial hydration from null): load cleanly.
+    // Different trip selected (or initial hydration from null): load cleanly & invalidate in-flight saves.
     if (baseline.tripId !== trip.id) {
+      formEpochRef.current += 1;
+      bumpAllFieldRevisions();
       baselineRef.current = { tripId: trip.id, version: trip.version, snapshot: incoming };
-      editRevRef.current = ZERO_FIELD_REVISIONS;
       formRef.current = incoming;
       setForm(incoming);
       dirtyFieldsRef.current = EMPTY_DIRTY_FIELDS;
@@ -236,9 +255,10 @@ export function TripDetailScreen({
   }
 
   const handleReloadLatest = (): void => {
+    formEpochRef.current += 1;
+    bumpAllFieldRevisions();
     const latest = tripToFormSnapshot(trip);
     baselineRef.current = { tripId: trip.id, version: trip.version, snapshot: latest };
-    editRevRef.current = ZERO_FIELD_REVISIONS;
     formRef.current = latest;
     setForm(latest);
     dirtyFieldsRef.current = EMPTY_DIRTY_FIELDS;
@@ -278,6 +298,8 @@ export function TripDetailScreen({
       return;
     }
 
+    const submittedEpoch = formEpochRef.current;
+    const submittedTripId = trip.id;
     const submittedRevs: FieldRevisionMap = { ...editRevRef.current };
     const dirtyAtSubmit = dirtyFieldsRef.current;
     const hasDirty = FORM_FIELD_KEYS.some((key) => dirtyAtSubmit[key]);
@@ -319,7 +341,13 @@ export function TripDetailScreen({
     savingRef.current = true;
     setSaving(true);
     try {
-      await updateTripLocalFirst(trip.id, patch);
+      await updateTripLocalFirst(submittedTripId, patch);
+
+      // If Reload latest or a trip change occurred while Save was pending, invalidate this
+      // completion so newer typing can never be overwritten or marked clean.
+      if (formEpochRef.current !== submittedEpoch) {
+        return;
+      }
 
       // Preserve any field edited AFTER submission (keep dirty) AND any untouched field
       // updated by background sync during save; clear only fields at the saved revision.
