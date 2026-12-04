@@ -20,6 +20,14 @@ import { isSupportedCurrency, mapSyncBadgeToStatus, parseExpectedTravelers } fro
 
 type TripFormFieldKey = "title" | "destination" | "baseCurrency" | "travelersText" | "notes";
 
+const FORM_FIELD_KEYS: readonly TripFormFieldKey[] = [
+  "title",
+  "destination",
+  "baseCurrency",
+  "travelersText",
+  "notes",
+];
+
 interface TripFormSnapshot {
   readonly title: string;
   readonly destination: string;
@@ -29,6 +37,7 @@ interface TripFormSnapshot {
 }
 
 type DirtyFieldMap = Readonly<Record<TripFormFieldKey, boolean>>;
+type FieldRevisionMap = Readonly<Record<TripFormFieldKey, number>>;
 
 const EMPTY_DIRTY_FIELDS: DirtyFieldMap = {
   title: false,
@@ -36,6 +45,14 @@ const EMPTY_DIRTY_FIELDS: DirtyFieldMap = {
   baseCurrency: false,
   travelersText: false,
   notes: false,
+};
+
+const ZERO_FIELD_REVISIONS: FieldRevisionMap = {
+  title: 0,
+  destination: 0,
+  baseCurrency: 0,
+  travelersText: 0,
+  notes: 0,
 };
 
 function tripToFormSnapshot(trip: VisibleTripView | null): TripFormSnapshot {
@@ -87,6 +104,13 @@ export function TripDetailScreen({
   const dirtyFieldsRef = useRef<DirtyFieldMap>(EMPTY_DIRTY_FIELDS);
   dirtyFieldsRef.current = dirtyFields;
 
+  // Monotonic per-field edit revisions so completing an async Save clears only fields
+  // unchanged since submission and preserves any typing entered while Save was pending.
+  const editRevRef = useRef<FieldRevisionMap>(ZERO_FIELD_REVISIONS);
+  const latestTripVersionRef = useRef<number | null>(trip?.version ?? null);
+  latestTripVersionRef.current = trip?.version ?? null;
+  const remoteArrivedDuringSaveRef = useRef(false);
+
   const baselineRef = useRef<{
     tripId: string | null;
     version: number | null;
@@ -108,19 +132,18 @@ export function TripDetailScreen({
   const [deleting, setDeleting] = useState(false);
 
   const updateField = (key: TripFormFieldKey, value: string): void => {
-    setForm((prev) => {
-      const next = { ...prev, [key]: value };
-      formRef.current = next;
-      return next;
-    });
-    setDirtyFields((prev) => {
-      if (prev[key]) {
-        return prev;
-      }
-      const next = { ...prev, [key]: true };
-      dirtyFieldsRef.current = next;
-      return next;
-    });
+    editRevRef.current = {
+      ...editRevRef.current,
+      [key]: editRevRef.current[key] + 1,
+    };
+    const nextForm: TripFormSnapshot = { ...formRef.current, [key]: value };
+    formRef.current = nextForm;
+    setForm(nextForm);
+    if (!dirtyFieldsRef.current[key]) {
+      const nextDirty: DirtyFieldMap = { ...dirtyFieldsRef.current, [key]: true };
+      dirtyFieldsRef.current = nextDirty;
+      setDirtyFields(nextDirty);
+    }
   };
 
   useEffect(() => {
@@ -134,6 +157,7 @@ export function TripDetailScreen({
     // Different trip selected (or initial hydration from null): load cleanly.
     if (baseline.tripId !== trip.id) {
       baselineRef.current = { tripId: trip.id, version: trip.version, snapshot: incoming };
+      editRevRef.current = ZERO_FIELD_REVISIONS;
       formRef.current = incoming;
       setForm(incoming);
       dirtyFieldsRef.current = EMPTY_DIRTY_FIELDS;
@@ -149,7 +173,7 @@ export function TripDetailScreen({
     }
 
     const dirty = dirtyFieldsRef.current;
-    const hasDirty = Object.values(dirty).some(Boolean);
+    const hasDirty = FORM_FIELD_KEYS.some((key) => dirty[key]);
 
     // If no unsaved edits exist, adopt incoming synced values cleanly.
     if (!hasDirty) {
@@ -160,8 +184,13 @@ export function TripDetailScreen({
       return;
     }
 
-    // Ignore updates triggered by the user's own save/ACK whose content matches baseline or form.
-    if (savingRef.current || !fieldsChanged || snapshotsEqual(incoming, formRef.current)) {
+    // Ignore local refresh triggered by the user's own pending Save (same server version),
+    // or server ACK whose content matches baseline/form verbatim.
+    if (
+      (savingRef.current && !versionChanged) ||
+      !fieldsChanged ||
+      snapshotsEqual(incoming, formRef.current)
+    ) {
       baselineRef.current = { tripId: trip.id, version: trip.version, snapshot: incoming };
       return;
     }
@@ -177,6 +206,9 @@ export function TripDetailScreen({
     baselineRef.current = { tripId: trip.id, version: trip.version, snapshot: incoming };
     formRef.current = merged;
     setForm(merged);
+    if (savingRef.current) {
+      remoteArrivedDuringSaveRef.current = true;
+    }
     setRemoteUpdateVersion(trip.version);
   }, [
     trip?.id,
@@ -206,6 +238,7 @@ export function TripDetailScreen({
   const handleReloadLatest = (): void => {
     const latest = tripToFormSnapshot(trip);
     baselineRef.current = { tripId: trip.id, version: trip.version, snapshot: latest };
+    editRevRef.current = ZERO_FIELD_REVISIONS;
     formRef.current = latest;
     setForm(latest);
     dirtyFieldsRef.current = EMPTY_DIRTY_FIELDS;
@@ -219,11 +252,15 @@ export function TripDetailScreen({
   };
 
   const handleSave = async (): Promise<void> => {
+    if (savingRef.current) {
+      return;
+    }
     setSubmitError(null);
-    const trimmedTitle = form.title.trim();
-    const trimmedDest = form.destination.trim();
-    const normalizedCurrency = form.baseCurrency.trim().toUpperCase();
-    const parsedTravelers = parseExpectedTravelers(form.travelersText);
+    const snapshotAtSubmit = formRef.current;
+    const trimmedTitle = snapshotAtSubmit.title.trim();
+    const trimmedDest = snapshotAtSubmit.destination.trim();
+    const normalizedCurrency = snapshotAtSubmit.baseCurrency.trim().toUpperCase();
+    const parsedTravelers = parseExpectedTravelers(snapshotAtSubmit.travelersText);
 
     setTitleError(trimmedTitle.length > 0 ? null : t("trips.validationTitleRequired"));
     setDestError(trimmedDest.length > 0 ? null : t("trips.validationDestinationRequired"));
@@ -241,42 +278,100 @@ export function TripDetailScreen({
       return;
     }
 
-    const dirty = dirtyFieldsRef.current;
-    const hasDirty = Object.values(dirty).some(Boolean);
+    const submittedRevs: FieldRevisionMap = { ...editRevRef.current };
+    const dirtyAtSubmit = dirtyFieldsRef.current;
+    const hasDirty = FORM_FIELD_KEYS.some((key) => dirtyAtSubmit[key]);
     const patch: SyncTripCommandPayloadDto = hasDirty
       ? {
-          ...(dirty.title ? { title: trimmedTitle } : {}),
-          ...(dirty.destination ? { destination_summary: trimmedDest } : {}),
-          ...(dirty.baseCurrency ? { base_currency: normalizedCurrency } : {}),
-          ...(dirty.travelersText ? { expected_travelers: parsedTravelers } : {}),
-          ...(dirty.notes ? { notes: form.notes } : {}),
+          ...(dirtyAtSubmit.title ? { title: trimmedTitle } : {}),
+          ...(dirtyAtSubmit.destination ? { destination_summary: trimmedDest } : {}),
+          ...(dirtyAtSubmit.baseCurrency ? { base_currency: normalizedCurrency } : {}),
+          ...(dirtyAtSubmit.travelersText ? { expected_travelers: parsedTravelers } : {}),
+          ...(dirtyAtSubmit.notes ? { notes: snapshotAtSubmit.notes } : {}),
         }
       : {
           title: trimmedTitle,
           destination_summary: trimmedDest,
           base_currency: normalizedCurrency,
           expected_travelers: parsedTravelers,
-          notes: form.notes,
+          notes: snapshotAtSubmit.notes,
         };
 
-    const nextSnapshot: TripFormSnapshot = {
+    const submittedSnapshot: TripFormSnapshot = {
       title: trimmedTitle,
       destination: trimmedDest,
       baseCurrency: normalizedCurrency,
       travelersText: String(parsedTravelers),
-      notes: form.notes,
+      notes: snapshotAtSubmit.notes,
     };
 
+    const submittedField: DirtyFieldMap = hasDirty
+      ? dirtyAtSubmit
+      : {
+          title: true,
+          destination: true,
+          baseCurrency: true,
+          travelersText: true,
+          notes: true,
+        };
+
+    remoteArrivedDuringSaveRef.current = false;
     savingRef.current = true;
     setSaving(true);
     try {
       await updateTripLocalFirst(trip.id, patch);
-      baselineRef.current = { tripId: trip.id, version: trip.version, snapshot: nextSnapshot };
-      formRef.current = nextSnapshot;
-      setForm(nextSnapshot);
-      dirtyFieldsRef.current = EMPTY_DIRTY_FIELDS;
-      setDirtyFields(EMPTY_DIRTY_FIELDS);
-      setRemoteUpdateVersion(null);
+
+      // Preserve any field edited AFTER submission (keep dirty) AND any untouched field
+      // updated by background sync during save; clear only fields at the saved revision.
+      const currentForm = formRef.current;
+      const currentRevs = editRevRef.current;
+      const prevBaseline = baselineRef.current;
+      const resolvePostSaveField = (key: TripFormFieldKey): string => {
+        if (currentRevs[key] !== submittedRevs[key]) {
+          return currentForm[key];
+        }
+        return submittedField[key] ? submittedSnapshot[key] : currentForm[key];
+      };
+      const preservedForm: TripFormSnapshot = {
+        title: resolvePostSaveField("title"),
+        destination: resolvePostSaveField("destination"),
+        baseCurrency: resolvePostSaveField("baseCurrency"),
+        travelersText: resolvePostSaveField("travelersText"),
+        notes: resolvePostSaveField("notes"),
+      };
+      const preservedDirty: DirtyFieldMap = {
+        title: currentRevs.title !== submittedRevs.title,
+        destination: currentRevs.destination !== submittedRevs.destination,
+        baseCurrency: currentRevs.baseCurrency !== submittedRevs.baseCurrency,
+        travelersText: currentRevs.travelersText !== submittedRevs.travelersText,
+        notes: currentRevs.notes !== submittedRevs.notes,
+      };
+      const nextBaselineSnapshot: TripFormSnapshot = {
+        title: submittedField.title ? submittedSnapshot.title : prevBaseline.snapshot.title,
+        destination: submittedField.destination
+          ? submittedSnapshot.destination
+          : prevBaseline.snapshot.destination,
+        baseCurrency: submittedField.baseCurrency
+          ? submittedSnapshot.baseCurrency
+          : prevBaseline.snapshot.baseCurrency,
+        travelersText: submittedField.travelersText
+          ? submittedSnapshot.travelersText
+          : prevBaseline.snapshot.travelersText,
+        notes: submittedField.notes ? submittedSnapshot.notes : prevBaseline.snapshot.notes,
+      };
+
+      baselineRef.current = {
+        tripId: trip.id,
+        version: latestTripVersionRef.current ?? trip.version,
+        snapshot: nextBaselineSnapshot,
+      };
+      formRef.current = preservedForm;
+      setForm(preservedForm);
+      dirtyFieldsRef.current = preservedDirty;
+      setDirtyFields(preservedDirty);
+      if (!remoteArrivedDuringSaveRef.current) {
+        setRemoteUpdateVersion(null);
+      }
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : t("shell.errorTitle"));
     } finally {

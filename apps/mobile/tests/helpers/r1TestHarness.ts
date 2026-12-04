@@ -608,3 +608,34 @@ export function createR1TestFixture(options?: {
     cleanup,
   };
 }
+
+export interface ActWarningGuard {
+  readonly assertNoActWarnings: () => void;
+  readonly restore: () => void;
+}
+
+/**
+ * Intercepts `console.error` during RNTL tests and fails immediately if any React
+ * `not wrapped in act(...)` warning is emitted, while forwarding all other errors unchanged.
+ */
+export function installActWarningGuard(): ActWarningGuard {
+  const originalError = console.error;
+  const actWarnings: string[] = [];
+  const spy = jest.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    const rendered = args.map((item) => String(item)).join(" ");
+    if (rendered.includes("not wrapped in act(")) {
+      actWarnings.push(rendered);
+      return;
+    }
+    originalError(...args);
+  });
+
+  return {
+    assertNoActWarnings: () => {
+      expect(actWarnings).toEqual([]);
+    },
+    restore: () => {
+      spy.mockRestore();
+    },
+  };
+}

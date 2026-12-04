@@ -3,7 +3,11 @@ import { notifyManager, QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 
 import HomeRoute from "../app/index";
-import { AppProviders } from "@/bootstrap/providers";
+import {
+  AppProviders,
+  type AppRuntimeContextValue,
+  useAppRuntime,
+} from "@/bootstrap/providers";
 import { AccountSessionsScreen } from "@/features/account/screens/AccountSessionsScreen";
 import { ProtectedRouteGate } from "@/features/auth/components/ProtectedRouteGate";
 import {
@@ -23,13 +27,17 @@ import {
 } from "@/platform/security/startupBootstrap";
 
 import {
+  type ActWarningGuard,
   createR1TestFixture,
+  installActWarningGuard,
   makeDefaultBootstrapResponse,
   makeFreshAuthTokens,
   makeTestJwt,
+  makeTestTripDto,
   type R1TestRuntimeFixture,
   TEST_MOBILE_CONFIG,
 } from "./helpers/r1TestHarness";
+import { tripScopeId } from "@/platform/sync/cursor";
 
 const mockRouterPush = jest.fn();
 const mockRouterReplace = jest.fn();
@@ -81,11 +89,22 @@ function createTestQueryClient(): QueryClient {
   });
 }
 
+function RuntimeObserver({
+  onUpdate,
+}: {
+  readonly onUpdate: (runtime: AppRuntimeContextValue) => void;
+}): null {
+  const runtime = useAppRuntime();
+  onUpdate(runtime);
+  return null;
+}
+
 function renderWithRuntime(
   fixture: R1TestRuntimeFixture,
   ui: React.ReactNode
-): ReturnType<typeof render> {
-  return render(
+): ReturnType<typeof render> & { readonly getRuntime: () => AppRuntimeContextValue } {
+  let latestRuntime: AppRuntimeContextValue | null = null;
+  const rendered = render(
     <AppProviders
       config={TEST_MOBILE_CONFIG}
       apiClient={fixture.apiClient}
@@ -100,13 +119,27 @@ function renderWithRuntime(
       openAccountStorage={fixture.openAccountStorage}
       wipeAccountStorage={fixture.wipeAccountStorage}
     >
+      <RuntimeObserver
+        onUpdate={(runtime) => {
+          latestRuntime = runtime;
+        }}
+      />
       {ui}
     </AppProviders>
   );
+  return Object.assign(rendered, {
+    getRuntime: () => {
+      if (!latestRuntime) {
+        throw new Error("AppRuntimeContext has not been observed yet.");
+      }
+      return latestRuntime;
+    },
+  });
 }
 
 describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions UI", () => {
   let activeFixtures: R1TestRuntimeFixture[] = [];
+  let actGuard: ActWarningGuard | null = null;
 
   const createTrackedFixture = (
     options?: Parameters<typeof createR1TestFixture>[0]
@@ -123,6 +156,7 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
     mockLinkingInitialUrl = null;
     mockLinkingListeners.clear();
     clearPendingRecoveryToken();
+    actGuard = installActWarningGuard();
   });
 
   afterEach(async () => {
@@ -132,6 +166,13 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
     for (const f of toCleanup) {
       await f.cleanup();
     }
+    const guard = actGuard;
+    actGuard = null;
+    try {
+      guard?.assertNoActWarnings();
+    } finally {
+      guard?.restore();
+    }
   });
 
   it("validates SignInScreen inputs, maps invalid credentials, guards offline submit, and signs in into TripsListScreen", async () => {
@@ -140,10 +181,11 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
       new AuthProviderError("INVALID_CREDENTIALS", "Invalid login credentials", { status: 400 })
     );
 
-    renderWithRuntime(fixture, <HomeRoute />);
+    const view = renderWithRuntime(fixture, <HomeRoute />);
 
     await waitFor(() => {
       expect(screen.getByTestId("sign-in-screen")).toBeTruthy();
+      expect(view.getRuntime().authLockState).toBe("READY");
     });
 
     // Empty form validation
@@ -188,12 +230,12 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
     await waitFor(() => {
       expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
       expect(fixture.apiClient.pullSyncChanges).toHaveBeenCalled();
-      expect(screen.getByTestId("trips-sync-now-button").props.accessibilityState?.busy).toBe(
-        false
-      );
+      expect(view.getRuntime().lastSyncResult?.status).toBe("OK");
+      expect(view.getRuntime().isSyncing).toBe(false);
     });
     expect(fixture.apiClient.bootstrapAccount).toHaveBeenCalledTimes(1);
     expect(screen.getByText("No Solo Trips yet")).toBeTruthy();
+    view.unmount();
   });
 
   it("handles SignUpScreen validation, duplicate email, weak password, email-confirmation-pending, and immediate sign-up", async () => {
@@ -213,10 +255,11 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
         email: "newuser@example.com",
       });
 
-    renderWithRuntime(fixture, <SignUpScreen onSignedUp={onSignedUp} />);
+    const view = renderWithRuntime(fixture, <SignUpScreen onSignedUp={onSignedUp} />);
 
     await waitFor(() => {
       expect(screen.getByTestId("sign-up-screen")).toBeTruthy();
+      expect(view.getRuntime().authLockState).toBe("READY");
     });
 
     fireEvent.changeText(screen.getByTestId("sign-up-email-input"), "existing@example.com");
@@ -249,6 +292,7 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
     const recoverView = renderWithRuntime(fixture, <RecoverPasswordScreen />);
     await waitFor(() => {
       expect(screen.getByTestId("recover-password-screen")).toBeTruthy();
+      expect(recoverView.getRuntime().authLockState).toBe("READY");
     });
     fireEvent.changeText(screen.getByTestId("recover-email-input"), "linh@example.com");
     fireEvent.press(screen.getByTestId("recover-submit-button"));
@@ -265,13 +309,15 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
     await waitFor(() => {
       expect(screen.getByTestId("reset-missing-token-banner")).toBeTruthy();
       expect(screen.getByText("Recovery link required")).toBeTruthy();
+      expect(missingTokenView.getRuntime().authLockState).toBe("READY");
     });
     missingTokenView.unmount();
 
     // Full deep-link flow through HomeRoute (ProtectedRouteGate)
-    renderWithRuntime(fixture, <HomeRoute />);
+    const homeView = renderWithRuntime(fixture, <HomeRoute />);
     await waitFor(() => {
       expect(screen.getByTestId("sign-in-screen")).toBeTruthy();
+      expect(homeView.getRuntime().authLockState).toBe("READY");
     });
 
     // Deliver travelpartner://auth/callback recovery URL via expo-linking
@@ -348,10 +394,30 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
       },
     });
 
-    renderWithRuntime(fixture, <HomeRoute />);
+    fixture.apiClient.executeSyncCommand.mockImplementation(async (body) => ({
+      operation_id: body.operation_id,
+      entity_id: body.entity_id,
+      scope_id: tripScopeId(body.entity_id),
+      version: 1,
+      change_seq: 1,
+      applied_at: "2026-12-04T04:00:00Z",
+      replayed: false,
+      deleted_at: null,
+      server_trip: makeTestTripDto({
+        id: body.entity_id,
+        title: body.payload?.title ?? "Top Secret Kyoto Draft",
+        destination_summary: body.payload?.destination_summary ?? "Private Gion Ryokan",
+        notes: body.payload?.notes ?? "",
+        base_currency: body.payload?.base_currency ?? "JPY",
+        version: 1,
+      }),
+    }));
+
+    const view = renderWithRuntime(fixture, <HomeRoute />);
 
     await waitFor(() => {
       expect(screen.getByTestId("locked-reauth-screen")).toBeTruthy();
+      expect(view.getRuntime().authLockState).toBe("LOCKED_REAUTH_REQUIRED");
     });
 
     // SQLCipher/SQLite MUST NOT have been opened while locked
@@ -370,6 +436,9 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
     act(() => {
       fixture.connectivityMonitor.setOffline(false);
     });
+    await waitFor(() => {
+      expect(view.getRuntime().isOffline).toBe(false);
+    });
     fireEvent.changeText(screen.getByTestId("locked-reauth-email-input"), "linh@example.com");
     fireEvent.changeText(screen.getByTestId("locked-reauth-password-input"), "StrongPass!2026");
     fireEvent.press(screen.getByTestId("locked-reauth-submit-button"));
@@ -377,11 +446,11 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
     await waitFor(() => {
       expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
       expect(screen.getByText("Top Secret Kyoto Draft")).toBeTruthy();
-      expect(screen.getByTestId("trips-sync-now-button").props.accessibilityState?.busy).toBe(
-        false
-      );
+      expect(view.getRuntime().lastSyncResult?.status).toBe("OK");
+      expect(view.getRuntime().isSyncing).toBe(false);
     });
     expect(fixture.getOpenCallCount()).toBe(1);
+    view.unmount();
   });
 
   it("handles corrupt auth_lock_marker.json fail-closed and allows unconditional offline Wipe Local Data & Sign Out", async () => {
@@ -459,12 +528,14 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
     gatedView.unmount();
 
     // DiagnosticsScreen must skip /api/v1/me and show locked SQLite + Auth notices
-    renderWithRuntime(fixture, <DiagnosticsScreen />);
+    const diagView = renderWithRuntime(fixture, <DiagnosticsScreen />);
     await waitFor(() => {
       expect(screen.getByTestId("diagnostics-auth-locked")).toBeTruthy();
       expect(screen.getByTestId("diagnostics-sqlite-locked")).toBeTruthy();
+      expect(fixture.apiClient.checkBackendStatus).toHaveBeenCalled();
     });
     expect(fixture.apiClient.getCurrentPrincipal).not.toHaveBeenCalled();
+    diagView.unmount();
   });
 
   it("renders AccountSessionsScreen online/error/offline states, revokes another device, and supports offline logout & revoke-all", async () => {
@@ -546,18 +617,19 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
       });
 
     const onSignedOut = jest.fn();
-    renderWithRuntime(
+    const sessionsView = renderWithRuntime(
       fixture,
       <ProtectedRouteGate>
         <AccountSessionsScreen onSignedOut={onSignedOut} />
       </ProtectedRouteGate>
     );
 
-    // Cached profile + error state with Retry
+    // Cached profile + error state with Retry (and wait for initial foreground sync to settle)
     await waitFor(() => {
       expect(screen.getByTestId("account-sessions-screen")).toBeTruthy();
       expect(screen.getByText("Display name: Linh Nguyen")).toBeTruthy();
       expect(screen.getByTestId("sessions-load-error-banner")).toBeTruthy();
+      expect(sessionsView.getRuntime().lastSyncResult).not.toBeNull();
     });
 
     // Retry loads active sessions
@@ -591,7 +663,8 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
       screen.getByTestId("sessions-logout-current-button").props.accessibilityState?.disabled
     ).toBe(false);
 
-    // Back online -> Sign out all devices calls revokeAllAccountSessions & signs out
+    // Back online -> wait for reconnect sync to settle, then Sign out all devices
+    const pullCountBeforeOnline = fixture.apiClient.pullSyncChanges.mock.calls.length;
     act(() => {
       fixture.connectivityMonitor.setOffline(false);
     });
@@ -599,6 +672,9 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
       expect(
         screen.getByTestId("sessions-revoke-all-button").props.accessibilityState?.disabled
       ).toBe(false);
+      expect(fixture.apiClient.pullSyncChanges.mock.calls.length).toBeGreaterThan(
+        pullCountBeforeOnline
+      );
     });
     fireEvent.press(screen.getByTestId("sessions-revoke-all-button"));
 
@@ -606,7 +682,9 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
       expect(fixture.apiClient.revokeAllAccountSessions).toHaveBeenCalledTimes(1);
       expect(onSignedOut).toHaveBeenCalledTimes(1);
       expect(screen.getByTestId("sign-in-screen")).toBeTruthy();
+      expect(sessionsView.getRuntime().sessionPhase).toBe("SIGNED_OUT");
     });
+    sessionsView.unmount();
   });
 
   it("displays revoked-session notice on SignInScreen when remote sync detects SESSION_REVOKED", async () => {
@@ -629,7 +707,7 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
       })
     );
 
-    renderWithRuntime(fixture, <HomeRoute />);
+    const revokedView = renderWithRuntime(fixture, <HomeRoute />);
 
     await waitFor(() => {
       expect(screen.getByTestId("sign-in-screen")).toBeTruthy();
@@ -640,6 +718,7 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
     // Dismissing notice removes banner
     fireEvent.press(screen.getByLabelText("Dismiss"));
     expect(screen.queryByTestId("sign-in-revoked-banner")).toBeNull();
+    revokedView.unmount();
   });
 
   it("locks and hides all private Trips and Account PII when SESSION_REVOKED cleanup fails (wipe error or SecureStore delete failure)", async () => {
@@ -742,7 +821,7 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
       })
     );
 
-    renderWithRuntime(
+    const credFailView = renderWithRuntime(
       fixtureCredFail,
       <ProtectedRouteGate>
         <AccountSessionsScreen />
@@ -754,14 +833,16 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
     });
     expect(screen.queryByTestId("account-sessions-screen")).toBeNull();
     expect(JSON.stringify(screen.toJSON())).not.toContain("Secret Sessions Profile PII");
+    credFailView.unmount();
   });
 
   it("clears recoveryAccessToken when cancelling password reset so ProtectedRouteGate returns to SignInScreen instead of reopening ResetPasswordScreen", async () => {
     const fixture = createTrackedFixture();
-    renderWithRuntime(fixture, <HomeRoute />);
+    const view = renderWithRuntime(fixture, <HomeRoute />);
 
     await waitFor(() => {
       expect(screen.getByTestId("sign-in-screen")).toBeTruthy();
+      expect(view.getRuntime().authLockState).toBe("READY");
     });
 
     // Receive recovery deep link

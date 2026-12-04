@@ -48,7 +48,9 @@ import {
 import { en } from "@/i18n/en";
 
 import {
+  type ActWarningGuard,
   createR1TestFixture,
+  installActWarningGuard,
   type R1TestRuntimeFixture,
   TEST_MOBILE_CONFIG,
 } from "./helpers/r1TestHarness";
@@ -133,6 +135,7 @@ function buildRealRouterContext(fixture: R1TestRuntimeFixture) {
 
 describe("R1.0-B5 real Expo Router recovery deep-link and cancellation routing", () => {
   let activeFixtures: R1TestRuntimeFixture[] = [];
+  let actGuard: ActWarningGuard | null = null;
 
   const createTrackedFixture = (): R1TestRuntimeFixture => {
     const f = createR1TestFixture();
@@ -145,6 +148,7 @@ describe("R1.0-B5 real Expo Router recovery deep-link and cancellation routing",
     mockUrlListeners.clear();
     clearPendingRecoveryToken();
     routerStore.cleanup();
+    actGuard = installActWarningGuard();
   });
 
   afterEach(async () => {
@@ -154,6 +158,13 @@ describe("R1.0-B5 real Expo Router recovery deep-link and cancellation routing",
     activeFixtures = [];
     for (const f of toCleanup) {
       await f.cleanup();
+    }
+    const guard = actGuard;
+    actGuard = null;
+    try {
+      guard?.assertNoActWarnings();
+    } finally {
+      guard?.restore();
     }
   });
 

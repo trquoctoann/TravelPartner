@@ -16,7 +16,9 @@ import {
 import { tripScopeId, ZERO_CURSOR } from "@/platform/sync/cursor";
 
 import {
+  type ActWarningGuard,
   createR1TestFixture,
+  installActWarningGuard,
   makeFreshAuthTokens,
   makeTestJwt,
   makeTestTripDto,
@@ -138,6 +140,7 @@ async function seedSignedInTokens(
 
 describe("R1.0-B5 Local-First Solo Trips, Sync States, and Conflict Resolution UI", () => {
   let activeFixtures: R1TestRuntimeFixture[] = [];
+  let actGuard: ActWarningGuard | null = null;
 
   const createTrackedFixture = (
     options?: Parameters<typeof createR1TestFixture>[0]
@@ -147,11 +150,22 @@ describe("R1.0-B5 Local-First Solo Trips, Sync States, and Conflict Resolution U
     return f;
   };
 
+  beforeEach(() => {
+    actGuard = installActWarningGuard();
+  });
+
   afterEach(async () => {
     const toCleanup = activeFixtures;
     activeFixtures = [];
     for (const f of toCleanup) {
       await f.cleanup();
+    }
+    const guard = actGuard;
+    actGuard = null;
+    try {
+      guard?.assertNoActWarnings();
+    } finally {
+      guard?.restore();
     }
   });
 
@@ -824,5 +838,130 @@ describe("R1.0-B5 Local-First Solo Trips, Sync States, and Conflict Resolution U
       await new Promise((resolve) => setTimeout(resolve, 2600));
     });
     expect(fixture.apiClient.pullSyncChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves edits entered in TripDetailScreen while Save is pending and submits them on the subsequent Save", async () => {
+    const fixture = createTrackedFixture({ initialOffline: true });
+    await seedSignedInTokens(fixture);
+
+    const tripV1 = makeTestTripDto({
+      id: "trip-save-race-1",
+      title: "Hanoi Initial",
+      destination_summary: "Hanoi, Vietnam",
+      notes: "Original note",
+      base_currency: "VND",
+      expected_travelers: 1,
+      version: 1,
+      updated_at: "2026-12-04T01:00:00Z",
+    });
+
+    await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "101:1",
+        changes: [makeUpsertSyncChange(tripV1, 1)],
+      });
+    });
+
+    // Gate the first queueUpdateTrip call so Save stays asynchronously pending while user types notes
+    const submittedPatches: Record<string, unknown>[] = [];
+    let releaseFirstSave: (() => void) | null = null;
+    let firstSaveStarted = false;
+
+    const gatedOpenAccountStorage: typeof fixture.openAccountStorage = async (accountId) => {
+      const opened = await fixture.openAccountStorage(accountId);
+      const originalQueueUpdate = opened.store.queueUpdateTrip.bind(opened.store);
+      opened.store.queueUpdateTrip = async (params) => {
+        submittedPatches.push({ ...params.patch });
+        if (!firstSaveStarted) {
+          firstSaveStarted = true;
+          await new Promise<void>((resolve) => {
+            releaseFirstSave = resolve;
+          });
+        }
+        return originalQueueUpdate(params);
+      };
+      return opened;
+    };
+
+    const view = render(
+      <AppProviders
+        config={TEST_MOBILE_CONFIG}
+        apiClient={fixture.apiClient}
+        authClient={fixture.authClient}
+        tokenStore={fixture.tokenStore}
+        keyVault={fixture.keyVault}
+        fileSystem={fixture.fileSystem}
+        cipher={fixture.cipher}
+        localDb={fixture.localDb}
+        connectivityMonitor={fixture.connectivityMonitor}
+        queryClient={createTestQueryClient()}
+        openAccountStorage={gatedOpenAccountStorage}
+        wipeAccountStorage={fixture.wipeAccountStorage}
+      >
+        <MiniTripsApp />
+      </AppProviders>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("trip-card-trip-save-race-1")).toBeTruthy();
+    });
+    fireEvent.press(screen.getByTestId("trip-card-trip-save-race-1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("trip-detail-screen")).toBeTruthy();
+      expect(screen.getByTestId("trip-detail-title-input").props.value).toBe("Hanoi Initial");
+    });
+
+    // Edit title and start asynchronous Save
+    fireEvent.changeText(screen.getByTestId("trip-detail-title-input"), "Hanoi Updated Title");
+    fireEvent.press(screen.getByTestId("trip-detail-save-button"));
+
+    await waitFor(() => {
+      expect(firstSaveStarted).toBe(true);
+      expect(screen.getByTestId("trip-detail-save-button").props.accessibilityState?.busy).toBe(
+        true
+      );
+    });
+
+    // Type new notes WHILE the first Save is still pending
+    fireEvent.changeText(
+      screen.getByTestId("trip-detail-notes-input"),
+      "Notes typed during pending Save — must survive!"
+    );
+
+    // Complete the first Save
+    act(() => {
+      releaseFirstSave?.();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("trip-detail-save-button").props.accessibilityState?.busy).toBe(
+        false
+      );
+    });
+
+    // First Save submitted ONLY title; notes typed while saving MUST still be preserved verbatim
+    expect(submittedPatches).toEqual([{ title: "Hanoi Updated Title" }]);
+    expect(screen.getByTestId("trip-detail-title-input").props.value).toBe("Hanoi Updated Title");
+    expect(screen.getByTestId("trip-detail-notes-input").props.value).toBe(
+      "Notes typed during pending Save — must survive!"
+    );
+
+    // Subsequent Save submits ONLY the still-dirty notes edit!
+    fireEvent.press(screen.getByTestId("trip-detail-save-button"));
+    await waitFor(() => {
+      expect(submittedPatches.length).toBe(2);
+      expect(screen.getByTestId("trip-detail-save-button").props.accessibilityState?.busy).toBe(
+        false
+      );
+    });
+    expect(submittedPatches[1]).toEqual({
+      notes: "Notes typed during pending Save — must survive!",
+    });
+    expect(screen.getByTestId("trip-detail-notes-input").props.value).toBe(
+      "Notes typed during pending Save — must survive!"
+    );
+    view.unmount();
   });
 });

@@ -43,7 +43,11 @@ jest.mock("expo-linking", () => ({
   addEventListener: jest.fn(() => ({ remove: jest.fn() })),
 }));
 
-import { AppProviders } from "@/bootstrap/providers";
+import {
+  AppProviders,
+  type AppRuntimeContextValue,
+  useAppRuntime,
+} from "@/bootstrap/providers";
 import { AccountSessionsScreen } from "@/features/account/screens/AccountSessionsScreen";
 import { LockedReauthScreen } from "@/features/auth/screens/LockedReauthScreen";
 import { RecoverPasswordScreen } from "@/features/auth/screens/RecoverPasswordScreen";
@@ -66,7 +70,9 @@ import {
 } from "@/shared/ui/fontLayout";
 
 import {
+  type ActWarningGuard,
   createR1TestFixture,
+  installActWarningGuard,
   makeDefaultBootstrapResponse,
   makeFreshAuthTokens,
   makeTestTripDto,
@@ -305,9 +311,20 @@ async function seedPopulatedAuthenticatedFixture(
   return { tripId, conflictOpId };
 }
 
+function LayoutRuntimeObserver({
+  onUpdate,
+}: {
+  readonly onUpdate: (runtime: AppRuntimeContextValue) => void;
+}): null {
+  const runtime = useAppRuntime();
+  onUpdate(runtime);
+  return null;
+}
+
 describe("R1.0-B5 host-side mocked 200% font-scale layout invariants across all 11 screens (360dp and 407dp)", () => {
   const originalPlatformOs = Platform.OS;
   let activeFixtures: R1TestRuntimeFixture[] = [];
+  let actGuard: ActWarningGuard | null = null;
 
   const createTrackedFixture = (
     options?: Parameters<typeof createR1TestFixture>[0]
@@ -319,6 +336,7 @@ describe("R1.0-B5 host-side mocked 200% font-scale layout invariants across all 
 
   beforeEach(() => {
     Object.defineProperty(Platform, "OS", { configurable: true, value: "android" });
+    actGuard = installActWarningGuard();
   });
 
   afterEach(async () => {
@@ -326,6 +344,13 @@ describe("R1.0-B5 host-side mocked 200% font-scale layout invariants across all 
     activeFixtures = [];
     for (const f of toCleanup) {
       await f.cleanup();
+    }
+    const guard = actGuard;
+    actGuard = null;
+    try {
+      guard?.assertNoActWarnings();
+    } finally {
+      guard?.restore();
     }
   });
 
@@ -342,8 +367,9 @@ describe("R1.0-B5 host-side mocked 200% font-scale layout invariants across all 
     it(`verifies all 11 R1.0 native screens satisfy mocked 200% layout invariants on ${vp.label}`, async () => {
       mockedDimensions = { width: vp.width, height: vp.height, scale: 3, fontScale: 2.0 };
 
-      const renderWrapped = (fixture: R1TestRuntimeFixture, element: React.ReactNode) =>
-        render(
+      const renderWrapped = (fixture: R1TestRuntimeFixture, element: React.ReactNode) => {
+        let latestRuntime: AppRuntimeContextValue | null = null;
+        const rendered = render(
           <SafeAreaInsetsContext.Provider value={{ top: 41, bottom: 16, left: 0, right: 0 }}>
             <AppProviders
               config={TEST_MOBILE_CONFIG}
@@ -359,10 +385,19 @@ describe("R1.0-B5 host-side mocked 200% font-scale layout invariants across all 
               openAccountStorage={fixture.openAccountStorage}
               wipeAccountStorage={fixture.wipeAccountStorage}
             >
+              <LayoutRuntimeObserver
+                onUpdate={(runtime) => {
+                  latestRuntime = runtime;
+                }}
+              />
               {element}
             </AppProviders>
           </SafeAreaInsetsContext.Provider>
         );
+        return Object.assign(rendered, {
+          getRuntime: () => latestRuntime,
+        });
+      };
 
       // 1-4: Signed-out Auth screens (SignIn, SignUp, RecoverPassword, ResetPassword)
       const authFixture = createTrackedFixture({ initialOffline: true });
@@ -408,6 +443,7 @@ describe("R1.0-B5 host-side mocked 200% font-scale layout invariants across all 
         const view = renderWrapped(authFixture, c.node);
         await waitFor(() => {
           expect(view.getByTestId(c.testId)).toBeTruthy();
+          expect(view.getRuntime()?.authLockState).toBe("READY");
         });
         assert200PercentLayoutInvariants(view, c.name, vp.width);
         view.unmount();
@@ -432,6 +468,7 @@ describe("R1.0-B5 host-side mocked 200% font-scale layout invariants across all 
       );
       await waitFor(() => {
         expect(lockedView.getByTestId("locked-reauth-screen")).toBeTruthy();
+        expect(lockedView.getRuntime()?.authLockState).toBe("LOCKED_REAUTH_REQUIRED");
       });
       assert200PercentLayoutInvariants(lockedView, "LockedReauthScreen", vp.width);
       lockedView.unmount();
@@ -506,6 +543,7 @@ describe("R1.0-B5 host-side mocked 200% font-scale layout invariants across all 
         const view = renderWrapped(appFixture, c.node);
         await waitFor(() => {
           expect(view.getByTestId(c.waitForTestId)).toBeTruthy();
+          expect(view.getRuntime()?.sessionPhase).toBe("AUTHENTICATED");
         });
         assert200PercentLayoutInvariants(view, c.name, vp.width);
         view.unmount();
