@@ -10,8 +10,9 @@
 | --- | --- | --- | --- | --- |
 | **`R1.0-B0`** | Gate A physical Android font-scale closure (`145%` HyperOS OEM max + RN 0.76 Fabric cache invalidation), `ADR-002`–`ADR-006` acceptance, plan `v1.5` sign-off | `765da7a` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B1`** | Backend auth/error RFC 9457 extensions, `TP_AUTH_SESSION_ID_CLAIMS`, `JwksTokenVerifier` signed `session_id`/`iat`/bounded `180d` expiry mode, migration `0003` (`accounts`, `account_sessions`, `tp_app` RLS), `modules/accounts/` (8 endpoints including `session-status`), `R1PolicyAuthorizer`, OpenAPI + TS contract sync | `0d6f1ff` | **ACCEPTED** | `2026-12-04` |
-| **`R1.0-B2`** | Migration `0004` (`trips`, `trip_memberships`, `sync_changes`, `entitlement_events`, `sync_watermarks`), `modules/trips/` & `modules/sync/` endpoints, composite ownership FK + acyclic RLS DAG, `xid8` commit-safe sync & idempotency tests, OpenAPI sync | *In progress* | **IN PROGRESS** | `2026-12-04` |
-| **`R1.0-B3`–`R1.0-B6`** | Mobile contracts, ordinary Supabase Auth client, encrypted storage/lock promotion, production sync engine, native English UI, physical Android E2E & live Supabase Auth smoke | *Pending* | **PENDING** | — |
+| **`R1.0-B2`** | Migration `0004` (`trips`, `trip_memberships`, `sync_changes`, `entitlement_events`, `sync_watermarks`), `modules/trips/` & `modules/sync/` endpoints, composite ownership FK + acyclic RLS DAG, `xid8` commit-safe sync & idempotency tests, OpenAPI sync | `c1aa530` | **ACCEPTED** | `2026-12-04` |
+| **`R1.0-B3`** | Mobile contracts, ordinary Supabase Auth client, encrypted storage promotion, crash-safe `auth_lock_marker.json` startup enforcement, Android security hardening plugin | *In progress* | **IN PROGRESS** | `2026-12-04` |
+| **`R1.0-B4`–`R1.0-B6`** | Production sync engine, native English UI, physical Android E2E & live Supabase Auth smoke | *Pending* | **PENDING** | — |
 
 ## 2. `R1.0-B1` Verification Evidence (`0d6f1ff`)
 
@@ -36,7 +37,31 @@ Technical code review passed with **zero actionable findings** in authentication
   - `test_live_postgres_api_concurrent_bootstrap_and_18_task_single_pool_rls`: 8-way concurrent first-login bootstrap race (`0` HTTP 500s, exactly `1` created row), 18-task `asyncio.gather` RLS isolation on single pooled connection (`pool_size=1, max_overflow=0`), `FOR UPDATE` optimistic concurrency + `409 VERSION_CONFLICT`, per-device revocation anti-bypass, expired-JWT `POST /api/v1/account/session-status`, global `revoke-all` + same-second race, and transactional zero-PII `audit_events`.
 - **Foundation & existing integration suites (39/39 PASS)**: `test_db_uow_and_migrations.py` (`5/5`), `test_readiness_db.py` (`5/5`), `test_audit_db.py` (`1/1`), `test_driver_compatibility.py` (`2/2`), `test_idempotency_db.py` (`2/2`), `test_outbox_and_worker_db.py` (`6/6`), `test_worker_metrics_db.py` (`1/1`), `spike_auth_data_01` (`5/5`), and `spike_arch_sync_01` (`12/12`).
 
-## 3. Open Deferred Items Carried Forward
+## 3. `R1.0-B2` Verification Evidence (`c1aa530`)
+
+Technical review of all five B2 commits (`9e61b1e`, `ed44128`, `1fe960b`, `5e124ab`, `c1aa530`) passed with **zero actionable findings**, and the full fast and PostgreSQL `17.11` integration suites passed on unmodified `c1aa530`.
+
+### 3.1. Executed Verification Matrix (`PASS`)
+
+| Category | Exact Command | Working Directory | Actual Time (`+07:00`) | Observed Result | Status |
+| --- | --- | --- | --- | --- | --- |
+| Backend unit, API & architecture suite | `backend\.venv\Scripts\python.exe -m pytest tests -m "not integration" -q` | `backend/` | `2026-12-04 11:18` | **`248 passed`**, 46 deselected (`15.97s`) covering trip domain validators, `TripListCursor`, `SyncCursor`, JCS snapshot checksum parity, `R1PolicyAuthorizer` matrix, two-account HTTP isolation, `409`/`410`/`422`/`426`, 180d replay, 120d cutoff, revoked-before-replay, and zero-PII redaction | **PASS** |
+| PostgreSQL `17.11` integration suite (`travel_partner_test`) | `docker compose -f docker-compose.yml up -d --wait postgres` then `backend\.venv\Scripts\python.exe -m pytest tests -m integration -v --tb=short` | repo root / `backend/` | `2026-12-04 11:21–11:22` | **`46 passed`**, 248 deselected (`53.59s`) against isolated `travel_partner_test` (`PostgreSQL 17.11`, `alembic_version = 20261204_0004`; `travel_partner` dev DB verified untouched before & after with only `alembic_version` and `spatial_ref_sys`; container stopped cleanly afterward) | **PASS** |
+| Lint & formatting | `.venv\Scripts\python.exe -m ruff format --check ...` & `ruff check ...` | `backend/` | `2026-12-04 11:22` | `90 files already formatted`, `All checks passed!` | **PASS** |
+| Cross-platform strict `mypy` | `.venv\Scripts\python.exe -m mypy --platform linux src tests` & `--platform win32 src tests` | `backend/` | `2026-12-04 11:23` | `Success: no issues found in 143 source files` (both Linux and Windows targets) | **PASS** |
+| OpenAPI, TypeScript contract & repo hygiene | `export_openapi.py --check`, `generate-api-types.mjs --check`, `check_repo_hygiene.py`, `git diff --check` | repo root | `2026-12-04 11:22–11:24` | Zero OpenAPI or generated TypeScript drift; hygiene & diff checks passed | **PASS** |
+| Mobile regression checks | `npm run typecheck`, `npm test`, `npm run check:bundle:android` | `apps/mobile/` | `2026-12-04 11:23–11:25` | `tsc --noEmit` (`0` errors), `11 suites / 72 passed`, Android Hermes bundle export succeeded (`1,196` modules, `3,575,369` bytes) | **PASS** |
+
+### 3.2. Verified PostgreSQL `17.11` Integration Highlights (`R1.0-B2`)
+
+- **`test_trips_and_sync_db.py` (4/4 PASS)**:
+  - `test_migration_0004_2x_reversibility_ownership_rls_and_readiness`: 2x `20261204_0004 -> 20261204_0003 -> head` reversibility (with RLS policy drop before table drop), `alembic check` zero autogenerate diff, `tableowner = 'tp_migrator'` on all 5 tables, `relrowsecurity = true` on all 4 RLS tables, 10 `TO tp_app` RLS policies, seeded watermark `(1, 0, 0)`, `/health/ready` `200 OK`.
+  - `test_tp_app_rls_ownership_constraints_anti_self_grant_and_privilege_denials`: `INSERT INTO trips ... RETURNING` passes without `42501` or `42P17` recursion; direct `tp_app` anti-self-grant, scope-mix, foreign-account RLS, and forged entitlement attacks fail closed; terminal `REVOKED` membership self-reactivation affects `0` rows while `entitlement_events` delivers `REVOKED`; 12 least-privilege denials and `ck_trips_no_delete_while_active` enforced.
+  - `test_sync_commands_atomic_writes_idempotency_180d_conflicts_and_revoked_replay`: atomic writes/rollbacks, 180-day zero-PII idempotency retention, day-150 replay after `preferred_currency` change, cross-account UUID collision (`409` opaque), `IDEMPOTENCY_IN_PROGRESS` (`409` + `Retry-After: 1`), `IDEMPOTENCY_MISMATCH`, `SYNC_OPERATION_EXPIRED` (>120d), `VERSION_CONFLICT`, `BR-ST07`, and revoked membership/session replay denial.
+  - `test_xid8_reversed_commits_compaction_410_snapshot_jcs_and_single_pool_rls`: reversed concurrent `xid8` commit MVCC visibility (`pg_snapshot_xmin`), compaction `410 SYNC_CURSOR_EXPIRED` with attached `entitlement_events`, `REPEATABLE READ` snapshot JCS SHA-256 verification + tombstone non-resurrection across paginated catch-up, and 18-task `asyncio.gather` single-connection (`pool_size=1, max_overflow=0`) RLS isolation.
+- **Prior foundation, B1, and spike integration suites (42/42 PASS)**: all existing suites remained green on `20261204_0004`.
+
+## 4. Open Deferred Items Carried Forward
 
 | Item | Status | Target Batch / Gate |
 | --- | --- | --- |
