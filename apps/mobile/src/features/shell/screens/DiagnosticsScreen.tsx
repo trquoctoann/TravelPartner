@@ -10,6 +10,7 @@ import {
   PRINCIPAL_QUERY_KEY,
 } from "@/features/shell/authState";
 import { ApiProblemError } from "@/platform/api/errors";
+import { OfflineSecurityError } from "@/platform/security/contracts";
 import {
   ActionButton,
   AdaptiveScreenContainer,
@@ -18,6 +19,8 @@ import {
   useAdaptiveFontLayout,
 } from "@/shared/ui/fontLayout";
 import { StateBanner } from "@/shared/ui/StateBanner";
+
+export const HARDWARE_KEYSTORE_QUERY_KEY = ["hardware-keystore-capabilities"] as const;
 
 export interface DiagnosticsScreenProps {
   readonly onBack?: () => void;
@@ -35,6 +38,7 @@ export function DiagnosticsScreen({ onBack }: DiagnosticsScreenProps): React.JSX
     sqliteError,
     authLockState,
     isOffline,
+    inspectHardwareKeystore,
   } = useAppRuntime();
 
   const statusQuery = useQuery({
@@ -49,6 +53,12 @@ export function DiagnosticsScreen({ onBack }: DiagnosticsScreenProps): React.JSX
     enabled: !isOffline && authLockState === "READY",
   });
 
+  const keystoreQuery = useQuery({
+    queryKey: HARDWARE_KEYSTORE_QUERY_KEY,
+    queryFn: () => inspectHardwareKeystore(),
+    retry: false,
+  });
+
   const { authState, unexpectedError } = deriveAuthShellState({
     data: meQuery.data,
     error: meQuery.error,
@@ -57,6 +67,7 @@ export function DiagnosticsScreen({ onBack }: DiagnosticsScreenProps): React.JSX
 
   const refreshAll = (): void => {
     void statusQuery.refetch();
+    void keystoreQuery.refetch();
     if (authLockState === "READY") {
       void meQuery.refetch();
     }
@@ -92,6 +103,67 @@ export function DiagnosticsScreen({ onBack }: DiagnosticsScreenProps): React.JSX
             onPress={onBack}
           />
         ) : null}
+      </SectionCard>
+
+      <SectionCard
+        title={t("diagnostics.keystoreSectionTitle")}
+        testID="diagnostics-keystore-card"
+      >
+        {keystoreQuery.isLoading ? (
+          <ScalableText style={{ fontSize: metrics.bodyFontSize }}>
+            {t("diagnostics.keystoreLoading")}
+          </ScalableText>
+        ) : keystoreQuery.data ? (
+          <>
+            <ScalableText
+              testID="diagnostics-keystore-probe-level"
+              softBreak
+              style={{ fontSize: metrics.bodyFontSize }}
+            >
+              {`${t("diagnostics.keystoreProbeLevelLabel")}: ${keystoreQuery.data.probeSecurityLevel}`}
+            </ScalableText>
+            <ScalableText softBreak style={{ fontSize: metrics.bodyFontSize }}>
+              {`${t("diagnostics.keystoreProbeInsideHwLabel")}: ${String(keystoreQuery.data.probeInsideSecureHardware)}`}
+            </ScalableText>
+            <ScalableText softBreak style={{ fontSize: metrics.bodyFontSize }}>
+              {`${t("diagnostics.keystoreHwFeatureLabel")}: ${String(keystoreQuery.data.hasHardwareKeystoreFeature)}`}
+            </ScalableText>
+            <ScalableText softBreak style={{ fontSize: metrics.bodyFontSize }}>
+              {`${t("diagnostics.keystoreStrongBoxLabel")}: ${String(keystoreQuery.data.hasStrongBoxFeature)}`}
+            </ScalableText>
+            <ScalableText softBreak style={{ fontSize: metrics.bodyFontSize }}>
+              {`${t("diagnostics.keystoreSecureStoreLevelLabel")}: ${keystoreQuery.data.secureStoreKeySecurityLevel} (hw=${String(keystoreQuery.data.secureStoreKeyInsideSecureHardware)})`}
+            </ScalableText>
+            <ScalableText softBreak style={{ fontSize: metrics.bodyFontSize }}>
+              {`${t("diagnostics.keystoreSecureStoreAliasesLabel")}: ${keystoreQuery.data.secureStoreKeyAliasCount}`}
+            </ScalableText>
+            <ScalableText softBreak style={{ fontSize: metrics.bodyFontSize }}>
+              {`${t("diagnostics.keystoreFlagSecureLabel")}: ${String(keystoreQuery.data.flagSecureEnabledOnWindow)}`}
+            </ScalableText>
+            <ScalableText softBreak style={{ fontSize: metrics.bodyFontSize }}>
+              {`${t("diagnostics.keystoreApiBootLabel")}: API ${keystoreQuery.data.apiLevel} / boot ${keystoreQuery.data.deviceBootCount}`}
+            </ScalableText>
+          </>
+        ) : keystoreQuery.error instanceof OfflineSecurityError &&
+          keystoreQuery.error.code === "KEY_UNAVAILABLE" ? (
+          <StateBanner
+            testID="diagnostics-keystore-unavailable"
+            tone="info"
+            title={t("diagnostics.keystoreUnavailableTitle")}
+            message={t("diagnostics.keystoreUnavailableBody")}
+          />
+        ) : (
+          <StateBanner
+            testID="diagnostics-keystore-error"
+            tone="error"
+            title={t("diagnostics.keystoreErrorTitle")}
+            message={
+              keystoreQuery.error instanceof Error
+                ? keystoreQuery.error.message
+                : t("diagnostics.keystoreErrorTitle")
+            }
+          />
+        )}
       </SectionCard>
 
       <SectionCard title={t("diagnostics.sqliteSectionTitle")} testID="diagnostics-sqlite-card">

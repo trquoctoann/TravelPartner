@@ -9,7 +9,7 @@
  * is specified.
  *
  * Usage:
- *   node apps/mobile/scripts/build-r1-android-apk.mjs [--abi=arm64-v8a|all] [--standalone-offline] [--keep-android]
+ *   node apps/mobile/scripts/build-r1-android-apk.mjs [--abi=arm64-v8a|all] [--standalone-offline] [--keep-android] [--overwrite-existing-android]
  */
 
 import { spawnSync } from "node:child_process";
@@ -268,10 +268,24 @@ function inspectBuiltApkDexSymbols(apkPath) {
   return JSON.parse(res.stdout.trim());
 }
 
+export function assertAndroidDirSafeForBuild(androidDir, options = {}) {
+  const overwriteExisting = Boolean(options.overwriteExisting);
+  if (fs.existsSync(androidDir) && !overwriteExisting) {
+    throw new Error(
+      `Refusing to overwrite or delete pre-existing native directory at ${androidDir}. ` +
+        "Move/remove it manually first, or pass --overwrite-existing-android explicitly if you want to replace it."
+    );
+  }
+}
+
 function main() {
   const abiArg = process.argv.find((a) => a.startsWith("--abi="))?.split("=")[1] ?? "arm64-v8a";
   const standaloneOffline = process.argv.includes("--standalone-offline");
   const keepAndroid = process.argv.includes("--keep-android");
+  const overwriteExistingAndroid = process.argv.includes("--overwrite-existing-android");
+
+  // Never wipe or delete a developer's pre-existing `apps/mobile/android/` unless explicitly requested.
+  assertAndroidDirSafeForBuild(ANDROID_DIR, { overwriteExisting: overwriteExistingAndroid });
 
   const environment = (process.env.EXPO_PUBLIC_ENVIRONMENT ?? "local").trim().toLowerCase();
   const sdkDir = locateAndroidSdk();
@@ -305,9 +319,11 @@ function main() {
   const startedAt = new Date().toISOString();
   const packageJsonPath = path.join(MOBILE_ROOT, "package.json");
   const originalPackageJson = fs.readFileSync(packageJsonPath);
+  let managedAndroidDir = false;
 
   try {
     const expoCli = path.join(MOBILE_ROOT, "node_modules", "expo", "bin", "cli");
+    managedAndroidDir = true;
     runOrThrow(
       process.execPath,
       [expoCli, "prebuild", "--platform", "android", "--clean", "--no-install"],
@@ -468,7 +484,7 @@ function main() {
     } catch (restoreErr) {
       console.warn(`Warning: could not restore package.json: ${restoreErr.message}`);
     }
-    if (!keepAndroid && fs.existsSync(ANDROID_DIR)) {
+    if (managedAndroidDir && !keepAndroid && fs.existsSync(ANDROID_DIR)) {
       try {
         fs.rmSync(ANDROID_DIR, { recursive: true, force: true, maxRetries: 6, retryDelay: 500 });
       } catch (cleanupErr) {
@@ -478,4 +494,8 @@ function main() {
   }
 }
 
-main();
+const isDirectEntry =
+  typeof process.argv[1] === "string" && path.resolve(process.argv[1]) === __filename;
+if (isDirectEntry) {
+  main();
+}

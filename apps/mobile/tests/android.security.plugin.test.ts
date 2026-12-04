@@ -252,4 +252,45 @@ describe("withAndroidSecurityHardening production Expo config plugin", () => {
       else env[envName] = prevEnv;
     }
   });
+
+  it("refuses to overwrite or delete a pre-existing native android/ directory by default", () => {
+    const { spawnSync } = require("node:child_process") as typeof import("node:child_process");
+    const builderPath = path.resolve(__dirname, "../scripts/build-r1-android-apk.mjs");
+    const builderUrl = new URL(`file:///${builderPath.replace(/\\/g, "/")}`).href;
+    const tmpExistingAndroid = fs.mkdtempSync(path.join(os.tmpdir(), "tp-existing-android-"));
+    const sentinelFile = path.join(tmpExistingAndroid, "keep-me.txt");
+    fs.writeFileSync(sentinelFile, "developer-native-work", "utf-8");
+
+    try {
+      const refusal = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { assertAndroidDirSafeForBuild } from ${JSON.stringify(builderUrl)}; ` +
+            `assertAndroidDirSafeForBuild(${JSON.stringify(tmpExistingAndroid)}, { overwriteExisting: false });`,
+        ],
+        { encoding: "utf-8" }
+      );
+      expect(refusal.status).not.toBe(0);
+      expect(refusal.stderr).toMatch(/pre-existing native directory|--overwrite-existing-android/i);
+      expect(fs.existsSync(sentinelFile)).toBe(true);
+      expect(fs.readFileSync(sentinelFile, "utf-8")).toBe("developer-native-work");
+
+      const explicitOverride = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { assertAndroidDirSafeForBuild } from ${JSON.stringify(builderUrl)}; ` +
+            `assertAndroidDirSafeForBuild(${JSON.stringify(tmpExistingAndroid)}, { overwriteExisting: true });`,
+        ],
+        { encoding: "utf-8" }
+      );
+      expect(explicitOverride.status).toBe(0);
+      expect(fs.existsSync(sentinelFile)).toBe(true);
+    } finally {
+      fs.rmSync(tmpExistingAndroid, { recursive: true, force: true });
+    }
+  });
 });

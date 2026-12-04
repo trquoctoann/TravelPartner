@@ -613,4 +613,73 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
     expect(screen.queryByTestId("shell-online-banner")).toBeNull();
     view.unmount();
   });
+
+  it("displays native Android hardware keystore capabilities in Diagnostics and falls back cleanly when unavailable", async () => {
+    const apiClient = makeMockClient({
+      status: async () => ({ live: true, dataReady: true }),
+      me: async () => {
+        throw new ApiProblemError({
+          type: "urn:travel-partner:problem:auth-not-configured",
+          title: "Authentication Not Configured",
+          status: 503,
+          detail: "Auth disabled.",
+          instance: "urn:travel-partner:occurrence:req-ks-503",
+          code: "AUTH_NOT_CONFIGURED",
+          request_id: "req-ks-503",
+        });
+      },
+    });
+
+    const view = render(
+      <AppProviders
+        config={makeTestConfig()}
+        apiClient={apiClient}
+        tokenStore={new InMemoryTokenStore()}
+        localDb={makeFakeLocalDb()}
+        initialOffline={true}
+        inspectHardwareKeystore={async () => ({
+          apiLevel: 36,
+          deviceBootCount: 14,
+          hasHardwareKeystoreFeature: true,
+          hasStrongBoxFeature: false,
+          probeKeyAlias: "tp.security.v1.hw_probe_key",
+          probeKeyExistedBeforeCall: true,
+          probeSecurityLevel: "TRUSTED_ENVIRONMENT",
+          probeInsideSecureHardware: true,
+          secureStoreKeyAliasCount: 2,
+          secureStoreKeySecurityLevel: "TRUSTED_ENVIRONMENT",
+          secureStoreKeyInsideSecureHardware: true,
+          flagSecureEnabledOnWindow: true,
+        })}
+      >
+        <DiagnosticsScreen />
+      </AppProviders>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("diagnostics-keystore-probe-level")).toBeTruthy();
+    });
+    expect(screen.getByText(/Probe security level: TRUSTED_/)).toBeTruthy();
+    expect(screen.getByText(/StrongBox feature: false/)).toBeTruthy();
+    expect(screen.getByText(/FLAG_/)).toBeTruthy();
+    expect(screen.getByText(/API 36 \/ boot 14/)).toBeTruthy();
+    view.unmount();
+
+    const hostFallbackView = render(
+      <AppProviders
+        config={makeTestConfig()}
+        apiClient={apiClient}
+        tokenStore={new InMemoryTokenStore()}
+        localDb={makeFakeLocalDb()}
+        initialOffline={true}
+      >
+        <DiagnosticsScreen />
+      </AppProviders>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("diagnostics-keystore-unavailable")).toBeTruthy();
+    });
+    hostFallbackView.unmount();
+  });
 });

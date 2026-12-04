@@ -251,6 +251,20 @@ export const en = {
     sqliteUnencryptedNote:
       "Foundation shell metadata only. User trips and profile live in per-account SQLCipher storage.",
     sqliteError: "Local database initialization failed.",
+    keystoreSectionTitle: "Hardware Keystore & window security",
+    keystoreLoading: "Inspecting Android Keystore capabilities...",
+    keystoreUnavailableTitle: "Native Android Keystore inspection unavailable",
+    keystoreUnavailableBody:
+      "Hardware Keystore inspection runs only inside the compiled Android native build.",
+    keystoreErrorTitle: "Keystore inspection failed",
+    keystoreProbeLevelLabel: "Probe security level",
+    keystoreProbeInsideHwLabel: "Inside secure hardware",
+    keystoreHwFeatureLabel: "Hardware Keystore feature",
+    keystoreStrongBoxLabel: "StrongBox feature",
+    keystoreSecureStoreLevelLabel: "SecureStore key level",
+    keystoreSecureStoreAliasesLabel: "SecureStore key aliases",
+    keystoreFlagSecureLabel: "FLAG_SECURE enabled",
+    keystoreApiBootLabel: "Android API / boot count",
   },
 } as const;
 

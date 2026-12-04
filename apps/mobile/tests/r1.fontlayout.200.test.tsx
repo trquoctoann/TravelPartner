@@ -479,6 +479,7 @@ describe("R1.0-B5 host-side mocked 200% font-scale layout invariants across all 
       );
       await waitFor(() => {
         expect(diagView.getByTestId("diagnostics-auth-locked")).toBeTruthy();
+        expect(diagView.getByTestId("diagnostics-keystore-unavailable")).toBeTruthy();
       });
       assert200PercentLayoutInvariants(diagView, "DiagnosticsScreen", vp.width);
       diagView.unmount();

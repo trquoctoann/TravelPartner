@@ -55,7 +55,11 @@ import type {
 } from "../platform/security/contracts";
 import { EncryptedAccountVault } from "../platform/security/encryptedVault";
 import { ExpoSecureStoreKeyVault } from "../platform/security/keyVault";
-import { AndroidNativeAeadCipher } from "../platform/security/nativeCrypto";
+import {
+  AndroidNativeAeadCipher,
+  type HardwareKeystoreCapabilityReport,
+  inspectAndroidHardwareKeystore,
+} from "../platform/security/nativeCrypto";
 import { bytesToHex, formatUuidV4 } from "../platform/security/primitives";
 import {
   createExpoFileSystemAdapter,
@@ -197,6 +201,7 @@ export interface AppRuntimeContextValue {
   readonly revokeRemoteAccountSession: (
     sessionId: string
   ) => Promise<AuthorizedApiCallOutcome<RevokeSessionResponseDto>>;
+  readonly inspectHardwareKeystore: () => Promise<HardwareKeystoreCapabilityReport>;
 }
 
 const AppRuntimeContext = createContext<AppRuntimeContextValue | null>(null);
@@ -260,6 +265,7 @@ export interface AppProvidersProps {
     reason: "LOGOUT" | "REMOTE_SESSION_REVOKED" | "ACCOUNT_SWITCH"
   ) => Promise<void>;
   readonly deviceLabel?: string;
+  readonly inspectHardwareKeystore?: () => Promise<HardwareKeystoreCapabilityReport>;
 }
 
 export function AppProviders({
@@ -278,6 +284,7 @@ export function AppProviders({
   openAccountStorage: openAccountStorageOverride,
   wipeAccountStorage: wipeAccountStorageOverride,
   deviceLabel,
+  inspectHardwareKeystore: inspectHardwareKeystoreOverride,
 }: AppProvidersProps): React.JSX.Element {
   const [defaultQueryClient] = useState(
     () =>
@@ -315,6 +322,11 @@ export function AppProviders({
     () => connectivityMonitorOverride ?? new ExpoConnectivityMonitor(),
     [connectivityMonitorOverride]
   );
+  const inspectHardwareKeystore = useMemo<() => Promise<HardwareKeystoreCapabilityReport>>(
+    () => inspectHardwareKeystoreOverride ?? (() => inspectAndroidHardwareKeystore()),
+    [inspectHardwareKeystoreOverride]
+  );
+
   const authClient = useMemo(
     () =>
       authClientOverride ??
@@ -1308,6 +1320,7 @@ export function AppProviders({
       resolveConflictKeepLocalAsNewEdit,
       fetchAccountSessions,
       revokeRemoteAccountSession,
+      inspectHardwareKeystore,
     }),
     [
       config,
@@ -1354,6 +1367,7 @@ export function AppProviders({
       resolveConflictKeepLocalAsNewEdit,
       fetchAccountSessions,
       revokeRemoteAccountSession,
+      inspectHardwareKeystore,
     ]
   );
 
