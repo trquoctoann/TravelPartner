@@ -145,9 +145,21 @@ export class SecureTokenStore implements SessionTokenStore {
   }
 
   async clearSessionTokens(): Promise<void> {
-    await this.clearRefreshToken();
-    await this.clearAccessToken();
-    await this.clearActiveAccountId();
+    const failures: unknown[] = [];
+    for (const step of [
+      () => this.clearRefreshToken(),
+      () => this.clearAccessToken(),
+      () => this.clearActiveAccountId(),
+    ]) {
+      try {
+        await step();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length > 0) {
+      throw failures[0];
+    }
   }
 }
 

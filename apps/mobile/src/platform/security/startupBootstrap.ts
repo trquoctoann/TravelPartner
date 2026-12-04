@@ -26,12 +26,25 @@ import { EncryptedAccountVault, joinUri } from "./encryptedVault";
 import { isSessionTokenStore, type TokenStore } from "./tokenStore";
 
 export const AUTH_LOCK_MARKER_FILENAME = "auth_lock_marker.json";
+export const PENDING_CREDENTIAL_CLEANUP_FILENAME = "pending_credential_cleanup.json";
 
 export interface AuthLockMarker {
   readonly state: "LOCKED_REAUTH_REQUIRED";
   readonly account_id: string;
   readonly session_epoch: number;
   readonly locked_at_utc: string;
+}
+
+export interface PendingCredentialCleanupMarker {
+  readonly state: "PENDING_CREDENTIAL_CLEANUP";
+  readonly reason: "LOGOUT" | "REMOTE_SESSION_REVOKED" | "ACCOUNT_SWITCH";
+  readonly recorded_at_utc: string;
+}
+
+export interface PendingCredentialCleanupReadResult {
+  readonly pending: boolean;
+  readonly marker: PendingCredentialCleanupMarker | null;
+  readonly corrupt: boolean;
 }
 
 export interface AuthLockMarkerReadResult {
@@ -48,6 +61,8 @@ export interface FailClosedStartupBootstrapResult {
   readonly refreshTokenCleanupAttempted: boolean;
   readonly refreshTokenCleanupSucceeded: boolean;
   readonly hasExpiredAccessTokenForStatusCheck: boolean;
+  readonly pendingCredentialCleanupAttempted?: boolean;
+  readonly pendingCredentialCleanupSucceeded?: boolean;
 }
 
 const SAFE_ACCOUNT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -60,6 +75,122 @@ export function getAuthLockMarkerUri(fileSystem: ExpoFileSystemPort): string {
     );
   }
   return joinUri(fileSystem.documentDirectory, "tp_vault", AUTH_LOCK_MARKER_FILENAME);
+}
+
+export function getPendingCredentialCleanupUri(fileSystem: ExpoFileSystemPort): string {
+  if (!fileSystem.documentDirectory) {
+    throw new OfflineSecurityError(
+      "KEY_UNAVAILABLE",
+      "Expo FileSystem documentDirectory is unavailable."
+    );
+  }
+  return joinUri(fileSystem.documentDirectory, "tp_vault", PENDING_CREDENTIAL_CLEANUP_FILENAME);
+}
+
+function isValidPendingCredentialCleanupMarker(
+  value: unknown
+): value is PendingCredentialCleanupMarker {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const c = value as Record<string, unknown>;
+  if (c.state !== "PENDING_CREDENTIAL_CLEANUP") {
+    return false;
+  }
+  if (
+    c.reason !== "LOGOUT" &&
+    c.reason !== "REMOTE_SESSION_REVOKED" &&
+    c.reason !== "ACCOUNT_SWITCH"
+  ) {
+    return false;
+  }
+  if (
+    typeof c.recorded_at_utc !== "string" ||
+    c.recorded_at_utc.trim().length < 10 ||
+    Number.isNaN(Date.parse(c.recorded_at_utc))
+  ) {
+    return false;
+  }
+  return Object.keys(c).length === 3;
+}
+
+/**
+ * Atomically persists `pending_credential_cleanup.json` before `clearSessionTokens()` so
+ * any SecureStore deletion failure or crash keeps access fail-closed and retries deletion
+ * on startup until credentials are actually cleared.
+ */
+export async function persistPendingCredentialCleanupAtomically(params: {
+  readonly fileSystem: ExpoFileSystemPort;
+  readonly marker: PendingCredentialCleanupMarker;
+  readonly nonceHex: string;
+}): Promise<string> {
+  if (!isValidPendingCredentialCleanupMarker(params.marker)) {
+    throw new OfflineSecurityError(
+      "VAULT_LOCKED",
+      "Pending credential cleanup marker failed schema validation."
+    );
+  }
+  if (!/^[A-Za-z0-9_-]{4,64}$/.test(params.nonceHex)) {
+    throw new OfflineSecurityError("VAULT_LOCKED", "Invalid atomic staging nonce.");
+  }
+  if (!params.fileSystem.documentDirectory) {
+    throw new OfflineSecurityError(
+      "KEY_UNAVAILABLE",
+      "Expo FileSystem documentDirectory is unavailable."
+    );
+  }
+  const vaultRootUri = joinUri(params.fileSystem.documentDirectory, "tp_vault");
+  const markerUri = joinUri(vaultRootUri, PENDING_CREDENTIAL_CLEANUP_FILENAME);
+  const tmpUri = joinUri(
+    vaultRootUri,
+    `.${PENDING_CREDENTIAL_CLEANUP_FILENAME}.${params.nonceHex}.tmp`
+  );
+  await params.fileSystem.makeDirectoryAsync(vaultRootUri, { intermediates: true });
+  const serialized = JSON.stringify(
+    {
+      state: params.marker.state,
+      reason: params.marker.reason,
+      recorded_at_utc: params.marker.recorded_at_utc,
+    },
+    null,
+    2
+  );
+  await params.fileSystem.writeAsStringAsync(tmpUri, serialized, { encoding: "utf8" });
+  await params.fileSystem.moveAsync({ from: tmpUri, to: markerUri });
+  return markerUri;
+}
+
+/**
+ * Reads `pending_credential_cleanup.json` fail-closed: present OR corrupt => `pending: true`.
+ */
+export async function readPendingCredentialCleanupFailClosed(
+  fileSystem: ExpoFileSystemPort
+): Promise<PendingCredentialCleanupReadResult> {
+  const markerUri = getPendingCredentialCleanupUri(fileSystem);
+  const info = await fileSystem.getInfoAsync(markerUri);
+  if (!info.exists) {
+    return { pending: false, marker: null, corrupt: false };
+  }
+  if (info.isDirectory) {
+    return { pending: true, marker: null, corrupt: true };
+  }
+  try {
+    const raw = await fileSystem.readAsStringAsync(markerUri, { encoding: "utf8" });
+    const parsed: unknown = JSON.parse(raw);
+    if (!isValidPendingCredentialCleanupMarker(parsed)) {
+      return { pending: true, marker: null, corrupt: true };
+    }
+    return { pending: true, marker: parsed, corrupt: false };
+  } catch {
+    return { pending: true, marker: null, corrupt: true };
+  }
+}
+
+export async function clearPendingCredentialCleanup(
+  fileSystem: ExpoFileSystemPort
+): Promise<void> {
+  const markerUri = getPendingCredentialCleanupUri(fileSystem);
+  await fileSystem.deleteAsync(markerUri, { idempotent: true });
 }
 
 function isValidAuthLockMarker(value: unknown): value is AuthLockMarker {
@@ -239,6 +370,46 @@ export async function runFailClosedBootstrap(params: {
     params.keyVault
   );
 
+  // Step A.5: Pending credential cleanup ALWAYS retried BEFORE opening SQLCipher.
+  // If SecureStore deletion failed during a prior logout/wipe, keep access fail-closed blocked
+  // until credentials are actually removed.
+  let pendingCredentialCleanupAttempted = false;
+  let pendingCredentialCleanupSucceeded = false;
+  const pendingCleanup = await readPendingCredentialCleanupFailClosed(params.fileSystem);
+  if (pendingCleanup.pending) {
+    pendingCredentialCleanupAttempted = true;
+    try {
+      if (isSessionTokenStore(params.tokenStore)) {
+        await params.tokenStore.clearSessionTokens();
+      } else {
+        await params.tokenStore.clearAccessToken();
+      }
+      pendingCredentialCleanupSucceeded = true;
+      await clearAuthLockMarker(params.fileSystem);
+      await clearPendingCredentialCleanup(params.fileSystem);
+    } catch {
+      pendingCredentialCleanupSucceeded = false;
+      const lockSnapshot = await readAuthLockMarkerFailClosed(params.fileSystem);
+      let hasExpiredAccessTokenForStatusCheck = false;
+      try {
+        hasExpiredAccessTokenForStatusCheck = Boolean(await params.tokenStore.getAccessToken());
+      } catch {
+        hasExpiredAccessTokenForStatusCheck = false;
+      }
+      return {
+        status: "LOCKED_REAUTH_REQUIRED",
+        recovery,
+        lockMarker: lockSnapshot.marker,
+        lockMarkerCorrupt: lockSnapshot.corrupt || pendingCleanup.corrupt,
+        refreshTokenCleanupAttempted: true,
+        refreshTokenCleanupSucceeded: false,
+        hasExpiredAccessTokenForStatusCheck,
+        pendingCredentialCleanupAttempted,
+        pendingCredentialCleanupSucceeded,
+      };
+    }
+  }
+
   // Step B: Durable auth lock marker ALWAYS checked SECOND — before opening SQLCipher.
   const lockRead = await readAuthLockMarkerFailClosed(params.fileSystem);
   if (lockRead.locked) {
@@ -284,6 +455,12 @@ export async function runFailClosedBootstrap(params: {
     refreshTokenCleanupAttempted: false,
     refreshTokenCleanupSucceeded: false,
     hasExpiredAccessTokenForStatusCheck: false,
+    ...(pendingCredentialCleanupAttempted
+      ? {
+          pendingCredentialCleanupAttempted,
+          pendingCredentialCleanupSucceeded,
+        }
+      : {}),
   };
 }
 

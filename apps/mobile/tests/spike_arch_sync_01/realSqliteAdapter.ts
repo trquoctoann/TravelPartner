@@ -55,6 +55,7 @@ export class RealSqliteBridgeAdapter implements SpikeSqliteAdapter {
     this.child = spawn(pythonBin, ["-u", bridgeScript, dbPath], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      env: { ...process.env, PYTHONUTF8: "1" },
     });
 
     this.child.stderr.on("data", (chunk: Buffer) => {

@@ -41,6 +41,7 @@ export type SyncOutcomeStatus =
   | "REAUTH_REQUIRED"
   | "LOCKED_REAUTH_REQUIRED"
   | "WIPED_SESSION_REVOKED"
+  | "STALE_SESSION"
   | "UPGRADE_REQUIRED";
 
 export interface PullOutcome {
@@ -60,6 +61,7 @@ export interface PushOutcome {
   readonly conflictCount: number;
   readonly terminalFailureCount: number;
   readonly revokedScopes: readonly string[];
+  readonly hasMore?: boolean;
   readonly retryAfterSeconds?: number;
 }
 
@@ -194,6 +196,18 @@ export class SyncCoordinator {
     return revokedIds;
   }
 
+  private mapLockedResolutionStatus(
+    resolution: LockedSessionResolution
+  ): "WIPED_SESSION_REVOKED" | "STALE_SESSION" | "LOCKED_REAUTH_REQUIRED" {
+    if (resolution.status === "WIPED_SESSION_REVOKED") {
+      return "WIPED_SESSION_REVOKED";
+    }
+    if (resolution.status === "STALE_SESSION") {
+      return "STALE_SESSION";
+    }
+    return "LOCKED_REAUTH_REQUIRED";
+  }
+
   private emptyCycleResult(
     status: SyncOutcomeStatus,
     retryAfterSeconds?: number
@@ -239,6 +253,7 @@ export class SyncCoordinator {
       this.rerunForceRequested &&
       result.status !== "WIPED_SESSION_REVOKED" &&
       result.status !== "LOCKED_REAUTH_REQUIRED" &&
+      result.status !== "STALE_SESSION" &&
       result.status !== "UPGRADE_REQUIRED"
     ) {
       this.rerunForceRequested = false;
@@ -252,11 +267,7 @@ export class SyncCoordinator {
     // 1. Fail-closed lock check BEFORE touching SQLCipher!
     if (await this.options.authSessionManager.isProtectedDataLocked()) {
       const resolution = await this.options.authSessionManager.resolveLockedSessionStatus();
-      return this.emptyCycleResult(
-        resolution.status === "WIPED_SESSION_REVOKED"
-          ? "WIPED_SESSION_REVOKED"
-          : "LOCKED_REAUTH_REQUIRED"
-      );
+      return this.emptyCycleResult(this.mapLockedResolutionStatus(resolution));
     }
 
     if (this.isOfflineFn()) {
@@ -309,7 +320,7 @@ export class SyncCoordinator {
         terminalFailureCount: push.terminalFailureCount,
         resyncedFromSnapshot: pull1.resyncedFromSnapshot,
         revokedScopes: uniqueStrings([...pull1.revokedScopes, ...push.revokedScopes]),
-        hasMore: false,
+        hasMore: Boolean(push.hasMore),
         ...(push.retryAfterSeconds !== undefined
           ? { retryAfterSeconds: push.retryAfterSeconds }
           : {}),
@@ -368,10 +379,7 @@ export class SyncCoordinator {
     if (await this.options.authSessionManager.isProtectedDataLocked()) {
       const resolution = await this.options.authSessionManager.resolveLockedSessionStatus();
       return {
-        status:
-          resolution.status === "WIPED_SESSION_REVOKED"
-            ? "WIPED_SESSION_REVOKED"
-            : "LOCKED_REAUTH_REQUIRED",
+        status: this.mapLockedResolutionStatus(resolution),
         pulledChanges: 0,
         pagesFetched: 0,
         resyncedFromSnapshot: false,
@@ -667,10 +675,7 @@ export class SyncCoordinator {
     if (await this.options.authSessionManager.isProtectedDataLocked()) {
       const resolution = await this.options.authSessionManager.resolveLockedSessionStatus();
       return {
-        status:
-          resolution.status === "WIPED_SESSION_REVOKED"
-            ? "WIPED_SESSION_REVOKED"
-            : "LOCKED_REAUTH_REQUIRED",
+        status: this.mapLockedResolutionStatus(resolution),
         pushedCount: 0,
         replayedCount: 0,
         conflictCount: 0,
@@ -744,6 +749,7 @@ export class SyncCoordinator {
         const ack = authOutcome.data;
         await this.options.store.applyCommandAck({
           operationId: ack.operation_id,
+          committedVersion: ack.version,
           serverTrip: ack.server_trip,
         });
         pushedCount += 1;
@@ -836,15 +842,11 @@ export class SyncCoordinator {
 
           if (error.status === 403) {
             // Pull control stream first to process any scope revocation & wipe revoked scope.
+            // If reconciliation did not complete cleanly (including RETRY_LATER or PARTIAL_PULL),
+            // preserve the pending command and propagate the deferred outcome.
             const pullResult = await this.pullOnce();
             revokedScopes.push(...pullResult.revokedScopes);
-            if (
-              pullResult.status === "WIPED_SESSION_REVOKED" ||
-              pullResult.status === "LOCKED_REAUTH_REQUIRED" ||
-              pullResult.status === "REAUTH_REQUIRED" ||
-              pullResult.status === "UPGRADE_REQUIRED" ||
-              pullResult.status === "OFFLINE"
-            ) {
+            if (pullResult.status !== "OK") {
               return {
                 status: pullResult.status,
                 pushedCount,
@@ -852,6 +854,7 @@ export class SyncCoordinator {
                 conflictCount,
                 terminalFailureCount,
                 revokedScopes: uniqueStrings(revokedScopes),
+                ...(pullResult.hasMore ? { hasMore: true } : {}),
                 ...(pullResult.retryAfterSeconds !== undefined
                   ? { retryAfterSeconds: pullResult.retryAfterSeconds }
                   : {}),

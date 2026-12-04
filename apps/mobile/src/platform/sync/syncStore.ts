@@ -1001,8 +1001,16 @@ export class SyncStore {
   async applyCommandAck(params: {
     readonly operationId: string;
     readonly serverTrip: TripResponseDto;
+    /**
+     * Exact server version committed by `operationId` (`ack.version`). On idempotent replay after
+     * a lost ACK, `serverTrip.version` may be newer due to another device's intervening edit;
+     * rebasing dependent operations MUST use `committedVersion` so conflicts trigger `409`
+     * instead of silently overwriting newer server changes.
+     */
+    readonly committedVersion?: number;
   }): Promise<void> {
     const normalized = normalizeServerTrip(params.serverTrip);
+    const rebaseVersion = params.committedVersion ?? normalized.version;
     await this.db.withTransactionAsync(async (tx) => {
       const scopeRow = await tx.getFirstAsync<{ status: string; key_locked: number }>(
         "SELECT status, key_locked FROM entitlement_scopes WHERE scope_id = ?",
@@ -1030,7 +1038,7 @@ export class SyncStore {
         "DELETE FROM pending_operations WHERE operation_id = ?",
         params.operationId
       );
-      await this.rebaseNextPendingOpInTx(tx, normalized.id, normalized.version);
+      await this.rebaseNextPendingOpInTx(tx, normalized.id, rebaseVersion);
     });
   }
 

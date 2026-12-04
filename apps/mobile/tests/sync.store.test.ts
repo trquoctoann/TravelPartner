@@ -616,4 +616,47 @@ describe("SyncStore (real on-disk SQLite 3)", () => {
     expect(await store.getVisibleTrip(tripId)).toBeNull();
     expect(await store.listRawServerTrips()).toHaveLength(1);
   });
+
+  it("rebases dependent ops using committedVersion rather than newer server_trip.version on replay ACK", async () => {
+    const tripId = "66666666-6666-4666-8666-666666666666";
+    await store.applyCommandAck({
+      operationId: "seed-6",
+      committedVersion: 1,
+      serverTrip: makeTripDto({ id: tripId, title: "Original v1", version: 1 }),
+    });
+
+    await store.queueUpdateTrip({
+      operationId: "op-lost-ack",
+      tripId,
+      patch: { title: "Device 1 Edit v2" },
+      clientCreatedAtIso: "2026-12-04T12:00:00Z",
+    });
+    await store.queueUpdateTrip({
+      operationId: "op-dependent",
+      tripId,
+      patch: { notes: "Device 1 Dependent Edit" },
+      clientCreatedAtIso: "2026-12-04T12:01:00Z",
+    });
+
+    // Backend replays op-lost-ack (committedVersion = 2) while server_trip is already v3 from Device 2!
+    await store.applyCommandAck({
+      operationId: "op-lost-ack",
+      committedVersion: 2,
+      serverTrip: makeTripDto({
+        id: tripId,
+        title: "Device 2 Intervening Edit v3",
+        version: 3,
+        updated_at: "2026-12-04T12:02:00Z",
+      }),
+    });
+
+    // Latest server state (v3) is retained in server_trips, while dependent op rebases to v2 (NOT v3!)
+    const rawTrips = await store.listRawServerTrips();
+    expect(rawTrips.find((t) => t.id === tripId)).toMatchObject({
+      title: "Device 2 Intervening Edit v3",
+      version: 3,
+    });
+    const dependent = await store.getPendingOperation("op-dependent");
+    expect(dependent?.baseVersion).toBe(2);
+  });
 });

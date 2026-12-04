@@ -30,6 +30,7 @@ import { ExpoSecureStoreKeyVault } from "@/platform/security/keyVault";
 import {
   getAuthLockMarkerUri,
   readAuthLockMarkerFailClosed,
+  readPendingCredentialCleanupFailClosed,
   runFailClosedBootstrap,
 } from "@/platform/security/startupBootstrap";
 import { SecureTokenStore, type SessionTokenStore } from "@/platform/security/tokenStore";
@@ -47,6 +48,16 @@ import {
 import { SyncStore } from "@/platform/sync/syncStore";
 
 import { RealSqliteBridgeAdapter } from "./spike_arch_sync_01/realSqliteAdapter";
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for condition.`);
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
 
 async function readFetchCall(
   input: RequestInfo | URL,
@@ -837,7 +848,7 @@ describe("R1.0-B4 SyncCoordinator & AuthSessionManager integration/fault suite",
       simulate503 = false;
       // Restoring connectivity fires force=true, resetting active 4s backoff immediately!
       conn.setOffline(false);
-      await new Promise((r) => setTimeout(r, 30));
+      await waitUntil(() => triggerResults.length >= 1);
       expect(triggerResults).toHaveLength(1);
       expect(triggerResults[0]?.status).toBe("OK");
       expect((await store.getBackoffState()).consecutiveFailures).toBe(0);
@@ -849,11 +860,11 @@ describe("R1.0-B4 SyncCoordinator & AuthSessionManager integration/fault suite",
       expect(triggerResults).toHaveLength(1);
 
       conn.setOffline(false);
-      await new Promise((r) => setTimeout(r, 30));
+      await waitUntil(() => triggerResults.length >= 2);
       expect(triggerResults).toHaveLength(2);
 
       appState.emit("active");
-      await new Promise((r) => setTimeout(r, 30));
+      await waitUntil(() => triggerResults.length >= 3);
       expect(triggerResults).toHaveLength(3);
 
       binding.detach();
@@ -1312,7 +1323,7 @@ describe("R1.0-B4 SyncCoordinator & AuthSessionManager integration/fault suite",
 
       h.setOffline(false);
       conn.setOffline(false);
-      await new Promise((r) => setTimeout(r, 40));
+      await waitUntil(() => resolutions.length >= 1);
       triggers.detach();
 
       expect(sessionStatusTokens).toEqual([`Bearer ${expiredJwt}`]);
@@ -1649,6 +1660,587 @@ describe("R1.0-B4 SyncCoordinator & AuthSessionManager integration/fault suite",
       expect(await hGlobal.tokenStore.getAccessToken()).toBeNull();
     } finally {
       await hGlobal.cleanup();
+    }
+  });
+
+  it("P1 regression: fences delayed Account A refresh, terminal rejection, and 401 SESSION_REVOKED across account switch and logout", async () => {
+    const nowMs = Date.parse("2026-12-04T12:00:00Z");
+    const acctBJwt = makeJwtWithExp(Math.floor(nowMs / 1000) + 3600, "sub-bravo", "sid-bravo-1");
+    const acctARotatedJwt = makeJwtWithExp(Math.floor(nowMs / 1000) + 3600, "sub-alpha", "sid-alpha-1");
+
+    // --- 1A: Delayed Account A refresh resolves AFTER Account B sign-in -> must NOT overwrite Account B tokens ---
+    let releaseRefreshA!: (resp: Response) => void;
+    let refreshAStarted!: () => void;
+    const refreshAStartedPromise = new Promise<void>((r) => {
+      refreshAStarted = r;
+    });
+
+    const authFetchA = jest.fn(async () => {
+      refreshAStarted();
+      return new Promise<Response>((resolve) => {
+        releaseRefreshA = resolve;
+      });
+    }) as unknown as typeof fetch;
+
+    const apiFetchSwitch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url } = await readFetchCall(input, init);
+      if (url.pathname === "/api/v1/account/bootstrap") {
+        return jsonResponse(200, makeBootstrapDto({ account_id: "acct-bravo-002", session_epoch: 1 }));
+      }
+      if (url.pathname === "/api/v1/account/session-status") {
+        throw new Error("Stale Account A refresh must NEVER call session-status on Account B");
+      }
+      throw new Error(`Unexpected API path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    const h1 = await createB4Harness({ initialNowMs: nowMs, apiFetch: apiFetchSwitch, authFetch: authFetchA });
+    try {
+      const delayedRefreshPromise = h1.authSessionManager.refreshAccessToken();
+      await refreshAStartedPromise;
+
+      // Switch to Account B while Account A's refresh is still in flight!
+      const switched = await h1.authSessionManager.completeSignInBootstrap({
+        tokens: {
+          accessToken: acctBJwt,
+          refreshToken: "rt-bravo-fresh",
+          tokenType: "bearer",
+          expiresIn: 3600,
+          expiresAtEpochSec: Math.floor(nowMs / 1000) + 3600,
+        },
+      });
+      expect(switched.outcome).toBe("ACCOUNT_SWITCHED_AND_WIPED");
+
+      // Now Account A's delayed refresh resolves with rotated Account A tokens!
+      releaseRefreshA(
+        jsonResponse(200, {
+          access_token: acctARotatedJwt,
+          refresh_token: "rt-alpha-rotated-stale",
+          token_type: "bearer",
+          expires_in: 3600,
+          expires_at: Math.floor(nowMs / 1000) + 3600,
+        })
+      );
+      const staleResult = await delayedRefreshPromise;
+
+      expect(staleResult).toEqual({ status: "STALE_SESSION" });
+      expect(await h1.tokenStore.getActiveAccountId()).toBe("acct-bravo-002");
+      expect(await h1.tokenStore.getAccessToken()).toBe(acctBJwt);
+      expect(await h1.tokenStore.getRefreshToken()).toBe("rt-bravo-fresh");
+    } finally {
+      await h1.cleanup();
+    }
+
+    // --- 1B: Delayed Account A terminal refresh rejection AFTER Account B sign-in -> must NOT lock/wipe Account B ---
+    let releaseTerminalReject!: (resp: Response) => void;
+    let rejectStarted!: () => void;
+    const rejectStartedPromise = new Promise<void>((r) => {
+      rejectStarted = r;
+    });
+
+    const authFetchReject = jest.fn(async () => {
+      rejectStarted();
+      return new Promise<Response>((resolve) => {
+        releaseTerminalReject = resolve;
+      });
+    }) as unknown as typeof fetch;
+
+    const h2 = await createB4Harness({ initialNowMs: nowMs, apiFetch: apiFetchSwitch, authFetch: authFetchReject });
+    try {
+      const delayedRejectPromise = h2.authSessionManager.refreshAccessToken();
+      await rejectStartedPromise;
+
+      await h2.authSessionManager.completeSignInBootstrap({
+        tokens: {
+          accessToken: acctBJwt,
+          refreshToken: "rt-bravo-fresh-2",
+          tokenType: "bearer",
+          expiresIn: 3600,
+          expiresAtEpochSec: Math.floor(nowMs / 1000) + 3600,
+        },
+      });
+
+      releaseTerminalReject(
+        jsonResponse(400, { error: "invalid_grant", error_code: "refresh_token_already_used" })
+      );
+      const rejectOutcome = await delayedRejectPromise;
+
+      expect(rejectOutcome).toEqual({ status: "STALE_SESSION" });
+      expect(await h2.authSessionManager.isProtectedDataLocked()).toBe(false);
+      expect(h2.lockCalls).toHaveLength(0);
+      expect(await h2.tokenStore.getActiveAccountId()).toBe("acct-bravo-002");
+      expect(await h2.tokenStore.getRefreshToken()).toBe("rt-bravo-fresh-2");
+      expect(await h2.tokenStore.getAccessToken()).toBe(acctBJwt);
+    } finally {
+      await h2.cleanup();
+    }
+
+    // --- 1C: Delayed Account A 401 SESSION_REVOKED AFTER Account B sign-in -> must NOT wipe Account B ---
+    let releaseRevokedApi!: (resp: Response) => void;
+    let revokedApiStarted!: () => void;
+    const revokedApiStartedPromise = new Promise<void>((r) => {
+      revokedApiStarted = r;
+    });
+
+    const apiFetchDelayedRevoked = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url } = await readFetchCall(input, init);
+      if (url.pathname === "/api/v1/account/bootstrap") {
+        return jsonResponse(200, makeBootstrapDto({ account_id: "acct-bravo-002", session_epoch: 1 }));
+      }
+      if (url.pathname === "/api/v1/account") {
+        revokedApiStarted();
+        return new Promise<Response>((resolve) => {
+          releaseRevokedApi = resolve;
+        });
+      }
+      throw new Error(`Unexpected API path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    const h3 = await createB4Harness({ initialNowMs: nowMs, apiFetch: apiFetchDelayedRevoked });
+    try {
+      const delayedApiPromise = h3.authSessionManager.executeAuthorizedApiCall(() =>
+        h3.apiClient.getCurrentAccount()
+      );
+      await revokedApiStartedPromise;
+
+      await h3.authSessionManager.completeSignInBootstrap({
+        tokens: {
+          accessToken: acctBJwt,
+          refreshToken: "rt-bravo-fresh-3",
+          tokenType: "bearer",
+          expiresIn: 3600,
+          expiresAtEpochSec: Math.floor(nowMs / 1000) + 3600,
+        },
+      });
+
+      releaseRevokedApi(
+        jsonResponse(
+          401,
+          problemBody(401, "SESSION_REVOKED", "Old Account A session revoked.", {
+            session_revoked: true,
+          })
+        )
+      );
+      const apiOutcome = await delayedApiPromise;
+
+      expect(apiOutcome).toEqual({ ok: false, outcome: "STALE_SESSION" });
+      // Only Account A was wiped during ACCOUNT_SWITCH; Account B was NEVER wiped!
+      expect(h3.wipeCalls).toEqual([
+        { targetAccountId: "acct-alpha-001", reason: "ACCOUNT_SWITCH" },
+      ]);
+      expect(await h3.tokenStore.getActiveAccountId()).toBe("acct-bravo-002");
+      expect(await h3.tokenStore.getAccessToken()).toBe(acctBJwt);
+    } finally {
+      await h3.cleanup();
+    }
+
+    // --- 1D: Delayed Account A refresh resolves AFTER explicit logout -> must NOT restore tokens ---
+    let releaseAfterLogout!: (resp: Response) => void;
+    let logoutRefreshStarted!: () => void;
+    const logoutRefreshStartedPromise = new Promise<void>((r) => {
+      logoutRefreshStarted = r;
+    });
+
+    const authFetchLogoutRace = jest.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/logout")) {
+        return new Response(null, { status: 204 });
+      }
+      logoutRefreshStarted();
+      return new Promise<Response>((resolve) => {
+        releaseAfterLogout = resolve;
+      });
+    }) as unknown as typeof fetch;
+
+    const apiFetchLogoutRace = jest.fn(async () =>
+      jsonResponse(200, {
+        session_id: "sess-internal-1",
+        status: "REVOKED",
+        revoked_at: "2026-12-04T12:00:00Z",
+      })
+    ) as unknown as typeof fetch;
+
+    const h4 = await createB4Harness({
+      initialNowMs: nowMs,
+      apiFetch: apiFetchLogoutRace,
+      authFetch: authFetchLogoutRace,
+    });
+    try {
+      const delayedPromise = h4.authSessionManager.refreshAccessToken();
+      await logoutRefreshStartedPromise;
+
+      await h4.authSessionManager.logoutCurrentDevice();
+      releaseAfterLogout(
+        jsonResponse(200, {
+          access_token: acctARotatedJwt,
+          refresh_token: "rt-zombie",
+          token_type: "bearer",
+          expires_in: 3600,
+          expires_at: Math.floor(nowMs / 1000) + 3600,
+        })
+      );
+      const outcome = await delayedPromise;
+
+      expect(outcome).toEqual({ status: "STALE_SESSION" });
+      expect(await h4.tokenStore.getAccessToken()).toBeNull();
+      expect(await h4.tokenStore.getRefreshToken()).toBeNull();
+      expect(await h4.tokenStore.getActiveAccountId()).toBeNull();
+    } finally {
+      await h4.cleanup();
+    }
+  });
+
+  it("P1 regression: lost-ACK replay with intervening concurrent edit rebases to ack.version and triggers 409 conflict instead of silent overwrite", async () => {
+    const tripId = "88888888-8888-4888-8888-888888888888";
+    const uploadedCommands: { operation_id: string; base_version: number | null }[] = [];
+
+    const apiFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url, bodyText } = await readFetchCall(input, init);
+      if (url.pathname === "/api/v1/sync/changes") {
+        return jsonResponse(200, {
+          protocol_version: 1,
+          entitlement_events: [],
+          next_control_cursor: ZERO_CURSOR,
+          changes: [],
+          next_cursor: ZERO_CURSOR,
+          has_more: false,
+          server_time: "2026-12-04T12:05:00Z",
+        } satisfies SyncChangesResponseDto);
+      }
+      if (url.pathname === "/api/v1/sync/commands") {
+        const req = JSON.parse(bodyText) as {
+          operation_id: string;
+          base_version: number | null;
+        };
+        uploadedCommands.push({
+          operation_id: req.operation_id,
+          base_version: req.base_version,
+        });
+
+        // op-1 had a lost ACK on server at v2; meanwhile Device 2 already advanced trip to v3!
+        if (req.operation_id === "op-1-lost-ack") {
+          return jsonResponse(200, {
+            operation_id: "op-1-lost-ack",
+            replayed: true,
+            entity_id: tripId,
+            scope_id: tripScopeId(tripId),
+            version: 2, // Confirmed version of op-1!
+            change_seq: 2,
+            server_trip: makeTripDto({
+              id: tripId,
+              title: "Device 2 Concurrent Edit v3",
+              version: 3, // Newer current server state!
+              updated_at: "2026-12-04T12:03:00Z",
+            }),
+            applied_at: "2026-12-04T12:01:00Z",
+          } satisfies SyncCommandResponseDto);
+        }
+
+        // op-2 MUST upload with base_version=2 (NOT 3!), triggering 409 VERSION_CONFLICT against v3!
+        if (req.operation_id === "op-2-dependent") {
+          if (req.base_version !== 2) {
+            throw new Error(`Expected base_version=2 to detect conflict, got ${req.base_version}`);
+          }
+          return jsonResponse(
+            409,
+            problemBody(409, "VERSION_CONFLICT", "Expected version 2, server is 3.", {
+              server_version: 3,
+              server_snapshot: makeTripDto({
+                id: tripId,
+                title: "Device 2 Concurrent Edit v3",
+                version: 3,
+                updated_at: "2026-12-04T12:03:00Z",
+              }),
+            })
+          );
+        }
+      }
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    const h = await createB4Harness({ apiFetch });
+    try {
+      const store = h.getStore();
+      await store.applyCommandAck({
+        operationId: "seed-v1",
+        committedVersion: 1,
+        serverTrip: makeTripDto({ id: tripId, title: "Trip v1", version: 1 }),
+      });
+      await store.queueUpdateTrip({
+        operationId: "op-1-lost-ack",
+        tripId,
+        patch: { title: "Device 1 Edit v2" },
+        clientCreatedAtIso: "2026-12-04T12:00:00Z",
+      });
+      await store.queueUpdateTrip({
+        operationId: "op-2-dependent",
+        tripId,
+        patch: { notes: "Device 1 Dependent Edit" },
+        clientCreatedAtIso: "2026-12-04T12:02:00Z",
+      });
+
+      const res = await h.coordinator.syncOnce();
+      expect(res.status).toBe("OK");
+      expect(res.replayedCount).toBe(1);
+      expect(res.conflictCount).toBe(1);
+      expect(uploadedCommands).toEqual([
+        { operation_id: "op-1-lost-ack", base_version: 1 },
+        { operation_id: "op-2-dependent", base_version: 2 },
+      ]);
+
+      const view = await store.getVisibleTrip(tripId);
+      expect(view?.syncBadge).toBe("Conflict");
+      expect(view?.version).toBe(3);
+      const conflicts = await store.listConflicts();
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts[0]?.serverVersion).toBe(3);
+      expect(conflicts[0]?.serverSnapshot?.title).toBe("Device 2 Concurrent Edit v3");
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("P2 regression: retains durable cleanup state and keeps access blocked on SecureStore deletion failure until startup retry succeeds", async () => {
+    const nowMs = Date.parse("2026-12-04T12:00:00Z");
+    const expiredJwt = makeJwtWithExp(Math.floor(nowMs / 1000) - 120);
+
+    const authFetch = jest.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes("/logout")) {
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse(400, { error: "invalid_grant", error_code: "refresh_token_not_found" });
+    }) as unknown as typeof fetch;
+
+    const apiFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url } = await readFetchCall(input, init);
+      if (url.pathname === "/api/v1/account/sessions/current/revoke") {
+        return jsonResponse(200, {
+          session_id: "sess-internal-1",
+          status: "REVOKED",
+          revoked_at: "2026-12-04T12:00:00Z",
+        });
+      }
+      if (url.pathname === "/api/v1/account/session-status") {
+        return jsonResponse(
+          401,
+          problemBody(401, "SESSION_REVOKED", "Revoked remotely.", { session_revoked: true })
+        );
+      }
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    // --- 3A: Logout fails deleting access_token -> rejects, retains durable marker, blocks startup until retry succeeds ---
+    const hLogout = await createB4Harness({ initialNowMs: nowMs, apiFetch, authFetch });
+    try {
+      hLogout.secureStore.failOnDeleteKey = "tp.auth.access_token";
+
+      await expect(hLogout.authSessionManager.logoutCurrentDevice()).rejects.toThrow(
+        "Simulated SecureStore crash/failure"
+      );
+
+      // Account data was wiped, refresh_token & active_account_id were cleared, access_token remains persisted,
+      // durable pending_credential_cleanup.json is on disk, and access stays fail-closed blocked!
+      expect(hLogout.wipeCalls).toEqual([
+        { targetAccountId: hLogout.accountId, reason: "LOGOUT" },
+      ]);
+      expect(await hLogout.tokenStore.getRefreshToken()).toBeNull();
+      expect(await hLogout.tokenStore.getAccessToken()).not.toBeNull();
+      expect((await readPendingCredentialCleanupFailClosed(hLogout.fileSystem)).pending).toBe(true);
+      expect(await hLogout.authSessionManager.isProtectedDataLocked()).toBe(true);
+      expect((await hLogout.coordinator.syncOnce()).status).toBe("LOCKED_REAUTH_REQUIRED");
+
+      // Cold restart #1 while SecureStore STILL fails -> startup stays LOCKED and NEVER opens protected storage!
+      let openedOnFailedRetry = false;
+      const bootFail = await runFailClosedBootstrap({
+        fileSystem: hLogout.fileSystem,
+        keyVault: hLogout.keyVault,
+        tokenStore: hLogout.tokenStore,
+        openProtectedStorage: async () => {
+          openedOnFailedRetry = true;
+        },
+      });
+      expect(bootFail.status).toBe("LOCKED_REAUTH_REQUIRED");
+      expect(bootFail.pendingCredentialCleanupAttempted).toBe(true);
+      expect(bootFail.pendingCredentialCleanupSucceeded).toBe(false);
+      expect(openedOnFailedRetry).toBe(false);
+      expect((await readPendingCredentialCleanupFailClosed(hLogout.fileSystem)).pending).toBe(true);
+
+      // Cold restart #2 after SecureStore recovers -> deletes retained access_token & clears pending marker!
+      hLogout.secureStore.failOnDeleteKey = null;
+      let openedOnCleanBoot = false;
+      const bootRecovered = await runFailClosedBootstrap({
+        fileSystem: hLogout.fileSystem,
+        keyVault: hLogout.keyVault,
+        tokenStore: hLogout.tokenStore,
+        openProtectedStorage: async () => {
+          openedOnCleanBoot = true;
+        },
+      });
+      expect(bootRecovered.status).toBe("READY");
+      expect(bootRecovered.pendingCredentialCleanupAttempted).toBe(true);
+      expect(bootRecovered.pendingCredentialCleanupSucceeded).toBe(true);
+      expect(openedOnCleanBoot).toBe(true);
+      expect(await hLogout.tokenStore.getAccessToken()).toBeNull();
+      expect((await readPendingCredentialCleanupFailClosed(hLogout.fileSystem)).pending).toBe(false);
+    } finally {
+      await hLogout.cleanup();
+    }
+
+    // --- 3B: Locked session-status 401 SESSION_REVOKED with SecureStore deletion failure retains BOTH lock & cleanup markers ---
+    const hRevoked = await createB4Harness({ initialNowMs: nowMs, apiFetch, authFetch });
+    try {
+      await hRevoked.tokenStore.setAccessToken(expiredJwt);
+      // Allow clearRefreshToken during lock engagement, fail clearAccessToken during full wipe!
+      hRevoked.secureStore.failOnDeleteKey = "tp.auth.access_token";
+
+      const lockRes = await hRevoked.authSessionManager.refreshAccessToken();
+      expect(lockRes).toEqual({ status: "LOCKED_REAUTH_REQUIRED", retryStatusLater: true });
+      // BOTH auth_lock_marker.json and pending_credential_cleanup.json remain on disk!
+      expect((await readAuthLockMarkerFailClosed(hRevoked.fileSystem)).locked).toBe(true);
+      expect((await readPendingCredentialCleanupFailClosed(hRevoked.fileSystem)).pending).toBe(true);
+      expect(await hRevoked.tokenStore.getAccessToken()).toBe(expiredJwt);
+
+      // Once SecureStore recovers, retrying resolveLockedSessionStatus finishes clearing tokens & markers!
+      hRevoked.secureStore.failOnDeleteKey = null;
+      const retryRes = await hRevoked.authSessionManager.resolveLockedSessionStatus();
+      expect(retryRes).toEqual({ status: "WIPED_SESSION_REVOKED" });
+      expect(await hRevoked.tokenStore.getAccessToken()).toBeNull();
+      expect((await readAuthLockMarkerFailClosed(hRevoked.fileSystem)).locked).toBe(false);
+      expect((await readPendingCredentialCleanupFailClosed(hRevoked.fileSystem)).pending).toBe(false);
+    } finally {
+      await hRevoked.cleanup();
+    }
+  });
+
+  it("P2 regression: preserves pending command on 403 when follow-up pull is deferred (RETRY_LATER or PARTIAL_PULL)", async () => {
+    const tripRetryLater = "99999999-9999-4999-8999-999999999999";
+    const tripPartialPull = "10101010-1010-4101-8101-101010101010";
+
+    // --- 4A: 403 followed by 429 (RETRY_LATER) keeps operation PENDING ---
+    let pullCount4A = 0;
+    const apiFetch4A = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url } = await readFetchCall(input, init);
+      if (url.pathname === "/api/v1/sync/changes") {
+        pullCount4A += 1;
+        if (pullCount4A === 1) {
+          // Initial pull before push succeeds
+          return jsonResponse(200, {
+            protocol_version: 1,
+            entitlement_events: [],
+            next_control_cursor: ZERO_CURSOR,
+            changes: [],
+            next_cursor: ZERO_CURSOR,
+            has_more: false,
+            server_time: "2026-12-04T12:00:00Z",
+          } satisfies SyncChangesResponseDto);
+        }
+        // Reconciliation pull after 403 is rate-limited -> RETRY_LATER!
+        return jsonResponse(
+          429,
+          problemBody(429, "RATE_LIMITED", "Too many pull requests."),
+          { "Retry-After": "5" }
+        );
+      }
+      if (url.pathname === "/api/v1/sync/commands") {
+        return jsonResponse(403, problemBody(403, "FORBIDDEN", "Scope check required."));
+      }
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    const h4A = await createB4Harness({ apiFetch: apiFetch4A });
+    try {
+      await h4A.getStore().queueCreateTrip({
+        operationId: "op-403-retry-later",
+        tripId: tripRetryLater,
+        title: "Pending Until Reconciled",
+        destinationSummary: "Sapa",
+        clientCreatedAtIso: "2026-12-04T12:00:00Z",
+      });
+
+      const res = await h4A.coordinator.syncOnce();
+      expect(res.status).toBe("RETRY_LATER");
+      expect(res.retryAfterSeconds).toBe(5);
+      expect(res.terminalFailureCount).toBe(0);
+      expect((await h4A.getStore().getPendingOperation("op-403-retry-later"))?.status).toBe(
+        "PENDING"
+      );
+      expect((await h4A.getStore().getVisibleTrip(tripRetryLater))?.syncBadge).toBe("Pending sync");
+    } finally {
+      await h4A.cleanup();
+    }
+
+    // --- 4B: 403 followed by PARTIAL_PULL (has_more=true) keeps operation PENDING until pull completes ---
+    let pullCount4B = 0;
+    const apiFetch4B = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url } = await readFetchCall(input, init);
+      if (url.pathname === "/api/v1/sync/changes") {
+        pullCount4B += 1;
+        if (pullCount4B === 1) {
+          // Initial pull before push
+          return jsonResponse(200, {
+            protocol_version: 1,
+            entitlement_events: [],
+            next_control_cursor: ZERO_CURSOR,
+            changes: [],
+            next_cursor: ZERO_CURSOR,
+            has_more: false,
+            server_time: "2026-12-04T12:00:00Z",
+          } satisfies SyncChangesResponseDto);
+        }
+        if (pullCount4B === 2) {
+          // Reconciliation pull hits maxPullPages=1 with has_more=true -> PARTIAL_PULL!
+          return jsonResponse(200, {
+            protocol_version: 1,
+            entitlement_events: [],
+            next_control_cursor: ZERO_CURSOR,
+            changes: [],
+            next_cursor: "20:1",
+            has_more: true,
+            server_time: "2026-12-04T12:00:01Z",
+          } satisfies SyncChangesResponseDto);
+        }
+        // Next pull drains completely (no revocation event) -> now unrevoked 403 IS terminal!
+        return jsonResponse(200, {
+          protocol_version: 1,
+          entitlement_events: [],
+          next_control_cursor: ZERO_CURSOR,
+          changes: [],
+          next_cursor: "20:2",
+          has_more: false,
+          server_time: "2026-12-04T12:00:02Z",
+        } satisfies SyncChangesResponseDto);
+      }
+      if (url.pathname === "/api/v1/sync/commands") {
+        return jsonResponse(403, problemBody(403, "FORBIDDEN", "Insufficient scope trips:write."));
+      }
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    const h4B = await createB4Harness({ apiFetch: apiFetch4B, maxPullPages: 1 });
+    try {
+      await h4B.getStore().queueCreateTrip({
+        operationId: "op-403-partial-pull",
+        tripId: tripPartialPull,
+        title: "Pending Through Partial Pull",
+        destinationSummary: "Hue",
+        clientCreatedAtIso: "2026-12-04T12:00:00Z",
+      });
+
+      const firstSync = await h4B.coordinator.syncOnce();
+      expect(firstSync.status).toBe("PARTIAL_PULL");
+      expect(firstSync.hasMore).toBe(true);
+      expect(firstSync.terminalFailureCount).toBe(0);
+      expect((await h4B.getStore().getPendingOperation("op-403-partial-pull"))?.status).toBe(
+        "PENDING"
+      );
+
+      // Once follow-up reconciliation pull completes cleanly (OK) with no revocation, classify terminal
+      const secondSync = await h4B.coordinator.syncOnce();
+      expect(secondSync.status).toBe("OK");
+      expect(secondSync.terminalFailureCount).toBe(1);
+      expect((await h4B.getStore().getPendingOperation("op-403-partial-pull"))?.status).toBe(
+        "FAILED_TERMINAL"
+      );
+    } finally {
+      await h4B.cleanup();
     }
   });
 });
