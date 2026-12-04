@@ -11,8 +11,9 @@
 | **`R1.0-B0`** | Gate A physical Android font-scale closure (`145%` HyperOS OEM max + RN 0.76 Fabric cache invalidation), `ADR-002`–`ADR-006` acceptance, plan `v1.5` sign-off | `765da7a` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B1`** | Backend auth/error RFC 9457 extensions, `TP_AUTH_SESSION_ID_CLAIMS`, `JwksTokenVerifier` signed `session_id`/`iat`/bounded `180d` expiry mode, migration `0003` (`accounts`, `account_sessions`, `tp_app` RLS), `modules/accounts/` (8 endpoints including `session-status`), `R1PolicyAuthorizer`, OpenAPI + TS contract sync | `0d6f1ff` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B2`** | Migration `0004` (`trips`, `trip_memberships`, `sync_changes`, `entitlement_events`, `sync_watermarks`), `modules/trips/` & `modules/sync/` endpoints, composite ownership FK + acyclic RLS DAG, `xid8` commit-safe sync & idempotency tests, OpenAPI sync | `c1aa530` | **ACCEPTED** | `2026-12-04` |
-| **`R1.0-B3`** | Mobile contracts, ordinary Supabase Auth client, encrypted storage promotion, crash-safe `auth_lock_marker.json` startup enforcement, Android security hardening plugin | *In progress* | **IN PROGRESS** | `2026-12-04` |
-| **`R1.0-B4`–`R1.0-B6`** | Production sync engine, native English UI, physical Android E2E & live Supabase Auth smoke | *Pending* | **PENDING** | — |
+| **`R1.0-B3`** | Mobile contracts, ordinary Supabase Auth client, encrypted storage promotion, crash-safe `auth_lock_marker.json` startup enforcement, Android security hardening plugin, pre-bundle privileged-key guard | `93d1d33` | **ACCEPTED** | `2026-12-04` |
+| **`R1.0-B4`** | Production mobile sync engine (`SyncStore`, `SyncCoordinator`), single-flight refresh, durable write-ahead lock + `session-status` resolution, revocation/logout wipes, backoff, and fault tests | *In progress* | **IN PROGRESS** | `2026-12-04` |
+| **`R1.0-B5`–`R1.0-B6`** | Native English R1.0 UI & dev auth stub, physical Android E2E & live Supabase Auth smoke | *Pending* | **PENDING** | — |
 
 ## 2. `R1.0-B1` Verification Evidence (`0d6f1ff`)
 
@@ -61,7 +62,21 @@ Technical review of all five B2 commits (`9e61b1e`, `ed44128`, `1fe960b`, `5e124
   - `test_xid8_reversed_commits_compaction_410_snapshot_jcs_and_single_pool_rls`: reversed concurrent `xid8` commit MVCC visibility (`pg_snapshot_xmin`), compaction `410 SYNC_CURSOR_EXPIRED` with attached `entitlement_events`, `REPEATABLE READ` snapshot JCS SHA-256 verification + tombstone non-resurrection across paginated catch-up, and 18-task `asyncio.gather` single-connection (`pool_size=1, max_overflow=0`) RLS isolation.
 - **Prior foundation, B1, and spike integration suites (42/42 PASS)**: all existing suites remained green on `20261204_0004`.
 
-## 4. Open Deferred Items Carried Forward
+## 4. `R1.0-B3` Verification Evidence (`93d1d33`)
+
+Technical review of the B3 implementation (`7d6d9f0`–`3af5094`) and P2 security follow-up **`93d1d33`** passed with **zero actionable findings**.
+
+### 4.1. Executed Verification Matrix (`PASS`)
+
+| Category | Exact Command | Working Directory | Actual Time (`+07:00`) | Observed Result | Status |
+| --- | --- | --- | --- | --- | --- |
+| Mobile TypeScript strict check | `corepack pnpm run typecheck` | `apps/mobile/` | `2026-12-04 12:33` | `tsc --noEmit` (`0` errors) | **PASS** |
+| Mobile Jest unit, storage, auth & plugin suite | `corepack pnpm test` | `apps/mobile/` | `2026-12-04 12:33` | **`14 suites passed, 96 tests passed`** (`12.44s`, zero `act(...)` warnings) covering `SupabaseAuthClient`, RFC 9457 extensions & R1.0 API client, build-time & runtime privileged Supabase key rejection (`sb_secret_*`, legacy base64url `service_role`/admin JWTs), `SecureTokenStore`, `ExpoSecureStoreKeyVault`, `ExpoSqlCipherAdapter`, `EncryptedAccountVault`, write-ahead `auth_lock_marker.json` + token-deletion-failure unconditional cleanup + corrupt-marker fail-closed `runFailClosedBootstrap()`, and `withAndroidSecurityHardening.cjs` | **PASS** |
+| Negative build-time secret probe + Android Hermes bundle | `EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY=sb_secret_... corepack pnpm run check:bundle:android` then clean `corepack pnpm run check:bundle:android` | `apps/mobile/` | `2026-12-04 12:33` | Privileged key exited **`1`** before Metro started; clean Android Hermes export passed (`1,207` modules, `3,710,058` bytes, zero `node:*` built-ins in production bundle) | **PASS** |
+| Expo SDK 52 dependency check | `corepack pnpm run check:expo-deps` | `apps/mobile/` | `2026-12-04 12:32` | `expo install --check` -> `Dependencies are up to date` (`expo-file-system@~18.0.12`) | **PASS** |
+| OpenAPI, TS drift, repo hygiene & operational handoff | `export_openapi.py --check`, `generate-api-types.mjs --check`, `check_repo_hygiene.py`, `pytest backend/tests/unit/test_operational_handoff.py -q`, `git diff --check` | repo root | `2026-12-04 12:32–12:34` | Zero contract drift, hygiene & diff checks passed, `3 passed` operational handoff checks (all 6 `EXPO_PUBLIC_*` vars synchronized with `engineering/operations-guide.md`) | **PASS** |
+
+## 5. Open Deferred Items Carried Forward
 
 | Item | Status | Target Batch / Gate |
 | --- | --- | --- |
