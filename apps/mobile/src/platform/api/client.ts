@@ -83,7 +83,10 @@ export interface TravelPartnerApiClient {
   getCurrentPrincipal(): Promise<VerifiedPrincipal>;
 
   // R1.0-B1 Accounts & Trusted Sessions
-  bootstrapAccount(body?: BootstrapAccountRequestDto): Promise<BootstrapAccountResponseDto>;
+  bootstrapAccount(
+    body?: BootstrapAccountRequestDto,
+    accessTokenOverride?: string
+  ): Promise<BootstrapAccountResponseDto>;
   checkAccountSessionStatus(expiredAccessTokenOverride?: string): Promise<SessionStatusResponseDto>;
   getCurrentAccount(): Promise<AccountProfileResponseDto>;
   updateCurrentAccount(body: UpdateAccountRequestDto): Promise<AccountProfileResponseDto>;
@@ -295,9 +298,10 @@ export function createTravelPartnerApiClient(
   }
 
   async function bootstrapAccount(
-    body: BootstrapAccountRequestDto = {}
+    body: BootstrapAccountRequestDto = {},
+    accessTokenOverride?: string
   ): Promise<BootstrapAccountResponseDto> {
-    const headers = await buildAuthHeaders();
+    const headers = await buildAuthHeaders(accessTokenOverride);
     const { data } = await executeValidatedCall(
       () => client.POST("/api/v1/account/bootstrap", { headers, body }),
       isBootstrapAccountPayload,

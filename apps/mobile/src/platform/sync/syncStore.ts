@@ -637,6 +637,16 @@ export class SyncStore {
     });
   }
 
+  async getPendingOperation(operationId: string): Promise<PendingOperationRecord | null> {
+    const row = await this.db.getFirstAsync<RawPendingRow>(
+      "SELECT seq, operation_id, entity_id, scope_id, command_type, base_version, payload_json, " +
+        "client_created_at, status, error_code, error_detail, retry_count " +
+        "FROM pending_operations WHERE operation_id = ?",
+      operationId
+    );
+    return row ? mapPendingRow(row) : null;
+  }
+
   async listAllPendingOperations(): Promise<PendingOperationRecord[]> {
     const rows = await this.db.getAllAsync<RawPendingRow>(
       "SELECT seq, operation_id, entity_id, scope_id, command_type, base_version, payload_json, " +
@@ -774,6 +784,21 @@ export class SyncStore {
     return db.getAllAsync<EntitlementScopeRecord>(
       "SELECT scope_id, scope_version, key_epoch, status, key_locked, updated_at " +
         "FROM entitlement_scopes ORDER BY scope_id ASC"
+    );
+  }
+
+  /**
+   * Returns currently active/unlocked server-known scopes missing from `authorizedScopeIds`
+   * so callers can lock and cryptographically erase scope DEKs strictly before SQLite purge.
+   */
+  async findActiveScopesMissingFrom(
+    authorizedScopeIds: ReadonlySet<string>
+  ): Promise<EntitlementScopeRecord[]> {
+    const scopes = await this.listScopes();
+    return scopes.filter(
+      (scope) =>
+        !authorizedScopeIds.has(scope.scope_id) &&
+        (scope.status !== "REVOKED" || scope.key_locked === 0)
     );
   }
 
