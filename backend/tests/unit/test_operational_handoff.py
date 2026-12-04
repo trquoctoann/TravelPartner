@@ -135,6 +135,9 @@ def test_operational_guides_stay_aligned_with_code_symbols_and_metrics() -> None
     assert code_mobile_vars == {
         "EXPO_PUBLIC_ENVIRONMENT",
         "EXPO_PUBLIC_API_BASE_URL",
+        "EXPO_PUBLIC_AUTH_BASE_URL",
+        "EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY",
+        "EXPO_PUBLIC_AUTH_REDIRECT_URL",
         "EXPO_PUBLIC_HTTP_TIMEOUT_MS",
     }
     assert doc_mobile_vars == code_mobile_vars
