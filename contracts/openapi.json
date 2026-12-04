@@ -176,6 +176,35 @@
         "title": "AccountSessionResponse",
         "type": "object"
       },
+      "AuthorizedScopeResponse": {
+        "description": "Active scope entitlement descriptor included in consistent full snapshots.",
+        "properties": {
+          "key_epoch": {
+            "description": "Current local encryption key epoch.",
+            "minimum": 1.0,
+            "title": "Key Epoch",
+            "type": "integer"
+          },
+          "scope_id": {
+            "description": "Active trip scope identifier.",
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "scope_version": {
+            "description": "Current entitlement scope version.",
+            "minimum": 1.0,
+            "title": "Scope Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "scope_id",
+          "scope_version",
+          "key_epoch"
+        ],
+        "title": "AuthorizedScopeResponse",
+        "type": "object"
+      },
       "BootstrapAccountRequest": {
         "additionalProperties": false,
         "description": "Strict payload for idempotent sign-in account bootstrap and trusted session registration.",
@@ -388,6 +417,140 @@
           "scopes"
         ],
         "title": "CurrentPrincipalResponse",
+        "type": "object"
+      },
+      "EntitlementEventResponse": {
+        "description": "Non-sensitive control-stream event describing scope grant or revocation.",
+        "properties": {
+          "control_cursor": {
+            "description": "Composite '<commit_xid>:<control_seq>' cursor.",
+            "title": "Control Cursor",
+            "type": "string"
+          },
+          "control_seq": {
+            "description": "Monotonic entitlement_events sequence number.",
+            "minimum": 1.0,
+            "title": "Control Seq",
+            "type": "integer"
+          },
+          "key_epoch": {
+            "description": "Monotonic local encryption key epoch.",
+            "minimum": 1.0,
+            "title": "Key Epoch",
+            "type": "integer"
+          },
+          "occurred_at": {
+            "description": "UTC timestamp when the control event occurred.",
+            "format": "date-time",
+            "title": "Occurred At",
+            "type": "string"
+          },
+          "scope_id": {
+            "description": "Affected trip scope identifier.",
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "scope_version": {
+            "description": "Monotonic entitlement version.",
+            "minimum": 1.0,
+            "title": "Scope Version",
+            "type": "integer"
+          },
+          "status": {
+            "description": "Entitlement status.",
+            "enum": [
+              "ACTIVE",
+              "REVOKED"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "control_seq",
+          "control_cursor",
+          "scope_id",
+          "scope_version",
+          "key_epoch",
+          "status",
+          "occurred_at"
+        ],
+        "title": "EntitlementEventResponse",
+        "type": "object"
+      },
+      "ExecuteSyncCommandRequest": {
+        "additionalProperties": false,
+        "description": "Strict authoritative write command envelope for POST /api/v1/sync/commands.",
+        "properties": {
+          "base_version": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Expected optimistic concurrency version (null/0 on create, >=1 on update/delete).",
+            "title": "Base Version"
+          },
+          "client_created_at": {
+            "description": "Timezone-aware UTC timestamp when client created this command (120d cutoff).",
+            "format": "date-time",
+            "title": "Client Created At",
+            "type": "string"
+          },
+          "command_type": {
+            "description": "Authoritative R1.0 Solo Trip command type.",
+            "enum": [
+              "trip.create",
+              "trip.update",
+              "trip.delete"
+            ],
+            "title": "Command Type",
+            "type": "string"
+          },
+          "device_id": {
+            "description": "Non-security client installation identifier recorded for audit metadata.",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Device Id",
+            "type": "string"
+          },
+          "entity_id": {
+            "description": "Client-generated UUIDv4 (on create) or existing Trip UUID.",
+            "format": "uuid",
+            "title": "Entity Id",
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Client-generated unique operation ID scoped by (actor_id, operation_id).",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/SyncTripCommandPayload",
+            "description": "Strict command-specific payload (empty object for trip.delete)."
+          },
+          "sync_protocol_version": {
+            "description": "Client sync protocol version (1 in R1.0).",
+            "minimum": 0.0,
+            "title": "Sync Protocol Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "operation_id",
+          "device_id",
+          "sync_protocol_version",
+          "command_type",
+          "entity_id",
+          "client_created_at"
+        ],
+        "title": "ExecuteSyncCommandRequest",
         "type": "object"
       },
       "LivenessResponse": {
@@ -676,6 +839,660 @@
           "session_status"
         ],
         "title": "SessionStatusResponse",
+        "type": "object"
+      },
+      "SyncChangeResponse": {
+        "description": "Single committed domain change event from the commit-safe xid8 feed.",
+        "properties": {
+          "change_seq": {
+            "description": "Monotonic sync_changes sequence number.",
+            "minimum": 1.0,
+            "title": "Change Seq",
+            "type": "integer"
+          },
+          "change_type": {
+            "description": "UPSERT or TOMBSTONE.",
+            "enum": [
+              "UPSERT",
+              "TOMBSTONE"
+            ],
+            "title": "Change Type",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Composite '<commit_xid>:<change_seq>' cursor.",
+            "title": "Cursor",
+            "type": "string"
+          },
+          "entity_id": {
+            "description": "Changed entity UUID.",
+            "format": "uuid",
+            "title": "Entity Id",
+            "type": "string"
+          },
+          "entity_type": {
+            "const": "trip",
+            "description": "Changed domain entity type.",
+            "title": "Entity Type",
+            "type": "string"
+          },
+          "entity_version": {
+            "description": "Committed entity version.",
+            "minimum": 1.0,
+            "title": "Entity Version",
+            "type": "integer"
+          },
+          "occurred_at": {
+            "description": "UTC server commit timestamp.",
+            "format": "date-time",
+            "title": "Occurred At",
+            "type": "string"
+          },
+          "origin_operation_id": {
+            "description": "Originating operation_id for ACK deduplication.",
+            "title": "Origin Operation Id",
+            "type": "string"
+          },
+          "payload": {
+            "additionalProperties": true,
+            "description": "Canonical entity or tombstone payload.",
+            "title": "Payload",
+            "type": "object"
+          },
+          "scope_id": {
+            "description": "Trip scope identifier.",
+            "title": "Scope Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "change_seq",
+          "cursor",
+          "scope_id",
+          "entity_type",
+          "entity_id",
+          "change_type",
+          "entity_version",
+          "origin_operation_id",
+          "payload",
+          "occurred_at"
+        ],
+        "title": "SyncChangeResponse",
+        "type": "object"
+      },
+      "SyncChangesResponse": {
+        "description": "Commit-safe incremental change feed page returned by GET /api/v1/sync/changes.",
+        "properties": {
+          "changes": {
+            "description": "Committed domain changes strictly below pg_snapshot_xmin.",
+            "items": {
+              "$ref": "#/components/schemas/SyncChangeResponse"
+            },
+            "title": "Changes",
+            "type": "array"
+          },
+          "entitlement_events": {
+            "description": "Control-stream entitlement events since control_cursor.",
+            "items": {
+              "$ref": "#/components/schemas/EntitlementEventResponse"
+            },
+            "title": "Entitlement Events",
+            "type": "array"
+          },
+          "has_more": {
+            "description": "True when additional committed changes remain.",
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "next_control_cursor": {
+            "description": "Next control_cursor to persist atomically.",
+            "title": "Next Control Cursor",
+            "type": "string"
+          },
+          "next_cursor": {
+            "description": "Next domain change cursor to persist atomically.",
+            "title": "Next Cursor",
+            "type": "string"
+          },
+          "protocol_version": {
+            "description": "Active sync protocol version.",
+            "minimum": 1.0,
+            "title": "Protocol Version",
+            "type": "integer"
+          },
+          "server_time": {
+            "description": "Current UTC server clock timestamp.",
+            "format": "date-time",
+            "title": "Server Time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "protocol_version",
+          "entitlement_events",
+          "next_control_cursor",
+          "changes",
+          "next_cursor",
+          "has_more",
+          "server_time"
+        ],
+        "title": "SyncChangesResponse",
+        "type": "object"
+      },
+      "SyncCommandResponse": {
+        "description": "Authoritative ACK returned by POST /api/v1/sync/commands.",
+        "properties": {
+          "applied_at": {
+            "description": "UTC server timestamp when the command committed.",
+            "format": "date-time",
+            "title": "Applied At",
+            "type": "string"
+          },
+          "change_seq": {
+            "description": "Committed sync_changes identity sequence number.",
+            "minimum": 1.0,
+            "title": "Change Seq",
+            "type": "integer"
+          },
+          "deleted_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Tombstone timestamp if soft-deleted; null otherwise.",
+            "title": "Deleted At"
+          },
+          "entity_id": {
+            "description": "Affected Trip UUID.",
+            "format": "uuid",
+            "title": "Entity Id",
+            "type": "string"
+          },
+          "operation_id": {
+            "description": "Confirmed operation identifier.",
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "replayed": {
+            "description": "True when served from a committed idempotency record.",
+            "title": "Replayed",
+            "type": "boolean"
+          },
+          "scope_id": {
+            "description": "Canonical scope identifier ('trip:<uuid>').",
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "server_trip": {
+            "$ref": "#/components/schemas/TripResponse",
+            "description": "Authoritative server Trip representation."
+          },
+          "version": {
+            "description": "Confirmed Trip version for this operation.",
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "operation_id",
+          "replayed",
+          "entity_id",
+          "scope_id",
+          "version",
+          "change_seq",
+          "server_trip",
+          "applied_at"
+        ],
+        "title": "SyncCommandResponse",
+        "type": "object"
+      },
+      "SyncSnapshotResponse": {
+        "description": "Consistent REPEATABLE READ full snapshot with RFC 8785 JCS SHA-256 integrity checksum.",
+        "properties": {
+          "authorized_scopes": {
+            "description": "Caller's active authorized trip scopes ordered by scope_id.",
+            "items": {
+              "$ref": "#/components/schemas/AuthorizedScopeResponse"
+            },
+            "title": "Authorized Scopes",
+            "type": "array"
+          },
+          "checksum_sha256": {
+            "description": "Lowercase hex RFC 8785 JCS SHA-256 digest of snapshot contents.",
+            "title": "Checksum Sha256",
+            "type": "string"
+          },
+          "generated_at": {
+            "description": "UTC timestamp when the snapshot was generated.",
+            "format": "date-time",
+            "title": "Generated At",
+            "type": "string"
+          },
+          "items": {
+            "description": "Caller's active non-deleted Solo Trips ordered by id.",
+            "items": {
+              "$ref": "#/components/schemas/TripResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "latest_control_cursor": {
+            "description": "Safe control_cursor anchor for control catch-up.",
+            "title": "Latest Control Cursor",
+            "type": "string"
+          },
+          "protocol_version": {
+            "description": "Active sync protocol version.",
+            "minimum": 1.0,
+            "title": "Protocol Version",
+            "type": "integer"
+          },
+          "snapshot_cursor": {
+            "description": "Safe xid8:seq anchor cursor for incremental catch-up.",
+            "title": "Snapshot Cursor",
+            "type": "string"
+          },
+          "tombstones": {
+            "description": "Minimal deletion markers preserving tombstone versions.",
+            "items": {
+              "$ref": "#/components/schemas/TripTombstoneResponse"
+            },
+            "title": "Tombstones",
+            "type": "array"
+          }
+        },
+        "required": [
+          "protocol_version",
+          "snapshot_cursor",
+          "latest_control_cursor",
+          "authorized_scopes",
+          "items",
+          "tombstones",
+          "checksum_sha256",
+          "generated_at"
+        ],
+        "title": "SyncSnapshotResponse",
+        "type": "object"
+      },
+      "SyncTripCommandPayload": {
+        "additionalProperties": false,
+        "description": "Strict command payload for trip.create / trip.update / trip.delete (extra='forbid').",
+        "properties": {
+          "base_currency": {
+            "anyOf": [
+              {
+                "maxLength": 3,
+                "minLength": 3,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional uppercase ISO-4217 currency code from iso4217-subset/v1.",
+            "title": "Base Currency"
+          },
+          "destination_summary": {
+            "anyOf": [
+              {
+                "maxLength": 160,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Trimmed Unicode destination summary label.",
+            "title": "Destination Summary"
+          },
+          "end_at_utc": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional timezone-aware UTC end boundary instant.",
+            "title": "End At Utc"
+          },
+          "end_timezone": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional canonical IANA end timezone.",
+            "title": "End Timezone"
+          },
+          "expected_travelers": {
+            "anyOf": [
+              {
+                "maximum": 20.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Solo budget traveler estimate (1..20).",
+            "title": "Expected Travelers"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional Unicode trip notes.",
+            "title": "Notes"
+          },
+          "start_at_utc": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional timezone-aware UTC start boundary instant.",
+            "title": "Start At Utc"
+          },
+          "start_timezone": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional canonical IANA start timezone.",
+            "title": "Start Timezone"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 160,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Trimmed Unicode trip title.",
+            "title": "Title"
+          }
+        },
+        "title": "SyncTripCommandPayload",
+        "type": "object"
+      },
+      "TripListResponse": {
+        "description": "Cursor-paginated list of caller-owned active Solo Trips.",
+        "properties": {
+          "has_more": {
+            "description": "True when additional active trips remain after this page.",
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Caller-owned non-deleted Solo Trips ordered by updated_at DESC, id ASC.",
+            "items": {
+              "$ref": "#/components/schemas/TripResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Opaque pagination cursor for fetching the next page, if any.",
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "has_more"
+        ],
+        "title": "TripListResponse",
+        "type": "object"
+      },
+      "TripResponse": {
+        "description": "Canonical Solo Trip DTO returned by read paths and sync commands.",
+        "properties": {
+          "base_currency": {
+            "description": "ISO-4217 currency code from iso4217-subset/v1.",
+            "title": "Base Currency",
+            "type": "string"
+          },
+          "created_at": {
+            "description": "UTC timestamp when the trip was created.",
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "currency_registry_version": {
+            "description": "Active ISO-4217 currency registry version.",
+            "title": "Currency Registry Version",
+            "type": "string"
+          },
+          "deleted_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "UTC tombstone timestamp when soft-deleted; null for active trips.",
+            "title": "Deleted At"
+          },
+          "destination_summary": {
+            "description": "Trimmed Unicode destination summary.",
+            "title": "Destination Summary",
+            "type": "string"
+          },
+          "end_at_utc": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional UTC end boundary instant.",
+            "title": "End At Utc"
+          },
+          "end_timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional canonical IANA timezone for trip end.",
+            "title": "End Timezone"
+          },
+          "expected_travelers": {
+            "description": "Budget-estimation traveler count.",
+            "maximum": 20.0,
+            "minimum": 1.0,
+            "title": "Expected Travelers",
+            "type": "integer"
+          },
+          "id": {
+            "description": "Immutable canonical Trip UUID.",
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "mode": {
+            "const": "SOLO",
+            "description": "Trip collaboration mode ('SOLO' in R1.0).",
+            "title": "Mode",
+            "type": "string"
+          },
+          "notes": {
+            "description": "Unicode trip notes.",
+            "title": "Notes",
+            "type": "string"
+          },
+          "scope_id": {
+            "description": "Immutable scope identifier formatted as 'trip:<uuid>'.",
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "start_at_utc": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional UTC start boundary instant.",
+            "title": "Start At Utc"
+          },
+          "start_timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional canonical IANA timezone for trip start.",
+            "title": "Start Timezone"
+          },
+          "status": {
+            "description": "Canonical Trip lifecycle state.",
+            "enum": [
+              "EXPLORING",
+              "PLANNING",
+              "ACTIVE",
+              "COMPLETED",
+              "CANCELLED",
+              "ARCHIVED"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "description": "Trimmed Unicode trip title.",
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "UTC timestamp of the latest trip update.",
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "description": "Monotonic optimistic concurrency version.",
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "scope_id",
+          "mode",
+          "status",
+          "title",
+          "destination_summary",
+          "notes",
+          "base_currency",
+          "currency_registry_version",
+          "expected_travelers",
+          "version",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "TripResponse",
+        "type": "object"
+      },
+      "TripTombstoneResponse": {
+        "description": "Minimal deletion marker preserving tombstone version in consistent full snapshots.",
+        "properties": {
+          "deleted_at": {
+            "description": "UTC soft-delete timestamp.",
+            "format": "date-time",
+            "title": "Deleted At",
+            "type": "string"
+          },
+          "id": {
+            "description": "Deleted Trip UUID.",
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "scope_id": {
+            "description": "Canonical scope identifier.",
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "UTC update timestamp.",
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "description": "Tombstone entity version.",
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "scope_id",
+          "version",
+          "deleted_at",
+          "updated_at"
+        ],
+        "title": "TripTombstoneResponse",
         "type": "object"
       },
       "UpdateAccountRequest": {
@@ -1373,6 +2190,545 @@
         "summary": "Return verified caller identity claims",
         "tags": [
           "Identity"
+        ]
+      }
+    },
+    "/api/v1/sync/changes": {
+      "get": {
+        "description": "Executes inside REPEATABLE READ READ ONLY using pg_snapshot_xmin so reversed concurrent commits are never skipped. Returns 410 SYNC_CURSOR_EXPIRED with attached entitlement_events when cursor falls behind server retention.",
+        "operationId": "pullSyncChanges",
+        "parameters": [
+          {
+            "description": "Composite '<commit_xid>:<change_seq>' domain cursor.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "default": "0:0",
+              "description": "Composite '<commit_xid>:<change_seq>' domain cursor.",
+              "title": "Cursor",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Composite '<commit_xid>:<control_seq>' entitlement control cursor.",
+            "in": "query",
+            "name": "control_cursor",
+            "required": false,
+            "schema": {
+              "default": "0:0",
+              "description": "Composite '<commit_xid>:<control_seq>' entitlement control cursor.",
+              "title": "Control Cursor",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum number of domain changes to return (1..200).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "description": "Maximum number of domain changes to return (1..200).",
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Client sync protocol version.",
+            "in": "query",
+            "name": "protocol_version",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "description": "Client sync protocol version.",
+              "minimum": 0,
+              "title": "Protocol Version",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncChangesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, inactive account, or scope."
+          },
+          "410": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Requested cursor expired below server compaction watermark; snapshot required."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid cursor, control_cursor, or limit query parameter."
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unsupported protocol_version."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Pull commit-safe incremental sync changes and entitlement events",
+        "tags": [
+          "Sync"
+        ]
+      }
+    },
+    "/api/v1/sync/commands": {
+      "post": {
+        "description": "Single authoritative write path for R1.0 Solo Trip mutations (`trip.create`, `trip.update`, `trip.delete`). Enforces signed session checks, active ownership, 180-day UNIQUE(actor_id, operation_id) idempotency, 120-day offline age cutoff, optimistic base_version concurrency, and atomic domain/change-feed/audit commits.",
+        "operationId": "executeSyncCommand",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecuteSyncCommandRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncCommandResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncCommandResponse"
+                }
+              }
+            },
+            "description": "New Solo Trip created atomically with membership and sync log."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, revoked scope, or scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Target trip does not exist or is not owned by the caller."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Version conflict, idempotency mismatch, in-progress retry, or expired >120d op."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid JSON or command payload validation failure."
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unsupported sync_protocol_version."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Execute or replay an idempotent Solo Trip sync command",
+        "tags": [
+          "Sync"
+        ]
+      }
+    },
+    "/api/v1/sync/snapshot": {
+      "get": {
+        "description": "Executes inside REPEATABLE READ READ ONLY anchored strictly below pg_snapshot_xmin, returning authorized scopes, active Solo Trips, minimal tombstones, and a canonical RFC 8785 JCS SHA-256 checksum.",
+        "operationId": "getSyncSnapshot",
+        "parameters": [
+          {
+            "description": "Client sync protocol version.",
+            "in": "query",
+            "name": "protocol_version",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "description": "Client sync protocol version.",
+              "minimum": 0,
+              "title": "Protocol Version",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncSnapshotResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, inactive account, or scope."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid query parameter."
+          },
+          "426": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unsupported protocol_version."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Fetch consistent full resync snapshot with JCS SHA-256 checksum",
+        "tags": [
+          "Sync"
+        ]
+      }
+    },
+    "/api/v1/trips": {
+      "get": {
+        "description": "Returns a cursor-paginated list of the caller's non-deleted Solo Trips with active ownership membership, ordered by updated_at DESC, id ASC.",
+        "operationId": "listTrips",
+        "parameters": [
+          {
+            "description": "Maximum number of active trips to return (1..100).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "description": "Maximum number of active trips to return (1..100).",
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Opaque pagination cursor returned by a previous listTrips call.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Opaque pagination cursor returned by a previous listTrips call.",
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, inactive account, or scope."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid limit or cursor query parameter."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List caller-owned active Solo Trips",
+        "tags": [
+          "Trips"
+        ]
+      }
+    },
+    "/api/v1/trips/{trip_id}": {
+      "get": {
+        "description": "Returns a single caller-owned non-deleted Solo Trip. Missing, soft-deleted, revoked, or cross-account trip UUIDs return 404 NOT_FOUND for RLS concealment.",
+        "operationId": "getTrip",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, inactive account, or scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip does not exist, was deleted, or is not owned by caller."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid trip_id UUID path parameter."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read one owned active Solo Trip",
+        "tags": [
+          "Trips"
         ]
       }
     },

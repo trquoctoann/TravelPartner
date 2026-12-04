@@ -1,0 +1,1074 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+from travel_partner.core.auth import (
+    BEARER_CHALLENGE_HEADERS,
+    AuthorizationRequest,
+    Authorizer,
+    Principal,
+    derive_external_session_hash,
+    require_authorized,
+)
+from travel_partner.core.canonical_json import CanonicalJsonError, compute_command_fingerprint
+from travel_partner.core.clock import Clock
+from travel_partner.core.errors import AppError, ErrorCode
+from travel_partner.modules.accounts.application.service import (
+    SESSION_LAST_SEEN_THROTTLE,
+    resolve_authenticated_account_session,
+)
+from travel_partner.modules.accounts.domain.entities import SessionStatus
+from travel_partner.modules.accounts.domain.validators import validate_device_id
+from travel_partner.modules.sync.application.ports import (
+    DuplicateTripIdentifierError,
+    SyncIdempotencyCoordinator,
+    SyncIdempotentOutput,
+    SyncUnitOfWork,
+    SyncUnitOfWorkFactory,
+)
+from travel_partner.modules.sync.domain.entities import (
+    DEFAULT_SYNC_CHANGES_LIMIT,
+    IDEMPOTENCY_RESPONSE_RETENTION_DAYS,
+    IDEMPOTENCY_RETENTION_DAYS,
+    MAX_OFFLINE_COMMAND_AGE_DAYS,
+    MAX_SYNC_CHANGES_LIMIT,
+    ZERO_CURSOR,
+    AuthorizedScopeState,
+    SyncChangesResult,
+    SyncChangeType,
+    SyncCommandAck,
+    SyncCommandType,
+    SyncCursor,
+    SyncSnapshotResult,
+    compute_snapshot_checksum,
+    ensure_supported_protocol_version,
+)
+from travel_partner.modules.trips.domain.entities import (
+    MembershipRole,
+    MembershipStatus,
+    Trip,
+    TripMembership,
+    TripMode,
+    TripStatus,
+    format_utc_iso,
+    trip_scope_id,
+)
+from travel_partner.modules.trips.domain.validators import (
+    CURRENCY_REGISTRY_VERSION,
+    DEFAULT_EXPECTED_TRAVELERS,
+    MUTABLE_TRIP_STATUSES_R1,
+    validate_base_currency,
+    validate_destination_summary,
+    validate_expected_travelers,
+    validate_optional_trip_timezone,
+    validate_trip_notes,
+    validate_trip_time_boundaries,
+    validate_trip_title,
+)
+
+
+def _validation_error(field: str, code: str, message: str) -> AppError:
+    return AppError(
+        code=ErrorCode.VALIDATION_ERROR,
+        detail="Request validation failed.",
+        validation_issues=({"field": field, "code": code, "message": message},),
+    )
+
+
+def _session_revoked() -> AppError:
+    return AppError(
+        code=ErrorCode.SESSION_REVOKED,
+        detail="This authentication session has been revoked.",
+        headers=BEARER_CHALLENGE_HEADERS,
+        extensions={"session_revoked": True},
+    )
+
+
+def _validate_operation_id(value: str) -> str:
+    if not value or value != value.strip() or len(value) > 128:
+        raise _validation_error(
+            "body.operation_id",
+            "value_error",
+            "Operation ID must be a non-empty canonical string.",
+        )
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise _validation_error(
+            "body.operation_id",
+            "value_error",
+            "Operation ID must not contain control characters.",
+        )
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class SyncTripPayloadInput:
+    title: str | None = None
+    destination_summary: str | None = None
+    notes: str | None = None
+    base_currency: str | None = None
+    expected_travelers: int | None = None
+    start_timezone: str | None = None
+    end_timezone: str | None = None
+    start_at_utc: datetime | None = None
+    end_at_utc: datetime | None = None
+    provided_fields: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class ExecuteSyncCommandInput:
+    operation_id: str
+    device_id: str
+    sync_protocol_version: int
+    command_type: SyncCommandType
+    entity_id: UUID
+    base_version: int | None
+    client_created_at: datetime
+    payload: SyncTripPayloadInput
+
+
+class SyncService:
+    """Application service for authoritative sync commands, commit-safe changes, and snapshots."""
+
+    def __init__(
+        self,
+        *,
+        uow_factory: SyncUnitOfWorkFactory,
+        idempotency_coordinator: SyncIdempotencyCoordinator,
+        authorizer: Authorizer,
+        clock: Clock,
+    ) -> None:
+        self._uow_factory = uow_factory
+        self._idempotency = idempotency_coordinator
+        self._authorizer = authorizer
+        self._clock = clock
+
+    async def execute_sync_command(
+        self,
+        principal: Principal,
+        command: ExecuteSyncCommandInput,
+        *,
+        request_id: str | None = None,
+        correlation_id: str | None = None,
+    ) -> SyncCommandAck:
+        ensure_supported_protocol_version(command.sync_protocol_version)
+        operation_id = _validate_operation_id(command.operation_id)
+        device_id = validate_device_id(command.device_id, field="body.device_id")
+
+        if command.client_created_at.tzinfo is None:
+            raise _validation_error(
+                "body.client_created_at",
+                "datetime_parsing",
+                "client_created_at must include a timezone offset.",
+            )
+        client_created_at_utc = command.client_created_at.astimezone(UTC)
+
+        validated_payload, canonical_payload = self._validate_and_canonicalize_command(command)
+
+        scope_id = trip_scope_id(command.entity_id)
+
+        # Pre-check ACTIVE account, ACTIVE signed session, and scope membership BEFORE claiming
+        # or replaying any idempotency record (FND-06 + ADR-006 anti-bypass).
+        async with self._uow_factory.open_for_principal(principal) as pre_uow:
+            auth = await resolve_authenticated_account_session(pre_uow, principal)
+            membership = await pre_uow.sync.get_membership(
+                scope_id=scope_id,
+                account_id=auth.account.id,
+            )
+            membership_status = membership.status if membership is not None else None
+
+        if (
+            command.command_type in {SyncCommandType.TRIP_UPDATE, SyncCommandType.TRIP_DELETE}
+            and membership_status is None
+        ):
+            raise AppError(
+                code=ErrorCode.NOT_FOUND,
+                detail="The requested trip was not found.",
+            )
+
+        authorized_owner_id: str | None
+        if command.command_type == SyncCommandType.TRIP_CREATE:
+            authorized_owner_id = (
+                None if membership_status == MembershipStatus.REVOKED else str(auth.account.id)
+            )
+        else:
+            authorized_owner_id = (
+                str(auth.account.id) if membership_status == MembershipStatus.ACTIVE else None
+            )
+
+        auth_req = AuthorizationRequest(
+            principal=auth.principal,
+            action=f"sync.command.{command.command_type.value}",
+            resource_type="trip",
+            resource_id=str(command.entity_id),
+            owner_account_id=authorized_owner_id,
+        )
+
+        try:
+            fingerprint = compute_command_fingerprint(
+                command_type=command.command_type.value,
+                schema_version=str(command.sync_protocol_version),
+                rule_set_version=CURRENCY_REGISTRY_VERSION,
+                payload=canonical_payload,
+            )
+        except CanonicalJsonError as exc:
+            raise AppError(
+                code=ErrorCode.VALIDATION_ERROR,
+                detail="Command payload cannot be canonicalized safely.",
+            ) from exc
+
+        fresh_trip_holder: list[Trip] = []
+        session_id_claim = principal.session_id
+        ext_session_hash = (
+            derive_external_session_hash(principal.issuer, session_id_claim)
+            if session_id_claim is not None
+            else None
+        )
+
+        async def _apply_command(domain_uow: SyncUnitOfWork) -> SyncIdempotentOutput:
+            now = self._clock.now()
+            if (now - client_created_at_utc) > timedelta(days=MAX_OFFLINE_COMMAND_AGE_DAYS):
+                raise AppError(
+                    code=ErrorCode.SYNC_OPERATION_EXPIRED,
+                    detail=(
+                        f"Offline command age exceeds the {MAX_OFFLINE_COMMAND_AGE_DAYS}-day "
+                        "maximum; perform a fresh snapshot sync."
+                    ),
+                    extensions={"max_offline_days": MAX_OFFLINE_COMMAND_AGE_DAYS},
+                )
+
+            # Re-verify session inside the atomic domain UoW and opportunistically throttle
+            # last_seen_at updates (>= 5 min) without causing write amplification.
+            if ext_session_hash is None:
+                raise _session_revoked()
+            live_session = await domain_uow.sessions.get_by_external_hash(
+                account_id=auth.account.id,
+                external_session_id_hash=ext_session_hash,
+            )
+            if live_session is None or live_session.status != SessionStatus.ACTIVE:
+                raise _session_revoked()
+            if (now - live_session.last_seen_at) >= SESSION_LAST_SEEN_THROTTLE:
+                touched = await domain_uow.sessions.update_active_metadata(
+                    account_id=auth.account.id,
+                    session_id=live_session.id,
+                    device_id=live_session.device_id,
+                    device_label=live_session.device_label,
+                    last_seen_at=now,
+                    updated_at=now,
+                )
+                if touched is None:
+                    raise _session_revoked()
+
+            if command.command_type == SyncCommandType.TRIP_CREATE:
+                return await self._apply_trip_create(
+                    domain_uow=domain_uow,
+                    auth_principal=auth.principal,
+                    account_id=auth.account.id,
+                    default_currency=auth.account.preferred_currency,
+                    entity_id=command.entity_id,
+                    scope_id=scope_id,
+                    operation_id=operation_id,
+                    device_id=device_id,
+                    payload=validated_payload,
+                    now=now,
+                    request_id=request_id,
+                    correlation_id=correlation_id,
+                    fresh_trip_holder=fresh_trip_holder,
+                )
+
+            if command.command_type == SyncCommandType.TRIP_UPDATE:
+                return await self._apply_trip_update(
+                    domain_uow=domain_uow,
+                    auth_principal=auth.principal,
+                    entity_id=command.entity_id,
+                    scope_id=scope_id,
+                    base_version=command.base_version,
+                    operation_id=operation_id,
+                    device_id=device_id,
+                    payload=validated_payload,
+                    now=now,
+                    request_id=request_id,
+                    correlation_id=correlation_id,
+                    fresh_trip_holder=fresh_trip_holder,
+                )
+
+            return await self._apply_trip_delete(
+                domain_uow=domain_uow,
+                auth_principal=auth.principal,
+                entity_id=command.entity_id,
+                scope_id=scope_id,
+                base_version=command.base_version,
+                operation_id=operation_id,
+                device_id=device_id,
+                now=now,
+                request_id=request_id,
+                correlation_id=correlation_id,
+                fresh_trip_holder=fresh_trip_holder,
+            )
+
+        execution = await self._idempotency.execute(
+            principal=auth.principal,
+            authorizer=self._authorizer,
+            authorization_request=auth_req,
+            operation_id=operation_id,
+            device_id=device_id,
+            fingerprint=fingerprint,
+            retention_days=IDEMPOTENCY_RETENTION_DAYS,
+            response_retention_days=IDEMPOTENCY_RESPONSE_RETENTION_DAYS,
+            handler=_apply_command,
+        )
+
+        ack_payload = execution.response_payload
+        if fresh_trip_holder:
+            server_trip = fresh_trip_holder[0]
+        else:
+            # On idempotent replay, load the current authoritative Trip under tp_app RLS so
+            # idempotency_records never has to store user notes or trip PII.
+            async with self._uow_factory.open_for_principal(auth.principal) as read_uow:
+                loaded_trip = await read_uow.sync.get_trip_by_id(trip_id=command.entity_id)
+            if loaded_trip is None:
+                raise AppError(
+                    code=ErrorCode.NOT_FOUND,
+                    detail="The requested trip was not found.",
+                )
+            server_trip = loaded_trip
+
+        deleted_at_raw = ack_payload.get("deleted_at")
+        deleted_at = (
+            datetime.fromisoformat(str(deleted_at_raw)).astimezone(UTC)
+            if deleted_at_raw is not None
+            else None
+        )
+        applied_at = datetime.fromisoformat(str(ack_payload["applied_at"])).astimezone(UTC)
+        # Per plan §4.1: 201 on fresh create, 200 on update/delete/replay.
+        http_status = 200 if execution.replayed else execution.status_code
+
+        return SyncCommandAck(
+            operation_id=str(ack_payload["operation_id"]),
+            replayed=execution.replayed,
+            status_code=http_status,
+            entity_id=UUID(str(ack_payload["entity_id"])),
+            scope_id=str(ack_payload["scope_id"]),
+            version=int(ack_payload["version"]),
+            change_seq=int(ack_payload["change_seq"]),
+            deleted_at=deleted_at,
+            server_trip=server_trip,
+            applied_at=applied_at,
+        )
+
+    async def pull_sync_changes(
+        self,
+        principal: Principal,
+        *,
+        cursor: str = "0:0",
+        control_cursor: str = "0:0",
+        limit: int = DEFAULT_SYNC_CHANGES_LIMIT,
+        protocol_version: int = 1,
+    ) -> SyncChangesResult:
+        ensure_supported_protocol_version(protocol_version)
+        if isinstance(limit, bool) or not (1 <= limit <= MAX_SYNC_CHANGES_LIMIT):
+            raise _validation_error(
+                "query.limit",
+                "value_error",
+                "Limit must be between 1 and 200.",
+            )
+        req_cursor = SyncCursor.parse(cursor, field_name="cursor")
+        req_control_cursor = SyncCursor.parse(control_cursor, field_name="control_cursor")
+
+        async with self._uow_factory.open_repeatable_read_for_principal(principal) as uow:
+            auth = await resolve_authenticated_account_session(uow, principal)
+            await require_authorized(
+                self._authorizer,
+                AuthorizationRequest(
+                    principal=auth.principal,
+                    action="sync.changes.read",
+                    resource_type="sync_feed",
+                    resource_id=str(auth.account.id),
+                    owner_account_id=str(auth.account.id),
+                ),
+            )
+
+            safe_xmin = await uow.sync.get_snapshot_xmin()
+            control_rows = await uow.sync.list_entitlement_events_since(
+                safe_xmin=safe_xmin,
+                after_cursor=req_control_cursor,
+            )
+            next_control_cursor = (
+                control_rows[-1].control_cursor if control_rows else req_control_cursor.format()
+            )
+
+            min_retained_cursor = await uow.sync.get_min_retained_cursor()
+            if req_cursor < min_retained_cursor:
+                raise AppError(
+                    code=ErrorCode.SYNC_CURSOR_EXPIRED,
+                    detail=(
+                        "Requested sync cursor is older than server change retention; "
+                        "process entitlement_events and fetch a consistent snapshot."
+                    ),
+                    extensions={
+                        "min_retained_cursor": min_retained_cursor.format(),
+                        "resync_required": True,
+                        "entitlement_events": [ev.to_wire_dict() for ev in control_rows],
+                        "next_control_cursor": next_control_cursor,
+                    },
+                )
+
+            change_rows = await uow.sync.list_sync_changes_since(
+                safe_xmin=safe_xmin,
+                after_cursor=req_cursor,
+                limit=limit + 1,
+            )
+
+        has_more = len(change_rows) > limit
+        page = change_rows[:limit]
+        next_cursor = page[-1].cursor if page else req_cursor.format()
+        return SyncChangesResult(
+            protocol_version=protocol_version,
+            entitlement_events=control_rows,
+            next_control_cursor=next_control_cursor,
+            changes=page,
+            next_cursor=next_cursor,
+            has_more=has_more,
+            server_time=self._clock.now(),
+        )
+
+    async def get_sync_snapshot(
+        self,
+        principal: Principal,
+        *,
+        protocol_version: int = 1,
+    ) -> SyncSnapshotResult:
+        ensure_supported_protocol_version(protocol_version)
+
+        async with self._uow_factory.open_repeatable_read_for_principal(principal) as uow:
+            auth = await resolve_authenticated_account_session(uow, principal)
+            await require_authorized(
+                self._authorizer,
+                AuthorizationRequest(
+                    principal=auth.principal,
+                    action="sync.snapshot.read",
+                    resource_type="sync_feed",
+                    resource_id=str(auth.account.id),
+                    owner_account_id=str(auth.account.id),
+                ),
+            )
+
+            safe_xmin = await uow.sync.get_snapshot_xmin()
+            min_retained_cursor = await uow.sync.get_min_retained_cursor()
+            visible_safe_cursor = await uow.sync.get_latest_safe_change_cursor(safe_xmin=safe_xmin)
+            effective_min_cursor = (
+                min_retained_cursor if min_retained_cursor.xid < safe_xmin else ZERO_CURSOR
+            )
+            snapshot_cursor = max(visible_safe_cursor, effective_min_cursor).format()
+
+            latest_control_cursor = (
+                await uow.sync.get_latest_safe_control_cursor(safe_xmin=safe_xmin)
+            ).format()
+
+            memberships = await uow.sync.list_active_memberships(account_id=auth.account.id)
+            authorized_scopes = [
+                AuthorizedScopeState(
+                    scope_id=m.scope_id,
+                    scope_version=m.scope_version,
+                    key_epoch=m.key_epoch,
+                )
+                for m in memberships
+            ]
+
+            all_trips = await uow.sync.list_visible_trips()
+            items = [trip for trip in all_trips if trip.deleted_at is None]
+            tombstones = [trip for trip in all_trips if trip.deleted_at is not None]
+
+        checksum = compute_snapshot_checksum(
+            snapshot_cursor=snapshot_cursor,
+            authorized_scopes=[scope.to_wire_dict() for scope in authorized_scopes],
+            items=[trip.to_sync_dto() for trip in items],
+            tombstones=[trip.to_tombstone_dto() for trip in tombstones],
+        )
+        return SyncSnapshotResult(
+            protocol_version=protocol_version,
+            snapshot_cursor=snapshot_cursor,
+            latest_control_cursor=latest_control_cursor,
+            authorized_scopes=authorized_scopes,
+            items=items,
+            tombstones=tombstones,
+            checksum_sha256=checksum,
+            generated_at=self._clock.now(),
+        )
+
+    def _validate_and_canonicalize_command(
+        self,
+        command: ExecuteSyncCommandInput,
+    ) -> tuple[SyncTripPayloadInput, dict[str, Any]]:
+        payload = command.payload
+        if command.command_type == SyncCommandType.TRIP_DELETE:
+            if command.base_version is None or command.base_version < 1:
+                raise _validation_error(
+                    "body.base_version",
+                    "greater_than_equal",
+                    "base_version >= 1 is required for trip.delete.",
+                )
+            if payload.provided_fields:
+                raise _validation_error(
+                    "body.payload",
+                    "extra_forbidden",
+                    "trip.delete must not supply trip mutation fields.",
+                )
+            return payload, {
+                "base_version": command.base_version,
+                "entity_id": str(command.entity_id),
+            }
+
+        if command.command_type == SyncCommandType.TRIP_CREATE:
+            if command.base_version is not None and command.base_version != 0:
+                raise _validation_error(
+                    "body.base_version",
+                    "value_error",
+                    "trip.create must omit base_version or set it to 0.",
+                )
+            if payload.title is None:
+                raise _validation_error("body.payload.title", "missing", "Field is required.")
+            if payload.destination_summary is None:
+                raise _validation_error(
+                    "body.payload.destination_summary",
+                    "missing",
+                    "Field is required.",
+                )
+            title = validate_trip_title(payload.title)
+            destination_summary = validate_destination_summary(payload.destination_summary)
+            notes = validate_trip_notes(payload.notes if payload.notes is not None else "")
+            base_currency = (
+                validate_base_currency(payload.base_currency)
+                if payload.base_currency is not None
+                else None
+            )
+            expected_travelers = (
+                validate_expected_travelers(payload.expected_travelers)
+                if payload.expected_travelers is not None
+                else DEFAULT_EXPECTED_TRAVELERS
+            )
+            start_tz = validate_optional_trip_timezone(
+                payload.start_timezone,
+                field="body.payload.start_timezone",
+            )
+            end_tz = validate_optional_trip_timezone(
+                payload.end_timezone,
+                field="body.payload.end_timezone",
+            )
+            start_at_utc, end_at_utc = validate_trip_time_boundaries(
+                payload.start_at_utc,
+                payload.end_at_utc,
+            )
+            validated = SyncTripPayloadInput(
+                title=title,
+                destination_summary=destination_summary,
+                notes=notes,
+                base_currency=base_currency,
+                expected_travelers=expected_travelers,
+                start_timezone=start_tz,
+                end_timezone=end_tz,
+                start_at_utc=start_at_utc,
+                end_at_utc=end_at_utc,
+                provided_fields=payload.provided_fields,
+            )
+            return validated, {
+                "base_currency": base_currency,
+                "base_version": command.base_version,
+                "destination_summary": destination_summary,
+                "end_at_utc": format_utc_iso(end_at_utc) if end_at_utc is not None else None,
+                "end_timezone": end_tz,
+                "entity_id": str(command.entity_id),
+                "expected_travelers": expected_travelers,
+                "notes": notes,
+                "start_at_utc": format_utc_iso(start_at_utc) if start_at_utc is not None else None,
+                "start_timezone": start_tz,
+                "title": title,
+            }
+
+        # SyncCommandType.TRIP_UPDATE
+        if command.base_version is None or command.base_version < 1:
+            raise _validation_error(
+                "body.base_version",
+                "greater_than_equal",
+                "base_version >= 1 is required for trip.update.",
+            )
+        if not payload.provided_fields:
+            raise _validation_error(
+                "body.payload",
+                "value_error",
+                "At least one updatable trip field must be provided.",
+            )
+
+        canonical: dict[str, Any] = {
+            "base_version": command.base_version,
+            "entity_id": str(command.entity_id),
+        }
+        title_opt: str | None = None
+        if "title" in payload.provided_fields:
+            if payload.title is None:
+                raise _validation_error(
+                    "body.payload.title", "string_type", "Value must be a string."
+                )
+            title_opt = validate_trip_title(payload.title)
+            canonical["title"] = title_opt
+
+        dest_opt: str | None = None
+        if "destination_summary" in payload.provided_fields:
+            if payload.destination_summary is None:
+                raise _validation_error(
+                    "body.payload.destination_summary",
+                    "string_type",
+                    "Value must be a string.",
+                )
+            dest_opt = validate_destination_summary(payload.destination_summary)
+            canonical["destination_summary"] = dest_opt
+
+        notes_opt: str | None = None
+        if "notes" in payload.provided_fields:
+            if payload.notes is None:
+                raise _validation_error(
+                    "body.payload.notes", "string_type", "Value must be a string."
+                )
+            notes_opt = validate_trip_notes(payload.notes)
+            canonical["notes"] = notes_opt
+
+        ccy_opt: str | None = None
+        if "base_currency" in payload.provided_fields:
+            if payload.base_currency is None:
+                raise _validation_error(
+                    "body.payload.base_currency",
+                    "string_type",
+                    "Value must be a string.",
+                )
+            ccy_opt = validate_base_currency(payload.base_currency)
+            canonical["base_currency"] = ccy_opt
+
+        travelers_opt: int | None = None
+        if "expected_travelers" in payload.provided_fields:
+            if payload.expected_travelers is None:
+                raise _validation_error(
+                    "body.payload.expected_travelers",
+                    "int_type",
+                    "Value must be an integer.",
+                )
+            travelers_opt = validate_expected_travelers(payload.expected_travelers)
+            canonical["expected_travelers"] = travelers_opt
+
+        start_tz_opt: str | None = None
+        if "start_timezone" in payload.provided_fields:
+            start_tz_opt = validate_optional_trip_timezone(
+                payload.start_timezone,
+                field="body.payload.start_timezone",
+            )
+            canonical["start_timezone"] = start_tz_opt
+
+        end_tz_opt: str | None = None
+        if "end_timezone" in payload.provided_fields:
+            end_tz_opt = validate_optional_trip_timezone(
+                payload.end_timezone,
+                field="body.payload.end_timezone",
+            )
+            canonical["end_timezone"] = end_tz_opt
+
+        start_at_opt: datetime | None = None
+        if "start_at_utc" in payload.provided_fields:
+            start_at_opt, _ = validate_trip_time_boundaries(payload.start_at_utc, None)
+            canonical["start_at_utc"] = (
+                format_utc_iso(start_at_opt) if start_at_opt is not None else None
+            )
+
+        end_at_opt: datetime | None = None
+        if "end_at_utc" in payload.provided_fields:
+            _, end_at_opt = validate_trip_time_boundaries(None, payload.end_at_utc)
+            canonical["end_at_utc"] = format_utc_iso(end_at_opt) if end_at_opt is not None else None
+
+        if "start_at_utc" in payload.provided_fields and "end_at_utc" in payload.provided_fields:
+            validate_trip_time_boundaries(start_at_opt, end_at_opt)
+
+        validated = SyncTripPayloadInput(
+            title=title_opt,
+            destination_summary=dest_opt,
+            notes=notes_opt,
+            base_currency=ccy_opt,
+            expected_travelers=travelers_opt,
+            start_timezone=start_tz_opt,
+            end_timezone=end_tz_opt,
+            start_at_utc=start_at_opt,
+            end_at_utc=end_at_opt,
+            provided_fields=payload.provided_fields,
+        )
+        return validated, canonical
+
+    async def _apply_trip_create(
+        self,
+        *,
+        domain_uow: SyncUnitOfWork,
+        auth_principal: Principal,
+        account_id: UUID,
+        default_currency: str,
+        entity_id: UUID,
+        scope_id: str,
+        operation_id: str,
+        device_id: str,
+        payload: SyncTripPayloadInput,
+        now: datetime,
+        request_id: str | None,
+        correlation_id: str | None,
+        fresh_trip_holder: list[Trip],
+    ) -> SyncIdempotentOutput:
+        existing = await domain_uow.sync.get_trip_for_update(trip_id=entity_id)
+        if existing is not None:
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Trip already exists on the server.",
+                extensions={
+                    "server_version": existing.version,
+                    "server_snapshot": existing.to_sync_dto(),
+                },
+            )
+
+        effective_currency = (
+            payload.base_currency if payload.base_currency is not None else default_currency
+        )
+        new_trip = Trip(
+            id=entity_id,
+            owner_account_id=account_id,
+            scope_id=scope_id,
+            mode=TripMode.SOLO,
+            status=TripStatus.EXPLORING,
+            title=payload.title or "",
+            destination_summary=payload.destination_summary or "",
+            notes=payload.notes if payload.notes is not None else "",
+            base_currency=effective_currency,
+            currency_registry_version=CURRENCY_REGISTRY_VERSION,
+            expected_travelers=(
+                payload.expected_travelers
+                if payload.expected_travelers is not None
+                else DEFAULT_EXPECTED_TRAVELERS
+            ),
+            start_timezone=payload.start_timezone,
+            end_timezone=payload.end_timezone,
+            start_at_utc=payload.start_at_utc,
+            end_at_utc=payload.end_at_utc,
+            version=1,
+            deleted_at=None,
+            created_at=now,
+            updated_at=now,
+        )
+        new_membership = TripMembership(
+            scope_id=scope_id,
+            account_id=account_id,
+            trip_id=entity_id,
+            role=MembershipRole.OWNER,
+            status=MembershipStatus.ACTIVE,
+            scope_version=1,
+            key_epoch=1,
+            created_at=now,
+            updated_at=now,
+        )
+
+        # Strict topological insert order satisfying composite ownership FK & acyclic RLS DAG:
+        # 1. trips (INSERT ... RETURNING) -> 2. trip_memberships -> 3. entitlement_events
+        # -> 4. sync_changes -> 5. audit_events -> 6. idempotency_records COMPLETED.
+        try:
+            created_trip = await domain_uow.sync.create_trip(new_trip)
+            await domain_uow.sync.create_membership(new_membership)
+        except DuplicateTripIdentifierError as exc:
+            # Cross-account UUID collision: return opaque 409 with zero foreign snapshot.
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Target trip identifier is unavailable.",
+            ) from exc
+
+        await domain_uow.sync.append_entitlement_event(
+            target_account_id=account_id,
+            scope_id=scope_id,
+            scope_version=1,
+            key_epoch=1,
+            status=MembershipStatus.ACTIVE.value,
+            occurred_at=now,
+        )
+        change = await domain_uow.sync.append_sync_change(
+            scope_id=scope_id,
+            entity_type="trip",
+            entity_id=created_trip.id,
+            change_type=SyncChangeType.UPSERT.value,
+            entity_version=created_trip.version,
+            origin_operation_id=operation_id,
+            payload_json=created_trip.to_sync_dto(),
+            occurred_at=now,
+        )
+        await domain_uow.record_audit(
+            principal=auth_principal,
+            action="TRIP_CREATED",
+            target_type="trip",
+            target_id=str(created_trip.id),
+            before_version=None,
+            after_version=created_trip.version,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            operation_id=operation_id,
+            metadata={
+                "command_type": SyncCommandType.TRIP_CREATE.value,
+                "device_id": device_id,
+                "outcome": "created",
+            },
+        )
+        fresh_trip_holder.append(created_trip)
+        return SyncIdempotentOutput(
+            status_code=201,
+            response_payload={
+                "operation_id": operation_id,
+                "entity_id": str(created_trip.id),
+                "scope_id": scope_id,
+                "version": created_trip.version,
+                "change_seq": change.change_seq,
+                "deleted_at": None,
+                "applied_at": format_utc_iso(now),
+            },
+        )
+
+    async def _apply_trip_update(
+        self,
+        *,
+        domain_uow: SyncUnitOfWork,
+        auth_principal: Principal,
+        entity_id: UUID,
+        scope_id: str,
+        base_version: int | None,
+        operation_id: str,
+        device_id: str,
+        payload: SyncTripPayloadInput,
+        now: datetime,
+        request_id: str | None,
+        correlation_id: str | None,
+        fresh_trip_holder: list[Trip],
+    ) -> SyncIdempotentOutput:
+        existing = await domain_uow.sync.get_trip_for_update(trip_id=entity_id)
+        if existing is None:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND,
+                detail="The requested trip was not found.",
+            )
+        if existing.deleted_at is not None:
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Trip has already been deleted on the server.",
+                extensions={
+                    "server_version": existing.version,
+                    "server_snapshot": existing.to_sync_dto(),
+                },
+            )
+        if existing.status not in MUTABLE_TRIP_STATUSES_R1:
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Trip cannot be updated in its current lifecycle status.",
+                extensions={
+                    "server_version": existing.version,
+                    "server_snapshot": existing.to_sync_dto(),
+                },
+            )
+        if existing.version != base_version:
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Trip version does not match the current server version.",
+                extensions={
+                    "server_version": existing.version,
+                    "server_snapshot": existing.to_sync_dto(),
+                },
+            )
+
+        next_start_at = (
+            payload.start_at_utc
+            if "start_at_utc" in payload.provided_fields
+            else existing.start_at_utc
+        )
+        next_end_at = (
+            payload.end_at_utc if "end_at_utc" in payload.provided_fields else existing.end_at_utc
+        )
+        next_start_at, next_end_at = validate_trip_time_boundaries(next_start_at, next_end_at)
+
+        updated_candidate = replace(
+            existing,
+            title=(
+                payload.title
+                if "title" in payload.provided_fields and payload.title is not None
+                else existing.title
+            ),
+            destination_summary=(
+                payload.destination_summary
+                if "destination_summary" in payload.provided_fields
+                and payload.destination_summary is not None
+                else existing.destination_summary
+            ),
+            notes=(
+                payload.notes
+                if "notes" in payload.provided_fields and payload.notes is not None
+                else existing.notes
+            ),
+            base_currency=(
+                payload.base_currency
+                if "base_currency" in payload.provided_fields and payload.base_currency is not None
+                else existing.base_currency
+            ),
+            expected_travelers=(
+                payload.expected_travelers
+                if "expected_travelers" in payload.provided_fields
+                and payload.expected_travelers is not None
+                else existing.expected_travelers
+            ),
+            start_timezone=(
+                payload.start_timezone
+                if "start_timezone" in payload.provided_fields
+                else existing.start_timezone
+            ),
+            end_timezone=(
+                payload.end_timezone
+                if "end_timezone" in payload.provided_fields
+                else existing.end_timezone
+            ),
+            start_at_utc=next_start_at,
+            end_at_utc=next_end_at,
+            version=existing.version + 1,
+            updated_at=now,
+        )
+
+        updated_trip = await domain_uow.sync.update_trip(updated_candidate)
+        change = await domain_uow.sync.append_sync_change(
+            scope_id=scope_id,
+            entity_type="trip",
+            entity_id=updated_trip.id,
+            change_type=SyncChangeType.UPSERT.value,
+            entity_version=updated_trip.version,
+            origin_operation_id=operation_id,
+            payload_json=updated_trip.to_sync_dto(),
+            occurred_at=now,
+        )
+        await domain_uow.record_audit(
+            principal=auth_principal,
+            action="TRIP_UPDATED",
+            target_type="trip",
+            target_id=str(updated_trip.id),
+            before_version=existing.version,
+            after_version=updated_trip.version,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            operation_id=operation_id,
+            metadata={
+                "command_type": SyncCommandType.TRIP_UPDATE.value,
+                "changed_fields": sorted(payload.provided_fields),
+                "device_id": device_id,
+                "outcome": "updated",
+            },
+        )
+        fresh_trip_holder.append(updated_trip)
+        return SyncIdempotentOutput(
+            status_code=200,
+            response_payload={
+                "operation_id": operation_id,
+                "entity_id": str(updated_trip.id),
+                "scope_id": scope_id,
+                "version": updated_trip.version,
+                "change_seq": change.change_seq,
+                "deleted_at": None,
+                "applied_at": format_utc_iso(now),
+            },
+        )
+
+    async def _apply_trip_delete(
+        self,
+        *,
+        domain_uow: SyncUnitOfWork,
+        auth_principal: Principal,
+        entity_id: UUID,
+        scope_id: str,
+        base_version: int | None,
+        operation_id: str,
+        device_id: str,
+        now: datetime,
+        request_id: str | None,
+        correlation_id: str | None,
+        fresh_trip_holder: list[Trip],
+    ) -> SyncIdempotentOutput:
+        existing = await domain_uow.sync.get_trip_for_update(trip_id=entity_id)
+        if existing is None:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND,
+                detail="The requested trip was not found.",
+            )
+        if existing.deleted_at is not None:
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Trip has already been deleted on the server.",
+                extensions={
+                    "server_version": existing.version,
+                    "server_snapshot": existing.to_sync_dto(),
+                },
+            )
+        if existing.status == TripStatus.ACTIVE:
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Active trips cannot be soft-deleted.",
+                extensions={
+                    "server_version": existing.version,
+                    "server_snapshot": existing.to_sync_dto(),
+                },
+            )
+        if existing.version != base_version:
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Trip version does not match the current server version.",
+                extensions={
+                    "server_version": existing.version,
+                    "server_snapshot": existing.to_sync_dto(),
+                },
+            )
+
+        tombstoned_candidate = replace(
+            existing,
+            deleted_at=now,
+            version=existing.version + 1,
+            updated_at=now,
+        )
+        tombstoned_trip = await domain_uow.sync.update_trip(tombstoned_candidate)
+        change = await domain_uow.sync.append_sync_change(
+            scope_id=scope_id,
+            entity_type="trip",
+            entity_id=tombstoned_trip.id,
+            change_type=SyncChangeType.TOMBSTONE.value,
+            entity_version=tombstoned_trip.version,
+            origin_operation_id=operation_id,
+            payload_json=tombstoned_trip.to_tombstone_dto(),
+            occurred_at=now,
+        )
+        await domain_uow.record_audit(
+            principal=auth_principal,
+            action="TRIP_DELETED",
+            target_type="trip",
+            target_id=str(tombstoned_trip.id),
+            before_version=existing.version,
+            after_version=tombstoned_trip.version,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            operation_id=operation_id,
+            metadata={
+                "command_type": SyncCommandType.TRIP_DELETE.value,
+                "device_id": device_id,
+                "outcome": "tombstoned",
+            },
+        )
+        fresh_trip_holder.append(tombstoned_trip)
+        return SyncIdempotentOutput(
+            status_code=200,
+            response_payload={
+                "operation_id": operation_id,
+                "entity_id": str(tombstoned_trip.id),
+                "scope_id": scope_id,
+                "version": tombstoned_trip.version,
+                "change_seq": change.change_seq,
+                "deleted_at": format_utc_iso(now),
+                "applied_at": format_utc_iso(now),
+            },
+        )

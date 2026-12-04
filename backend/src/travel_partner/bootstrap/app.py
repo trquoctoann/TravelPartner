@@ -40,6 +40,17 @@ from travel_partner.modules.accounts.infrastructure.repositories import (
     SqlAlchemyAccountsUnitOfWorkFactory,
 )
 from travel_partner.modules.accounts.presentation.router import create_accounts_router
+from travel_partner.modules.sync.application.service import SyncService
+from travel_partner.modules.sync.infrastructure.repositories import (
+    SqlAlchemySyncIdempotencyCoordinator,
+    SqlAlchemySyncUnitOfWorkFactory,
+)
+from travel_partner.modules.sync.presentation.router import create_sync_router
+from travel_partner.modules.trips.application.service import TripsService
+from travel_partner.modules.trips.infrastructure.repositories import (
+    SqlAlchemyTripsReadUnitOfWorkFactory,
+)
+from travel_partner.modules.trips.presentation.router import create_trips_router
 from travel_partner.platform.database import (
     DatabaseReadinessChecker,
     create_async_db_engine,
@@ -73,6 +84,8 @@ class AppResources:
     db_engine: AsyncEngine | None = None
     session_factory: async_sessionmaker[AsyncSession] | None = None
     accounts_service: AccountsService | None = None
+    trips_service: TripsService | None = None
+    sync_service: SyncService | None = None
     closed: bool = False
 
 
@@ -124,6 +137,8 @@ def create_app(
     token_verifier: TokenVerifier | None = None,
     authorizer: Authorizer | None = None,
     accounts_service: AccountsService | None = None,
+    trips_service: TripsService | None = None,
+    sync_service: SyncService | None = None,
     object_storage: ObjectStorage | None = None,
     metrics: ApiMetrics | None = None,
     schema_manifest: SchemaManifest | None = None,
@@ -213,6 +228,36 @@ def create_app(
                 )
             else:
                 active_accounts_service = None
+
+            if trips_service is not None:
+                active_trips_service: TripsService | None = trips_service
+            elif session_factory is not None:
+                active_trips_service = TripsService(
+                    uow_factory=SqlAlchemyTripsReadUnitOfWorkFactory(
+                        session_factory=session_factory,
+                    ),
+                    authorizer=resolved_authorizer,
+                )
+            else:
+                active_trips_service = None
+
+            if sync_service is not None:
+                active_sync_service: SyncService | None = sync_service
+            elif session_factory is not None:
+                active_sync_service = SyncService(
+                    uow_factory=SqlAlchemySyncUnitOfWorkFactory(
+                        session_factory=session_factory,
+                        clock=resolved_clock,
+                    ),
+                    idempotency_coordinator=SqlAlchemySyncIdempotencyCoordinator(
+                        session_factory=session_factory,
+                        clock=resolved_clock,
+                    ),
+                    authorizer=resolved_authorizer,
+                    clock=resolved_clock,
+                )
+            else:
+                active_sync_service = None
         except Exception:
             if db_engine is not None:
                 await db_engine.dispose()
@@ -231,6 +276,8 @@ def create_app(
             db_engine=db_engine,
             session_factory=session_factory,
             accounts_service=active_accounts_service,
+            trips_service=active_trips_service,
+            sync_service=active_sync_service,
         )
         application.state.resources = resources
         application.state.readiness_checker = active_checker
@@ -239,6 +286,8 @@ def create_app(
         application.state.object_storage = active_storage
         application.state.session_factory = session_factory
         application.state.accounts_service = active_accounts_service
+        application.state.trips_service = active_trips_service
+        application.state.sync_service = active_sync_service
         log_event(
             logger,
             logging.INFO,
@@ -266,6 +315,8 @@ def create_app(
                         application.state.object_storage = None
                         application.state.session_factory = None
                         application.state.accounts_service = None
+                        application.state.trips_service = None
+                        application.state.sync_service = None
                         log_event(logger, logging.INFO, "app.stopped")
                         if resolved_settings.log_file_path is not None:
                             close_log_file_handlers(resolved_settings.log_file_path)
@@ -288,6 +339,8 @@ def create_app(
     app.state.object_storage = None
     app.state.session_factory = None
     app.state.accounts_service = None
+    app.state.trips_service = None
+    app.state.sync_service = None
 
     register_exception_handlers(app)
     app.include_router(
@@ -295,6 +348,8 @@ def create_app(
     )
     app.include_router(create_identity_router())
     app.include_router(create_accounts_router())
+    app.include_router(create_trips_router())
+    app.include_router(create_sync_router())
     if resolved_settings.metrics_enabled:
         app.include_router(create_metrics_router())
 

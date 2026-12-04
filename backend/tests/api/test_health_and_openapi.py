@@ -173,6 +173,11 @@ def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
         "/api/v1/account/sessions/current/revoke",
         "/api/v1/account/sessions/revoke-all",
         "/api/v1/account/sessions/{session_id}/revoke",
+        "/api/v1/trips",
+        "/api/v1/trips/{trip_id}",
+        "/api/v1/sync/commands",
+        "/api/v1/sync/changes",
+        "/api/v1/sync/snapshot",
     }
     assert schema["paths"]["/health/live"]["get"]["operationId"] == "getLiveness"
     assert schema["paths"]["/health/ready"]["get"]["operationId"] == "getReadiness"
@@ -199,6 +204,14 @@ def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
         schema["paths"]["/api/v1/account/sessions/{session_id}/revoke"]["post"]["operationId"]
         == "revokeAccountSession"
     )
+    assert schema["paths"]["/api/v1/trips"]["get"]["operationId"] == "listTrips"
+    assert schema["paths"]["/api/v1/trips/{trip_id}"]["get"]["operationId"] == "getTrip"
+    assert schema["paths"]["/api/v1/sync/commands"]["post"]["operationId"] == "executeSyncCommand"
+    assert schema["paths"]["/api/v1/sync/changes"]["get"]["operationId"] == "pullSyncChanges"
+    assert schema["paths"]["/api/v1/sync/snapshot"]["get"]["operationId"] == "getSyncSnapshot"
+    # Single authoritative write path: /api/v1/trips exposes read-only GET routes only.
+    assert set(schema["paths"]["/api/v1/trips"].keys()) == {"get"}
+    assert set(schema["paths"]["/api/v1/trips/{trip_id}"].keys()) == {"get"}
     ready_503 = schema["paths"]["/health/ready"]["get"]["responses"]["503"]["content"]
     assert list(ready_503.keys()) == [PROBLEM_MEDIA_TYPE]
     me_401 = schema["paths"]["/api/v1/me"]["get"]["responses"]["401"]["content"]
@@ -213,6 +226,11 @@ def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
         "/api/v1/account/sessions/current/revoke",
         "/api/v1/account/sessions/revoke-all",
         "/api/v1/account/sessions/{session_id}/revoke",
+        "/api/v1/trips",
+        "/api/v1/trips/{trip_id}",
+        "/api/v1/sync/commands",
+        "/api/v1/sync/changes",
+        "/api/v1/sync/snapshot",
     ):
         for op in schema["paths"][path_key].values():
             for status_key, resp_obj in op["responses"].items():

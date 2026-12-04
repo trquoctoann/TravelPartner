@@ -23,6 +23,13 @@ _OWNER_SCOPED_ACTION_REQUIREMENTS: dict[tuple[str, str], str] = {
     ("account.update", "account"): "account:write",
     ("account.sessions.list", "account_session"): "account:read",
     ("account.sessions.revoke", "account_session"): "account:write",
+    ("trip.list", "trip"): "trips:read",
+    ("trip.read", "trip"): "trips:read",
+    ("sync.command.trip.create", "trip"): "trips:write",
+    ("sync.command.trip.update", "trip"): "trips:write",
+    ("sync.command.trip.delete", "trip"): "trips:write",
+    ("sync.changes.read", "sync_feed"): "trips:read",
+    ("sync.snapshot.read", "sync_feed"): "trips:read",
 }
 
 
