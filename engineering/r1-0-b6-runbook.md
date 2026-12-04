@@ -1,0 +1,273 @@
+# R1.0-B6 Physical Android E2E & Live Supabase Auth Verification Runbook
+
+- **Scope**: Ready-to-run continuation procedure for the remaining device-dependent and live-cloud checks of **`R1.0-B6`** (`R1.0 Walking Skeleton`), governed by [R1.0 Walking Skeleton Plan (v1.5)](r1-0-walking-skeleton-plan.md) and tracked in [R1.0 Verification Evidence](r1-0-walking-skeleton-evidence.md).
+- **Target Android Application**: Production `com.travelpartner.mobile` development APK built directly from `apps/mobile/app.json` (`expo-router/entry`, production routes/providers, and `apps/mobile/plugins/withAndroidSecurityHardening.cjs`) — **never** Expo Go and **never** the legacy `spike_android_closure` APK.
+- **Safety Invariants**:
+  - Never invent Wireless ADB IPs, ports, or pairing codes; always read them directly from the physical device's Wireless debugging screen.
+  - Never commit secrets, `.env` files, APK binaries, or runtime captures to Git (use ignored `.local/` only).
+  - Never pass privileged Supabase keys (`sb_secret_*` or `service_role` JWTs) into mobile env vars or the smoke runner.
+  - Never forge or modify JWT claims to simulate expiration; capture a genuinely expired token or test against a naturally short-lived token.
+  - Never run integration or E2E cleanup against an active production database, and stop local Docker containers and ADB server when finished.
+
+---
+
+## 1. Prerequisites & Prebuilt Production APKs
+
+Device-independent B6 tooling builds two production `com.travelpartner.mobile` debug APKs into the gitignored folder `.local/r1-0-b6-apk/`:
+
+| Artifact (gitignored `.local/r1-0-b6-apk/`) | Build Command (repo root) | Purpose |
+| --- | --- | --- |
+| `app-debug.apk` | `corepack pnpm --dir apps/mobile run build:android:debug` | Standard production Android dev APK (`com.travelpartner.mobile`, `arm64-v8a`, SQLCipher + `libcrypto.so` + `TravelPartnerCryptoModule`) for **Mode A** (USB/Wireless ADB reverse) and live debugging. |
+| `app-debug-standalone-offline.apk` | `node apps/mobile/scripts/build-r1-android-apk.mjs --standalone-offline` | Standalone-offline production dev APK embedding `assets/index.android.bundle` with `getUseDeveloperSupport() = false` for **Mode B** (true Airplane Mode cold launch / force-stop / reboot with zero Metro bundler). |
+
+Optional flags supported by `apps/mobile/scripts/build-r1-android-apk.mjs`:
+- `--abi=arm64-v8a` (default) or `--abi=all` (multi-ABI build if testing on a non-arm64 device).
+- `--standalone-offline` (embeds production Hermes bundle for zero-Metro Airplane Mode testing).
+- `--keep-android` (retains ephemeral `apps/mobile/android/` for native inspection; delete manually before committing).
+
+---
+
+## 2. Physical Android Device Connection (Wireless ADB or USB)
+
+> [!IMPORTANT]
+> Replace every `<PLACEHOLDER>` below with live values displayed on the physical Android device (`Settings -> Developer options -> Wireless debugging`). Never reuse stale ports after a reboot or Wi-Fi reconnect.
+
+### 2.1. Pair and Connect Over Wireless ADB (Android 11+)
+
+```powershell
+$ADB = "D:\Android\Sdk\platform-tools\adb.exe"
+
+# 1. One-time pairing (only if this workstation is not yet paired with the device)
+& $ADB pair <DEVICE_IP>:<PAIRING_PORT>
+# Enter the 6-digit Wireless debugging pairing code when prompted.
+
+# 2. Connect to the active Wireless debugging port shown on the phone
+& $ADB connect <DEVICE_IP>:<CONNECT_PORT>
+
+# 3. Verify exactly one expected device serial is online and capture it
+& $ADB devices -l
+$SERIAL = "<SELECTED_SERIAL>"
+
+# 4. Confirm device metadata (model, Android version, API level, current font_scale, boot_count)
+& $ADB -s $SERIAL shell getprop ro.product.model
+& $ADB -s $SERIAL shell getprop ro.build.version.release
+& $ADB -s $SERIAL shell getprop ro.build.version.sdk
+& $ADB -s $SERIAL shell settings get system font_scale
+& $ADB -s $SERIAL shell settings get global boot_count
+```
+
+### 2.2. Reverse Local Parity Ports to the Physical Device
+
+Production local-mode config defaults to `EXPO_PUBLIC_API_BASE_URL=http://127.0.0.1:8000` and `EXPO_PUBLIC_AUTH_BASE_URL=http://127.0.0.1:8001/auth/v1`. Tunnel both loopback ports cleanly over ADB:
+
+```powershell
+& $ADB -s $SERIAL reverse tcp:8000 tcp:8000
+& $ADB -s $SERIAL reverse tcp:8001 tcp:8001
+# Also reverse Metro port 8081 when using the standard dev APK (app-debug.apk):
+& $ADB -s $SERIAL reverse tcp:8081 tcp:8081
+& $ADB -s $SERIAL reverse --list
+```
+
+---
+
+## 3. Local Parity Stack Startup (PostgreSQL 17 + GoTrue Stub + FastAPI)
+
+Run the local backend parity stack on loopback (`127.0.0.1`) using isolated local databases (never touch staging/production):
+
+### Terminal 1 — PostgreSQL 17 & Migrations (Isolated Local DB)
+
+```powershell
+# Start local PostgreSQL 17 + PostGIS 3.5
+docker compose -f docker-compose.yml up -d --wait postgres
+
+# Ensure isolated travel_partner_test DB exists and is migrated to head (20261204_0004)
+# (Use travel_partner_test to keep the travel_partner dev DB schema untouched.)
+Push-Location backend
+$env:TP_DB_MIGRATOR_URL = "postgresql+psycopg://tp_migrator:tp_migrator_local_dev@127.0.0.1:5432/travel_partner_test"
+.\.venv\Scripts\alembic.exe upgrade head
+.\.venv\Scripts\alembic.exe current
+Pop-Location
+```
+
+### Terminal 2 — Dev-Only Local GoTrue / ES256 JWKS Parity Stub (`127.0.0.1:8001`)
+
+```powershell
+Push-Location backend
+.\.venv\Scripts\python.exe scripts/dev_supabase_auth_stub.py --host 127.0.0.1 --port 8001
+Pop-Location
+```
+
+*(For Scenario 4b — expired-token global-logout lock verification — you can optionally start the stub with a short natural access-token TTL such as `--access-token-ttl-seconds 30` so tokens expire naturally on the phone without forging JWT claims.)*
+
+### Terminal 3 — Production FastAPI Backend (`127.0.0.1:8000`)
+
+```powershell
+Push-Location backend
+$env:TP_ENVIRONMENT = "local"
+$env:TP_DATABASE_ENABLED = "true"
+$env:TP_DATABASE_URL = "postgresql+psycopg://tp_app:tp_app_local_dev@127.0.0.1:5432/travel_partner_test"
+$env:TP_AUTH_ENABLED = "true"
+$env:TP_AUTH_ISSUER = "http://127.0.0.1:8001/auth/v1"
+$env:TP_AUTH_JWKS_URL = "http://127.0.0.1:8001/auth/v1/.well-known/jwks.json"
+$env:TP_AUTH_AUDIENCE = "authenticated"
+$env:TP_AUTH_ALGORITHMS = "ES256"
+$env:TP_HTTP_HOST = "127.0.0.1"
+$env:TP_HTTP_PORT = "8000"
+.\.venv\Scripts\uvicorn.exe travel_partner.bootstrap.app:create_app --factory --host 127.0.0.1 --port 8000
+Pop-Location
+```
+
+Verify readiness on the host before installing the APK:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/health/ready
+Invoke-RestMethod http://127.0.0.1:8001/auth/v1/.well-known/jwks.json
+```
+
+---
+
+## 4. Physical Android E2E Acceptance Checklist (All 7 Required Categories)
+
+Install the standalone-offline production APK (recommended because it supports **both** online Mode A and zero-Metro Airplane Mode B without reinstalling):
+
+```powershell
+& $ADB -s $SERIAL install -r .local\r1-0-b6-apk\app-debug-standalone-offline.apk
+& $ADB -s $SERIAL logcat -c
+& $ADB -s $SERIAL shell am start -n com.travelpartner.mobile/.MainActivity
+```
+
+*(If debugging with hot reload in Mode A first, install `.local\r1-0-b6-apk\app-debug.apk` and run `corepack pnpm --dir apps/mobile start --dev-client`, then switch to `app-debug-standalone-offline.apk` before Mode B Airplane Mode.)*
+
+Execute and record evidence (timestamps, screenshots/UI dump, `psql` row counts, `logcat` audit) for every category below:
+
+### Category 1 — Sign-Up / Sign-In / Bootstrap (`POST /api/v1/account/bootstrap`)
+
+1. Open TravelPartner (`com.travelpartner.mobile`) and create a test account on **Sign Up** (e.g., `e2e-alpha@example.com`) or sign in with password.
+2. Confirm `POST /api/v1/account/bootstrap` succeeds (`201`/`200`), `TripsList` loads, and Diagnostics reports an active internal `account_id`, `current_session_id`, and `session_epoch = 1`.
+3. Verify the account and active session rows exist in PostgreSQL (`travel_partner_test`).
+
+### Category 2 — Offline Trip Create / Edit / Delete & Reconnect Sync (Mode A & Mode B)
+
+1. **Mode A (Network Cut with ADB Reverse Removed)**:
+   - Remove API reverse tunnel: `& $ADB -s $SERIAL reverse --remove tcp:8000`.
+   - Record backend request counter baseline (`delta = 0`).
+   - Create a Solo Trip (e.g., `"Kyoto Autumn Test"` with Unicode notes), edit its notes, and verify the **Pending sync** badge appears immediately from local SQLCipher with zero backend requests.
+   - Restore tunnel (`& $ADB -s $SERIAL reverse tcp:8000 tcp:8000`), trigger sync/foreground, and verify status transitions to **Synced** and the Trip row persists in PostgreSQL `public.trips`.
+2. **Mode B (True Device Airplane Mode — Zero Metro Bundler)**:
+   - Enable **Airplane Mode** on the physical Android device (Wi-Fi + cellular OFF).
+   - Force-stop and relaunch `com.travelpartner.mobile`:
+     ```powershell
+     & $ADB -s $SERIAL shell am force-stop com.travelpartner.mobile
+     & $ADB -s $SERIAL shell am start -n com.travelpartner.mobile/.MainActivity
+     ```
+   - Verify cold offline launch opens directly into `TripsList` showing existing Trips from SQLCipher with zero backend/Metro requests.
+   - Create a second Solo Trip offline (`"Da Nang Offline Mode B"`), edit it, delete a disposable Trip offline, force-stop again, relaunch in Airplane Mode, and confirm all pending mutations persist intact.
+   - Disable Airplane Mode, reconnect ADB reverse (`tcp:8000` & `tcp:8001`), tap sync, and verify full server convergence in PostgreSQL (including tombstone deletion).
+
+### Category 3 — Force-Stop, Cold Physical Device Reboot (`BOOT_COUNT + 1`), & Native Encrypted Reads
+
+1. Record pre-reboot boot count:
+   ```powershell
+   & $ADB -s $SERIAL shell settings get global boot_count
+   ```
+2. Reboot the physical phone (`& $ADB -s $SERIAL reboot`), unlock the device after boot, reconnect ADB (`adb connect <DEVICE_IP>:<CONNECT_PORT>`), and verify `boot_count` incremented by `+1`.
+3. Before re-establishing `adb reverse tcp:8000`, launch `com.travelpartner.mobile` offline and confirm:
+   - `TravelPartnerCryptoModule` unwraps the persisted SQLCipher master key (`createIfMissing: false`) and `expo-secure-store` restores tokens across cold reboot.
+   - `TripsList` and `TripDetail` render encrypted local Trips cleanly with zero data loss and zero network dependency.
+
+### Category 4 — Per-Device & Global Session Revocation, Atomic Lock, & Wipe
+
+1. **Per-Device Revocation (`401 SESSION_REVOKED`)**:
+   - Sign in on a second session (e.g., via `curl`/PowerShell against `127.0.0.1:8001` + `POST /api/v1/account/bootstrap`), open **Account & Sessions** on the phone, and revoke the other session — confirm it transitions to `REVOKED` while the phone remains active.
+   - Revoke the phone's session from the second session (`POST /api/v1/account/sessions/{phone_session_id}/revoke`), trigger a foreground sync on the phone, and verify immediate `401 SESSION_REVOKED` -> full cryptographic wipe -> return to `SignIn` with zero cached Trips.
+2. **Expired-Token Global-Logout Atomic Lock -> Force-Stop -> Offline Cold Restart -> Online Wipe**:
+   - Sign in on the phone (with short natural access-token TTL on the local stub, e.g., `30s`) and create a private Trip.
+   - Disconnect phone network (`adb reverse --remove-all` or Airplane Mode) until the access token naturally expires (`> 30s`).
+   - From a second session, execute `POST /api/v1/account/sessions/revoke-all` AND `POST /auth/v1/logout?scope=global`.
+   - Re-enable `tcp:8001` ONLY (keep `tcp:8000` disconnected initially so `session-status` cannot yet complete), trigger foreground/sync on the phone -> refresh fails terminally (`400`/`401`) -> app atomically persists `auth_lock_marker.json`, locks UI (`LockedReauth`), and displays zero Trip/Account PII.
+   - Immediately force-stop the app (`am force-stop com.travelpartner.mobile`), remove `tcp:8001` (fully offline), and cold-launch the app -> verify `runFailClosedBootstrap()` lands strictly on **`LockedReauth`** without opening SQLCipher or displaying any cached Trip.
+   - Restore `tcp:8000` and retry/reconnect -> verify `POST /api/v1/account/session-status` returns `401 SESSION_REVOKED` -> full cryptographic wipe completes, `auth_lock_marker.json` is cleared, and app returns cleanly to `SignIn`.
+
+### Category 5 — Real Android Settings Font-Scale Changes & `FLAG_SECURE`
+
+1. Capture current `font_scale` (`settings get system font_scale`), then test **both cold launch and live in-process Settings font-scale transitions** (e.g., `1.0 -> max OEM scale -> 1.0 -> max OEM scale`; record exact observed OS `font_scale`, e.g., `1.45` on Redmi HyperOS or `2.0` on a `200%`-capable ROM).
+2. Inspect key screens (`SignIn`, `TripsList`, `CreateTrip`, `TripDetail`, `AccountSessions`, `LockedReauth`, `Diagnostics`) visually and via `uiautomator dump` for zero text clipping, zero overlap, and intact touch targets.
+3. Verify `FLAG_SECURE` blocks screenshots/recents preview on protected screens (`adb exec-out screencap` returns blocked/blank frame or OS screenshot warning when app is foregrounded).
+
+### Category 6 — Hardware Keystore Inspection
+
+1. Open **Diagnostics** in the app (or inspect startup/diagnostics output) to record `TravelPartnerCryptoModule` security level (`STRONGBOX` vs `TRUSTED_ENVIRONMENT` TEE, `isInsideSecureHardware = true`, `hasStrongBoxFeature`).
+2. Record hardware capability honestly (if testing on Redmi Note 13 Pro+ 5G, KeyMint 2.0 TEE with `hasStrongBoxFeature = false` matches Gate A findings).
+
+### Category 7 — Physical `logcat` & On-Disk Plaintext/Secret Leakage Audit
+
+1. Inspect `logcat` captured during the entire E2E run for zero JWTs (`eyJ`), zero refresh tokens (`rt_dev_`), zero passwords, zero publishable/secret keys, and zero private Trip titles/notes:
+   ```powershell
+   & $ADB -s $SERIAL logcat -d > .local\r1-0-b6-apk\e2e-logcat.txt
+   Select-String -Path .local\r1-0-b6-apk\e2e-logcat.txt -Pattern "eyJ[A-Za-z0-9_-]+\.|rt_dev_|sb_secret_|StrongSmokePassword|Kyoto Autumn Test|Da Nang Offline Mode B"
+   ```
+   *(Expected: **0 matches**.)*
+2. Inspect on-disk app storage via `run-as com.travelpartner.mobile` while signed in (before final wipe) and after final wipe:
+   ```powershell
+   # List database files and check first 16 bytes of active SQLCipher DB (must NOT start with "SQLite format 3")
+   & $ADB -s $SERIAL shell "run-as com.travelpartner.mobile ls -la files files/SQLite databases 2>/dev/null"
+   & $ADB -s $SERIAL shell "run-as com.travelpartner.mobile head -c 16 files/SQLite/tp_vault_*.db 2>/dev/null | od -An -tx1"
+   # Confirm zero plaintext Trip titles inside raw .db files
+   & $ADB -s $SERIAL shell "run-as com.travelpartner.mobile grep -a 'Kyoto Autumn Test' files/SQLite/*.db 2>/dev/null; echo EXIT=$?"
+   ```
+   *(Expected: encrypted non-SQLite header bytes before wipe, zero plaintext string matches, and encrypted DB files deleted after revocation wipe.)*
+
+### Post-E2E Host & Device Cleanup
+
+```powershell
+& $ADB -s $SERIAL reverse --remove-all
+& $ADB disconnect
+& $ADB kill-server
+docker compose -f docker-compose.yml stop postgres
+```
+
+---
+
+## 5. Live Non-Production Supabase Auth + FastAPI Smoke Procedure
+
+When a non-production Supabase project (asymmetric `ES256`/`RS256` JWT Signing Key enabled + redirect allowlist containing `travelpartner://auth/callback`) and dedicated disposable test credentials are available:
+
+1. Store secrets **only** in your current shell session or an ignored file under `.local/` (never commit!).
+2. Start local FastAPI (or point at your staging FastAPI URL) configured with `TP_AUTH_ISSUER` and `TP_AUTH_JWKS_URL` matching the non-production Supabase project.
+3. Validate prerequisites without making network calls:
+   ```powershell
+   backend\.venv\Scripts\python.exe backend\scripts\run_live_supabase_auth_smoke.py --check-prereqs
+   ```
+4. Set required environment variables and run the live smoke suite:
+   ```powershell
+   $env:TP_SMOKE_AUTH_BASE_URL = "https://<NONPROD_PROJECT_REF>.supabase.co/auth/v1"
+   $env:TP_SMOKE_AUTH_PUBLISHABLE_KEY = "sb_publishable_<NONPROD_KEY>"
+   $env:TP_SMOKE_TEST_EMAIL = "<DESIGNATED_NONPROD_TEST_EMAIL>"
+   $env:TP_SMOKE_TEST_PASSWORD = "<DESIGNATED_NONPROD_TEST_PASSWORD>"
+   $env:TP_SMOKE_BACKEND_BASE_URL = "http://127.0.0.1:8000"   # or HTTPS staging backend URL
+   # Optional:
+   # $env:TP_SMOKE_SIGNUP_EMAIL = "<DISPOSABLE_SIGNUP_EMAIL>"
+   # $env:TP_SMOKE_SIGNUP_PASSWORD = "<DISPOSABLE_SIGNUP_PASSWORD>"
+   # $env:TP_SMOKE_EXPIRED_JWT = "<GENUINELY_EXPIRED_SUPABASE_ACCESS_JWT>"
+
+   backend\.venv\Scripts\python.exe backend\scripts\run_live_supabase_auth_smoke.py --output .local\live-supabase-smoke.json
+   ```
+5. Record the sanitized output from `.local/live-supabase-smoke.json` in `engineering/r1-0-walking-skeleton-evidence.md`. Note that native Android callback delivery for `travelpartner://auth/callback` remains **`PENDING_NATIVE_RUNTIME`** until verified on a physical Android device.
+
+---
+
+## 6. Post-E2E Spike Retirement Plan & Dependency Gate
+
+> [!WARNING]
+> **Hard Gate**: Do **NOT** retire or delete any legacy spike code, spike migrations, or spike tests until **both** the physical Android E2E acceptance checklist (§4) and live Supabase Auth verification (§5) pass and **`R1.0-B6`** receives sign-off.
+
+When `R1.0-B6` physical E2E passes, retire legacy spikes cleanly in a dedicated post-E2E cleanup commit while preserving historical Gate A evidence under `engineering/spikes/`:
+
+| Legacy Spike | Locations to Retire After `R1.0-B6` E2E Passes | Replacement Already Verified in Production |
+| --- | --- | --- |
+| `spike_auth_data_01` | `backend/tests/integration/spike_auth_data_01/`, spike-only Alembic branch helpers | `backend/src/travel_partner/modules/accounts/`, `backend/migrations/versions/0003_*`, `backend/tests/integration/test_accounts_db.py` |
+| `spike_arch_sync_01` | `backend/tests/integration/spike_arch_sync_01/`, `apps/mobile/tests/spike_arch_sync_01/` (migrate any remaining unique fault assertions into `apps/mobile/tests/` first) | `backend/src/travel_partner/modules/sync/`, `backend/migrations/versions/0004_*`, `backend/tests/integration/test_trips_and_sync_db.py`, `apps/mobile/src/platform/sync/` |
+| `spike_android_closure` | `apps/mobile/tests/spike_android_closure/` (closure app entry, `withAndroidClosureSecurity.cjs`, `ClosureCryptoModule`, spike APK build script) | `apps/mobile/plugins/withAndroidSecurityHardening.cjs`, `apps/mobile/scripts/build-r1-android-apk.mjs`, `apps/mobile/src/shared/ui/fontLayout.ts`, `apps/mobile/app/` |
+| `spike_offsec_doc_00` | `apps/mobile/tests/spike_offsec_doc_00/` (retain security invariants in `apps/mobile/tests/security.storage.test.ts`; note `DOC-01` attachment encryption specs stay documented for `R1.3`) | `apps/mobile/src/platform/security/`, `apps/mobile/tests/security.storage.test.ts` |
+
+*(Historical closure records in `engineering/spikes/` — including `android-physical-closure-evidence.md` and `arch-01-physical-device-plan.md` — remain preserved permanently as audit evidence for `GATE-A-PASSED`.)*

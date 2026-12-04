@@ -14,7 +14,7 @@
 | **`R1.0-B3`** | Mobile contracts, ordinary Supabase Auth client, encrypted storage promotion, crash-safe `auth_lock_marker.json` startup enforcement, Android security hardening plugin, pre-bundle privileged-key guard | `93d1d33` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B4`** | Production mobile sync engine (`SyncStore`, `SyncCoordinator`), single-flight refresh with session-bound dispatch & lifecycle fencing, durable write-ahead lock + `session-status` resolution, upfront two-phase logout/revocation cleanup recovery, backoff, and fault tests | `9385bff` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B5`** | Native English R1.0 auth/Trip/session/conflict UI, `fontLayout.ts`, production runtime wiring, RNTL + mocked `200%` layout tests, real Expo Router recovery deep-link routing, and dev-only GoTrue/JWKS parity stub | `5d462b0` | **ACCEPTED** | `2026-12-04` |
-| **`R1.0-B6`** | Production native Android APK build, device-independent verification, live Supabase Auth staging smoke, physical Android E2E, and post-E2E spike cleanup | *In progress (device-independent prep; physical & live Supabase pending)* | **IN PROGRESS** | `2026-12-04` |
+| **`R1.0-B6`** | Production native Android APK build, device-independent verification, live Supabase Auth staging smoke, physical Android E2E, and post-E2E spike cleanup | *In progress (`af40179` device-independent prep & APKs verified; live Supabase & physical Android E2E pending)* | **IN PROGRESS** | `2026-12-04` |
 
 ## 2. `R1.0-B1` Verification Evidence (`0d6f1ff`)
 
@@ -106,10 +106,90 @@ Technical review of the B5 implementation (`79ae4b6`–`c19d634`) and review-dri
 | Android JS/Hermes bundle export | `corepack pnpm run check:bundle:android` | Succeeded (`1,243` modules, `3,984,904` bytes `.hbc`, zero `node:*`/`Buffer` in `apps/mobile/src/` and `apps/mobile/app/`) | **PASS** *(accepted B5 review)* |
 | Backend GoTrue parity stub & non-integration checks | `pytest -m "not integration"`, `ruff`, Linux/Windows `mypy` (`2124841` / `5d462b0` unchanged backend), operational handoff, repo hygiene, `git diff --check` | `250 passed` backend fast tests (including dev GoTrue/JWKS parity stub outside `backend/src/` and `3 passed` operational handoff tests); Ruff, Linux+Windows `mypy`, hygiene, and diff checks passed | **PASS** *(accepted B5 review)* |
 
-## 7. Open Deferred Items Carried Forward
+## 7. `R1.0-B6` Device-Independent Verification Evidence (`af40179`)
+
+> [!IMPORTANT]
+> **`R1.0-B6` and `R1.0 Walking Skeleton` are NOT complete.** All freshly executed device-independent checks and production native Android APK builds below passed on clean committed revision **`af40179`** (`tracked_worktree_clean = true`, preserving untracked `.vscode/`), while live non-production Supabase Auth verification, physical Android E2E acceptance, and post-E2E spike retirement remain explicitly **`NOT RUN`** and pending. No legacy spikes (`spike_auth_data_01`, `spike_arch_sync_01`, `spike_android_closure`, `spike_offsec_doc_00`) have been retired.
+
+Continuation procedure: [R1.0-B6 Physical Android E2E & Live Supabase Runbook](r1-0-b6-runbook.md).
+
+### 7.1. Fresh Host Automated Verification Matrix (`af40179`, Clean Tracked Worktree)
+
+| Category | Exact Command | Working Directory | Actual Time (`+07:00`) | Observed Result | Status |
+| --- | --- | --- | --- | --- | --- |
+| Mobile TypeScript strict check | `corepack pnpm --dir apps/mobile run typecheck` | repo root | `2026-12-04 19:27` | `tsc --noEmit` (`0` errors) | **PASS** |
+| Mobile Jest unit, sync, security, router & mocked `200%` suite (default Windows env, `PYTHONUTF8` unset) | `corepack pnpm --dir apps/mobile test` | repo root | `2026-12-04 19:27–19:28` | **`20 suites passed, 145 tests passed`** (`20.261s`, **0 `act(...)` warnings**; mocked `200%` checks guard layout/style invariants only, not native Fabric rendering) | **PASS** |
+| OpenAPI -> TypeScript contract drift | `corepack pnpm --dir apps/mobile run check:api-drift` | repo root | `2026-12-04 19:28` | `Generated TypeScript OpenAPI types are up to date: contracts/generated/openapi.d.ts` | **PASS** |
+| Expo SDK 52 dependency compatibility | `corepack pnpm --dir apps/mobile run check:expo-deps` | repo root | `2026-12-04 19:28` | `expo install --check` -> `Dependencies are up to date` | **PASS** |
+| Android JS/Hermes bundle export | `corepack pnpm --dir apps/mobile run check:bundle:android` | repo root | `2026-12-04 19:28` | `entry-3081d5d0677969ac69316027337447c4.hbc` (`1,243` modules, `3,984,904` bytes) | **PASS** |
+| Backend unit, API, architecture, operational handoff & smoke-runner stub tests | `.\.venv\Scripts\python.exe -m pytest tests -m "not integration" -q` | `backend/` | `2026-12-04 19:28` | **`253 passed, 46 deselected`** (`23.49s`; includes `3 passed` operational handoff checks and `3 passed` host stub unit tests in `tests/unit/test_live_supabase_auth_smoke.py` — host unit tests only, **not** live Supabase proof) | **PASS** |
+| Backend lint & format | `.\.venv\Scripts\ruff.exe check src tests migrations scripts` & `ruff format --check ...` | `backend/` | `2026-12-04 19:28` | `All checks passed!`, `156 files already formatted` | **PASS** |
+| Cross-platform strict `mypy` | `.\.venv\Scripts\mypy.exe --platform linux src tests scripts/dev_supabase_auth_stub.py scripts/run_live_supabase_auth_smoke.py` & `--platform win32 ...` | `backend/` | `2026-12-04 19:28–19:29` | `Success: no issues found in 147 source files` (both Linux and Windows targets) | **PASS** |
+| Backend OpenAPI contract drift | `.\.venv\Scripts\python.exe scripts/export_openapi.py --check` | `backend/` | `2026-12-04 19:29` | `OpenAPI contract is up to date: contracts/openapi.json` | **PASS** |
+| Isolated PostgreSQL `17.11` integration suite (`travel_partner_test`) | `docker compose -f docker-compose.yml up -d --wait postgres`, then `.\.venv\Scripts\python.exe -m pytest tests -m integration -v --tb=short`, then `docker compose -f docker-compose.yml stop postgres` | repo root / `backend/` | `2026-12-04 19:29–19:30` | **`46 passed, 253 deselected`** (`52.82s`) on `PostgreSQL 17.11`; `travel_partner_test` finished at `alembic_version = 20261204_0004`; `travel_partner` dev DB verified untouched before & after (`alembic_version = 20261009_0001`, only `alembic_version` and `spatial_ref_sys`); `travel-partner-postgres` stopped cleanly back to `Exited (0)` | **PASS** |
+| Repository hygiene, diff cleanliness & docs link/anchor checks | `backend\.venv\Scripts\python.exe backend\scripts\check_repo_hygiene.py`, `backend\.venv\Scripts\python.exe -m pytest backend\tests\unit\test_operational_handoff.py -q`, `git diff --check` | repo root | `2026-12-04 19:33` | Executed and verified on final B6 documentation commit (see commit log; zero hygiene/diff violations, `3 passed` operational handoff checks) | **PASS** |
+
+### 7.2. Production Native Android APK Build Verification (`com.travelpartner.mobile` on `af40179`)
+
+Both production Android development APKs were built directly from unmodified `apps/mobile/app.json` (`expo-router/entry`, production routes/providers, and `apps/mobile/plugins/withAndroidSecurityHardening.cjs`) on clean committed revision **`af401794459e6026a6c158c16e129496b027c316`** (`JDK 17`, Android SDK `D:\Android\Sdk`, `aapt2` `build-tools/35.0.0`, `arm64-v8a`), with ephemeral `apps/mobile/android/` and `apps/mobile/package.json` cleanly restored afterward:
+
+| APK Mode | Build Command (repo root) | Actual Time (`+07:00`) | Output Path (gitignored) | Size (bytes) | SHA-256 | Verification Outcome |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Standard Dev APK** (Mode A / Metro-capable) | `corepack pnpm --dir apps/mobile run build:android:debug` | `2026-12-04 19:21:03–19:23:49` | `.local/r1-0-b6-apk/app-debug.apk` | `56,969,291` | `2a13239dbf7613fff6f9dbf395a82772b087898871bb005cb936d275287fe327` | **PASS** (`21/21` prebuild checks, `18/18` required APK/manifest/DEX checks; `21` DEX files; `has_embedded_js_bundle=false` as expected for Metro dev mode) |
+| **Standalone-Offline Dev APK** (Mode B / Airplane Mode, zero Metro) | `node apps/mobile/scripts/build-r1-android-apk.mjs --standalone-offline` | `2026-12-04 19:23:50–19:27:00` | `.local/r1-0-b6-apk/app-debug-standalone-offline.apk` | `58,857,818` | `2a435db57b62de6043c37e4893d2105a1278eee265ed5676d9f21967cc07d3a1` | **PASS** (`21/21` prebuild checks, `19/19` required APK/manifest/DEX checks including embedded `assets/index.android.bundle`) |
+
+Verified native security & packaging evidence inspected directly via `aapt2 dump badging`, `aapt2 dump xmltree`, `jar tf`, and DEX symbol scan on both APKs:
+- **Package & SDK**: `package: name='com.travelpartner.mobile'`, `versionName='0.1.0'`, `compileSdkVersion='35'`, `minSdkVersion='24'`, `targetSdkVersion='34'`.
+- **Backup & Network Hardening**: `android:allowBackup="false"`, `android:fullBackupContent="@xml/tp_backup_rules"`, `android:dataExtractionRules="@xml/tp_data_extraction_rules"`, `android:networkSecurityConfig="@xml/tp_network_security_config"`, zero `usesCleartextTraffic` attribute, and all three XML resources present in `res/xml/`.
+- **Deep Link & Native Security Modules**: `android:scheme="travelpartner"` present in compiled manifest; `MainActivity.kt` verified with `FLAG_SECURE`, `DisplayMetricsHolder.initDisplayMetrics(this)`, and `reloadReactHostForFontScaleChange()`; DEX contains `TravelPartnerCryptoModule`, `TravelPartnerCryptoPackage`, `ExpoSecureStoreModule`, and `ExpoSQLiteModule` with **zero** legacy `ClosureCryptoModule`.
+- **SQLCipher Native Binaries**: `expo.sqlite.useSQLCipher=true` verified in prebuild and both `lib/arm64-v8a/libexpo-sqlite.so` and OpenSSL `lib/arm64-v8a/libcrypto.so` packaged in the APK.
+
+### 7.3. Android Emulator Verification Status
+
+| Check | Status | Detail |
+| --- | --- | --- |
+| Local Android Emulator / AVD smoke | **NOT RUN** | No Android emulator binary or AVD is installed in `D:\Android\Sdk` (and `adb devices` reported `0` attached devices; ADB daemon stopped cleanly via `adb kill-server`). |
+
+### 7.4. Live Non-Production Supabase Auth Verification Matrix
+
+Prerequisite probe command (`2026-12-04 19:27:27+07:00`, revision `af40179`):
+`backend\.venv\Scripts\python.exe backend\scripts\run_live_supabase_auth_smoke.py --check-prereqs` -> exited **`2`** (`prerequisites_ready: false`; zero `.env` files, zero `SUPABASE_*` / `TP_SMOKE_*` environment variables, and zero local Supabase config files present).
+
+> [!NOTE]
+> The 3 unit tests in `backend/tests/unit/test_live_supabase_auth_smoke.py` passed against the loopback `dev_supabase_auth_stub.py` + in-process FastAPI app to verify runner correctness and redaction only. They do **not** constitute live cloud Supabase verification.
+
+| # | Live Supabase Auth Verification Check | Status | Missing Prerequisites / Notes |
+| --- | --- | --- | --- |
+| 1 | Sign-up / email-confirmation behavior (`POST /auth/v1/signup`) | **NOT RUN** | Requires non-prod `TP_SMOKE_AUTH_BASE_URL`, `TP_SMOKE_AUTH_PUBLISHABLE_KEY`, and disposable `TP_SMOKE_SIGNUP_EMAIL` / `TP_SMOKE_SIGNUP_PASSWORD`. |
+| 2 | Password sign-in (`POST /auth/v1/token?grant_type=password`) | **NOT RUN** | Requires non-prod `TP_SMOKE_AUTH_BASE_URL`, `TP_SMOKE_AUTH_PUBLISHABLE_KEY`, `TP_SMOKE_TEST_EMAIL`, `TP_SMOKE_TEST_PASSWORD`. |
+| 3 | Live JWKS discovery & asymmetric `ES256`/`RS256` JWT verification (`JwksTokenVerifier`) | **NOT RUN** | Requires non-prod Supabase project with asymmetric JWT Signing Keys enabled (`TP_SMOKE_AUTH_BASE_URL` + `/.well-known/jwks.json`). |
+| 4 | FastAPI account bootstrap with genuine Supabase token (`POST /api/v1/account/bootstrap`) | **NOT RUN** | Requires live Supabase token + `TP_SMOKE_BACKEND_BASE_URL` configured against the same non-prod Supabase issuer/JWKS. |
+| 5 | Refresh token rotation (`POST /auth/v1/token?grant_type=refresh_token`) | **NOT RUN** | Requires live non-prod Supabase credentials above. |
+| 6 | Current-session revocation & local logout (`POST /api/v1/account/sessions/current/revoke` + `POST /auth/v1/logout?scope=local`) | **NOT RUN** | Requires live non-prod Supabase credentials + `TP_SMOKE_BACKEND_BASE_URL`. |
+| 7 | Global revocation & global logout (`POST /api/v1/account/sessions/revoke-all` + `POST /auth/v1/logout?scope=global`) | **NOT RUN** | Requires live non-prod Supabase credentials + `TP_SMOKE_BACKEND_BASE_URL`. |
+| 8 | Post-global-logout refresh rejection & `POST /api/v1/account/session-status` (`401 SESSION_REVOKED`, plus genuine naturally-expired JWT sub-check) | **NOT RUN** | Requires live non-prod Supabase credentials + `TP_SMOKE_BACKEND_BASE_URL` (plus genuine naturally-expired `TP_SMOKE_EXPIRED_JWT`; claims are never forged). |
+| 9 | Password recovery redirect configuration (`POST /auth/v1/recover?redirect_to=travelpartner://auth/callback`) | **NOT RUN** | Requires live non-prod Supabase project with `travelpartner://auth/callback` in Redirect URLs allowlist; native Android callback delivery remains `PENDING_NATIVE_RUNTIME`. |
+
+### 7.5. Pending Physical Android Device Acceptance Matrix
+
+All physical-device acceptance categories require a physical Android phone and remain explicitly **`NOT RUN`** (follow [engineering/r1-0-b6-runbook.md](r1-0-b6-runbook.md) once the phone is available):
+
+| # | Physical Android E2E Acceptance Category | Status | Reason |
+| --- | --- | --- | --- |
+| 1 | Production APK sign-up, sign-in & `POST /api/v1/account/bootstrap` | **NOT RUN** | Physical Android device unavailable |
+| 2 | Offline Trip create/edit/delete & reconnect sync in Mode A (tunnel cut) and Mode B (Airplane Mode, zero Metro) | **NOT RUN** | Physical Android device unavailable |
+| 3 | Force-stop, cold physical device reboot (`BOOT_COUNT + 1`), and native encrypted SQLCipher / Keystore reads | **NOT RUN** | Physical Android device unavailable |
+| 4 | Per-device & global revocation, `SESSION_REVOKED` wipe, and expired-token global-logout atomic lock -> force-stop -> offline cold restart `LockedReauth` -> online `session-status` wipe | **NOT RUN** | Physical Android device unavailable |
+| 5 | Real Android Settings font-scale changes (cold launch & live Settings transitions up to OEM max) & `FLAG_SECURE` verification | **NOT RUN** | Physical Android device unavailable |
+| 6 | Keystore hardware-backed security level verification (`TravelPartnerCryptoModule`: StrongBox vs Hardware TEE) | **NOT RUN** | Physical Android device unavailable |
+| 7 | Physical `logcat` & on-disk `.db` plaintext/secret leakage audit (`0` leaks, encrypted SQLCipher header, post-wipe deletion) | **NOT RUN** | Physical Android device unavailable |
+
+## 8. Open Deferred Items Carried Forward
 
 | Item | Status | Target Batch / Gate |
 | --- | --- | --- |
-| Live Supabase Auth staging verification (`ES256`/`RS256` live JWKS + GoTrue REST endpoints) | **NOT RUN** (local unit/JWKS verified only) | `R1.0-B6` (before staging promotion) |
-| Native `200%` (`font_scale = 2.0`) physical Android Fabric font-scale verification | **DEFERRED HARDWARE CHECK** (`145%` HyperOS OEM max verified on Redmi Note 13 Pro+ 5G in Gate A) | `200%`-capable Android 14–16 hardware prior to general release |
+| Live non-production Supabase Auth verification (all 9 checks in §7.4) | **NOT RUN** (awaiting non-prod project URL, publishable key, and test credentials) | `R1.0-B6` (before staging promotion) |
+| Physical Android E2E acceptance (all 7 categories in §7.5) & post-E2E legacy spike retirement | **NOT RUN** (awaiting physical Android device) | `R1.0-B6` completion gate |
+| Native `200%` (`font_scale = 2.0`) physical Android Fabric font-scale verification | **DEFERRED HARDWARE CHECK** (`145%` HyperOS OEM max verified on Redmi Note 13 Pro+ 5G in Gate A; host RNTL `200%` tests check layout/style invariants only) | `200%`-capable Android 14–16 hardware prior to general release |
+| StrongBox hardware keystore attestation | **DEFERRED HARDWARE CHECK** (KeyMint 2.0 Hardware TEE verified on Redmi Note 13 Pro+ 5G in Gate A; `hasStrongBoxFeature=false`) | StrongBox-capable Android hardware when available |
 | iOS physical-device verification (Keychain, SQLCipher, Dynamic Type) | **NOT RUN** | macOS / EAS + physical iOS hardware |

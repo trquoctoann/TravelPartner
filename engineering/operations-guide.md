@@ -212,4 +212,5 @@ Related operational documents:
 - [Reliability Primitives Contracts](reliability-contracts.md)
 - [Monitoring and Alerts Runbook](runbooks/monitoring-and-alerts.md)
 - [Failure Modes and Recovery Runbook](runbooks/failure-recovery.md)
+- [R1.0-B6 Physical Android E2E & Live Supabase Runbook](r1-0-b6-runbook.md)
 - [BASE-READY Evidence and Gate A Handoff](base-ready-evidence.md)
