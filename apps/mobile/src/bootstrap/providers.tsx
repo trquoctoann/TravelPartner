@@ -8,22 +8,42 @@ import {
   createTravelPartnerApiClient,
   type TravelPartnerApiClient,
 } from "../platform/api/client";
+import { type AuthProviderClient, SupabaseAuthClient } from "../platform/auth/authClient";
 import { LocalShellDatabase } from "../platform/database/sqlite";
 import {
   ExpoConnectivityMonitor,
   type ConnectivityMonitor,
 } from "../platform/network/connectivity";
+import type { ExpoFileSystemPort, KeyVaultPort } from "../platform/security/contracts";
+import { ExpoSecureStoreKeyVault } from "../platform/security/keyVault";
+import {
+  createExpoFileSystemAdapter,
+  type FailClosedStartupBootstrapResult,
+  runFailClosedBootstrap,
+} from "../platform/security/startupBootstrap";
 import { SecureTokenStore, type TokenStore } from "../platform/security/tokenStore";
 import { travelPartnerTheme } from "../shared/ui/theme";
 import { loadMobileConfig, type MobileConfig } from "./config";
 
+export type AuthLockBootState =
+  | "CHECKING"
+  | "READY"
+  | "LOCKED_REAUTH_REQUIRED"
+  | "BOOTSTRAP_ERROR";
+
 export interface AppRuntimeContextValue {
   readonly config: MobileConfig;
   readonly apiClient: TravelPartnerApiClient;
+  readonly authClient: AuthProviderClient;
   readonly tokenStore: TokenStore;
+  readonly keyVault: KeyVaultPort;
+  readonly fileSystem: ExpoFileSystemPort;
   readonly localDb: LocalShellDatabase;
   readonly sqliteVersion: number | null;
   readonly sqliteError: string | null;
+  readonly authLockState: AuthLockBootState;
+  readonly securityBootstrap: FailClosedStartupBootstrapResult | null;
+  readonly securityBootstrapError: string | null;
   readonly isOffline: boolean;
   readonly setIsOffline: (offline: boolean) => void;
 }
@@ -35,7 +55,10 @@ export interface AppProvidersProps {
   readonly config?: MobileConfig;
   readonly queryClient?: QueryClient;
   readonly apiClient?: TravelPartnerApiClient;
+  readonly authClient?: AuthProviderClient;
   readonly tokenStore?: TokenStore;
+  readonly keyVault?: KeyVaultPort;
+  readonly fileSystem?: ExpoFileSystemPort;
   readonly localDb?: LocalShellDatabase;
   readonly connectivityMonitor?: ConnectivityMonitor;
   readonly initialOffline?: boolean;
@@ -46,7 +69,10 @@ export function AppProviders({
   config: configOverride,
   queryClient: queryClientOverride,
   apiClient: apiClientOverride,
+  authClient: authClientOverride,
   tokenStore: tokenStoreOverride,
+  keyVault: keyVaultOverride,
+  fileSystem: fileSystemOverride,
   localDb: localDbOverride,
   connectivityMonitor: connectivityMonitorOverride,
   initialOffline = false,
@@ -65,11 +91,38 @@ export function AppProviders({
   const queryClient = queryClientOverride ?? defaultQueryClient;
 
   const config = useMemo(() => configOverride ?? loadMobileConfig(), [configOverride]);
-  const tokenStore = useMemo(() => tokenStoreOverride ?? new SecureTokenStore(), [tokenStoreOverride]);
+  const tokenStore = useMemo(
+    () => tokenStoreOverride ?? new SecureTokenStore(),
+    [tokenStoreOverride]
+  );
+  const keyVault = useMemo(() => keyVaultOverride ?? new ExpoSecureStoreKeyVault(), [keyVaultOverride]);
+  const fileSystem = useMemo(
+    () => fileSystemOverride ?? createExpoFileSystemAdapter(),
+    [fileSystemOverride]
+  );
   const localDb = useMemo(() => localDbOverride ?? new LocalShellDatabase(), [localDbOverride]);
   const connectivityMonitor = useMemo(
     () => connectivityMonitorOverride ?? new ExpoConnectivityMonitor(),
     [connectivityMonitorOverride]
+  );
+  const authClient = useMemo(
+    () =>
+      authClientOverride ??
+      new SupabaseAuthClient({
+        authBaseUrl: config.authBaseUrl,
+        publishableKey: config.authPublishableKey,
+        redirectUrl: config.authRedirectUrl,
+        environment: config.environment,
+        timeoutMs: config.requestTimeoutMs,
+      }),
+    [
+      authClientOverride,
+      config.authBaseUrl,
+      config.authPublishableKey,
+      config.authRedirectUrl,
+      config.environment,
+      config.requestTimeoutMs,
+    ]
   );
   const apiClient = useMemo(
     () =>
@@ -85,6 +138,10 @@ export function AppProviders({
   const [isOffline, setIsOffline] = useState<boolean>(initialOffline);
   const [sqliteVersion, setSqliteVersion] = useState<number | null>(null);
   const [sqliteError, setSqliteError] = useState<string | null>(null);
+  const [authLockState, setAuthLockState] = useState<AuthLockBootState>("CHECKING");
+  const [securityBootstrap, setSecurityBootstrap] =
+    useState<FailClosedStartupBootstrapResult | null>(null);
+  const [securityBootstrapError, setSecurityBootstrapError] = useState<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -121,40 +178,81 @@ export function AppProviders({
     };
   }, [connectivityMonitor]);
 
+  // Strict fail-closed cold-launch boot order (plan v1.5 §5.1):
+  // Step A (pending wipes) -> Step B (durable auth_lock_marker.json) -> Step C (DB open).
   useEffect(() => {
     let active = true;
-    localDb
-      .initialize()
-      .then((version) => {
+    setAuthLockState("CHECKING");
+    setSecurityBootstrapError(null);
+
+    runFailClosedBootstrap({
+      fileSystem,
+      keyVault,
+      tokenStore,
+      openProtectedStorage: async () => {
+        const version = await localDb.initialize();
         if (active) {
           setSqliteVersion(version);
           setSqliteError(null);
         }
+      },
+    })
+      .then((result) => {
+        if (!active) {
+          return;
+        }
+        setSecurityBootstrap(result);
+        setAuthLockState(result.status);
       })
       .catch((error: unknown) => {
-        if (active) {
-          setSqliteError(error instanceof Error ? error.message : "Database initialization failed.");
+        if (!active) {
+          return;
         }
+        const message =
+          error instanceof Error ? error.message : "Fail-closed startup bootstrap failed.";
+        setSecurityBootstrapError(message);
+        setSqliteError(message);
+        setAuthLockState("BOOTSTRAP_ERROR");
       });
 
     return () => {
       active = false;
       void localDb.close();
     };
-  }, [localDb]);
+  }, [fileSystem, keyVault, tokenStore, localDb]);
 
   const contextValue = useMemo<AppRuntimeContextValue>(
     () => ({
       config,
       apiClient,
+      authClient,
       tokenStore,
+      keyVault,
+      fileSystem,
       localDb,
       sqliteVersion,
       sqliteError,
+      authLockState,
+      securityBootstrap,
+      securityBootstrapError,
       isOffline,
       setIsOffline,
     }),
-    [config, apiClient, tokenStore, localDb, sqliteVersion, sqliteError, isOffline]
+    [
+      config,
+      apiClient,
+      authClient,
+      tokenStore,
+      keyVault,
+      fileSystem,
+      localDb,
+      sqliteVersion,
+      sqliteError,
+      authLockState,
+      securityBootstrap,
+      securityBootstrapError,
+      isOffline,
+    ]
   );
 
   return (

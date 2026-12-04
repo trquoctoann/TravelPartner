@@ -7,6 +7,16 @@ export interface SqliteAdapter {
   closeAsync(): Promise<void>;
 }
 
+/**
+ * Extended production SQLite / SQLCipher contract used by encrypted per-account repositories
+ * and the R1.0 offline sync engine (strictly excluding test-only crash-injection methods).
+ */
+export interface EncryptedSqliteAdapter extends SqliteAdapter {
+  getAllAsync<T>(source: string, ...params: unknown[]): Promise<T[]>;
+  withTransactionAsync<T>(fn: (tx: EncryptedSqliteAdapter) => Promise<T>): Promise<T>;
+  integrityCheck(): Promise<string>;
+}
+
 export const SHELL_SCHEMA_VERSION = 1;
 const SHELL_DATABASE_NAME = "travel_partner_shell.db";
 
@@ -21,8 +31,8 @@ PRAGMA user_version = ${SHELL_SCHEMA_VERSION};
 
 /**
  * Foundation SQLite lifecycle boundary.
- * Stores non-sensitive shell metadata only; encrypted local database storage for Vault/trips
- * remains gated by OFFSEC-01 native device spikes.
+ * Stores non-sensitive shell metadata only; sensitive account, trip, and Vault data lives
+ * strictly inside per-account SQLCipher databases (`ExpoSqlCipherAdapter`).
  */
 export class LocalShellDatabase {
   private adapter: SqliteAdapter | null = null;
