@@ -19,7 +19,7 @@ import {
   insertSoftBreakOpportunities,
   MAX_FONT_SIZE_MULTIPLIER,
   useAdaptiveFontLayout,
-} from "./fontLayout";
+} from "./fontLayoutCore";
 import { colors, radii } from "./tokens";
 
 export interface ScalableTextProps extends Omit<TextProps, "maxFontSizeMultiplier"> {
@@ -77,12 +77,14 @@ export function AdaptiveScreenContainer({
     <ScrollView
       {...rest}
       key={metrics.layoutKey}
+      overScrollMode="always"
       keyboardShouldPersistTaps="handled"
       style={[baseStyles.screenRoot, style]}
       contentContainerStyle={[
         {
+          flexGrow: 1,
           paddingTop: Math.max(12, insets.top + 8),
-          paddingBottom: Math.max(24, insets.bottom + 16),
+          paddingBottom: Math.max(48, insets.bottom + 24),
           paddingHorizontal: metrics.containerPaddingHorizontal,
           gap: metrics.sectionGap,
         },

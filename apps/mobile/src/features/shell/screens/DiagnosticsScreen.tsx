@@ -46,7 +46,7 @@ export function DiagnosticsScreen({ onBack }: DiagnosticsScreenProps): React.JSX
   const meQuery = useQuery({
     queryKey: PRINCIPAL_QUERY_KEY,
     queryFn: () => fetchVerifiedPrincipalWithInvalidation(apiClient, tokenStore, queryClient),
-    enabled: !isOffline && authLockState !== "LOCKED_REAUTH_REQUIRED",
+    enabled: !isOffline && authLockState === "READY",
   });
 
   const { authState, unexpectedError } = deriveAuthShellState({
@@ -57,7 +57,7 @@ export function DiagnosticsScreen({ onBack }: DiagnosticsScreenProps): React.JSX
 
   const refreshAll = (): void => {
     void statusQuery.refetch();
-    if (authLockState !== "LOCKED_REAUTH_REQUIRED") {
+    if (authLockState === "READY") {
       void meQuery.refetch();
     }
   };
