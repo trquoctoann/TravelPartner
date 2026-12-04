@@ -28,7 +28,8 @@ export function ResetPasswordScreen({
 }: ResetPasswordScreenProps): React.JSX.Element {
   const { t } = useTranslation();
   const metrics = useAdaptiveFontLayout();
-  const { isOffline, recoveryAccessToken, completePasswordReset } = useAppRuntime();
+  const { isOffline, recoveryAccessToken, clearRecoveryAccessToken, completePasswordReset } =
+    useAppRuntime();
 
   const effectiveToken = accessTokenOverride ?? recoveryAccessToken;
 
@@ -66,6 +67,16 @@ export function ResetPasswordScreen({
     }
   };
 
+  const handleCancelToSignIn = (): void => {
+    clearRecoveryAccessToken();
+    onNavigateSignIn?.();
+  };
+
+  const handleNavigateToRecover = (): void => {
+    clearRecoveryAccessToken();
+    onNavigateRecover?.();
+  };
+
   return (
     <AdaptiveScreenContainer testID="reset-password-screen">
       <View style={styles.headerBlock}>
@@ -93,7 +104,7 @@ export function ResetPasswordScreen({
           title={t("authScreens.resetMissingTokenTitle")}
           message={t("authScreens.resetMissingTokenBody")}
           actionLabel={onNavigateRecover ? t("authScreens.goToRecover") : undefined}
-          onAction={onNavigateRecover}
+          onAction={onNavigateRecover ? handleNavigateToRecover : undefined}
         />
       ) : (
         <SectionCard testID="reset-form-card">
@@ -137,7 +148,7 @@ export function ResetPasswordScreen({
           testID="reset-goto-signin"
           variant="secondary"
           label={t("authScreens.goToSignIn")}
-          onPress={onNavigateSignIn}
+          onPress={handleCancelToSignIn}
         />
       ) : null}
     </AdaptiveScreenContainer>

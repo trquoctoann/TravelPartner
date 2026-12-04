@@ -13,6 +13,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { I18nextProvider } from "react-i18next";
 import { PaperProvider } from "react-native-paper";
 
+import {
+  clearPendingRecoveryToken,
+  getPendingRecoveryToken,
+  handleAuthCallbackIntentUrl,
+  setPendingRecoveryToken,
+  subscribePendingRecoveryToken,
+} from "../features/auth/recoveryBridge";
 import { mobileI18n } from "../i18n";
 import {
   createTravelPartnerApiClient,
@@ -25,7 +32,6 @@ import type {
 } from "../platform/api/errors";
 import {
   type AuthProviderClient,
-  parseAuthCallbackUrl,
   type SignUpResult,
   SupabaseAuthClient,
 } from "../platform/auth/authClient";
@@ -143,6 +149,7 @@ export interface AppRuntimeContextValue {
   readonly clearAuthNotice: () => void;
   readonly recoveryAccessToken: string | null;
   readonly setRecoveryAccessToken: (token: string | null) => void;
+  readonly clearRecoveryAccessToken: () => void;
   readonly authSessionManager: AuthSessionManager;
 
   // Auth lifecycle actions
@@ -340,10 +347,31 @@ export function AppProviders({
 
   const [isOffline, setIsOfflineState] = useState<boolean>(initialOffline);
   const isOfflineRef = useRef<boolean>(initialOffline);
-  const setIsOffline = useCallback((nextOffline: boolean): void => {
-    isOfflineRef.current = nextOffline;
-    setIsOfflineState(nextOffline);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const runtimeAttachmentSeqRef = useRef<number>(0);
+  const appStateRef = useRef<string>(
+    typeof AppState.currentState === "string" && AppState.currentState.length > 0
+      ? AppState.currentState
+      : "active"
+  );
+
+  const cancelPendingRetry = useCallback((): void => {
+    if (retryTimerRef.current !== null) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
   }, []);
+
+  const setIsOffline = useCallback(
+    (nextOffline: boolean): void => {
+      isOfflineRef.current = nextOffline;
+      if (nextOffline) {
+        cancelPendingRetry();
+      }
+      setIsOfflineState(nextOffline);
+    },
+    [cancelPendingRetry]
+  );
 
   const [sqliteVersion, setSqliteVersion] = useState<number | null>(null);
   const [sqliteError, setSqliteError] = useState<string | null>(null);
@@ -362,7 +390,23 @@ export function AppProviders({
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [lastSyncResult, setLastSyncResult] = useState<SyncCycleResult | null>(null);
   const [authNotice, setAuthNotice] = useState<AuthNoticeKind>(null);
-  const [recoveryAccessToken, setRecoveryAccessToken] = useState<string | null>(null);
+  const [recoveryAccessToken, setRecoveryAccessTokenState] = useState<string | null>(() =>
+    getPendingRecoveryToken()
+  );
+
+  const setRecoveryAccessToken = useCallback((token: string | null): void => {
+    setPendingRecoveryToken(token);
+    if (mountedRef.current) {
+      setRecoveryAccessTokenState(getPendingRecoveryToken());
+    }
+  }, []);
+
+  const clearRecoveryAccessToken = useCallback((): void => {
+    clearPendingRecoveryToken();
+    if (mountedRef.current) {
+      setRecoveryAccessTokenState(null);
+    }
+  }, []);
 
   const mountedRef = useRef(true);
   const activeStorageRef = useRef<OpenedAccountStorage | null>(null);
@@ -373,6 +417,8 @@ export function AppProviders({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      runtimeAttachmentSeqRef.current += 1;
+      cancelPendingRetry();
       triggerDetachRef.current?.detach();
       triggerDetachRef.current = null;
       const active = activeStorageRef.current;
@@ -384,7 +430,7 @@ export function AppProviders({
       }
       queryClient.clear();
     };
-  }, [queryClient]);
+  }, [cancelPendingRetry, queryClient]);
 
   const mintUuidV4 = useCallback(async (): Promise<string> => {
     try {
@@ -405,6 +451,8 @@ export function AppProviders({
   }, [cipher]);
 
   const closeActiveStorage = useCallback(async (): Promise<void> => {
+    runtimeAttachmentSeqRef.current += 1;
+    cancelPendingRetry();
     triggerDetachRef.current?.detach();
     triggerDetachRef.current = null;
     syncCoordinatorRef.current = null;
@@ -414,7 +462,7 @@ export function AppProviders({
       current.vault.lock();
       await current.db.closeAsync().catch(() => undefined);
     }
-  }, []);
+  }, [cancelPendingRetry]);
 
   const clearInMemoryAccountViews = useCallback((): void => {
     queryClient.clear();
@@ -428,6 +476,17 @@ export function AppProviders({
     setLastSyncResult(null);
     setProtocolState("OK");
   }, [queryClient]);
+
+  const enterLockedProtectedState = useCallback(async (): Promise<void> => {
+    cancelPendingRetry();
+    clearInMemoryAccountViews();
+    if (mountedRef.current) {
+      setAuthLockState("LOCKED_REAUTH_REQUIRED");
+      setAuthSyncState("LOCKED_REAUTH_REQUIRED");
+      setSessionPhase("LOCKED_REAUTH_REQUIRED");
+    }
+    await closeActiveStorage();
+  }, [cancelPendingRetry, clearInMemoryAccountViews, closeActiveStorage]);
 
   const refreshLocalTrips = useCallback(async (): Promise<void> => {
     const active = activeStorageRef.current;
@@ -476,34 +535,118 @@ export function AppProviders({
 
   const authSessionManagerRef = useRef<AuthSessionManager | null>(null);
 
-  const applySyncCycleResult = useCallback(
-    (result: SyncCycleResult): void => {
-      if (!mountedRef.current) {
+  const applySyncCycleResultRef = useRef<
+    ((result: SyncCycleResult, attachmentSeq: number) => void) | null
+  >(null);
+
+  const scheduleRetryIfNeeded = useCallback(
+    async (result: SyncCycleResult, attachmentSeq: number): Promise<void> => {
+      cancelPendingRetry();
+      const shouldSchedule =
+        result.status === "RETRY_LATER" ||
+        (result.status === "OFFLINE" && result.retryAfterSeconds !== undefined);
+      if (
+        !shouldSchedule ||
+        !mountedRef.current ||
+        attachmentSeq !== runtimeAttachmentSeqRef.current ||
+        isOfflineRef.current ||
+        appStateRef.current !== "active"
+      ) {
         return;
       }
+
+      const active = activeStorageRef.current;
+      const coordinator = syncCoordinatorRef.current;
+      if (!active || !coordinator) {
+        return;
+      }
+
+      let delayMs = Math.max(1_000, (result.retryAfterSeconds ?? 1) * 1_000);
+      try {
+        const backoff = await active.store.getBackoffState();
+        if (backoff.nextRetryAtMs !== null) {
+          delayMs = Math.max(0, backoff.nextRetryAtMs - Date.now());
+        }
+      } catch {
+        // Fall back to result.retryAfterSeconds when store backoff cannot be read.
+      }
+
+      if (
+        !mountedRef.current ||
+        attachmentSeq !== runtimeAttachmentSeqRef.current ||
+        isOfflineRef.current ||
+        appStateRef.current !== "active" ||
+        activeStorageRef.current !== active ||
+        syncCoordinatorRef.current !== coordinator
+      ) {
+        return;
+      }
+
+      cancelPendingRetry();
+      retryTimerRef.current = setTimeout(() => {
+        retryTimerRef.current = null;
+        if (
+          !mountedRef.current ||
+          attachmentSeq !== runtimeAttachmentSeqRef.current ||
+          isOfflineRef.current ||
+          appStateRef.current !== "active" ||
+          syncCoordinatorRef.current !== coordinator
+        ) {
+          return;
+        }
+        void coordinator
+          .syncOnce({ trigger: "backoff" })
+          .then((retryResult) => {
+            if (mountedRef.current && attachmentSeq === runtimeAttachmentSeqRef.current) {
+              applySyncCycleResultRef.current?.(retryResult, attachmentSeq);
+            }
+          })
+          .catch(() => undefined);
+      }, delayMs);
+    },
+    [cancelPendingRetry]
+  );
+
+  const applySyncCycleResult = useCallback(
+    (result: SyncCycleResult, attachmentSeq: number): void => {
+      if (!mountedRef.current || attachmentSeq !== runtimeAttachmentSeqRef.current) {
+        return;
+      }
+      if (result.status === "LOCKED_REAUTH_REQUIRED") {
+        void enterLockedProtectedState();
+        return;
+      }
+      if (result.status === "WIPED_SESSION_REVOKED" || result.status === "STALE_SESSION") {
+        cancelPendingRetry();
+        return;
+      }
+
       setLastSyncResult(result);
       if (result.status === "REAUTH_REQUIRED") {
+        cancelPendingRetry();
         setAuthSyncState("REAUTH_REQUIRED");
       } else if (result.status === "UPGRADE_REQUIRED") {
+        cancelPendingRetry();
         setProtocolState("UPGRADE_REQUIRED");
       } else if (result.status === "OK") {
+        cancelPendingRetry();
         setAuthSyncState("AUTHENTICATED");
         setProtocolState("OK");
+      } else {
+        void scheduleRetryIfNeeded(result, attachmentSeq);
       }
-      if (
-        result.status !== "WIPED_SESSION_REVOKED" &&
-        result.status !== "LOCKED_REAUTH_REQUIRED" &&
-        result.status !== "STALE_SESSION"
-      ) {
-        void refreshLocalTrips().catch(() => undefined);
-      }
+
+      void refreshLocalTrips().catch(() => undefined);
     },
-    [refreshLocalTrips]
+    [cancelPendingRetry, enterLockedProtectedState, refreshLocalTrips, scheduleRetryIfNeeded]
   );
+  applySyncCycleResultRef.current = applySyncCycleResult;
 
   const attachAccountRuntime = useCallback(
     async (opened: OpenedAccountStorage): Promise<SyncCoordinator> => {
       await closeActiveStorage();
+      const attachmentSeq = runtimeAttachmentSeqRef.current + 1;
+      runtimeAttachmentSeqRef.current = attachmentSeq;
       activeStorageRef.current = opened;
 
       const manager = authSessionManagerRef.current;
@@ -529,7 +672,7 @@ export function AppProviders({
         connectivityMonitor,
         appState: AppState,
         onCycleComplete: (result) => {
-          applySyncCycleResult(result);
+          applySyncCycleResult(result, attachmentSeq);
         },
       });
 
@@ -564,21 +707,15 @@ export function AppProviders({
           : null;
       },
       onLockProtectedData: async () => {
-        await closeActiveStorage();
-        clearInMemoryAccountViews();
-        if (mountedRef.current) {
-          setAuthLockState("LOCKED_REAUTH_REQUIRED");
-          setAuthSyncState("LOCKED_REAUTH_REQUIRED");
-          setSessionPhase("LOCKED_REAUTH_REQUIRED");
-        }
+        await enterLockedProtectedState();
       },
       onWipeAccountData: async (targetAccountId, reason) => {
         const current = activeStorageRef.current;
         const isCurrent = current?.accountId === targetAccountId;
+        // Hide protected UI and close active storage BEFORE potentially failing wipe/cleanup so
+        // a revocation or logout failure can never leave cached private Trips visible.
+        await enterLockedProtectedState();
         if (wipeAccountStorageOverride) {
-          if (isCurrent) {
-            await closeActiveStorage();
-          }
           await wipeAccountStorageOverride(targetAccountId, reason);
           return;
         }
@@ -586,15 +723,10 @@ export function AppProviders({
           isCurrent && current
             ? current.vault
             : new EncryptedAccountVault(fileSystem, targetAccountId, keyVault, cipher);
-        await targetVault.wipeAccount(reason, {
-          onCloseDb: async () => {
-            if (isCurrent) {
-              await closeActiveStorage();
-            }
-          },
-        });
+        await targetVault.wipeAccount(reason);
       },
       onAfterWipeCleared: async (reason) => {
+        cancelPendingRetry();
         clearInMemoryAccountViews();
         if (mountedRef.current) {
           setAuthLockState("READY");
@@ -634,9 +766,10 @@ export function AppProviders({
     apiClient,
     attachAccountRuntime,
     authClient,
+    cancelPendingRetry,
     cipher,
     clearInMemoryAccountViews,
-    closeActiveStorage,
+    enterLockedProtectedState,
     fileSystem,
     keyVault,
     mintNonceHex,
@@ -647,17 +780,21 @@ export function AppProviders({
     wipeAccountStorageOverride,
   ]);
 
-  // Listen for travelpartner://auth/callback recovery deep links (transient RAM token only).
+  // Listen for travelpartner://auth/callback recovery deep links & sync with transient RAM bridge.
   useEffect(() => {
     let active = true;
+    const unsubscribeBridge = subscribePendingRecoveryToken((token) => {
+      if (active) {
+        setRecoveryAccessTokenState(token);
+      }
+    });
+    setRecoveryAccessTokenState(getPendingRecoveryToken());
+
     const handleUrl = (url: string | null): void => {
       if (!active || !url) {
         return;
       }
-      const parsed = parseAuthCallbackUrl(url, config.authRedirectUrl);
-      if (parsed.kind === "SESSION" && parsed.type === "recovery" && parsed.accessToken) {
-        setRecoveryAccessToken(parsed.accessToken);
-      }
+      handleAuthCallbackIntentUrl(url, config.authRedirectUrl);
     };
 
     if (typeof Linking.getInitialURL === "function") {
@@ -672,6 +809,7 @@ export function AppProviders({
 
     return () => {
       active = false;
+      unsubscribeBridge();
       sub?.remove();
     };
   }, [config.authRedirectUrl]);
@@ -712,7 +850,12 @@ export function AppProviders({
     const appStateSub =
       typeof AppState.addEventListener === "function"
         ? AppState.addEventListener("change", (nextState) => {
-            if (!active || nextState !== "active" || isOfflineRef.current) {
+            appStateRef.current = nextState;
+            if (nextState !== "active") {
+              cancelPendingRetry();
+              return;
+            }
+            if (!active || isOfflineRef.current) {
               return;
             }
             void authSessionManager
@@ -732,7 +875,7 @@ export function AppProviders({
       unsubscribe();
       appStateSub?.remove();
     };
-  }, [authSessionManager, connectivityMonitor, setIsOffline]);
+  }, [authSessionManager, cancelPendingRetry, connectivityMonitor, setIsOffline]);
 
   // Strict fail-closed cold-launch boot order (plan v1.5 §5.1):
   // Step A (pending wipes) -> Step A.5 (pending credential cleanup) -> Step B (auth_lock_marker) -> Step C (DB open).
@@ -768,16 +911,20 @@ export function AppProviders({
               return;
             }
             const coordinator = await attachAccountRuntime(opened);
+            const attachmentSeq = runtimeAttachmentSeqRef.current;
             await refreshLocalTrips();
             if (active) {
               setSessionPhase("AUTHENTICATED");
             }
             if (!isOfflineRef.current) {
-              void coordinator.syncOnce({ trigger: "foreground" }).then((res) => {
-                if (active) {
-                  applySyncCycleResult(res);
-                }
-              });
+              void coordinator
+                .syncOnce({ trigger: "foreground" })
+                .then((res) => {
+                  if (active) {
+                    applySyncCycleResult(res, attachmentSeq);
+                  }
+                })
+                .catch(() => undefined);
             }
             return;
           }
@@ -835,27 +982,23 @@ export function AppProviders({
   const syncNow = useCallback(
     async (options: SyncOnceOptions = {}): Promise<SyncCycleResult | null> => {
       const coordinator = syncCoordinatorRef.current;
+      const attachmentSeq = runtimeAttachmentSeqRef.current;
       if (!coordinator) {
         return null;
       }
+      cancelPendingRetry();
       setIsSyncing(true);
       try {
         const result = await coordinator.syncOnce(options);
-        if (mountedRef.current) {
-          setLastSyncResult(result);
-          if (result.status === "REAUTH_REQUIRED") {
-            setAuthSyncState("REAUTH_REQUIRED");
-          } else if (result.status === "UPGRADE_REQUIRED") {
-            setProtocolState("UPGRADE_REQUIRED");
-          } else if (result.status === "OK") {
-            setAuthSyncState("AUTHENTICATED");
-            setProtocolState("OK");
-          }
+        if (result.status === "LOCKED_REAUTH_REQUIRED") {
+          await enterLockedProtectedState();
+          return result;
         }
+        applySyncCycleResult(result, attachmentSeq);
         if (
           result.status !== "WIPED_SESSION_REVOKED" &&
-          result.status !== "LOCKED_REAUTH_REQUIRED" &&
-          result.status !== "STALE_SESSION"
+          result.status !== "STALE_SESSION" &&
+          attachmentSeq === runtimeAttachmentSeqRef.current
         ) {
           await refreshLocalTrips();
         }
@@ -866,7 +1009,7 @@ export function AppProviders({
         }
       }
     },
-    [refreshLocalTrips]
+    [applySyncCycleResult, cancelPendingRetry, enterLockedProtectedState, refreshLocalTrips]
   );
 
   const resolveDeviceMeta = useCallback(async () => {
@@ -935,25 +1078,46 @@ export function AppProviders({
   const completePasswordReset = useCallback(
     async (input: { readonly accessToken: string; readonly newPassword: string }): Promise<void> => {
       await authClient.updatePassword(input);
+      clearRecoveryAccessToken();
       if (mountedRef.current) {
-        setRecoveryAccessToken(null);
         setAuthNotice("PASSWORD_UPDATED");
       }
     },
-    [authClient]
+    [authClient, clearRecoveryAccessToken]
   );
 
   const retryLockedSessionStatus = useCallback(async (): Promise<LockedSessionResolution> => {
-    return authSessionManager.resolveLockedSessionStatus();
-  }, [authSessionManager]);
+    const resolution = await authSessionManager.resolveLockedSessionStatus();
+    if (
+      resolution.status === "LOCKED_REAUTH_REQUIRED" ||
+      resolution.status === "LOCKED_STATUS_RETRY_PENDING"
+    ) {
+      await enterLockedProtectedState();
+    }
+    return resolution;
+  }, [authSessionManager, enterLockedProtectedState]);
 
   const logoutCurrentDevice = useCallback(async (): Promise<void> => {
-    await authSessionManager.logoutCurrentDevice();
-  }, [authSessionManager]);
+    try {
+      await authSessionManager.logoutCurrentDevice();
+    } catch (error) {
+      await enterLockedProtectedState();
+      throw error;
+    }
+  }, [authSessionManager, enterLockedProtectedState]);
 
   const revokeAllSessionsAndLogout = useCallback(async (): Promise<RevokeAllOutcome> => {
-    return authSessionManager.revokeAllSessionsAndLogout();
-  }, [authSessionManager]);
+    try {
+      const result = await authSessionManager.revokeAllSessionsAndLogout();
+      if (result.status === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      return result;
+    } catch (error) {
+      await enterLockedProtectedState();
+      throw error;
+    }
+  }, [authSessionManager, enterLockedProtectedState]);
 
   const createTripLocalFirst = useCallback(
     async (
@@ -1071,18 +1235,26 @@ export function AppProviders({
   );
 
   const fetchAccountSessions = useCallback(async () => {
-    return authSessionManager.executeAuthorizedApiCall((accessToken) =>
+    const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
       apiClient.listAccountSessions(accessToken)
     );
-  }, [apiClient, authSessionManager]);
+    if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+      await enterLockedProtectedState();
+    }
+    return outcome;
+  }, [apiClient, authSessionManager, enterLockedProtectedState]);
 
   const revokeRemoteAccountSession = useCallback(
     async (sessionId: string) => {
-      return authSessionManager.executeAuthorizedApiCall((accessToken) =>
+      const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
         apiClient.revokeAccountSession(sessionId, accessToken)
       );
+      if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      return outcome;
     },
-    [apiClient, authSessionManager]
+    [apiClient, authSessionManager, enterLockedProtectedState]
   );
 
   const clearAuthNotice = useCallback(() => {
@@ -1118,6 +1290,7 @@ export function AppProviders({
       clearAuthNotice,
       recoveryAccessToken,
       setRecoveryAccessToken,
+      clearRecoveryAccessToken,
       authSessionManager,
       signInWithPassword,
       signUpWithPassword,
@@ -1162,6 +1335,8 @@ export function AppProviders({
       authNotice,
       clearAuthNotice,
       recoveryAccessToken,
+      setRecoveryAccessToken,
+      clearRecoveryAccessToken,
       authSessionManager,
       signInWithPassword,
       signUpWithPassword,

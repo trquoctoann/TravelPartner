@@ -31,13 +31,20 @@ export function ProtectedRouteGate({ children }: ProtectedRouteGateProps): React
   const { t } = useTranslation();
   const router = useRouter();
   const metrics = useAdaptiveFontLayout();
-  const { sessionPhase, securityBootstrapError, recoveryAccessToken } = useAppRuntime();
+  const { sessionPhase, securityBootstrapError, recoveryAccessToken, clearRecoveryAccessToken } =
+    useAppRuntime();
 
   if (recoveryAccessToken) {
     return (
       <ResetPasswordScreen
-        onNavigateSignIn={() => router.replace("/")}
-        onNavigateRecover={() => router.push("/recover-password")}
+        onNavigateSignIn={() => {
+          clearRecoveryAccessToken();
+          router.replace("/");
+        }}
+        onNavigateRecover={() => {
+          clearRecoveryAccessToken();
+          router.push("/recover-password");
+        }}
       />
     );
   }

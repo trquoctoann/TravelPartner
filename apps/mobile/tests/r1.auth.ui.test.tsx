@@ -6,6 +6,10 @@ import HomeRoute from "../app/index";
 import { AppProviders } from "@/bootstrap/providers";
 import { AccountSessionsScreen } from "@/features/account/screens/AccountSessionsScreen";
 import { ProtectedRouteGate } from "@/features/auth/components/ProtectedRouteGate";
+import {
+  clearPendingRecoveryToken,
+  getPendingRecoveryToken,
+} from "@/features/auth/recoveryBridge";
 import { RecoverPasswordScreen } from "@/features/auth/screens/RecoverPasswordScreen";
 import { ResetPasswordScreen } from "@/features/auth/screens/ResetPasswordScreen";
 import { SignInScreen } from "@/features/auth/screens/SignInScreen";
@@ -118,9 +122,11 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
     mockRouterBack.mockClear();
     mockLinkingInitialUrl = null;
     mockLinkingListeners.clear();
+    clearPendingRecoveryToken();
   });
 
   afterEach(async () => {
+    clearPendingRecoveryToken();
     const toCleanup = activeFixtures;
     activeFixtures = [];
     for (const f of toCleanup) {
@@ -634,5 +640,154 @@ describe("R1.0-B5 Auth, Recovery Deep Link, Locked-Reauth, and Account Sessions 
     // Dismissing notice removes banner
     fireEvent.press(screen.getByLabelText("Dismiss"));
     expect(screen.queryByTestId("sign-in-revoked-banner")).toBeNull();
+  });
+
+  it("locks and hides all private Trips and Account PII when SESSION_REVOKED cleanup fails (wipe error or SecureStore delete failure)", async () => {
+    // Case A: wipeAccountStorage fails after SESSION_REVOKED during sync
+    const fixtureWipeFail = createTrackedFixture({ initialOffline: false });
+    const fresh = makeFreshAuthTokens();
+    await fixtureWipeFail.tokenStore.setAccessToken(fresh.accessToken);
+    await fixtureWipeFail.tokenStore.setRefreshToken(fresh.refreshToken);
+    await fixtureWipeFail.tokenStore.setActiveAccountId("acct-r1-alpha");
+
+    await fixtureWipeFail.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      await store.saveAccountProfile(
+        makeDefaultBootstrapResponse({
+          account_id: "acct-r1-alpha",
+          display_name: "Private Owner PII",
+        })
+      );
+      await store.queueCreateTrip({
+        operationId: "op-private-1",
+        tripId: "trip-private-1",
+        title: "Private Tokyo Itinerary Secret",
+        destinationSummary: "Shinjuku Secret Address",
+        notes: "Passport ref 999888",
+        baseCurrency: "JPY",
+        expectedTravelers: 1,
+        clientCreatedAtIso: "2026-12-04T02:00:00Z",
+      });
+    });
+
+    fixtureWipeFail.apiClient.pullSyncChanges.mockRejectedValueOnce(
+      new ApiProblemError({
+        type: "https://travelpartner.app/problems/session-revoked",
+        title: "Session Revoked",
+        status: 401,
+        detail: "Session revoked remotely.",
+        instance: "urn:travel-partner:occurrence:req-revoked-wipe-fail",
+        code: "SESSION_REVOKED",
+        request_id: "req-revoked-wipe-fail",
+        session_revoked: true,
+      })
+    );
+
+    const failingWipeView = render(
+      <AppProviders
+        config={TEST_MOBILE_CONFIG}
+        apiClient={fixtureWipeFail.apiClient}
+        authClient={fixtureWipeFail.authClient}
+        tokenStore={fixtureWipeFail.tokenStore}
+        keyVault={fixtureWipeFail.keyVault}
+        fileSystem={fixtureWipeFail.fileSystem}
+        cipher={fixtureWipeFail.cipher}
+        localDb={fixtureWipeFail.localDb}
+        connectivityMonitor={fixtureWipeFail.connectivityMonitor}
+        queryClient={createTestQueryClient()}
+        openAccountStorage={fixtureWipeFail.openAccountStorage}
+        wipeAccountStorage={async () => {
+          throw new Error("Simulated disk I/O error during wipe");
+        }}
+      >
+        <HomeRoute />
+      </AppProviders>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("locked-reauth-screen")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("trips-list-screen")).toBeNull();
+    const wipeFailTree = JSON.stringify(screen.toJSON());
+    expect(wipeFailTree).not.toContain("Private Tokyo Itinerary Secret");
+    expect(wipeFailTree).not.toContain("Shinjuku Secret Address");
+    expect(wipeFailTree).not.toContain("Private Owner PII");
+    failingWipeView.unmount();
+
+    // Case B: SecureStore.deleteItemAsync fails during SESSION_REVOKED on AccountSessionsScreen
+    const fixtureCredFail = createTrackedFixture({ initialOffline: false });
+    await fixtureCredFail.tokenStore.setAccessToken(fresh.accessToken);
+    await fixtureCredFail.tokenStore.setRefreshToken(fresh.refreshToken);
+    await fixtureCredFail.tokenStore.setActiveAccountId("acct-r1-alpha");
+
+    await fixtureCredFail.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      await store.saveAccountProfile(
+        makeDefaultBootstrapResponse({
+          account_id: "acct-r1-alpha",
+          display_name: "Secret Sessions Profile PII",
+        })
+      );
+    });
+
+    fixtureCredFail.secureStore.failOnDelete = true;
+    fixtureCredFail.apiClient.listAccountSessions.mockRejectedValueOnce(
+      new ApiProblemError({
+        type: "https://travelpartner.app/problems/session-revoked",
+        title: "Session Revoked",
+        status: 401,
+        detail: "Session revoked remotely.",
+        instance: "urn:travel-partner:occurrence:req-revoked-cred-fail",
+        code: "SESSION_REVOKED",
+        request_id: "req-revoked-cred-fail",
+        session_revoked: true,
+      })
+    );
+
+    renderWithRuntime(
+      fixtureCredFail,
+      <ProtectedRouteGate>
+        <AccountSessionsScreen />
+      </ProtectedRouteGate>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("locked-reauth-screen")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("account-sessions-screen")).toBeNull();
+    expect(JSON.stringify(screen.toJSON())).not.toContain("Secret Sessions Profile PII");
+  });
+
+  it("clears recoveryAccessToken when cancelling password reset so ProtectedRouteGate returns to SignInScreen instead of reopening ResetPasswordScreen", async () => {
+    const fixture = createTrackedFixture();
+    renderWithRuntime(fixture, <HomeRoute />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("sign-in-screen")).toBeTruthy();
+    });
+
+    // Receive recovery deep link
+    act(() => {
+      for (const listener of mockLinkingListeners) {
+        listener({
+          url: "travelpartner://auth/callback#access_token=cancel-recovery-jwt&type=recovery",
+        });
+      }
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("reset-password-screen")).toBeTruthy();
+      expect(screen.getByTestId("reset-form-card")).toBeTruthy();
+    });
+    expect(getPendingRecoveryToken()).toBe("cancel-recovery-jwt");
+
+    // Cancel recovery via "Back to sign in" WITHOUT updating password
+    fireEvent.press(screen.getByTestId("reset-goto-signin"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("sign-in-screen")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("reset-password-screen")).toBeNull();
+    expect(screen.queryByTestId("sign-in-password-updated-banner")).toBeNull();
+    expect(getPendingRecoveryToken()).toBeNull();
+    expect(fixture.authClient.updatePassword).not.toHaveBeenCalled();
   });
 });

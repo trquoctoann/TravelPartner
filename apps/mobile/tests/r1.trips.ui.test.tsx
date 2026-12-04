@@ -501,4 +501,328 @@ describe("R1.0-B5 Local-First Solo Trips, Sync States, and Conflict Resolution U
       expect(screen.getByText("[OK] Synced")).toBeTruthy();
     });
   });
+
+  it("preserves unsaved dirty TripDetail edits when a background sync pulls a newer remote version and allows explicit reload or dirty-only save", async () => {
+    const fixture = createTrackedFixture({ initialOffline: true });
+    await seedSignedInTokens(fixture);
+
+    const tripV1 = makeTestTripDto({
+      id: "trip-dirty-1",
+      title: "Kyoto Original v1",
+      destination_summary: "Kyoto, Japan",
+      notes: "Initial note",
+      base_currency: "JPY",
+      expected_travelers: 1,
+      version: 1,
+      updated_at: "2026-12-04T01:00:00Z",
+    });
+    const tripV2 = makeTestTripDto({
+      ...tripV1,
+      title: "Kyoto Remote Laptop v2",
+      notes: "Laptop added Shinkansen note",
+      version: 2,
+      updated_at: "2026-12-04T02:00:00Z",
+    });
+    const tripV3 = makeTestTripDto({
+      ...tripV2,
+      title: "Kyoto Remote Tablet v3",
+      notes: "Tablet added hotel note",
+      version: 3,
+      updated_at: "2026-12-04T03:00:00Z",
+    });
+
+    await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "101:1",
+        changes: [makeUpsertSyncChange(tripV1, 1)],
+      });
+    });
+
+    fixture.apiClient.pullSyncChanges
+      .mockResolvedValueOnce({
+        protocol_version: 1,
+        changes: [makeUpsertSyncChange(tripV2, 2, "op-remote-v2")],
+        next_cursor: "102:2",
+        entitlement_events: [],
+        next_control_cursor: ZERO_CURSOR,
+        has_more: false,
+        server_time: "2026-12-04T02:00:00Z",
+      })
+      .mockResolvedValueOnce({
+        protocol_version: 1,
+        changes: [],
+        next_cursor: "102:2",
+        entitlement_events: [],
+        next_control_cursor: ZERO_CURSOR,
+        has_more: false,
+        server_time: "2026-12-04T02:00:01Z",
+      })
+      .mockResolvedValueOnce({
+        protocol_version: 1,
+        changes: [makeUpsertSyncChange(tripV3, 3, "op-remote-v3")],
+        next_cursor: "103:3",
+        entitlement_events: [],
+        next_control_cursor: ZERO_CURSOR,
+        has_more: false,
+        server_time: "2026-12-04T03:00:00Z",
+      })
+      .mockResolvedValue({
+        protocol_version: 1,
+        changes: [],
+        next_cursor: "103:3",
+        entitlement_events: [],
+        next_control_cursor: ZERO_CURSOR,
+        has_more: false,
+        server_time: "2026-12-04T03:00:01Z",
+      });
+
+    const submittedPayloads: ExecuteSyncCommandRequestDto[] = [];
+    fixture.apiClient.executeSyncCommand.mockImplementation(
+      async (body: ExecuteSyncCommandRequestDto) => {
+        submittedPayloads.push(body);
+        const mergedTrip = makeTestTripDto({
+          ...tripV3,
+          title: body.payload?.title ?? tripV3.title,
+          notes: body.payload?.notes ?? tripV3.notes,
+          version: 4,
+          updated_at: "2026-12-04T04:00:00Z",
+        });
+        return {
+          operation_id: body.operation_id,
+          entity_id: body.entity_id,
+          scope_id: tripScopeId(body.entity_id),
+          version: 4,
+          change_seq: 4,
+          applied_at: "2026-12-04T04:00:00Z",
+          replayed: false,
+          deleted_at: null,
+          server_trip: mergedTrip,
+        };
+      }
+    );
+
+    renderWithRuntime(fixture, <MiniTripsApp />);
+    await waitFor(() => {
+      expect(screen.getByTestId("trip-card-trip-dirty-1")).toBeTruthy();
+    });
+
+    fireEvent.press(screen.getByTestId("trip-card-trip-dirty-1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("trip-detail-screen")).toBeTruthy();
+      expect(screen.getByTestId("trip-detail-title-input").props.value).toBe("Kyoto Original v1");
+    });
+
+    // User begins typing an unsaved title while offline (leaving notes untouched)
+    fireEvent.changeText(
+      screen.getByTestId("trip-detail-title-input"),
+      "Kyoto Unsaved Typing — Đang nhập"
+    );
+
+    // Background sync triggers on connectivity restoration and pulls remote v2
+    act(() => {
+      fixture.connectivityMonitor.setOffline(false);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("trip-detail-remote-update-banner")).toBeTruthy();
+    });
+
+    // Dirty title MUST be preserved verbatim; untouched notes updated cleanly to v2
+    expect(screen.getByTestId("trip-detail-title-input").props.value).toBe(
+      "Kyoto Unsaved Typing — Đang nhập"
+    );
+    expect(screen.getByTestId("trip-detail-notes-input").props.value).toBe(
+      "Laptop added Shinkansen note"
+    );
+
+    // Explicit "Load latest version" adopts remote v2 and clears the banner
+    fireEvent.press(screen.getByLabelText("Load latest version"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("trip-detail-remote-update-banner")).toBeNull();
+      expect(screen.getByTestId("trip-detail-title-input").props.value).toBe(
+        "Kyoto Remote Laptop v2"
+      );
+    });
+
+    // Second check: type a new dirty title, receive remote v3, then Save -> sends ONLY dirty title
+    act(() => {
+      fixture.connectivityMonitor.setOffline(true);
+    });
+    fireEvent.changeText(screen.getByTestId("trip-detail-title-input"), "Kyoto Keep My Draft");
+    act(() => {
+      fixture.connectivityMonitor.setOffline(false);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("trip-detail-remote-update-banner")).toBeTruthy();
+    });
+    expect(screen.getByTestId("trip-detail-title-input").props.value).toBe("Kyoto Keep My Draft");
+    expect(screen.getByTestId("trip-detail-notes-input").props.value).toBe(
+      "Tablet added hotel note"
+    );
+
+    fireEvent.press(screen.getByTestId("trip-detail-save-button"));
+    await waitFor(() => {
+      expect(submittedPayloads.length).toBe(1);
+      expect(screen.queryByTestId("trip-detail-remote-update-banner")).toBeNull();
+      expect(screen.getByText("[OK] Synced")).toBeTruthy();
+    });
+    expect(submittedPayloads[0]?.payload).toEqual({ title: "Kyoto Keep My Draft" });
+    expect(screen.getByTestId("trip-detail-notes-input").props.value).toBe(
+      "Tablet added hotel note"
+    );
+  });
+
+  it("automatically schedules and executes a backoff retry after transient 503 while online and foreground with unchanged connectivity", async () => {
+    const fixture = createTrackedFixture({ initialOffline: false });
+    await seedSignedInTokens(fixture);
+
+    await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      await store.queueCreateTrip({
+        operationId: "op-retry-503-1",
+        tripId: "trip-retry-503-1",
+        title: "Auto Retry Trip",
+        destinationSummary: "Da Nang, Vietnam",
+        notes: "Should converge after 503",
+        baseCurrency: "VND",
+        expectedTravelers: 1,
+        clientCreatedAtIso: "2026-12-04T02:00:00Z",
+      });
+    });
+
+    fixture.apiClient.pullSyncChanges
+      .mockRejectedValueOnce(
+        new ApiProblemError({
+          type: "https://travelpartner.app/problems/service-unavailable",
+          title: "Service Unavailable",
+          status: 503,
+          detail: "Temporary backend outage.",
+          instance: "urn:travel-partner:occurrence:req-503-1",
+          code: "DATABASE_UNAVAILABLE",
+          request_id: "req-503-1",
+        })
+      )
+      .mockResolvedValue({
+        protocol_version: 1,
+        changes: [],
+        next_cursor: ZERO_CURSOR,
+        entitlement_events: [],
+        next_control_cursor: ZERO_CURSOR,
+        has_more: false,
+        server_time: "2026-12-04T06:00:00Z",
+      });
+
+    fixture.apiClient.executeSyncCommand.mockImplementation(
+      async (body: ExecuteSyncCommandRequestDto) => {
+        const serverTrip = makeTestTripDto({
+          id: body.entity_id,
+          title: body.payload?.title ?? "Auto Retry Trip",
+          destination_summary: body.payload?.destination_summary ?? "Da Nang, Vietnam",
+          notes: body.payload?.notes ?? "",
+          base_currency: body.payload?.base_currency ?? "VND",
+          version: 1,
+        });
+        return {
+          operation_id: body.operation_id,
+          entity_id: body.entity_id,
+          scope_id: tripScopeId(body.entity_id),
+          version: 1,
+          change_seq: 1,
+          applied_at: "2026-12-04T06:00:00Z",
+          replayed: false,
+          deleted_at: null,
+          server_trip: serverTrip,
+        };
+      }
+    );
+
+    renderWithRuntime(fixture, <MiniTripsApp />);
+
+    // First attempt hits 503 -> trip remains Pending sync while still online & foreground
+    await waitFor(() => {
+      expect(fixture.apiClient.pullSyncChanges).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("Auto Retry Trip")).toBeTruthy();
+      expect(screen.getByText("[...] Pending sync")).toBeTruthy();
+    });
+
+    // Without changing connectivity or tapping Sync now, scheduled backoff retry fires (~1.6–2.4s)
+    await waitFor(
+      () => {
+        expect(fixture.apiClient.executeSyncCommand).toHaveBeenCalledTimes(1);
+        expect(screen.getByText("[OK] Synced")).toBeTruthy();
+      },
+      { timeout: 6000 }
+    );
+  });
+
+  it("cancels scheduled backoff retries immediately when transitioning offline so no retry fires offline", async () => {
+    const fixture = createTrackedFixture({ initialOffline: false });
+    await seedSignedInTokens(fixture);
+
+    fixture.apiClient.pullSyncChanges.mockRejectedValue(
+      new ApiProblemError({
+        type: "https://travelpartner.app/problems/service-unavailable",
+        title: "Service Unavailable",
+        status: 503,
+        detail: "Temporary backend outage.",
+        instance: "urn:travel-partner:occurrence:req-503-cancel",
+        code: "DATABASE_UNAVAILABLE",
+        request_id: "req-503-cancel",
+      })
+    );
+
+    const view = renderWithRuntime(fixture, <MiniTripsApp />);
+
+    await waitFor(() => {
+      expect(fixture.apiClient.pullSyncChanges).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
+    });
+
+    // Transition offline -> cancels scheduled retry timer immediately
+    act(() => {
+      fixture.connectivityMonitor.setOffline(true);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("trips-offline-banner")).toBeTruthy();
+    });
+
+    // Wait past the 2.4s maximum initial backoff window and verify no retry fired
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2600));
+    });
+    expect(fixture.apiClient.pullSyncChanges).toHaveBeenCalledTimes(1);
+    view.unmount();
+  });
+
+  it("cancels scheduled backoff retries when unmounted or locked so prior-account timers never fire", async () => {
+    const fixture = createTrackedFixture({ initialOffline: false });
+    await seedSignedInTokens(fixture);
+
+    fixture.apiClient.pullSyncChanges.mockRejectedValue(
+      new ApiProblemError({
+        type: "https://travelpartner.app/problems/service-unavailable",
+        title: "Service Unavailable",
+        status: 503,
+        detail: "Temporary backend outage.",
+        instance: "urn:travel-partner:occurrence:req-503-unmount",
+        code: "DATABASE_UNAVAILABLE",
+        request_id: "req-503-unmount",
+      })
+    );
+
+    const view = renderWithRuntime(fixture, <MiniTripsApp />);
+    await waitFor(() => {
+      expect(fixture.apiClient.pullSyncChanges).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
+    });
+
+    // Unmount immediately cancels scheduled backoff timer
+    view.unmount();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2600));
+    });
+    expect(fixture.apiClient.pullSyncChanges).toHaveBeenCalledTimes(1);
+  });
 });

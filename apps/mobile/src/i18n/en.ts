@@ -178,6 +178,10 @@ export const en = {
     deletingTrip: "Deleting...",
     activeDeleteBlockedNote:
       "Active trips cannot be deleted directly. Mark the trip completed or cancelled first.",
+    remoteUpdateTitle: "Updated in the background",
+    remoteUpdateBody:
+      "A newer synced version (v{{version}}) arrived while you were editing. Your unsaved edits remain preserved below.",
+    remoteUpdateReloadAction: "Load latest version",
     validationTitleRequired: "Trip title is required.",
     validationDestinationRequired: "Destination is required.",
     validationCurrencyInvalid: "Choose a supported 3-letter ISO-4217 currency code (e.g., USD, VND, JPY, EUR).",

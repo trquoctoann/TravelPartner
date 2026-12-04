@@ -24,6 +24,10 @@ export default function RootLayout(): React.JSX.Element {
             options={{ title: en.navigation.resetPasswordTitle }}
           />
           <Stack.Screen
+            name="auth/callback"
+            options={{ title: en.navigation.resetPasswordTitle }}
+          />
+          <Stack.Screen
             name="locked-reauth"
             options={{ title: en.navigation.lockedReauthTitle }}
           />

@@ -246,6 +246,7 @@ export class InMemoryExpoFileSystem implements ExpoFileSystemPort {
 export class InMemorySecureStore implements SecureStoreModulePort {
   readonly WHEN_UNLOCKED_THIS_DEVICE_ONLY = 6;
   readonly items = new Map<string, string>();
+  failOnDelete = false;
 
   async isAvailableAsync(): Promise<boolean> {
     return true;
@@ -260,6 +261,9 @@ export class InMemorySecureStore implements SecureStoreModulePort {
   }
 
   async deleteItemAsync(key: string): Promise<void> {
+    if (this.failOnDelete) {
+      throw new Error(`Simulated SecureStore delete failure for ${key}`);
+    }
     this.items.delete(key);
   }
 }
