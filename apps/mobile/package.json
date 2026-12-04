@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit",
     "test": "jest --watchAll=false",
     "check:bundle:android": "node scripts/check-android-bundle.mjs",
+    "build:android:debug": "node scripts/build-r1-android-apk.mjs",
     "check:expo-deps": "expo install --check"
   },
   "dependencies": {
