@@ -1,0 +1,45 @@
+# R1.0 Walking Skeleton — Verification Evidence & Batch Sign-Off Log
+
+- **Scope**: Rolling verification evidence for the **`R1.0 Walking Skeleton`** vertical slice (`R1.0-B0` through `R1.0-B6`), governed by [R1.0 Walking Skeleton Plan (v1.5)](r1-0-walking-skeleton-plan.md).
+- **Host / Runtime Baseline**: Windows (`win32`), CPython `3.14.3` (standard GIL), Node.js `v22` / `pnpm@9.15.4`, PostgreSQL `17.11` / PostGIS `3.5` (`postgis/postgis:17-3.5-alpine`).
+- **Accepted Baselines**: `BASE-READY` (`a384cc6`, [base-ready-evidence.md](base-ready-evidence.md)), Gate A / `R1.0-B0` (`765da7a`, [android-physical-closure-evidence.md](spikes/android-physical-closure-evidence.md)), and `ADR-002`–`ADR-006` (`Accepted`).
+
+## 1. Batch Sign-Off Summary
+
+| Batch | Scope | Accepted Commit (`main`) | Verdict | Date (`+07:00`) |
+| --- | --- | --- | --- | --- |
+| **`R1.0-B0`** | Gate A physical Android font-scale closure (`145%` HyperOS OEM max + RN 0.76 Fabric cache invalidation), `ADR-002`–`ADR-006` acceptance, plan `v1.5` sign-off | `765da7a` | **ACCEPTED** | `2026-12-04` |
+| **`R1.0-B1`** | Backend auth/error RFC 9457 extensions, `TP_AUTH_SESSION_ID_CLAIMS`, `JwksTokenVerifier` signed `session_id`/`iat`/bounded `180d` expiry mode, migration `0003` (`accounts`, `account_sessions`, `tp_app` RLS), `modules/accounts/` (8 endpoints including `session-status`), `R1PolicyAuthorizer`, OpenAPI + TS contract sync | `0d6f1ff` | **ACCEPTED** | `2026-12-04` |
+| **`R1.0-B2`** | Migration `0004` (`trips`, `trip_memberships`, `sync_changes`, `entitlement_events`, `sync_watermarks`), `modules/trips/` & `modules/sync/` endpoints, composite ownership FK + acyclic RLS DAG, `xid8` commit-safe sync & idempotency tests, OpenAPI sync | *In progress* | **IN PROGRESS** | `2026-12-04` |
+| **`R1.0-B3`–`R1.0-B6`** | Mobile contracts, ordinary Supabase Auth client, encrypted storage/lock promotion, production sync engine, native English UI, physical Android E2E & live Supabase Auth smoke | *Pending* | **PENDING** | — |
+
+## 2. `R1.0-B1` Verification Evidence (`0d6f1ff`)
+
+Technical code review passed with **zero actionable findings** in authentication, session revocation, authorization, migration/RLS design, or API contracts, and runtime PostgreSQL 17 integration verification closed the remaining check on unmodified commit **`0d6f1ff`**.
+
+### 2.1. Executed Verification Matrix (`PASS`)
+
+| Category | Exact Command | Working Directory | Actual Time (`+07:00`) | Observed Result | Status |
+| --- | --- | --- | --- | --- | --- |
+| Backend unit, API & architecture suite | `backend\.venv\Scripts\python.exe -m pytest tests -m "not integration" -q` | `backend/` | `2026-12-04 10:26` | `242 passed, 42 deselected in 12.05s` (accounts domain validators, `resolve_effective_scopes`, `R1PolicyAuthorizer`, Supabase ES256/RS256 JWKS claims & 180d bounded expiry, two-account/two-device HTTP anti-bypass, `session-status` expired-JWT matrix, same-second `revoke-all`, RFC 9457 & log redaction, AST module layer boundaries, operational handoff) | **PASS** |
+| PostgreSQL `17.11` integration suite (`travel_partner_test`) | `docker compose -f docker-compose.yml up -d --wait postgres` then `backend\.venv\Scripts\python.exe -m pytest tests -m integration -v --tb=short` | repo root / `backend/` | `2026-12-04 10:45–10:47` | **`42 passed, 242 deselected in 42.29s`** on unmodified **`0d6f1ff`** against isolated `travel_partner_test` (`PostgreSQL 17.11`, `alembic_version = 20261204_0003`; `travel_partner` dev DB verified untouched before & after with only `alembic_version` and `spatial_ref_sys`; container stopped cleanly afterward) | **PASS** |
+| Lint & formatting | `ruff check backend\src backend\tests backend\migrations backend\scripts` & `ruff format --check ...` | repo root | `2026-12-04 10:32` | `All checks passed!`, `123 files already formatted` | **PASS** |
+| Cross-platform strict `mypy` | `mypy --platform linux src tests` & `mypy --platform win32 src tests` | `backend/` | `2026-12-04 10:32–10:33` | `Success: no issues found in 115 source files` (both Linux and Windows targets) | **PASS** |
+| OpenAPI, TypeScript contract & repo hygiene | `python backend\scripts\export_openapi.py --check`, `node apps\mobile\scripts\generate-api-types.mjs --check`, `python backend\scripts\check_repo_hygiene.py` | repo root | `2026-12-04 10:26–10:29` | `OpenAPI contract is up to date`, `Generated TypeScript OpenAPI types are up to date`, `Repository hygiene guard passed.` | **PASS** |
+| Mobile regression checks | `npm run typecheck`, `npm test`, `npm run check:bundle:android` | `apps/mobile/` | `2026-12-04 10:26–10:30` | `tsc --noEmit` (`0` errors), `11 suites / 72 passed`, Android Hermes bundle export succeeded (`1,196` modules, `3,575,368` bytes) | **PASS** |
+
+### 2.2. Verified PostgreSQL `17.11` Integration Highlights (`R1.0-B1`)
+
+- **`test_accounts_db.py` (3/3 PASS)**:
+  - `test_migration_0003_2x_reversibility_ownership_rls_and_readiness`: 2x `20261204_0003 -> 20261025_0002 -> head` reversibility, `alembic check` zero autogenerate diff, `tableowner = 'tp_migrator'`, `relrowsecurity = true`, 6 `TO tp_app` RLS policies, `/health/ready` `200 OK`.
+  - `test_tp_app_rls_isolation_terminal_revoked_update_and_privilege_denials`: unscoped `tp_app` sees `0` rows; cross-account isolation enforced; terminal `REVOKED` `UPDATE` RLS (`REVOKED -> ACTIVE` self-reactivation affects `0` rows); `tp_app` denied `DELETE`, `DISABLE ROW LEVEL SECURITY`, `DROP POLICY`, and `SET ROLE tp_migrator`; `CHECK` constraints enforced.
+  - `test_live_postgres_api_concurrent_bootstrap_and_18_task_single_pool_rls`: 8-way concurrent first-login bootstrap race (`0` HTTP 500s, exactly `1` created row), 18-task `asyncio.gather` RLS isolation on single pooled connection (`pool_size=1, max_overflow=0`), `FOR UPDATE` optimistic concurrency + `409 VERSION_CONFLICT`, per-device revocation anti-bypass, expired-JWT `POST /api/v1/account/session-status`, global `revoke-all` + same-second race, and transactional zero-PII `audit_events`.
+- **Foundation & existing integration suites (39/39 PASS)**: `test_db_uow_and_migrations.py` (`5/5`), `test_readiness_db.py` (`5/5`), `test_audit_db.py` (`1/1`), `test_driver_compatibility.py` (`2/2`), `test_idempotency_db.py` (`2/2`), `test_outbox_and_worker_db.py` (`6/6`), `test_worker_metrics_db.py` (`1/1`), `spike_auth_data_01` (`5/5`), and `spike_arch_sync_01` (`12/12`).
+
+## 3. Open Deferred Items Carried Forward
+
+| Item | Status | Target Batch / Gate |
+| --- | --- | --- |
+| Live Supabase Auth staging verification (`ES256`/`RS256` live JWKS + GoTrue REST endpoints) | **NOT RUN** (local unit/JWKS verified only) | `R1.0-B6` (before staging promotion) |
+| Native `200%` (`font_scale = 2.0`) physical Android Fabric font-scale verification | **DEFERRED HARDWARE CHECK** (`145%` HyperOS OEM max verified on Redmi Note 13 Pro+ 5G in Gate A) | `200%`-capable Android 14–16 hardware prior to general release |
+| iOS physical-device verification (Keychain, SQLCipher, Dynamic Type) | **NOT RUN** | macOS / EAS + physical iOS hardware |
