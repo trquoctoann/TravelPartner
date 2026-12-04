@@ -11,11 +11,11 @@ reports:
   5. Refresh-token flow (`POST /token?grant_type=refresh_token`) preserving `session_id`.
   6. Current-session revocation (`POST /api/v1/account/sessions/current/revoke`) & local logout.
   7. Registered-session listing, global revocation (`revoke-all`), and global logout.
-  8. Refresh rejection after global logout & backend `POST /api/v1/account/session-status`
-     resolution (including genuine naturally-expired JWT verification when supplied; never
-     fabricating or altering JWT claims).
-  9. Password recovery redirect configuration (`POST /recover?redirect_to=...`); native deep-link
-     callback delivery stays explicitly `PENDING_NATIVE_RUNTIME` until exercised on Android.
+  8. Cross-session refresh rejection after global logout & `/api/v1/account/session-status`.
+  9. Naturally-expired JWT verification on `/api/v1/account` & `/api/v1/account/session-status`
+     (explicitly `NOT RUN` unless genuine `TP_SMOKE_EXPIRED_JWT` is supplied; never forging claims).
+  10. Password recovery redirect configuration (`POST /recover?redirect_to=...`); native deep-link
+      callback delivery stays explicitly `PENDING_NATIVE_RUNTIME` until exercised on Android.
 
 Usage:
   uv --project backend run python backend/scripts/run_live_supabase_auth_smoke.py --check-prereqs
@@ -838,50 +838,6 @@ async def run_smoke(
                     and ss_s2.status_code == 401
                     and ss_s2_code == "SESSION_REVOKED"
                 )
-                expired_note = (
-                    "Naturally-expired JWT sub-check NOT RUN (supply genuine TP_SMOKE_EXPIRED_JWT)."
-                )
-                if config.expired_jwt:
-                    is_genuinely_expired, _age, exp_msg = inspect_expired_jwt_claim(
-                        config.expired_jwt
-                    )
-                    if not is_genuinely_expired:
-                        revoked_flow_ok = False
-                        expired_note = exp_msg
-                    else:
-                        exp_acct = await backend_client.get(
-                            "/api/v1/account",
-                            headers=_fastapi_headers(config.expired_jwt),
-                        )
-                        exp_acct_code = (exp_acct.json() if exp_acct.content else {}).get("code")
-                        exp_ss = await backend_client.post(
-                            "/api/v1/account/session-status",
-                            headers=_fastapi_headers(config.expired_jwt),
-                        )
-                        exp_ss_body = exp_ss.json() if exp_ss.content else {}
-                        exp_ss_code = exp_ss_body.get("code")
-                        exp_ss_state = exp_ss_body.get("session_status")
-                        # /api/v1/account MUST reject an expired token with UNAUTHENTICATED
-                        # (distinguishing genuine expiry from an unexpired revoked token),
-                        # while /session-status resolves EXPIRED_NOT_REVOKED or SESSION_REVOKED.
-                        acct_rejected_as_expired = (
-                            exp_acct.status_code == 401 and exp_acct_code == "UNAUTHENTICATED"
-                        )
-                        ss_resolved_expired = (
-                            exp_ss.status_code == 200 and exp_ss_state == "EXPIRED_NOT_REVOKED"
-                        ) or (exp_ss.status_code == 401 and exp_ss_code == "SESSION_REVOKED")
-                        exp_ok = acct_rejected_as_expired and ss_resolved_expired
-                        revoked_flow_ok = revoked_flow_ok and exp_ok
-                        resolved_label = (
-                            "EXPIRED_NOT_REVOKED"
-                            if exp_ss.status_code == 200
-                            else (exp_ss_code or "UNKNOWN")
-                        )
-                        expired_note = (
-                            f"Genuine expired JWT ({exp_msg}): "
-                            f"/account={exp_acct.status_code} ({exp_acct_code}), "
-                            f"/session-status={exp_ss.status_code} ({resolved_label})."
-                        )
                 results.append(
                     CheckResult(
                         name="refresh_rejection_and_session_status_resolution",
@@ -890,8 +846,7 @@ async def run_smoke(
                             f"other-session(S3) refresh={rej_s3.status_code}, "
                             f"S3 /session-status={ss_s3.status_code} ({ss_s3_code}); "
                             f"caller(S2) refresh={rej_s2.status_code}, "
-                            f"S2 /session-status={ss_s2.status_code} ({ss_s2_code}). "
-                            f"{expired_note}"
+                            f"S2 /session-status={ss_s2.status_code} ({ss_s2_code})."
                         ),
                         transport="mixed",
                     )
@@ -917,7 +872,94 @@ async def run_smoke(
                 )
             )
 
-        # 9. Recovery redirect configuration check:
+        # 9. Naturally-expired JWT verification (explicit structural check so omitting
+        #    TP_SMOKE_EXPIRED_JWT propagates NOT RUN -> PASS_WITH_UNVERIFIED / exit 3).
+        if not has_backend:
+            results.append(
+                CheckResult(
+                    name="expired_jwt_session_status_resolution",
+                    status="NOT RUN",
+                    detail="Requires backend access (TP_SMOKE_BACKEND_BASE_URL).",
+                    transport="none",
+                )
+            )
+        elif not config.expired_jwt:
+            results.append(
+                CheckResult(
+                    name="expired_jwt_session_status_resolution",
+                    status="NOT RUN",
+                    detail=(
+                        "TP_SMOKE_EXPIRED_JWT not provided; naturally-expired JWT verification "
+                        "skipped (claims are never forged)."
+                    ),
+                    transport="none",
+                )
+            )
+        else:
+            try:
+                is_genuinely_expired, _age, exp_msg = inspect_expired_jwt_claim(config.expired_jwt)
+                if not is_genuinely_expired:
+                    results.append(
+                        CheckResult(
+                            name="expired_jwt_session_status_resolution",
+                            status="FAIL",
+                            detail=exp_msg,
+                            transport="production_verifier_and_backend",
+                        )
+                    )
+                else:
+                    exp_acct = await backend_client.get(
+                        "/api/v1/account",
+                        headers=_fastapi_headers(config.expired_jwt),
+                    )
+                    exp_acct_code = (exp_acct.json() if exp_acct.content else {}).get("code")
+                    exp_ss = await backend_client.post(
+                        "/api/v1/account/session-status",
+                        headers=_fastapi_headers(config.expired_jwt),
+                    )
+                    exp_ss_body = exp_ss.json() if exp_ss.content else {}
+                    exp_ss_code = exp_ss_body.get("code")
+                    exp_ss_state = exp_ss_body.get("session_status")
+                    # /api/v1/account MUST reject an expired token with UNAUTHENTICATED
+                    # (distinguishing genuine expiry from an unexpired revoked token),
+                    # while /session-status resolves EXPIRED_NOT_REVOKED or SESSION_REVOKED.
+                    acct_rejected_as_expired = (
+                        exp_acct.status_code == 401 and exp_acct_code == "UNAUTHENTICATED"
+                    )
+                    ss_resolved_expired = (
+                        exp_ss.status_code == 200 and exp_ss_state == "EXPIRED_NOT_REVOKED"
+                    ) or (exp_ss.status_code == 401 and exp_ss_code == "SESSION_REVOKED")
+                    exp_ok = acct_rejected_as_expired and ss_resolved_expired
+                    resolved_label = (
+                        "EXPIRED_NOT_REVOKED"
+                        if exp_ss.status_code == 200
+                        else (exp_ss_code or "UNKNOWN")
+                    )
+                    results.append(
+                        CheckResult(
+                            name="expired_jwt_session_status_resolution",
+                            status="PASS" if exp_ok else "FAIL",
+                            detail=(
+                                f"Genuine expired JWT ({exp_msg}): "
+                                f"/account={exp_acct.status_code} ({exp_acct_code}), "
+                                f"/session-status={exp_ss.status_code} ({resolved_label})."
+                            ),
+                            transport="production_verifier_and_backend",
+                        )
+                    )
+            except Exception as exc:
+                results.append(
+                    CheckResult(
+                        name="expired_jwt_session_status_resolution",
+                        status="FAIL",
+                        detail=redact_sensitive_text(
+                            f"Expired-JWT verification failed: {type(exc).__name__}"
+                        ),
+                        transport="production_verifier_and_backend",
+                    )
+                )
+
+        # 10. Recovery redirect configuration check:
         #    HTTP 200 on POST /recover proves request acceptance only; GoTrue silently falls back
         #    to SiteURL when redirect_to is not allowlisted. Mark PASS only when the emitted
         #    recovery link target is inspected and matches auth_redirect_url; otherwise UNVERIFIED.
@@ -1019,6 +1061,16 @@ async def run_smoke(
     return report
 
 
+def exit_code_for_report(report: dict[str, Any]) -> int:
+    """Map smoke report status to CLI exit code (0=PASS, 3=PASS_WITH_UNVERIFIED, 1=FAIL)."""
+    status = report.get("overall_status")
+    if status == "PASS":
+        return 0
+    if status == "PASS_WITH_UNVERIFIED":
+        return 3
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Run the R1.0-B6 live non-production Supabase Auth + FastAPI smoke suite."
@@ -1066,11 +1118,7 @@ def main(argv: list[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(serialized + "\n", encoding="utf-8")
 
-    if report["overall_status"] == "PASS":
-        return 0
-    if report["overall_status"] == "PASS_WITH_UNVERIFIED":
-        return 3
-    return 1
+    return exit_code_for_report(report)
 
 
 if __name__ == "__main__":

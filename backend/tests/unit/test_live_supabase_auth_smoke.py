@@ -31,6 +31,7 @@ from dev_supabase_auth_stub import (  # noqa: E402
 from run_live_supabase_auth_smoke import (  # noqa: E402
     SmokeConfig,
     check_prerequisites,
+    exit_code_for_report,
     extract_recovery_redirect_target,
     inspect_expired_jwt_claim,
     redact_sensitive_text,
@@ -214,18 +215,20 @@ async def test_smoke_runner_passes_all_9_checks_with_global_logout_and_link_chec
         )
 
     assert report["overall_status"] == "PASS", json.dumps(report, indent=2)
+    assert exit_code_for_report(report) == 0
     assert report["target_mode"] == "local_stub_unit_test"
     assert report["native_recovery_callback_delivery"] == "PENDING_NATIVE_RUNTIME"
 
     checks_by_name = {c["name"]: c for c in report["checks"]}
-    assert len(checks_by_name) == 9
+    assert len(checks_by_name) == 10
     for check_name, item in checks_by_name.items():
         assert item["status"] == "PASS", f"Check {check_name} did not pass: {item}"
 
     s8_detail = checks_by_name["refresh_rejection_and_session_status_resolution"]["detail"]
     assert "other-session(S3) refresh=400" in s8_detail
-    assert "/account=401 (UNAUTHENTICATED)" in s8_detail
-    assert "/session-status=401 (SESSION_REVOKED)" in s8_detail
+    s9_detail = checks_by_name["expired_jwt_session_status_resolution"]["detail"]
+    assert "/account=401 (UNAUTHENTICATED)" in s9_detail
+    assert "/session-status=401 (SESSION_REVOKED)" in s9_detail
 
     # Verify zero secret/token leakage anywhere in the serialized report
     raw_report = json.dumps(report)
@@ -269,11 +272,44 @@ async def test_unexpired_token_fails_expired_jwt_subcheck() -> None:
 
     checks = {c["name"]: c for c in report["checks"]}
     assert report["overall_status"] == "FAIL"
-    assert checks["refresh_rejection_and_session_status_resolution"]["status"] == "FAIL"
-    assert (
-        "not actually expired"
-        in checks["refresh_rejection_and_session_status_resolution"]["detail"]
-    )
+    assert exit_code_for_report(report) == 1
+    assert checks["expired_jwt_session_status_resolution"]["status"] == "FAIL"
+    assert "not actually expired" in checks["expired_jwt_session_status_resolution"]["detail"]
+
+
+@pytest.mark.asyncio
+async def test_omitted_expired_jwt_propagates_pass_with_unverified_and_exit_3() -> None:
+    async with _smoke_harness() as (issuer, stub_state, auth_transport, backend_transport):
+        config = SmokeConfig(
+            auth_base_url=issuer,
+            auth_publishable_key=DEFAULT_PUBLISHABLE_KEY,
+            auth_issuer=issuer,
+            auth_jwks_url=f"{issuer}/.well-known/jwks.json",
+            auth_audience="authenticated",
+            auth_redirect_url="travelpartner://auth/callback",
+            test_email="smoke-primary@example.com",
+            test_password="StrongSmokePassword!2026",
+            signup_email="smoke-disposable@example.com",
+            signup_password="StrongSmokePassword!2026",
+            expired_jwt=None,
+            allow_local_stub=True,
+        )
+
+        report = await run_smoke(
+            config,
+            auth_transport=auth_transport,
+            backend_transport=backend_transport,
+            recovery_link_observer=lambda: stub_state.last_recovery_callbacks.get(
+                "smoke-primary@example.com"
+            ),
+        )
+
+    checks = {c["name"]: c for c in report["checks"]}
+    assert checks["refresh_rejection_and_session_status_resolution"]["status"] == "PASS"
+    assert checks["expired_jwt_session_status_resolution"]["status"] == "NOT RUN"
+    assert checks["recovery_redirect_configuration"]["status"] == "PASS"
+    assert report["overall_status"] == "PASS_WITH_UNVERIFIED"
+    assert exit_code_for_report(report) == 3
 
 
 @pytest.mark.asyncio

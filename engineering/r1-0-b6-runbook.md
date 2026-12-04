@@ -161,7 +161,17 @@ Execute and record evidence (timestamps, screenshots/UI dump, `psql` row counts,
      2. Relaunch **TravelPartner** from the Android app launcher and confirm cold offline launch opens directly into `TripsList` showing existing Trips from SQLCipher with zero network or Metro errors.
      3. Create a second Solo Trip offline (`"Da Nang Offline Mode B"`), edit its notes, and delete a disposable Trip offline.
      4. On the phone, force-stop again (**Settings -> Apps -> TravelPartner -> Force stop**), relaunch from the app launcher while still in Airplane Mode, and confirm all pending mutations and **Pending sync** badges survive force-stop intact.
-   - Disable **Airplane Mode** (re-enable Wi-Fi), check **Developer options -> Wireless debugging** for the active port, reconnect ADB (`& $ADB connect <DEVICE_IP>:<CONNECT_PORT>`), re-establish port forwarding (`& $ADB -s $SERIAL reverse tcp:8000 tcp:8000` and `tcp:8001 tcp:8001`), tap sync in TravelPartner, and verify full server convergence in PostgreSQL (including tombstone deletion).
+   - Disable **Airplane Mode** (re-enable Wi-Fi), open **Developer options -> Wireless debugging** to read the active port (Wireless debugging ports commonly change after Wi-Fi toggles), reconnect ADB, **re-list devices, and reassign `$SERIAL`** before re-establishing port forwarding and syncing:
+     ```powershell
+     & $ADB disconnect
+     & $ADB connect <DEVICE_IP>:<NEW_CONNECT_PORT>
+     & $ADB devices -l
+     $SERIAL = "<SELECTED_SERIAL>"
+     & $ADB -s $SERIAL reverse tcp:8000 tcp:8000
+     & $ADB -s $SERIAL reverse tcp:8001 tcp:8001
+     & $ADB -s $SERIAL reverse --list
+     ```
+   - Tap sync in TravelPartner and verify full server convergence in PostgreSQL (including tombstone deletion).
 
 ### Category 3 — Force-Stop, Cold Physical Device Reboot (`BOOT_COUNT + 1`), & Native Encrypted Reads
 
@@ -169,10 +179,22 @@ Execute and record evidence (timestamps, screenshots/UI dump, `psql` row counts,
    ```powershell
    & $ADB -s $SERIAL shell settings get global boot_count
    ```
-2. Reboot the physical phone (`& $ADB -s $SERIAL reboot` or device power menu), unlock the device after boot, check Wireless debugging for the new port, reconnect ADB (`& $ADB connect <DEVICE_IP>:<CONNECT_PORT>`), and verify `boot_count` incremented by `+1`.
+2. Reboot the physical phone (`& $ADB -s $SERIAL reboot` or device power menu), unlock the device after boot, open **Developer options -> Wireless debugging** to read the post-reboot port, reconnect ADB, **re-list devices, reassign `$SERIAL`**, and verify `boot_count` incremented by `+1`:
+   ```powershell
+   & $ADB disconnect
+   & $ADB connect <DEVICE_IP>:<NEW_CONNECT_PORT>
+   & $ADB devices -l
+   $SERIAL = "<SELECTED_SERIAL>"
+   & $ADB -s $SERIAL shell settings get global boot_count
+   ```
 3. Before re-establishing `adb reverse tcp:8000`, launch `com.travelpartner.mobile` offline and confirm:
    - `TravelPartnerCryptoModule` unwraps the persisted SQLCipher master key (`createIfMissing: false`) and `expo-secure-store` restores tokens across cold reboot.
    - `TripsList` and `TripDetail` render encrypted local Trips cleanly with zero data loss and zero network dependency.
+4. Once offline cold-reboot reads are verified, re-apply port forwarding using the refreshed `$SERIAL` before Category 4:
+   ```powershell
+   & $ADB -s $SERIAL reverse tcp:8000 tcp:8000
+   & $ADB -s $SERIAL reverse tcp:8001 tcp:8001
+   ```
 
 ### Category 4 — Per-Device & Global Session Revocation, Atomic Lock, & Wipe
 
@@ -320,7 +342,7 @@ When a non-production Supabase project (asymmetric `ES256`/`RS256` JWT Signing K
 
    backend\.venv\Scripts\python.exe backend\scripts\run_live_supabase_auth_smoke.py --output .local\live-supabase-smoke.json
    ```
-5. Record the sanitized output from `.local/live-supabase-smoke.json` in `engineering/r1-0-walking-skeleton-evidence.md`. Exit codes: `0 = PASS` (all 9 checks verified), `3 = PASS_WITH_UNVERIFIED` (zero failures, one or more checks `UNVERIFIED` or `NOT RUN`, e.g., when `TP_SMOKE_OBSERVED_RECOVERY_LINK` is omitted because HTTP 200 on `/recover` can silently fall back to `SiteURL`), `2 = missing/invalid prerequisites`, `1 = FAIL`. Native Android callback delivery for `travelpartner://auth/callback` remains **`PENDING_NATIVE_RUNTIME`** until verified on a physical Android device.
+5. Record the sanitized output from `.local/live-supabase-smoke.json` in `engineering/r1-0-walking-skeleton-evidence.md`. Exit codes: `0 = PASS` (all 10 checks verified, including genuine `TP_SMOKE_EXPIRED_JWT` and `TP_SMOKE_OBSERVED_RECOVERY_LINK`), `3 = PASS_WITH_UNVERIFIED` (zero failures, one or more checks `UNVERIFIED` or `NOT RUN`, e.g., when `TP_SMOKE_EXPIRED_JWT` or `TP_SMOKE_OBSERVED_RECOVERY_LINK` is omitted), `2 = missing/invalid prerequisites`, `1 = FAIL`. Native Android callback delivery for `travelpartner://auth/callback` remains **`PENDING_NATIVE_RUNTIME`** until verified on a physical Android device.
 
 ---
 
