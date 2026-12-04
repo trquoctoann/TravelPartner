@@ -542,6 +542,21 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Drop RLS policies first because trips policies reference trip_memberships.
+    for tbl, pol in (
+        ("entitlement_events", "entitlement_events_self_insert"),
+        ("entitlement_events", "entitlement_events_self_select"),
+        ("sync_changes", "sync_changes_owner_insert"),
+        ("sync_changes", "sync_changes_owner_select"),
+        ("trip_memberships", "trip_memberships_owner_update"),
+        ("trip_memberships", "trip_memberships_owner_insert"),
+        ("trip_memberships", "trip_memberships_self_select"),
+        ("trips", "trips_owner_update"),
+        ("trips", "trips_owner_insert"),
+        ("trips", "trips_owner_select"),
+    ):
+        op.execute(sa.text(f"DROP POLICY IF EXISTS {pol} ON public.{tbl};"))
+
     op.drop_table("sync_watermarks")
 
     op.drop_index("ix_entitlement_events_target_commit", table_name="entitlement_events")
