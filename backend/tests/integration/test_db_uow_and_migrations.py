@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import psycopg
@@ -15,8 +16,12 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, insert, select, text
 from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.types import NullType
 
-import travel_partner.modules.accounts.infrastructure.models  # noqa: F401
+import travel_partner.modules.accounts.infrastructure.models
+import travel_partner.modules.sync.infrastructure.models
+import travel_partner.modules.trips.infrastructure.models  # noqa: F401
+from travel_partner.modules.sync.infrastructure.models import Xid8Type
 from travel_partner.platform.database import (
     build_alembic_include_filters,
     create_async_db_engine,
@@ -30,6 +35,19 @@ from travel_partner.platform.uow import SqlAlchemyUnitOfWork
 pytestmark = pytest.mark.integration
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _compare_xid8(
+    ctx: Any,
+    inspected_column: Any,
+    metadata_column: Any,
+    inspected_type: Any,
+    metadata_type: Any,
+) -> bool | None:
+    _ = (ctx, inspected_column, metadata_column)
+    if isinstance(metadata_type, Xid8Type) and isinstance(inspected_type, NullType):
+        return False
+    return None
 
 
 def _run_alembic(migrator_db_url: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -85,6 +103,11 @@ async def test_alembic_migration_from_clean_state_and_readonly_version_table(
     assert "CREATE TABLE job_records" in offline_up.stdout
     assert "CREATE TABLE accounts" in offline_up.stdout
     assert "CREATE TABLE account_sessions" in offline_up.stdout
+    assert "CREATE TABLE trips" in offline_up.stdout
+    assert "CREATE TABLE trip_memberships" in offline_up.stdout
+    assert "CREATE TABLE sync_changes" in offline_up.stdout
+    assert "CREATE TABLE entitlement_events" in offline_up.stdout
+    assert "CREATE TABLE sync_watermarks" in offline_up.stdout
 
     offline_down = _run_alembic(migrator_db_url, "downgrade", "20261025_0002:base", "--sql")
     assert offline_down.returncode == 0, offline_down.stderr
@@ -100,12 +123,13 @@ async def test_alembic_migration_from_clean_state_and_readonly_version_table(
         with sync_engine.connect() as conn:
             ext_relations = load_extension_owned_relations(conn)
             include_name, include_object = build_alembic_include_filters(ext_relations)
+
             migration_ctx = MigrationContext.configure(
                 conn,
                 opts={
                     "include_name": include_name,
                     "include_object": include_object,
-                    "compare_type": True,
+                    "compare_type": _compare_xid8,
                     "compare_server_default": True,
                 },
             )
@@ -175,7 +199,7 @@ def test_alembic_compare_metadata_tracks_ordinary_public_layer_table(
                 opts={
                     "include_name": include_name,
                     "include_object": include_object,
-                    "compare_type": True,
+                    "compare_type": _compare_xid8,
                     "compare_server_default": True,
                 },
             )
@@ -194,7 +218,7 @@ def test_alembic_compare_metadata_tracks_ordinary_public_layer_table(
                     "include_name": include_name,
                     "include_object": include_object,
                     "include_schemas": True,
-                    "compare_type": True,
+                    "compare_type": _compare_xid8,
                     "compare_server_default": True,
                 },
             )

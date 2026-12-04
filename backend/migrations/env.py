@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import math
 from logging.config import fileConfig
+from typing import Any
 
 from alembic import context
 from sqlalchemy import create_engine, pool
+from sqlalchemy.types import NullType
 
-import travel_partner.modules.accounts.infrastructure.models  # noqa: F401
+import travel_partner.modules.accounts.infrastructure.models
+import travel_partner.modules.sync.infrastructure.models
+import travel_partner.modules.trips.infrastructure.models  # noqa: F401
 from travel_partner.bootstrap.config import load_migrator_settings
+from travel_partner.modules.sync.infrastructure.models import Xid8Type
 from travel_partner.platform.database import (
     build_alembic_include_filters,
     load_extension_owned_relations,
@@ -31,6 +36,20 @@ def _migrator_url_and_timeout() -> tuple[str, int]:
     )
 
 
+def _compare_xid8_type(
+    ctx: Any,
+    inspected_column: Any,
+    metadata_column: Any,
+    inspected_type: Any,
+    metadata_type: Any,
+) -> bool | None:
+    _ = (ctx, inspected_column, metadata_column)
+    # SQLAlchemy reflects PostgreSQL built-in `xid8` columns as NullType.
+    if isinstance(metadata_type, Xid8Type) and isinstance(inspected_type, NullType):
+        return False
+    return None
+
+
 def run_migrations_offline() -> None:
     url, _ = _migrator_url_and_timeout()
     include_name, include_object = build_alembic_include_filters()
@@ -38,7 +57,7 @@ def run_migrations_offline() -> None:
         url=url,
         target_metadata=target_metadata,
         literal_binds=True,
-        compare_type=True,
+        compare_type=_compare_xid8_type,
         compare_server_default=True,
         include_name=include_name,
         include_object=include_object,
@@ -67,7 +86,7 @@ def run_migrations_online() -> None:
             context.configure(
                 connection=connection,
                 target_metadata=target_metadata,
-                compare_type=True,
+                compare_type=_compare_xid8_type,
                 compare_server_default=True,
                 include_name=include_name,
                 include_object=include_object,

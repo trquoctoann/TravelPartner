@@ -9,8 +9,11 @@ from sqlalchemy import MetaData, create_engine, pool
 from sqlalchemy.types import NullType
 from tests.integration.spike_arch_sync_01.prototype import SpikeSyncBase, Xid8Type
 
-import travel_partner.modules.accounts.infrastructure.models  # noqa: F401
+import travel_partner.modules.accounts.infrastructure.models
+import travel_partner.modules.sync.infrastructure.models
+import travel_partner.modules.trips.infrastructure.models  # noqa: F401
 from travel_partner.bootstrap.config import load_migrator_settings
+from travel_partner.modules.sync.infrastructure.models import Xid8Type as ProdXid8Type
 from travel_partner.platform.database import (
     build_alembic_include_filters,
     load_extension_owned_relations,
@@ -76,7 +79,7 @@ def _compare_xid8_type(
 ) -> bool | None:
     _ = (ctx, inspected_column, metadata_column)
     # SQLAlchemy reflects PostgreSQL built-in `xid8` columns as NullType.
-    if isinstance(metadata_type, Xid8Type) and isinstance(inspected_type, NullType):
+    if isinstance(metadata_type, (Xid8Type, ProdXid8Type)) and isinstance(inspected_type, NullType):
         return False
     return None
 
