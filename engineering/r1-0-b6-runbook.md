@@ -24,6 +24,7 @@ Optional flags supported by `apps/mobile/scripts/build-r1-android-apk.mjs`:
 - `--abi=arm64-v8a` (default) or `--abi=all` (multi-ABI build if testing on a non-arm64 device).
 - `--standalone-offline` (embeds production Hermes bundle for zero-Metro Airplane Mode testing).
 - `--keep-android` (retains ephemeral `apps/mobile/android/` for native inspection; delete manually before committing).
+- `--overwrite-existing-android` (required explicitly if `apps/mobile/android/` already exists; by default the builder refuses to overwrite or delete pre-existing native work).
 
 ---
 
@@ -97,7 +98,7 @@ Push-Location backend
 Pop-Location
 ```
 
-*(For Scenario 4b — expired-token global-logout lock verification — you can optionally start the stub with a short natural access-token TTL such as `--access-token-ttl-seconds 30` so tokens expire naturally on the phone without forging JWT claims.)*
+*(For Scenario 4b — expired-token global-logout lock verification — you can optionally start the stub with a short natural access-token TTL such as `--access-token-ttl 30` so tokens expire naturally on the phone without forging JWT claims.)*
 
 ### Terminal 3 — Production FastAPI Backend (`127.0.0.1:8000`)
 
@@ -143,26 +144,24 @@ Execute and record evidence (timestamps, screenshots/UI dump, `psql` row counts,
 ### Category 1 — Sign-Up / Sign-In / Bootstrap (`POST /api/v1/account/bootstrap`)
 
 1. Open TravelPartner (`com.travelpartner.mobile`) and create a test account on **Sign Up** (e.g., `e2e-alpha@example.com`) or sign in with password.
-2. Confirm `POST /api/v1/account/bootstrap` succeeds (`201`/`200`), `TripsList` loads, and Diagnostics reports an active internal `account_id`, `current_session_id`, and `session_epoch = 1`.
+2. Confirm `POST /api/v1/account/bootstrap` succeeds (`201`/`200`), `TripsList` loads, **Account & Devices** displays the profile (`session_epoch = 1`) and current active session, and **Diagnostics** displays `READY` security lock state + verified principal.
 3. Verify the account and active session rows exist in PostgreSQL (`travel_partner_test`).
 
 ### Category 2 — Offline Trip Create / Edit / Delete & Reconnect Sync (Mode A & Mode B)
 
-1. **Mode A (Network Cut with ADB Reverse Removed)**:
+1. **Mode A (Network Cut with ADB Reverse Removed — Wireless ADB Stays Connected)**:
    - Remove API reverse tunnel: `& $ADB -s $SERIAL reverse --remove tcp:8000`.
    - Record backend request counter baseline (`delta = 0`).
    - Create a Solo Trip (e.g., `"Kyoto Autumn Test"` with Unicode notes), edit its notes, and verify the **Pending sync** badge appears immediately from local SQLCipher with zero backend requests.
    - Restore tunnel (`& $ADB -s $SERIAL reverse tcp:8000 tcp:8000`), trigger sync/foreground, and verify status transitions to **Synced** and the Trip row persists in PostgreSQL `public.trips`.
-2. **Mode B (True Device Airplane Mode — Zero Metro Bundler)**:
-   - Enable **Airplane Mode** on the physical Android device (Wi-Fi + cellular OFF).
-   - Force-stop and relaunch `com.travelpartner.mobile`:
-     ```powershell
-     & $ADB -s $SERIAL shell am force-stop com.travelpartner.mobile
-     & $ADB -s $SERIAL shell am start -n com.travelpartner.mobile/.MainActivity
-     ```
-   - Verify cold offline launch opens directly into `TripsList` showing existing Trips from SQLCipher with zero backend/Metro requests.
-   - Create a second Solo Trip offline (`"Da Nang Offline Mode B"`), edit it, delete a disposable Trip offline, force-stop again, relaunch in Airplane Mode, and confirm all pending mutations persist intact.
-   - Disable Airplane Mode, reconnect ADB reverse (`tcp:8000` & `tcp:8001`), tap sync, and verify full server convergence in PostgreSQL (including tombstone deletion).
+2. **Mode B (True Device Airplane Mode — Zero Metro Bundler, Manual On-Device Control for Wireless ADB)**:
+   - Confirm `.local\r1-0-b6-apk\app-debug-standalone-offline.apk` is installed and at least one synced Trip is visible in `TripsList`.
+   - Enable **Airplane Mode** on the physical Android device (Wi-Fi + cellular OFF). Note that Wireless ADB intentionally disconnects when Wi-Fi turns off; execute the offline steps directly on the phone without ADB:
+     1. On the phone, open **Settings -> Apps -> TravelPartner -> Force stop** to terminate the process completely.
+     2. Relaunch **TravelPartner** from the Android app launcher and confirm cold offline launch opens directly into `TripsList` showing existing Trips from SQLCipher with zero network or Metro errors.
+     3. Create a second Solo Trip offline (`"Da Nang Offline Mode B"`), edit its notes, and delete a disposable Trip offline.
+     4. On the phone, force-stop again (**Settings -> Apps -> TravelPartner -> Force stop**), relaunch from the app launcher while still in Airplane Mode, and confirm all pending mutations and **Pending sync** badges survive force-stop intact.
+   - Disable **Airplane Mode** (re-enable Wi-Fi), check **Developer options -> Wireless debugging** for the active port, reconnect ADB (`& $ADB connect <DEVICE_IP>:<CONNECT_PORT>`), re-establish port forwarding (`& $ADB -s $SERIAL reverse tcp:8000 tcp:8000` and `tcp:8001 tcp:8001`), tap sync in TravelPartner, and verify full server convergence in PostgreSQL (including tombstone deletion).
 
 ### Category 3 — Force-Stop, Cold Physical Device Reboot (`BOOT_COUNT + 1`), & Native Encrypted Reads
 
@@ -170,7 +169,7 @@ Execute and record evidence (timestamps, screenshots/UI dump, `psql` row counts,
    ```powershell
    & $ADB -s $SERIAL shell settings get global boot_count
    ```
-2. Reboot the physical phone (`& $ADB -s $SERIAL reboot`), unlock the device after boot, reconnect ADB (`adb connect <DEVICE_IP>:<CONNECT_PORT>`), and verify `boot_count` incremented by `+1`.
+2. Reboot the physical phone (`& $ADB -s $SERIAL reboot` or device power menu), unlock the device after boot, check Wireless debugging for the new port, reconnect ADB (`& $ADB connect <DEVICE_IP>:<CONNECT_PORT>`), and verify `boot_count` incremented by `+1`.
 3. Before re-establishing `adb reverse tcp:8000`, launch `com.travelpartner.mobile` offline and confirm:
    - `TravelPartnerCryptoModule` unwraps the persisted SQLCipher master key (`createIfMissing: false`) and `expo-secure-store` restores tokens across cold reboot.
    - `TripsList` and `TripDetail` render encrypted local Trips cleanly with zero data loss and zero network dependency.
@@ -178,26 +177,27 @@ Execute and record evidence (timestamps, screenshots/UI dump, `psql` row counts,
 ### Category 4 — Per-Device & Global Session Revocation, Atomic Lock, & Wipe
 
 1. **Per-Device Revocation (`401 SESSION_REVOKED`)**:
-   - Sign in on a second session (e.g., via `curl`/PowerShell against `127.0.0.1:8001` + `POST /api/v1/account/bootstrap`), open **Account & Sessions** on the phone, and revoke the other session — confirm it transitions to `REVOKED` while the phone remains active.
-   - Revoke the phone's session from the second session (`POST /api/v1/account/sessions/{phone_session_id}/revoke`), trigger a foreground sync on the phone, and verify immediate `401 SESSION_REVOKED` -> full cryptographic wipe -> return to `SignIn` with zero cached Trips.
+   - Sign in & bootstrap **Session B** from the host (`POST http://127.0.0.1:8001/auth/v1/token?grant_type=password` + `POST http://127.0.0.1:8000/api/v1/account/bootstrap` with `device_id="host-session-b"`). Open **Account & Devices** on the phone and revoke **Session B** — confirm Session B transitions to `REVOKED` (and verify a follow-up `GET /api/v1/account` using Session B's token returns `401 SESSION_REVOKED`) while the phone remains active.
+   - Sign in & bootstrap a **fresh active Session C** from the host (new password login + `POST /api/v1/account/bootstrap` with `device_id="host-session-c"`), verify `GET /api/v1/account/sessions` with Session C returns `200`, then use **Session C's active bearer token** to revoke the phone's session (`POST /api/v1/account/sessions/{phone_session_id}/revoke`). Trigger a foreground sync on the phone and verify immediate `401 SESSION_REVOKED` -> full cryptographic wipe -> return to `SignIn` with zero cached Trips.
 2. **Expired-Token Global-Logout Atomic Lock -> Force-Stop -> Offline Cold Restart -> Online Wipe**:
-   - Sign in on the phone (with short natural access-token TTL on the local stub, e.g., `30s`) and create a private Trip.
-   - Disconnect phone network (`adb reverse --remove-all` or Airplane Mode) until the access token naturally expires (`> 30s`).
-   - From a second session, execute `POST /api/v1/account/sessions/revoke-all` AND `POST /auth/v1/logout?scope=global`.
-   - Re-enable `tcp:8001` ONLY (keep `tcp:8000` disconnected initially so `session-status` cannot yet complete), trigger foreground/sync on the phone -> refresh fails terminally (`400`/`401`) -> app atomically persists `auth_lock_marker.json`, locks UI (`LockedReauth`), and displays zero Trip/Account PII.
-   - Immediately force-stop the app (`am force-stop com.travelpartner.mobile`), remove `tcp:8001` (fully offline), and cold-launch the app -> verify `runFailClosedBootstrap()` lands strictly on **`LockedReauth`** without opening SQLCipher or displaying any cached Trip.
-   - Restore `tcp:8000` and retry/reconnect -> verify `POST /api/v1/account/session-status` returns `401 SESSION_REVOKED` -> full cryptographic wipe completes, `auth_lock_marker.json` is cleared, and app returns cleanly to `SignIn`.
+   - Sign in on the phone (with short natural access-token TTL on the local stub, e.g., `--access-token-ttl 30`) and create a private Trip.
+   - Disconnect phone access to backend & auth via `& $ADB -s $SERIAL reverse --remove-all` (keeping Wireless ADB connected over Wi-Fi while blocking `127.0.0.1:8000` and `127.0.0.1:8001`) and wait until the phone's access token naturally expires (`> 30s`).
+   - Sign in & bootstrap a **fresh active Session D** on the host (`device_id="host-session-d"`), then execute `POST /api/v1/account/sessions/revoke-all` AND `POST /auth/v1/logout?scope=global` using Session D's token.
+   - Re-enable `tcp:8001` ONLY (`& $ADB -s $SERIAL reverse tcp:8001 tcp:8001`, keeping `tcp:8000` removed so `session-status` cannot yet complete), trigger foreground/sync on the phone -> refresh fails terminally (`400`/`401`) -> app atomically persists `auth_lock_marker.json`, locks UI (`LockedReauth`), and displays zero Trip/Account PII.
+   - Immediately force-stop the app (`& $ADB -s $SERIAL shell am force-stop com.travelpartner.mobile`), remove `tcp:8001` (`& $ADB -s $SERIAL reverse --remove tcp:8001`), and cold-launch the app (`& $ADB -s $SERIAL shell am start -n com.travelpartner.mobile/.MainActivity`) -> verify `runFailClosedBootstrap()` lands strictly on **`LockedReauth`** without opening SQLCipher or displaying any cached Trip.
+   - Restore `tcp:8000` (`& $ADB -s $SERIAL reverse tcp:8000 tcp:8000`) and retry/reconnect -> verify `POST /api/v1/account/session-status` returns `401 SESSION_REVOKED` -> full cryptographic wipe completes, `auth_lock_marker.json` is cleared, and app returns cleanly to `SignIn`.
 
 ### Category 5 — Real Android Settings Font-Scale Changes & `FLAG_SECURE`
 
 1. Capture current `font_scale` (`settings get system font_scale`), then test **both cold launch and live in-process Settings font-scale transitions** (e.g., `1.0 -> max OEM scale -> 1.0 -> max OEM scale`; record exact observed OS `font_scale`, e.g., `1.45` on Redmi HyperOS or `2.0` on a `200%`-capable ROM).
 2. Inspect key screens (`SignIn`, `TripsList`, `CreateTrip`, `TripDetail`, `AccountSessions`, `LockedReauth`, `Diagnostics`) visually and via `uiautomator dump` for zero text clipping, zero overlap, and intact touch targets.
-3. Verify `FLAG_SECURE` blocks screenshots/recents preview on protected screens (`adb exec-out screencap` returns blocked/blank frame or OS screenshot warning when app is foregrounded).
+3. Verify `FLAG_SECURE` blocks screenshots/recents preview on protected screens (`adb exec-out screencap` returns blocked/blank frame or OS screenshot warning when app is foregrounded, and **Diagnostics** confirms `FLAG_SECURE enabled: true`).
 
 ### Category 6 — Hardware Keystore Inspection
 
-1. Open **Diagnostics** in the app (or inspect startup/diagnostics output) to record `TravelPartnerCryptoModule` security level (`STRONGBOX` vs `TRUSTED_ENVIRONMENT` TEE, `isInsideSecureHardware = true`, `hasStrongBoxFeature`).
-2. Record hardware capability honestly (if testing on Redmi Note 13 Pro+ 5G, KeyMint 2.0 TEE with `hasStrongBoxFeature = false` matches Gate A findings).
+1. Open **Diagnostics** inside the running `com.travelpartner.mobile` APK and inspect the **Hardware Keystore & window security** section (backed directly by `inspectAndroidHardwareKeystore()` -> `TravelPartnerCryptoModule.inspectHardwareKeystoreCapabilities()`):
+   - Record `Probe security level` (`STRONGBOX` vs `TRUSTED_ENVIRONMENT` TEE vs `SOFTWARE`), `Inside secure hardware`, `Hardware Keystore feature`, `StrongBox feature`, `SecureStore key level` + alias count, `FLAG_SECURE enabled`, and `Android API / boot count`.
+2. Record hardware capability honestly (if testing on Redmi Note 13 Pro+ 5G, KeyMint 2.0 TEE with `StrongBox feature: false` matches Gate A findings).
 
 ### Category 7 — Physical `logcat` & On-Disk Plaintext/Secret Leakage Audit
 
@@ -207,15 +207,82 @@ Execute and record evidence (timestamps, screenshots/UI dump, `psql` row counts,
    Select-String -Path .local\r1-0-b6-apk\e2e-logcat.txt -Pattern "eyJ[A-Za-z0-9_-]+\.|rt_dev_|sb_secret_|StrongSmokePassword|Kyoto Autumn Test|Da Nang Offline Mode B"
    ```
    *(Expected: **0 matches**.)*
-2. Inspect on-disk app storage via `run-as com.travelpartner.mobile` while signed in (before final wipe) and after final wipe:
-   ```powershell
-   # List database files and check first 16 bytes of active SQLCipher DB (must NOT start with "SQLite format 3")
-   & $ADB -s $SERIAL shell "run-as com.travelpartner.mobile ls -la files files/SQLite databases 2>/dev/null"
-   & $ADB -s $SERIAL shell "run-as com.travelpartner.mobile head -c 16 files/SQLite/tp_vault_*.db 2>/dev/null | od -An -tx1"
-   # Confirm zero plaintext Trip titles inside raw .db files
-   & $ADB -s $SERIAL shell "run-as com.travelpartner.mobile grep -a 'Kyoto Autumn Test' files/SQLite/*.db 2>/dev/null; echo EXIT=$?"
-   ```
-   *(Expected: encrypted non-SQLite header bytes before wipe, zero plaintext string matches, and encrypted DB files deleted after revocation wipe.)*
+2. Inspect on-disk app storage via `run-as com.travelpartner.mobile` **while signed in (before final wipe)** and again **after final wipe** using the zero-indentation PowerShell here-strings below (pure LF, zero PowerShell `$` expansion, zero suppressed errors; fails if zero `tp_acct_*.db` files exist or cannot be read):
+
+#### Pre-wipe SQLCipher Disk Audit (Signed In, Before Revocation Wipe)
+
+```powershell
+# Discovers production per-account SQLCipher DBs (`tp_acct_*.db`), fails if none exist,
+# verifies first 16 bytes are NOT plaintext "SQLite format 3" (53 51 4c 69 74 65 20 66 ...),
+# and fails if any private Trip title appears in plaintext inside any discovered DB/WAL file.
+$preWipeAudit = @'
+set -eu
+SEARCH_DIRS=""
+for d in files databases; do
+  if [ -d "$d" ]; then
+    SEARCH_DIRS="$SEARCH_DIRS $d"
+  fi
+done
+if [ -z "$SEARCH_DIRS" ]; then
+  echo "AUDIT_ERROR: Neither files/ nor databases/ exists in app sandbox" >&2
+  exit 2
+fi
+DB_FILES=$(find $SEARCH_DIRS -type f -name 'tp_acct_*.db*' | sort)
+if [ -z "$DB_FILES" ]; then
+  echo "AUDIT_ERROR: No tp_acct_*.db files discovered under app storage" >&2
+  exit 2
+fi
+echo "=== DISCOVERED ACCOUNT DB FILES ==="
+printf "%s\n" "$DB_FILES"
+for f in $DB_FILES; do
+  case "$f" in
+    *.db)
+      HEADER=$(od -An -tx1 -N 16 "$f" | tr -s " ")
+      echo "HEADER $f => $HEADER"
+      if echo "$HEADER" | grep -qi "53 51 4c 69 74 65 20 66"; then
+        echo "AUDIT_FAIL: Plaintext SQLite header detected in $f" >&2
+        exit 3
+      fi
+      ;;
+  esac
+  set +e
+  grep -aF "Kyoto Autumn Test" "$f" >/dev/null
+  rc1=$?
+  grep -aF "Da Nang Offline Mode B" "$f" >/dev/null
+  rc2=$?
+  set -e
+  if [ "$rc1" -eq 0 ] || [ "$rc2" -eq 0 ]; then
+    echo "AUDIT_FAIL: Plaintext trip title found in $f" >&2
+    exit 4
+  fi
+  if [ "$rc1" -gt 1 ] || [ "$rc2" -gt 1 ]; then
+    echo "AUDIT_ERROR: Failed reading $f (rc1=$rc1 rc2=$rc2)" >&2
+    exit 5
+  fi
+done
+echo "PRE_WIPE_DISK_AUDIT=PASS"
+'@
+($preWipeAudit -replace "`r", "") | & $ADB -s $SERIAL shell run-as com.travelpartner.mobile sh
+```
+
+#### Post-wipe Disk Audit (After Revocation Wipe)
+
+```powershell
+$postWipeAudit = @'
+set -eu
+for d in files databases; do
+  if [ -d "$d" ]; then
+    REMAINING=$(find "$d" -type f -name 'tp_acct_*.db*')
+    if [ -n "$REMAINING" ]; then
+      echo "AUDIT_FAIL: Remaining account DB files after wipe: $REMAINING" >&2
+      exit 6
+    fi
+  fi
+done
+echo "POST_WIPE_DISK_AUDIT=PASS"
+'@
+($postWipeAudit -replace "`r", "") | & $ADB -s $SERIAL shell run-as com.travelpartner.mobile sh
+```
 
 ### Post-E2E Host & Device Cleanup
 
@@ -249,10 +316,11 @@ When a non-production Supabase project (asymmetric `ES256`/`RS256` JWT Signing K
    # $env:TP_SMOKE_SIGNUP_EMAIL = "<DISPOSABLE_SIGNUP_EMAIL>"
    # $env:TP_SMOKE_SIGNUP_PASSWORD = "<DISPOSABLE_SIGNUP_PASSWORD>"
    # $env:TP_SMOKE_EXPIRED_JWT = "<GENUINELY_EXPIRED_SUPABASE_ACCESS_JWT>"
+   # $env:TP_SMOKE_OBSERVED_RECOVERY_LINK = "<CAPTURED_RECOVERY_EMAIL_LINK_FROM_TEST_MAILBOX>"
 
    backend\.venv\Scripts\python.exe backend\scripts\run_live_supabase_auth_smoke.py --output .local\live-supabase-smoke.json
    ```
-5. Record the sanitized output from `.local/live-supabase-smoke.json` in `engineering/r1-0-walking-skeleton-evidence.md`. Note that native Android callback delivery for `travelpartner://auth/callback` remains **`PENDING_NATIVE_RUNTIME`** until verified on a physical Android device.
+5. Record the sanitized output from `.local/live-supabase-smoke.json` in `engineering/r1-0-walking-skeleton-evidence.md`. Exit codes: `0 = PASS` (all 9 checks verified), `3 = PASS_WITH_UNVERIFIED` (zero failures, one or more checks `UNVERIFIED` or `NOT RUN`, e.g., when `TP_SMOKE_OBSERVED_RECOVERY_LINK` is omitted because HTTP 200 on `/recover` can silently fall back to `SiteURL`), `2 = missing/invalid prerequisites`, `1 = FAIL`. Native Android callback delivery for `travelpartner://auth/callback` remains **`PENDING_NATIVE_RUNTIME`** until verified on a physical Android device.
 
 ---
 

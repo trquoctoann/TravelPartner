@@ -32,11 +32,12 @@ import json
 import os
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 import jwt
@@ -53,6 +54,10 @@ SENSITIVE_REDACTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
     re.compile(r"\bsb_secret_[A-Za-z0-9._-]+\b", re.IGNORECASE),
     re.compile(r"\bsb_publishable_[A-Za-z0-9._-]+\b", re.IGNORECASE),
+    re.compile(
+        r"(access_token|refresh_token|token_hash|token)=[^&\s\"'<>#]+",
+        re.IGNORECASE,
+    ),
 )
 
 REQUIRED_ENV_VARS: tuple[str, ...] = (
@@ -77,6 +82,7 @@ class SmokeConfig:
     signup_password: str | None = None
     backend_base_url: str | None = None
     expired_jwt: str | None = None
+    observed_recovery_link: str | None = None
     allow_local_stub: bool = False
     timeout_seconds: float = 15.0
 
@@ -84,7 +90,7 @@ class SmokeConfig:
 @dataclass(frozen=True, slots=True)
 class CheckResult:
     name: str
-    status: str  # "PASS" | "FAIL" | "NOT RUN"
+    status: str  # "PASS" | "FAIL" | "NOT RUN" | "UNVERIFIED"
     detail: str
     transport: str  # "production_verifier_and_backend" | "direct_gotrue_http" | "mixed" | "none"
 
@@ -109,6 +115,51 @@ def _decode_jwt_payload_unverified(token: str) -> dict[str, Any] | None:
         return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
+
+
+def inspect_expired_jwt_claim(
+    token: str,
+    *,
+    now_epoch: int | None = None,
+    clock_skew_seconds: int = 30,
+) -> tuple[bool, int | None, str]:
+    """Verify that a supplied expired JWT genuinely has `exp` strictly past now + clock skew."""
+    claims = _decode_jwt_payload_unverified(token)
+    if claims is None:
+        return (False, None, "TP_SMOKE_EXPIRED_JWT is not a structurally valid JWT.")
+    raw_exp = claims.get("exp")
+    if isinstance(raw_exp, bool) or not isinstance(raw_exp, (int, float)):
+        return (False, None, "TP_SMOKE_EXPIRED_JWT is missing a numeric exp claim.")
+    current = int(datetime.now(UTC).timestamp()) if now_epoch is None else now_epoch
+    seconds_past_expiry = current - int(raw_exp)
+    if seconds_past_expiry <= clock_skew_seconds:
+        return (
+            False,
+            seconds_past_expiry,
+            (
+                f"TP_SMOKE_EXPIRED_JWT is not actually expired "
+                f"(exp delta={seconds_past_expiry}s; requires > {clock_skew_seconds}s past expiry)."
+            ),
+        )
+    return (True, seconds_past_expiry, f"exp is {seconds_past_expiry}s in the past")
+
+
+def extract_recovery_redirect_target(observed_link: str) -> str | None:
+    """Extract the redirect target from an emitted recovery email link without returning secrets."""
+    trimmed = observed_link.strip()
+    if not trimmed:
+        return None
+    parsed = urlparse(trimmed)
+    if not parsed.scheme:
+        return None
+    query_params = parse_qs(parsed.query)
+    redirect_values = query_params.get("redirect_to")
+    if redirect_values and redirect_values[0].strip():
+        target = urlparse(redirect_values[0].strip())
+        if not target.scheme:
+            return None
+        return f"{target.scheme}://{target.netloc}{target.path}".rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
 
 
 def validate_public_key_for_smoke(key: str, *, allow_local_stub: bool) -> None:
@@ -173,6 +224,11 @@ def check_prerequisites(
             "TP_SMOKE_EXPIRED_JWT not set: naturally-expired JWT sub-check on /session-status "
             "will be NOT RUN (claims are never forged)."
         )
+    if not env.get("TP_SMOKE_OBSERVED_RECOVERY_LINK", "").strip():
+        warnings.append(
+            "TP_SMOKE_OBSERVED_RECOVERY_LINK not set: recovery redirect allowlist will report "
+            "UNVERIFIED because HTTP 200 on /recover can silently fall back to SiteURL."
+        )
 
     if not missing:
         try:
@@ -209,6 +265,7 @@ def load_config_from_env(env: dict[str, str], *, allow_local_stub: bool = False)
     signup_email = env.get("TP_SMOKE_SIGNUP_EMAIL", "").strip() or None
     signup_password = env.get("TP_SMOKE_SIGNUP_PASSWORD", "").strip() or None
     expired_jwt = env.get("TP_SMOKE_EXPIRED_JWT", "").strip() or None
+    observed_recovery_link = env.get("TP_SMOKE_OBSERVED_RECOVERY_LINK", "").strip() or None
 
     return SmokeConfig(
         auth_base_url=auth_base_url,
@@ -223,6 +280,7 @@ def load_config_from_env(env: dict[str, str], *, allow_local_stub: bool = False)
         signup_password=signup_password,
         backend_base_url=backend_url.rstrip("/") if backend_url else None,
         expired_jwt=expired_jwt,
+        observed_recovery_link=observed_recovery_link,
         allow_local_stub=allow_local_stub,
     )
 
@@ -252,6 +310,7 @@ async def run_smoke(
     *,
     auth_transport: httpx.AsyncBaseTransport | None = None,
     backend_transport: httpx.AsyncBaseTransport | None = None,
+    recovery_link_observer: Callable[[], str | None] | None = None,
 ) -> dict[str, Any]:
     """Execute the complete live Supabase Auth + FastAPI smoke sequence."""
     started_at = datetime.now(UTC).isoformat()
@@ -627,9 +686,12 @@ async def run_smoke(
                 )
             )
 
-        # 7. Second sign-in -> registered session list -> revoke-all -> global logout
+        # 7. Two concurrent active sessions (Session 2 + Session 3) -> session list ->
+        #    revoke-all & logout?scope=global from Session 2
         session2_access = ""
         session2_refresh = ""
+        session3_access = ""
+        session3_refresh = ""
         global_revoked_ok = False
         if has_backend and bootstrapped_session1:
             try:
@@ -638,13 +700,28 @@ async def run_smoke(
                     headers=_gotrue_headers(config.auth_publishable_key),
                     json={"email": config.test_email, "password": config.test_password},
                 )
-                if s2_resp.status_code != 200:
+                s3_resp = await auth_client.post(
+                    "/token?grant_type=password",
+                    headers=_gotrue_headers(config.auth_publishable_key),
+                    json={"email": config.test_email, "password": config.test_password},
+                )
+                if s2_resp.status_code != 200 or s3_resp.status_code != 200:
                     raise RuntimeError(
-                        f"Second password sign-in returned HTTP {s2_resp.status_code}"
+                        f"Concurrent password sign-ins returned HTTP "
+                        f"{s2_resp.status_code}/{s3_resp.status_code}"
                     )
                 s2_body = s2_resp.json()
+                s3_body = s3_resp.json()
                 session2_access = str(s2_body.get("access_token") or "")
                 session2_refresh = str(s2_body.get("refresh_token") or "")
+                session3_access = str(s3_body.get("access_token") or "")
+                session3_refresh = str(s3_body.get("refresh_token") or "")
+
+                s2_claims = _decode_jwt_payload_unverified(session2_access) or {}
+                s3_claims = _decode_jwt_payload_unverified(session3_access) or {}
+                s2_sid = s2_claims.get("session_id") or s2_claims.get("sid")
+                s3_sid = s3_claims.get("session_id") or s3_claims.get("sid")
+                distinct_sessions = bool(s2_sid and s3_sid and s2_sid != s3_sid)
 
                 b2 = await backend_client.post(
                     "/api/v1/account/bootstrap",
@@ -654,10 +731,23 @@ async def run_smoke(
                         "device_label": "R1.0-B6 Auth Smoke Device 2",
                     },
                 )
+                b3 = await backend_client.post(
+                    "/api/v1/account/bootstrap",
+                    headers=_fastapi_headers(session3_access),
+                    json={
+                        "device_id": f"smoke-dev-3-{uuid.uuid4().hex[:8]}",
+                        "device_label": "R1.0-B6 Auth Smoke Device 3",
+                    },
+                )
                 sess_list = await backend_client.get(
                     "/api/v1/account/sessions",
                     headers=_fastapi_headers(session2_access),
                 )
+                active_sessions = [
+                    s
+                    for s in ((sess_list.json() if sess_list.content else {}).get("sessions") or [])
+                    if isinstance(s, dict) and s.get("status") == "ACTIVE"
+                ]
                 rev_all = await backend_client.post(
                     "/api/v1/account/sessions/revoke-all",
                     headers=_fastapi_headers(session2_access),
@@ -667,9 +757,11 @@ async def run_smoke(
                     headers=_gotrue_headers(config.auth_publishable_key, session2_access),
                 )
                 global_revoked_ok = (
-                    b2.status_code in {200, 201}
+                    distinct_sessions
+                    and b2.status_code in {200, 201}
+                    and b3.status_code in {200, 201}
                     and sess_list.status_code == 200
-                    and len((sess_list.json() or {}).get("sessions", [])) >= 1
+                    and len(active_sessions) >= 2
                     and rev_all.status_code == 200
                     and logout_global.status_code in {200, 204}
                 )
@@ -679,7 +771,9 @@ async def run_smoke(
                         name="global_revocation_and_global_logout",
                         status="PASS" if global_revoked_ok else "FAIL",
                         detail=(
-                            f"bootstrap2={b2.status_code}, sessions={sess_list.status_code}, "
+                            f"distinct_sessions={distinct_sessions}, "
+                            f"bootstrap2={b2.status_code}, bootstrap3={b3.status_code}, "
+                            f"active_sessions={len(active_sessions)}, "
                             f"revoke-all={rev_all.status_code} (new_epoch={rev_epoch}), "
                             f"logout?scope=global={logout_global.status_code}."
                         ),
@@ -705,54 +799,99 @@ async def run_smoke(
                 )
             )
 
-        # 8. Refresh rejection + backend /session-status resolution
-        if global_revoked_ok and session2_refresh and session2_access:
+        # 8. Cross-session refresh rejection (Session 3 & Session 2) + /session-status resolution
+        if (
+            global_revoked_ok
+            and session2_refresh
+            and session2_access
+            and session3_refresh
+            and session3_access
+        ):
             try:
-                rej_resp = await auth_client.post(
+                rej_s3 = await auth_client.post(
+                    "/token?grant_type=refresh_token",
+                    headers=_gotrue_headers(config.auth_publishable_key),
+                    json={"refresh_token": session3_refresh},
+                )
+                ss_s3 = await backend_client.post(
+                    "/api/v1/account/session-status",
+                    headers=_fastapi_headers(session3_access),
+                )
+                ss_s3_code = (ss_s3.json() if ss_s3.content else {}).get("code")
+
+                rej_s2 = await auth_client.post(
                     "/token?grant_type=refresh_token",
                     headers=_gotrue_headers(config.auth_publishable_key),
                     json={"refresh_token": session2_refresh},
                 )
-                ss_resp = await backend_client.post(
+                ss_s2 = await backend_client.post(
                     "/api/v1/account/session-status",
                     headers=_fastapi_headers(session2_access),
                 )
-                ss_code = (ss_resp.json() if ss_resp.content else {}).get("code")
+                ss_s2_code = (ss_s2.json() if ss_s2.content else {}).get("code")
+
                 revoked_flow_ok = (
-                    rej_resp.status_code in {400, 401, 403}
-                    and ss_resp.status_code == 401
-                    and ss_code == "SESSION_REVOKED"
+                    rej_s3.status_code in {400, 401, 403}
+                    and ss_s3.status_code == 401
+                    and ss_s3_code == "SESSION_REVOKED"
+                    and rej_s2.status_code in {400, 401, 403}
+                    and ss_s2.status_code == 401
+                    and ss_s2_code == "SESSION_REVOKED"
                 )
                 expired_note = (
                     "Naturally-expired JWT sub-check NOT RUN (supply genuine TP_SMOKE_EXPIRED_JWT)."
                 )
                 if config.expired_jwt:
-                    exp_acct = await backend_client.get(
-                        "/api/v1/account",
-                        headers=_fastapi_headers(config.expired_jwt),
+                    is_genuinely_expired, _age, exp_msg = inspect_expired_jwt_claim(
+                        config.expired_jwt
                     )
-                    exp_ss = await backend_client.post(
-                        "/api/v1/account/session-status",
-                        headers=_fastapi_headers(config.expired_jwt),
-                    )
-                    exp_ss_code = (exp_ss.json() if exp_ss.content else {}).get("code")
-                    exp_ok = exp_acct.status_code == 401 and (
-                        exp_ss.status_code == 200
-                        or (exp_ss.status_code == 401 and exp_ss_code == "SESSION_REVOKED")
-                    )
-                    revoked_flow_ok = revoked_flow_ok and exp_ok
-                    exp_label = exp_ss_code or "EXPIRED_NOT_REVOKED"
-                    expired_note = (
-                        f"Genuine expired JWT: /account={exp_acct.status_code}, "
-                        f"/session-status={exp_ss.status_code} ({exp_label})."
-                    )
+                    if not is_genuinely_expired:
+                        revoked_flow_ok = False
+                        expired_note = exp_msg
+                    else:
+                        exp_acct = await backend_client.get(
+                            "/api/v1/account",
+                            headers=_fastapi_headers(config.expired_jwt),
+                        )
+                        exp_acct_code = (exp_acct.json() if exp_acct.content else {}).get("code")
+                        exp_ss = await backend_client.post(
+                            "/api/v1/account/session-status",
+                            headers=_fastapi_headers(config.expired_jwt),
+                        )
+                        exp_ss_body = exp_ss.json() if exp_ss.content else {}
+                        exp_ss_code = exp_ss_body.get("code")
+                        exp_ss_state = exp_ss_body.get("session_status")
+                        # /api/v1/account MUST reject an expired token with UNAUTHENTICATED
+                        # (distinguishing genuine expiry from an unexpired revoked token),
+                        # while /session-status resolves EXPIRED_NOT_REVOKED or SESSION_REVOKED.
+                        acct_rejected_as_expired = (
+                            exp_acct.status_code == 401 and exp_acct_code == "UNAUTHENTICATED"
+                        )
+                        ss_resolved_expired = (
+                            exp_ss.status_code == 200 and exp_ss_state == "EXPIRED_NOT_REVOKED"
+                        ) or (exp_ss.status_code == 401 and exp_ss_code == "SESSION_REVOKED")
+                        exp_ok = acct_rejected_as_expired and ss_resolved_expired
+                        revoked_flow_ok = revoked_flow_ok and exp_ok
+                        resolved_label = (
+                            "EXPIRED_NOT_REVOKED"
+                            if exp_ss.status_code == 200
+                            else (exp_ss_code or "UNKNOWN")
+                        )
+                        expired_note = (
+                            f"Genuine expired JWT ({exp_msg}): "
+                            f"/account={exp_acct.status_code} ({exp_acct_code}), "
+                            f"/session-status={exp_ss.status_code} ({resolved_label})."
+                        )
                 results.append(
                     CheckResult(
                         name="refresh_rejection_and_session_status_resolution",
                         status="PASS" if revoked_flow_ok else "FAIL",
                         detail=(
-                            f"post-global-logout refresh={rej_resp.status_code}, "
-                            f"/session-status={ss_resp.status_code} ({ss_code}). {expired_note}"
+                            f"other-session(S3) refresh={rej_s3.status_code}, "
+                            f"S3 /session-status={ss_s3.status_code} ({ss_s3_code}); "
+                            f"caller(S2) refresh={rej_s2.status_code}, "
+                            f"S2 /session-status={ss_s2.status_code} ({ss_s2_code}). "
+                            f"{expired_note}"
                         ),
                         transport="mixed",
                     )
@@ -778,7 +917,10 @@ async def run_smoke(
                 )
             )
 
-        # 9. Recovery redirect configuration check (native callback delivery explicitly pending)
+        # 9. Recovery redirect configuration check:
+        #    HTTP 200 on POST /recover proves request acceptance only; GoTrue silently falls back
+        #    to SiteURL when redirect_to is not allowlisted. Mark PASS only when the emitted
+        #    recovery link target is inspected and matches auth_redirect_url; otherwise UNVERIFIED.
         try:
             rec_resp = await auth_client.post(
                 f"/recover?redirect_to={quote(config.auth_redirect_url, safe='')}",
@@ -786,18 +928,57 @@ async def run_smoke(
                 json={"email": config.test_email},
             )
             if rec_resp.status_code in {200, 204}:
-                results.append(
-                    CheckResult(
-                        name="recovery_redirect_configuration",
-                        status="PASS",
-                        detail=(
-                            f"POST /recover?redirect_to={config.auth_redirect_url} accepted "
-                            f"(HTTP {rec_resp.status_code}); native Android callback delivery "
-                            "remains PENDING_NATIVE_RUNTIME."
-                        ),
-                        transport="direct_gotrue_http",
-                    )
+                observed_link = (
+                    recovery_link_observer()
+                    if recovery_link_observer is not None
+                    else config.observed_recovery_link
                 )
+                expected_target = config.auth_redirect_url.strip().rstrip("/")
+                if observed_link:
+                    observed_target = extract_recovery_redirect_target(observed_link)
+                    if observed_target == expected_target:
+                        results.append(
+                            CheckResult(
+                                name="recovery_redirect_configuration",
+                                status="PASS",
+                                detail=(
+                                    f"POST /recover returned HTTP {rec_resp.status_code} and "
+                                    f"inspected recovery link target matched {expected_target}; "
+                                    "native Android callback delivery remains "
+                                    "PENDING_NATIVE_RUNTIME."
+                                ),
+                                transport="direct_gotrue_http",
+                            )
+                        )
+                    else:
+                        results.append(
+                            CheckResult(
+                                name="recovery_redirect_configuration",
+                                status="FAIL",
+                                detail=(
+                                    f"POST /recover returned HTTP {rec_resp.status_code}, but "
+                                    f"emitted link redirected to {observed_target!r} instead of "
+                                    f"expected {expected_target!r} (likely SiteURL fallback)."
+                                ),
+                                transport="direct_gotrue_http",
+                            )
+                        )
+                else:
+                    results.append(
+                        CheckResult(
+                            name="recovery_redirect_configuration",
+                            status="UNVERIFIED",
+                            detail=(
+                                f"POST /recover?redirect_to={expected_target} returned HTTP "
+                                f"{rec_resp.status_code} (request accepted only). Supabase GoTrue "
+                                "can silently fall back to SiteURL when redirect_to is not "
+                                "allowlisted; inspect the emitted email link (or set "
+                                "TP_SMOKE_OBSERVED_RECOVERY_LINK) to confirm redirect config. "
+                                "Native Android callback delivery remains PENDING_NATIVE_RUNTIME."
+                            ),
+                            transport="direct_gotrue_http",
+                        )
+                    )
             else:
                 results.append(
                     CheckResult(
@@ -818,6 +999,8 @@ async def run_smoke(
             )
 
     failed = [r for r in results if r.status == "FAIL"]
+    incomplete = [r for r in results if r.status in {"UNVERIFIED", "NOT RUN"}]
+    overall_status = "FAIL" if failed else ("PASS_WITH_UNVERIFIED" if incomplete else "PASS")
     report: dict[str, Any] = {
         "started_at_utc": started_at,
         "finished_at_utc": datetime.now(UTC).isoformat(),
@@ -830,7 +1013,7 @@ async def run_smoke(
             else ("in_process_fastapi_asgi" if backend_transport is not None else "none")
         ),
         "native_recovery_callback_delivery": "PENDING_NATIVE_RUNTIME",
-        "overall_status": "FAIL" if failed else "PASS",
+        "overall_status": overall_status,
         "checks": [asdict(item) for item in results],
     }
     return report
@@ -883,7 +1066,11 @@ def main(argv: list[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(serialized + "\n", encoding="utf-8")
 
-    return 0 if report["overall_status"] == "PASS" else 1
+    if report["overall_status"] == "PASS":
+        return 0
+    if report["overall_status"] == "PASS_WITH_UNVERIFIED":
+        return 3
+    return 1
 
 
 if __name__ == "__main__":

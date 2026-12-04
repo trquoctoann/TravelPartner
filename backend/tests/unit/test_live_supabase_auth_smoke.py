@@ -1,8 +1,9 @@
 """Unit tests for the R1.0-B6 live Supabase Auth smoke runner (`run_live_supabase_auth_smoke.py`).
 
 These tests validate prerequisite checks, privileged-key rejection, zero-secret report redaction,
-and end-to-end execution against the loopback dev GoTrue parity stub + in-process production
-FastAPI app. They are host unit tests only and do NOT substitute for live cloud Supabase proof.
+genuine expired-token validation, cross-session global-logout enforcement, recovery redirect link
+verification, and end-to-end execution against the loopback dev GoTrue parity stub + in-process
+production FastAPI app. They are host unit tests only and do NOT substitute for live cloud proof.
 """
 
 from __future__ import annotations
@@ -10,6 +11,8 @@ from __future__ import annotations
 import base64
 import json
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -22,11 +25,14 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from dev_supabase_auth_stub import (  # noqa: E402
     DEFAULT_PUBLISHABLE_KEY,
+    DevAuthStubState,
     create_dev_auth_stub_app,
 )
 from run_live_supabase_auth_smoke import (  # noqa: E402
     SmokeConfig,
     check_prerequisites,
+    extract_recovery_redirect_target,
+    inspect_expired_jwt_claim,
     redact_sensitive_text,
     run_smoke,
     validate_auth_base_url,
@@ -43,62 +49,22 @@ from travel_partner.modules.accounts.application.service import AccountsService 
 from travel_partner.modules.accounts.domain.policies import R1PolicyAuthorizer  # noqa: E402
 
 
-def _make_fake_jwt_with_role(role: str) -> str:
+def _make_fake_jwt_with_claims(claims: dict[str, Any]) -> str:
     hdr = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode().rstrip("=")
-    body = base64.urlsafe_b64encode(json.dumps({"role": role}).encode()).decode().rstrip("=")
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
     return f"{hdr}.{body}.sig"
 
 
-def test_prerequisite_and_privileged_key_guards() -> None:
-    ok, missing, _ = check_prerequisites({})
-    assert ok is False
-    assert "TP_SMOKE_AUTH_BASE_URL" in missing
-    assert "TP_SMOKE_AUTH_PUBLISHABLE_KEY" in missing
-    assert "TP_SMOKE_TEST_EMAIL" in missing
-    assert "TP_SMOKE_TEST_PASSWORD" in missing
-
-    # Reject privileged Supabase keys & non-HTTPS live URLs
-    with pytest.raises(ValueError, match="sb_secret_"):
-        validate_public_key_for_smoke("sb_secret_live_1234567890", allow_local_stub=False)
-
-    with pytest.raises(ValueError, match="anon"):
-        validate_public_key_for_smoke(
-            _make_fake_jwt_with_role("service_role"), allow_local_stub=False
-        )
-
-    with pytest.raises(ValueError, match="HTTPS"):
-        validate_auth_base_url("http://127.0.0.1:8001/auth/v1", allow_local_stub=False)
-
-    # Accept valid public publishable key, legacy anon JWT, and HTTPS URL
-    validate_public_key_for_smoke("sb_publishable_nonprod_abcdef1234", allow_local_stub=False)
-    validate_public_key_for_smoke(_make_fake_jwt_with_role("anon"), allow_local_stub=False)
-    assert (
-        validate_auth_base_url("https://nonprod.supabase.co/auth/v1/", allow_local_stub=False)
-        == "https://nonprod.supabase.co/auth/v1"
-    )
-
-
-def test_redaction_scrubs_jwts_bearer_headers_and_supabase_keys() -> None:
-    sample = (
-        f"Authorization: Bearer {_make_fake_jwt_with_role('authenticated')} "
-        "key=sb_publishable_abc12345678 secret=sb_secret_xyz98765432"
-    )
-    redacted = redact_sensitive_text(sample)
-    assert "eyJ" not in redacted
-    assert "sb_publishable_" not in redacted
-    assert "sb_secret_" not in redacted
-
-
-@pytest.mark.asyncio
-async def test_smoke_runner_executes_all_9_checks_against_local_parity_stub_and_fastapi() -> None:
+@asynccontextmanager
+async def _smoke_harness() -> AsyncIterator[
+    tuple[str, DevAuthStubState, httpx.ASGITransport, httpx.ASGITransport]
+]:
     issuer = "http://127.0.0.1:8001/auth/v1"
     stub_app, stub_state = create_dev_auth_stub_app(
         issuer=issuer, publishable_key=DEFAULT_PUBLISHABLE_KEY
     )
     auth_transport = httpx.ASGITransport(app=stub_app)
 
-    # Pre-provision the designated test account on the local stub and obtain one naturally-expired
-    # signed JWT (issued 120s in the past with a 60s TTL; no forged claims).
     async with httpx.AsyncClient(base_url=issuer, transport=auth_transport) as setup_client:
         created = await setup_client.post(
             "/signup",
@@ -106,15 +72,6 @@ async def test_smoke_runner_executes_all_9_checks_against_local_parity_stub_and_
             json={"email": "smoke-primary@example.com", "password": "StrongSmokePassword!2026"},
         )
         assert created.status_code == 200
-
-    primary_user = stub_state.users_by_email["smoke-primary@example.com"]
-    stub_state.clock_offset_seconds = -120
-    expired_jwt, _, _ = stub_state.mint_access_token(
-        user=primary_user,
-        session_id="expired-session-for-smoke-unit-test",
-        ttl_seconds=60,
-    )
-    stub_state.clock_offset_seconds = 0
 
     clock = SystemUtcClock()
     store = _InMemoryAccountsStore()
@@ -140,7 +97,98 @@ async def test_smoke_runner_executes_all_9_checks_against_local_parity_stub_and_
     )
 
     async with backend_app.router.lifespan_context(backend_app):
-        backend_transport = httpx.ASGITransport(app=backend_app)
+        yield issuer, stub_state, auth_transport, httpx.ASGITransport(app=backend_app)
+
+
+def test_prerequisite_privileged_key_expired_claim_and_recovery_link_guards() -> None:
+    ok, missing, _ = check_prerequisites({})
+    assert ok is False
+    assert "TP_SMOKE_AUTH_BASE_URL" in missing
+    assert "TP_SMOKE_AUTH_PUBLISHABLE_KEY" in missing
+    assert "TP_SMOKE_TEST_EMAIL" in missing
+    assert "TP_SMOKE_TEST_PASSWORD" in missing
+
+    with pytest.raises(ValueError, match="sb_secret_"):
+        validate_public_key_for_smoke("sb_secret_live_1234567890", allow_local_stub=False)
+
+    with pytest.raises(ValueError, match="anon"):
+        validate_public_key_for_smoke(
+            _make_fake_jwt_with_claims({"role": "service_role"}), allow_local_stub=False
+        )
+
+    with pytest.raises(ValueError, match="HTTPS"):
+        validate_auth_base_url("http://127.0.0.1:8001/auth/v1", allow_local_stub=False)
+
+    validate_public_key_for_smoke("sb_publishable_nonprod_abcdef1234", allow_local_stub=False)
+    validate_public_key_for_smoke(
+        _make_fake_jwt_with_claims({"role": "anon"}), allow_local_stub=False
+    )
+    assert (
+        validate_auth_base_url("https://nonprod.supabase.co/auth/v1/", allow_local_stub=False)
+        == "https://nonprod.supabase.co/auth/v1"
+    )
+
+    # Expired-claim inspector rejects future tokens and tokens within 30s clock skew
+    now = 1_800_000_000
+    is_exp_future, _, msg_future = inspect_expired_jwt_claim(
+        _make_fake_jwt_with_claims({"exp": now + 3600}), now_epoch=now
+    )
+    assert is_exp_future is False
+    assert "not actually expired" in msg_future
+
+    is_exp_skew, _, _ = inspect_expired_jwt_claim(
+        _make_fake_jwt_with_claims({"exp": now - 15}), now_epoch=now
+    )
+    assert is_exp_skew is False
+
+    is_exp_past, age, _ = inspect_expired_jwt_claim(
+        _make_fake_jwt_with_claims({"exp": now - 90}), now_epoch=now
+    )
+    assert is_exp_past is True
+    assert age == 90
+
+    # Recovery link parser extracts both verify?redirect_to=... and direct callback URIs
+    assert (
+        extract_recovery_redirect_target(
+            "https://proj.supabase.co/auth/v1/verify?token=secret123&type=recovery"
+            "&redirect_to=travelpartner%3A%2F%2Fauth%2Fcallback"
+        )
+        == "travelpartner://auth/callback"
+    )
+    assert (
+        extract_recovery_redirect_target(
+            "travelpartner://auth/callback#access_token=rec_secret_999&type=recovery"
+        )
+        == "travelpartner://auth/callback"
+    )
+
+
+def test_redaction_scrubs_jwts_bearer_headers_recovery_tokens_and_supabase_keys() -> None:
+    sample = (
+        f"Authorization: Bearer {_make_fake_jwt_with_claims({'role': 'authenticated'})} "
+        "key=sb_publishable_abc12345678 secret=sb_secret_xyz98765432 "
+        "travelpartner://auth/callback#access_token=rec_secret_abc&token_hash=th_123"
+    )
+    redacted = redact_sensitive_text(sample)
+    assert "eyJ" not in redacted
+    assert "sb_publishable_" not in redacted
+    assert "sb_secret_" not in redacted
+    assert "rec_secret_abc" not in redacted
+    assert "th_123" not in redacted
+
+
+@pytest.mark.asyncio
+async def test_smoke_runner_passes_all_9_checks_with_global_logout_and_link_check() -> None:
+    async with _smoke_harness() as (issuer, stub_state, auth_transport, backend_transport):
+        primary_user = stub_state.users_by_email["smoke-primary@example.com"]
+        stub_state.clock_offset_seconds = -120
+        expired_jwt, _, _ = stub_state.mint_access_token(
+            user=primary_user,
+            session_id="expired-session-for-smoke-unit-test",
+            ttl_seconds=60,
+        )
+        stub_state.clock_offset_seconds = 0
+
         config = SmokeConfig(
             auth_base_url=issuer,
             auth_publishable_key=DEFAULT_PUBLISHABLE_KEY,
@@ -160,6 +208,9 @@ async def test_smoke_runner_executes_all_9_checks_against_local_parity_stub_and_
             config,
             auth_transport=auth_transport,
             backend_transport=backend_transport,
+            recovery_link_observer=lambda: stub_state.last_recovery_callbacks.get(
+                "smoke-primary@example.com"
+            ),
         )
 
     assert report["overall_status"] == "PASS", json.dumps(report, indent=2)
@@ -170,13 +221,148 @@ async def test_smoke_runner_executes_all_9_checks_against_local_parity_stub_and_
     assert len(checks_by_name) == 9
     for check_name, item in checks_by_name.items():
         assert item["status"] == "PASS", f"Check {check_name} did not pass: {item}"
-    assert (
-        "Genuine expired JWT: /account=401"
-        in checks_by_name["refresh_rejection_and_session_status_resolution"]["detail"]
-    )
+
+    s8_detail = checks_by_name["refresh_rejection_and_session_status_resolution"]["detail"]
+    assert "other-session(S3) refresh=400" in s8_detail
+    assert "/account=401 (UNAUTHENTICATED)" in s8_detail
+    assert "/session-status=401 (SESSION_REVOKED)" in s8_detail
 
     # Verify zero secret/token leakage anywhere in the serialized report
     raw_report = json.dumps(report)
     assert "StrongSmokePassword!2026" not in raw_report
     assert "eyJ" not in raw_report
     assert DEFAULT_PUBLISHABLE_KEY not in raw_report
+    assert "access_token=" not in raw_report
+
+
+@pytest.mark.asyncio
+async def test_unexpired_token_fails_expired_jwt_subcheck() -> None:
+    async with _smoke_harness() as (issuer, stub_state, auth_transport, backend_transport):
+        primary_user = stub_state.users_by_email["smoke-primary@example.com"]
+        unexpired_jwt, _, _ = stub_state.mint_access_token(
+            user=primary_user,
+            session_id="unexpired-session-should-fail",
+            ttl_seconds=3600,
+        )
+
+        config = SmokeConfig(
+            auth_base_url=issuer,
+            auth_publishable_key=DEFAULT_PUBLISHABLE_KEY,
+            auth_issuer=issuer,
+            auth_jwks_url=f"{issuer}/.well-known/jwks.json",
+            auth_audience="authenticated",
+            auth_redirect_url="travelpartner://auth/callback",
+            test_email="smoke-primary@example.com",
+            test_password="StrongSmokePassword!2026",
+            expired_jwt=unexpired_jwt,
+            allow_local_stub=True,
+        )
+
+        report = await run_smoke(
+            config,
+            auth_transport=auth_transport,
+            backend_transport=backend_transport,
+            recovery_link_observer=lambda: stub_state.last_recovery_callbacks.get(
+                "smoke-primary@example.com"
+            ),
+        )
+
+    checks = {c["name"]: c for c in report["checks"]}
+    assert report["overall_status"] == "FAIL"
+    assert checks["refresh_rejection_and_session_status_resolution"]["status"] == "FAIL"
+    assert (
+        "not actually expired"
+        in checks["refresh_rejection_and_session_status_resolution"]["detail"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_local_logout_cannot_pass_cross_session_global_logout_check() -> None:
+    class _DowngradeGlobalLogoutTransport(httpx.AsyncBaseTransport):
+        def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+            self._inner = inner
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/logout") and request.url.query == b"scope=global":
+                downgraded = httpx.Request(
+                    method=request.method,
+                    url=request.url.copy_with(query=b"scope=local"),
+                    headers=request.headers,
+                    content=request.content,
+                )
+                return await self._inner.handle_async_request(downgraded)
+            return await self._inner.handle_async_request(request)
+
+    async with _smoke_harness() as (issuer, stub_state, auth_transport, backend_transport):
+        downgraded_auth = _DowngradeGlobalLogoutTransport(auth_transport)
+        config = SmokeConfig(
+            auth_base_url=issuer,
+            auth_publishable_key=DEFAULT_PUBLISHABLE_KEY,
+            auth_issuer=issuer,
+            auth_jwks_url=f"{issuer}/.well-known/jwks.json",
+            auth_audience="authenticated",
+            auth_redirect_url="travelpartner://auth/callback",
+            test_email="smoke-primary@example.com",
+            test_password="StrongSmokePassword!2026",
+            allow_local_stub=True,
+        )
+
+        report = await run_smoke(
+            config,
+            auth_transport=downgraded_auth,
+            backend_transport=backend_transport,
+            recovery_link_observer=lambda: stub_state.last_recovery_callbacks.get(
+                "smoke-primary@example.com"
+            ),
+        )
+
+    checks = {c["name"]: c for c in report["checks"]}
+    assert report["overall_status"] == "FAIL"
+    assert checks["refresh_rejection_and_session_status_resolution"]["status"] == "FAIL"
+    assert (
+        "other-session(S3) refresh=200"
+        in checks["refresh_rejection_and_session_status_resolution"]["detail"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_recovery_redirect_is_unverified_without_link_and_fails_on_siteurl_fallback() -> None:
+    async with _smoke_harness() as (issuer, _stub_state, auth_transport, backend_transport):
+        config = SmokeConfig(
+            auth_base_url=issuer,
+            auth_publishable_key=DEFAULT_PUBLISHABLE_KEY,
+            auth_issuer=issuer,
+            auth_jwks_url=f"{issuer}/.well-known/jwks.json",
+            auth_audience="authenticated",
+            auth_redirect_url="travelpartner://auth/callback",
+            test_email="smoke-primary@example.com",
+            test_password="StrongSmokePassword!2026",
+            signup_email="smoke-disposable@example.com",
+            signup_password="StrongSmokePassword!2026",
+            allow_local_stub=True,
+        )
+
+        # Case 1: HTTP 200 without link inspection MUST remain UNVERIFIED (never false PASS)
+        report_unverified = await run_smoke(
+            config,
+            auth_transport=auth_transport,
+            backend_transport=backend_transport,
+        )
+        checks_unverified = {c["name"]: c for c in report_unverified["checks"]}
+        assert checks_unverified["recovery_redirect_configuration"]["status"] == "UNVERIFIED"
+        assert report_unverified["overall_status"] == "PASS_WITH_UNVERIFIED"
+
+        # Case 2: Observed link falling back to SiteURL MUST FAIL
+        report_fallback = await run_smoke(
+            config,
+            auth_transport=auth_transport,
+            backend_transport=backend_transport,
+            recovery_link_observer=lambda: (
+                "https://nonprod.supabase.co/auth/v1/verify?token=tok123&type=recovery"
+                "&redirect_to=https%3A%2F%2Fsite-url-fallback.example%2F"
+            ),
+        )
+        checks_fallback = {c["name"]: c for c in report_fallback["checks"]}
+        assert checks_fallback["recovery_redirect_configuration"]["status"] == "FAIL"
+        assert "SiteURL fallback" in checks_fallback["recovery_redirect_configuration"]["detail"]
+        assert report_fallback["overall_status"] == "FAIL"
