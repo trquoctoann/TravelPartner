@@ -2,8 +2,8 @@
 
 | Attribute | Value |
 | --- | --- |
-| Date / Version | `2026-12-02` / `v1.0` |
-| Status | **Proposed / Locally Verified (`SYNC-01` PASS)** — ready for owner acceptance for R1 baseline; native SQLite encryption deferred to `OFFSEC-01` (`ADR-006`) |
+| Date / Version | `2026-12-04` / `v1.1` |
+| Status | **Accepted (R1 / Sprint 0 baseline)** — `SYNC-01` host proofs and physical Android SQLCipher sync closure (`ADR-002`, `ADR-006`) passed |
 | Owners | Backend + Mobile + Technical Architect |
 | Spikes / Evidence | `SYNC-01`, `ARCH-01` (host layer) — [ARCH-01 & SYNC-01 Evidence Report](../spikes/arch-01-sync-01-evidence.md), [Spike Plan](../spikes/arch-01-sync-01-plan.md) |
 | Related | `ADR-003`, `FND-06`, `FND-07`, `FND-08`, `FND-13`, `OFFSEC-01`, `DOC-00`, `ARCH-01` |
@@ -153,7 +153,6 @@ Verified on **`2026-12-02`** against real PostgreSQL 17 / PostGIS 3.5 (`travel_p
 
 ## 6. Implications for Remaining Gate A Spikes and Rollback Path
 
-- **`ARCH-01` (Physical-Device Closure)**: Reuse this sync contract for the physical Android Development Build proof once Android SDK / `adb` or EAS + physical Android hardware are available (`ADR-002` remains pending physical-device evidence).
-- **`OFFSEC-01` (`ADR-006`)**: Plug OS-keystore-backed encrypted SQLite beneath `SqliteAdapter` and wire `entitlement_scopes.key_epoch` / `key_locked` directly to protected Vault cache key destruction on revocation or remote logout.
+- **`ARCH-01` & `OFFSEC-01` Physical-Device Closure (`ADR-002`, `ADR-006`)**: Completed on Xiaomi Redmi Note 13 Pro+ 5G (`Android 16 / API 36`, native SQLCipher `4.6.0 community`, KeyMint 2.0 TEE, Mode A & Mode B offline sync, cold device reboot `BOOT_COUNT 93 -> 94`); see [Combined Physical Android Closure Evidence](../spikes/android-physical-closure-evidence.md).
 - **`ROUTE-01`, `TIME-01`, `MONEY-01` (`ADR-005`)**: Pure domain command validators and deterministic Impact Preview calculators can execute identically on FastAPI (authoritative) and mobile TypeScript (local optimistic preview) on top of this command/sync envelope without hardware blockers.
 - **Rollback / Exit Path**: Because the wire contract (`commands`, `changes`, `snapshot`, `entitlement_events`) is versioned (`sync_protocol_version`) and strictly separated from local SQLite tables behind `SyncStore` and `SqliteAdapter`, replacing the pull transport in R3 (e.g., evaluating PowerSync or WebSocket delta streams for multi-writer groups) requires zero change to FastAPI command ownership, `IdempotencyService`, or PostgreSQL `tp_app` RLS.

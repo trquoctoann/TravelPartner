@@ -2,14 +2,14 @@
 
 | Attribute | Value |
 | --- | --- |
-| Date / Version | `2026-12-03` / `v1.0 (Proposed — Locally Verified)` |
-| Status | **Proposed / Locally Verified (`ROUTE-01`, `TIME-01`, and `MONEY-01` all verified locally; ready for acceptance)** |
+| Date / Version | `2026-12-04` / `v1.1` |
+| Status | **Accepted (R1 / Sprint 0 baseline)** — `ROUTE-01`, `TIME-01`, and `MONEY-01` verified across Python & TypeScript conformance fixtures; Gate A closed (`ADR-002` & `ADR-006` accepted) |
 | Owners | Backend + Mobile + Technical Architect |
 | Spikes / Evidence | `ROUTE-01` & `TIME-01` — [ROUTE-01 & TIME-01 Evidence Report](../spikes/route-01-time-01-evidence.md), [Plan](../spikes/route-01-time-01-plan.md); `MONEY-01` — [MONEY-01 Evidence Report](../spikes/money-01-evidence.md), [Plan](../spikes/money-01-plan.md) |
 | Related | [ADR-003](003-postgres-rls-and-data-access.md), [ADR-004](004-sync-protocol-and-offline-engine.md), `R1.1 Explore & Plan`, `R1.2 Execute Solo`, `R1.3 Vault/Money/Reminder`, R2 `MONEY-02` |
 
 > [!NOTE]
-> All three pure-domain Gate A discovery spikes (`ROUTE-01`, `TIME-01`, and `MONEY-01`) share the identical architectural pattern — framework-free Python 3.14 domain kernels paired with offline TypeScript preview mirrors validated against versioned JSON conformance fixtures — so their invariants remain consolidated in `ADR-005` rather than splitting into separate ADRs. **`GATE-A-PASSED` remains NOT PASSED** pending hardware-gated `ARCH-01` physical-device validation (`ADR-002`) and `OFFSEC-01` / `DOC-00` (`ADR-006`).
+> All three pure-domain Gate A discovery spikes (`ROUTE-01`, `TIME-01`, and `MONEY-01`) share the identical architectural pattern — framework-free Python 3.14 domain kernels paired with offline TypeScript preview mirrors validated against versioned JSON conformance fixtures — so their invariants remain consolidated in `ADR-005` rather than splitting into separate ADRs. Gate A closed (`GATE-A-PASSED`) on `2026-12-04` following physical Android verification of [ADR-002](002-mobile-native-architecture-and-local-storage.md) and [ADR-006](006-offline-security-and-private-vault-storage.md).
 
 ## 1. Context and Decision Drivers
 
