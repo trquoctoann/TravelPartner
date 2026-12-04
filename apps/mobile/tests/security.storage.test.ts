@@ -728,6 +728,93 @@ describe("Crash-safe write-ahead auth_lock_marker.json & runFailClosedBootstrap"
     expect(await tokenStore.getRefreshToken()).toBeNull();
     view.unmount();
   });
+
+  it("still executes vault/DB/cache cleanup when clearRefreshToken() rejects during engageProtectedDataLock and stays fail-closed on restart", async () => {
+    const fs = new InMemoryExpoFileSystem();
+    const backing = new FakeSecureStoreModule();
+    const keyVault = new ExpoSecureStoreKeyVault(backing, { isHardwareBacked: false });
+    const cipher = new NodeHostAeadCipher();
+    const vault = new EncryptedAccountVault(fs, "acct-cleanup-fail-1", keyVault, cipher);
+    await vault.unlock();
+    const dbKeyHex = await vault.getOrCreateSqlCipherKeyHex(true);
+
+    const sqlCipherPort = new FakeSqlCipherPort();
+    const sqlCipher = await ExpoSqlCipherAdapter.openEncrypted({
+      dbName: vault.dbFilename,
+      rawKeyHex: dbKeyHex,
+      openDatabase: async () => sqlCipherPort,
+    });
+
+    const tokenStore = new InMemoryTokenStore("eyJ.expired.signed.jwt", {
+      refreshToken: "rt-stuck-in-keystore",
+      activeAccountId: "acct-cleanup-fail-1",
+    });
+    tokenStore.clearRefreshToken = jest.fn(async () => {
+      throw new Error("Android Keystore delete failed");
+    });
+
+    let queryCacheCleared = false;
+    await expect(
+      engageProtectedDataLock({
+        fileSystem: fs,
+        tokenStore,
+        nonceHex: "f00dbabe",
+        marker: {
+          state: "LOCKED_REAUTH_REQUIRED",
+          account_id: "acct-cleanup-fail-1",
+          session_epoch: 4,
+          locked_at_utc: "2026-12-04T12:15:00Z",
+        },
+        onAfterMarkerPersisted: async () => {
+          vault.lock();
+          await sqlCipher.closeAsync();
+          queryCacheCleared = true;
+        },
+      })
+    ).rejects.toThrow("Android Keystore delete failed");
+
+    // 1. Durable lock marker was written first.
+    const lockRead = await readAuthLockMarkerFailClosed(fs);
+    expect(lockRead.locked).toBe(true);
+    expect(lockRead.marker?.account_id).toBe("acct-cleanup-fail-1");
+
+    // 2. Protected-data cleanup STILL ran completely despite clearRefreshToken() rejection!
+    expect(vault.isUnlocked()).toBe(false);
+    expect(sqlCipher.isClosed()).toBe(true);
+    expect(sqlCipherPort.closed).toBe(true);
+    expect(queryCacheCleared).toBe(true);
+    await expect(sqlCipher.execAsync("SELECT 1")).rejects.toMatchObject({ code: "VAULT_LOCKED" });
+
+    // 3. Even if clearRefreshToken() rejects again on next cold launch, runFailClosedBootstrap()
+    //    stays fail-closed in LOCKED_REAUTH_REQUIRED and NEVER opens SQLCipher!
+    const openSpy = jest.fn(async () => undefined);
+    const failedCleanupBoot = await runFailClosedBootstrap({
+      fileSystem: fs,
+      keyVault,
+      tokenStore,
+      openProtectedStorage: openSpy,
+    });
+    expect(failedCleanupBoot.status).toBe("LOCKED_REAUTH_REQUIRED");
+    expect(failedCleanupBoot.refreshTokenCleanupAttempted).toBe(true);
+    expect(failedCleanupBoot.refreshTokenCleanupSucceeded).toBe(false);
+    expect(failedCleanupBoot.hasExpiredAccessTokenForStatusCheck).toBe(true);
+    expect(openSpy).not.toHaveBeenCalled();
+
+    // 4. Once Keystore recovers, next cold start finishes deleting refresh_token while staying locked.
+    const recoveredTokenStore = new InMemoryTokenStore("eyJ.expired.signed.jwt", {
+      refreshToken: "rt-stuck-in-keystore",
+    });
+    const recoveredBoot = await runFailClosedBootstrap({
+      fileSystem: fs,
+      keyVault,
+      tokenStore: recoveredTokenStore,
+      openProtectedStorage: openSpy,
+    });
+    expect(recoveredBoot.status).toBe("LOCKED_REAUTH_REQUIRED");
+    expect(recoveredBoot.refreshTokenCleanupSucceeded).toBe(true);
+    expect(await recoveredTokenStore.getRefreshToken()).toBeNull();
+    expect(openSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe("AndroidNativeAeadCipher (TravelPartnerCrypto), primitives & log redaction", () => {

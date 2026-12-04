@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs/promises";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,8 +8,11 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const MOBILE_ROOT = path.resolve(__dirname, "..");
+const require = createRequire(import.meta.url);
+const { assertSafePublicAuthEnv } = require("./validate-public-auth-env.cjs");
 
 async function main() {
+  assertSafePublicAuthEnv(process.env, { requireInNonLocal: true });
   const outputDir = await fs.mkdtemp(path.join(os.tmpdir(), "tp-android-bundle-"));
   const expoCliPath = path.join(MOBILE_ROOT, "node_modules", "expo", "bin", "cli");
 

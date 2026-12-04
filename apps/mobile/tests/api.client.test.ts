@@ -397,12 +397,30 @@ describe("TravelPartner generated OpenAPI client", () => {
   });
 
   it("enforces auth config HTTPS, publishable key, and redirect URL validation outside local", () => {
+    const b64url = (obj: Record<string, unknown>): string =>
+      Buffer.from(JSON.stringify(obj), "utf8").toString("base64url");
+    const makeLegacySupabaseJwt = (role: string): string =>
+      `${b64url({ alg: "HS256", typ: "JWT" })}.${b64url({
+        iss: "supabase",
+        ref: "projref",
+        role,
+        iat: 1_700_000_000,
+        exp: 2_000_000_000,
+      })}.synthetic_sig`;
+
+    const legacyAnonJwt = makeLegacySupabaseJwt("anon");
+    const legacyServiceRoleJwt = makeLegacySupabaseJwt("service_role");
+    const legacyAdminJwt = makeLegacySupabaseJwt("supabase_admin");
+    const userSessionJwt = makeLegacySupabaseJwt("authenticated");
+    // Confirm the encoded service_role JWT does not contain literal "service_role".
+    expect(legacyServiceRoleJwt.toLowerCase()).not.toContain("service_role");
+
     expect(() =>
       loadMobileConfig({
         EXPO_PUBLIC_ENVIRONMENT: "staging",
         EXPO_PUBLIC_API_BASE_URL: "https://api.travelpartner.example",
         EXPO_PUBLIC_AUTH_BASE_URL: "http://proj.supabase.co/auth/v1",
-        EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY: "sb_publishable_key",
+        EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY: "sb_publishable_valid_key_01",
       })
     ).toThrow("HTTPS");
 
@@ -415,12 +433,114 @@ describe("TravelPartner generated OpenAPI client", () => {
       })
     ).toThrow("EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY");
 
+    // Valid modern publishable key and legacy anon JWT succeed in production.
+    expect(
+      loadMobileConfig({
+        EXPO_PUBLIC_ENVIRONMENT: "production",
+        EXPO_PUBLIC_API_BASE_URL: "https://api.travelpartner.example",
+        EXPO_PUBLIC_AUTH_BASE_URL: "https://proj.supabase.co/auth/v1",
+        EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY: legacyAnonJwt,
+      }).authPublishableKey
+    ).toBe(legacyAnonJwt);
+
+    // Reject privileged keys (sb_secret_*, legacy service_role JWT, admin/authenticated JWTs,
+    // malformed JWTs, and local stub key outside local) across environments.
+    const rejectedInAllEnvs = [
+      "sb_secret_1234567890abcdef",
+      "SB_SECRET_UPPER_12345678",
+      legacyServiceRoleJwt,
+      legacyAdminJwt,
+      userSessionJwt,
+      "eyJhbGciOiJIUzI1NiJ9.not-json-payload.sig",
+      "arbitrary-opaque-non-publishable-key",
+    ];
+    for (const envName of ["local", "staging", "production"] as const) {
+      for (const badKey of rejectedInAllEnvs) {
+        expect(() =>
+          loadMobileConfig({
+            EXPO_PUBLIC_ENVIRONMENT: envName,
+            EXPO_PUBLIC_API_BASE_URL:
+              envName === "local" ? "http://127.0.0.1:8000" : "https://api.travelpartner.example",
+            EXPO_PUBLIC_AUTH_BASE_URL:
+              envName === "local"
+                ? "http://127.0.0.1:8001/auth/v1"
+                : "https://proj.supabase.co/auth/v1",
+            EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY: badKey,
+          })
+        ).toThrow("EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY");
+      }
+    }
+
+    // Local stub key is allowed strictly in local and rejected in staging/production.
+    expect(() =>
+      loadMobileConfig({
+        EXPO_PUBLIC_ENVIRONMENT: "production",
+        EXPO_PUBLIC_API_BASE_URL: "https://api.travelpartner.example",
+        EXPO_PUBLIC_AUTH_BASE_URL: "https://proj.supabase.co/auth/v1",
+        EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY: "local-dev-publishable-key",
+      })
+    ).toThrow("EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY");
+
     expect(() =>
       loadMobileConfig({
         EXPO_PUBLIC_ENVIRONMENT: "local",
         EXPO_PUBLIC_AUTH_REDIRECT_URL: "http://insecure.example/callback",
       })
     ).toThrow("EXPO_PUBLIC_AUTH_REDIRECT_URL");
+
+    // Build-time Expo/Babel guard MUST reject privileged keys BEFORE Babel transforms/bundles.
+    // Use bracket access on `env` so `babel-preset-expo` does not inline `process.env.EXPO_PUBLIC_*`
+    // inside this test's own setup/cleanup statements.
+    const env = process.env as Record<string, string | undefined>;
+    const keyName = "EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY";
+    const envName = "EXPO_PUBLIC_ENVIRONMENT";
+    const extraName = "EXPO_PUBLIC_ACCIDENTAL_SECRET";
+    const prevKey = env[keyName];
+    const prevEnv = env[envName];
+    const prevExtra = env[extraName];
+    const configPath = path.resolve(__dirname, "..", "src", "bootstrap", "config.ts");
+    const babelConfigPath = path.resolve(__dirname, "..", "babel.config.js");
+    try {
+      for (const privileged of ["sb_secret_build_time_leak_1234", legacyServiceRoleJwt]) {
+        env[envName] = "production";
+        env[keyName] = privileged;
+        expect(() =>
+          transformFileSync(configPath, {
+            cwd: path.resolve(__dirname, ".."),
+            configFile: babelConfigPath,
+            babelrc: false,
+          })
+        ).toThrow(/EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY|privileged Supabase/i);
+      }
+
+      // Privileged key accidentally placed in another EXPO_PUBLIC_* variable is also blocked!
+      delete env[keyName];
+      env[extraName] = legacyServiceRoleJwt;
+      expect(() =>
+        transformFileSync(configPath, {
+          cwd: path.resolve(__dirname, ".."),
+          configFile: babelConfigPath,
+          babelrc: false,
+        })
+      ).toThrow(/privileged Supabase JWT/i);
+
+      // Valid sb_publishable_* and legacy anon JWT pass Babel bundling cleanly.
+      delete env[extraName];
+      env[keyName] = legacyAnonJwt;
+      const okTransformed = transformFileSync(configPath, {
+        cwd: path.resolve(__dirname, ".."),
+        configFile: babelConfigPath,
+        babelrc: false,
+      });
+      expect(okTransformed?.code).toBeTruthy();
+    } finally {
+      if (prevKey === undefined) delete env[keyName];
+      else env[keyName] = prevKey;
+      if (prevEnv === undefined) delete env[envName];
+      else env[envName] = prevEnv;
+      if (prevExtra === undefined) delete env[extraName];
+      else env[extraName] = prevExtra;
+    }
   });
 
   it("maps extended RFC 9457 Problem Details fields and Retry-After headers into ApiProblemError", async () => {

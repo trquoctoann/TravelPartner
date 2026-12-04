@@ -37,6 +37,7 @@ const {
   withMainActivity,
   withMainApplication,
 } = require("expo/config-plugins");
+const { assertSafePublicAuthEnv } = require("../scripts/validate-public-auth-env.cjs");
 
 const TP_BACKUP_RULES_XML = `<?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
@@ -469,6 +470,7 @@ function injectCryptoPackageIntoMainApplication(contents) {
 }
 
 function withAndroidSecurityHardening(config, options = {}) {
+  assertSafePublicAuthEnv(process.env);
   const allowDebugLoopbackCleartext = resolveAllowDebugLoopbackCleartext(options, process.env);
   const androidPackage =
     (config.android && typeof config.android.package === "string" && config.android.package) ||

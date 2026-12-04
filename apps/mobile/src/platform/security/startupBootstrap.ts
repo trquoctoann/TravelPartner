@@ -46,6 +46,7 @@ export interface FailClosedStartupBootstrapResult {
   readonly lockMarker: AuthLockMarker | null;
   readonly lockMarkerCorrupt: boolean;
   readonly refreshTokenCleanupAttempted: boolean;
+  readonly refreshTokenCleanupSucceeded: boolean;
   readonly hasExpiredAccessTokenForStatusCheck: boolean;
 }
 
@@ -165,10 +166,15 @@ export async function engageProtectedDataLock(params: {
   });
 
   // Step 2: Token & memory/DB cleanup ONLY AFTER atomic marker rename succeeded.
-  if (isSessionTokenStore(params.tokenStore)) {
-    await params.tokenStore.clearRefreshToken();
+  // Protected-data cleanup (key zeroization, SQLCipher close, cache clearing) MUST run
+  // unconditionally even if SecureStore refresh_token deletion rejects.
+  try {
+    if (isSessionTokenStore(params.tokenStore)) {
+      await params.tokenStore.clearRefreshToken();
+    }
+  } finally {
+    await params.onAfterMarkerPersisted?.();
   }
-  await params.onAfterMarkerPersisted?.();
   return { markerUri };
 }
 
@@ -237,18 +243,33 @@ export async function runFailClosedBootstrap(params: {
   const lockRead = await readAuthLockMarkerFailClosed(params.fileSystem);
   if (lockRead.locked) {
     let refreshTokenCleanupAttempted = false;
+    let refreshTokenCleanupSucceeded = false;
     if (isSessionTokenStore(params.tokenStore)) {
-      await params.tokenStore.clearRefreshToken();
       refreshTokenCleanupAttempted = true;
+      try {
+        await params.tokenStore.clearRefreshToken();
+        refreshTokenCleanupSucceeded = true;
+      } catch {
+        // Keep fail-closed LOCKED_REAUTH_REQUIRED even if SecureStore rejects transiently;
+        // SQLCipher stays closed and cleanup retries on next launch or explicit wipe.
+        refreshTokenCleanupSucceeded = false;
+      }
     }
-    const remainingAccessToken = await params.tokenStore.getAccessToken();
+    let hasExpiredAccessTokenForStatusCheck = false;
+    try {
+      const remainingAccessToken = await params.tokenStore.getAccessToken();
+      hasExpiredAccessTokenForStatusCheck = Boolean(remainingAccessToken);
+    } catch {
+      hasExpiredAccessTokenForStatusCheck = false;
+    }
     return {
       status: "LOCKED_REAUTH_REQUIRED",
       recovery,
       lockMarker: lockRead.marker,
       lockMarkerCorrupt: lockRead.corrupt,
       refreshTokenCleanupAttempted,
-      hasExpiredAccessTokenForStatusCheck: Boolean(remainingAccessToken),
+      refreshTokenCleanupSucceeded,
+      hasExpiredAccessTokenForStatusCheck,
     };
   }
 
@@ -261,6 +282,7 @@ export async function runFailClosedBootstrap(params: {
     lockMarker: null,
     lockMarkerCorrupt: false,
     refreshTokenCleanupAttempted: false,
+    refreshTokenCleanupSucceeded: false,
     hasExpiredAccessTokenForStatusCheck: false,
   };
 }

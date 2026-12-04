@@ -220,4 +220,36 @@ describe("withAndroidSecurityHardening production Expo config plugin", () => {
       fs.rmSync(tmpAndroidRoot, { recursive: true, force: true });
     }
   });
+
+  it("refuses Expo prebuild when a privileged Supabase key is set in EXPO_PUBLIC_*", () => {
+    const env = process.env as Record<string, string | undefined>;
+    const keyName = "EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY";
+    const envName = "EXPO_PUBLIC_ENVIRONMENT";
+    const prevKey = env[keyName];
+    const prevEnv = env[envName];
+    const serviceRoleJwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ iss: "supabase", role: "service_role" })).toString("base64url"),
+      "sig",
+    ].join(".");
+
+    try {
+      env[envName] = "production";
+      for (const badKey of ["sb_secret_prebuild_leak_1234", serviceRoleJwt]) {
+        env[keyName] = badKey;
+        expect(() =>
+          withAndroidSecurityHardening({
+            name: "TravelPartner",
+            slug: "travel-partner",
+            android: { package: "com.travelpartner.mobile" },
+          })
+        ).toThrow(/privileged Supabase|EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY/i);
+      }
+    } finally {
+      if (prevKey === undefined) delete env[keyName];
+      else env[keyName] = prevKey;
+      if (prevEnv === undefined) delete env[envName];
+      else env[envName] = prevEnv;
+    }
+  });
 });

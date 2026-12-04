@@ -183,7 +183,7 @@ Expo only inlines `EXPO_PUBLIC_*` environment variables when read via **direct p
 - `EXPO_PUBLIC_ENVIRONMENT` (`local` | `staging` | `production`, defaults to `local`)
 - `EXPO_PUBLIC_API_BASE_URL` (defaults to `http://127.0.0.1:8000` in `local`; HTTPS required outside local loopback hosts `localhost`, `127.0.0.1`, `::1`, `10.0.2.2`)
 - `EXPO_PUBLIC_AUTH_BASE_URL` (ordinary Supabase Auth GoTrue base URL; defaults to `http://127.0.0.1:8001/auth/v1` in `local`; HTTPS required outside local loopback hosts)
-- `EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY` (public Supabase publishable/`anon` key sent in `apikey` header strictly to `EXPO_PUBLIC_AUTH_BASE_URL` and never to FastAPI; defaults to `local-dev-publishable-key` in `local`; `service_role` keys are rejected)
+- `EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY` (public Supabase publishable `sb_publishable_*` or legacy `anon` JWT key sent in `apikey` header strictly to `EXPO_PUBLIC_AUTH_BASE_URL` and never to FastAPI; defaults to `local-dev-publishable-key` in `local`; `sb_secret_*`, legacy `service_role`/non-`anon` JWTs, and unrecognized keys are rejected before Expo bundling and at runtime)
 - `EXPO_PUBLIC_AUTH_REDIRECT_URL` (auth recovery/confirmation callback URI, defaults to `travelpartner://auth/callback`)
 - `EXPO_PUBLIC_HTTP_TIMEOUT_MS` (positive integer milliseconds, defaults to `5000`)
 
