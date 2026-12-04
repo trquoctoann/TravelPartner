@@ -395,4 +395,337 @@ describe("TravelPartner generated OpenAPI client", () => {
     expect(badReadyStatus.dataReady).toBe(false);
     expect(badReadyStatus.transportError?.kind).toBe("UNEXPECTED_RESPONSE");
   });
+
+  it("enforces auth config HTTPS, publishable key, and redirect URL validation outside local", () => {
+    expect(() =>
+      loadMobileConfig({
+        EXPO_PUBLIC_ENVIRONMENT: "staging",
+        EXPO_PUBLIC_API_BASE_URL: "https://api.travelpartner.example",
+        EXPO_PUBLIC_AUTH_BASE_URL: "http://proj.supabase.co/auth/v1",
+        EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY: "sb_publishable_key",
+      })
+    ).toThrow("HTTPS");
+
+    expect(() =>
+      loadMobileConfig({
+        EXPO_PUBLIC_ENVIRONMENT: "production",
+        EXPO_PUBLIC_API_BASE_URL: "https://api.travelpartner.example",
+        EXPO_PUBLIC_AUTH_BASE_URL: "https://proj.supabase.co/auth/v1",
+        EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY: "",
+      })
+    ).toThrow("EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY");
+
+    expect(() =>
+      loadMobileConfig({
+        EXPO_PUBLIC_ENVIRONMENT: "local",
+        EXPO_PUBLIC_AUTH_REDIRECT_URL: "http://insecure.example/callback",
+      })
+    ).toThrow("EXPO_PUBLIC_AUTH_REDIRECT_URL");
+  });
+
+  it("maps extended RFC 9457 Problem Details fields and Retry-After headers into ApiProblemError", async () => {
+    const mkClient = (status: number, body: Record<string, unknown>, headers?: Record<string, string>) =>
+      createTravelPartnerApiClient({
+        baseUrl: "http://127.0.0.1:8000",
+        tokenStore: new InMemoryTokenStore("eyJ.tok.1"),
+        fetchImpl: jest.fn(async () => jsonResponse(status, body, headers)) as unknown as typeof fetch,
+      });
+
+    // 401 SESSION_REVOKED
+    await expect(
+      mkClient(401, {
+        type: "urn:travel-partner:problem:session-revoked",
+        title: "Session Revoked",
+        status: 401,
+        detail: "Session has been revoked.",
+        instance: "urn:travel-partner:occurrence:req-rev",
+        code: "SESSION_REVOKED",
+        request_id: "req-rev",
+        session_revoked: true,
+      }).checkAccountSessionStatus("eyJ.expired.tok")
+    ).rejects.toMatchObject({
+      name: "ApiProblemError",
+      code: "SESSION_REVOKED",
+      status: 401,
+      sessionRevoked: true,
+    });
+
+    // 409 IDEMPOTENCY_IN_PROGRESS + Retry-After: 1
+    await expect(
+      mkClient(
+        409,
+        {
+          type: "urn:travel-partner:problem:idempotency-in-progress",
+          title: "Idempotency In Progress",
+          status: 409,
+          detail: "Operation already in flight.",
+          instance: "urn:travel-partner:occurrence:req-inprog",
+          code: "IDEMPOTENCY_IN_PROGRESS",
+          request_id: "req-inprog",
+        },
+        { "Retry-After": "1" }
+      ).getCurrentAccount()
+    ).rejects.toMatchObject({
+      code: "IDEMPOTENCY_IN_PROGRESS",
+      retryAfterSeconds: 1,
+    });
+
+    // 409 VERSION_CONFLICT + server_version & server_snapshot
+    await expect(
+      mkClient(409, {
+        type: "urn:travel-partner:problem:version-conflict",
+        title: "Version Conflict",
+        status: 409,
+        detail: "Stale base_version.",
+        instance: "urn:travel-partner:occurrence:req-vc",
+        code: "VERSION_CONFLICT",
+        request_id: "req-vc",
+        server_version: 4,
+        server_snapshot: { id: "trip-1", version: 4 },
+      }).getCurrentAccount()
+    ).rejects.toMatchObject({
+      code: "VERSION_CONFLICT",
+      serverVersion: 4,
+      serverSnapshot: { id: "trip-1", version: 4 },
+    });
+
+    // 409 SYNC_OPERATION_EXPIRED + max_offline_days
+    await expect(
+      mkClient(409, {
+        type: "urn:travel-partner:problem:sync-operation-expired",
+        title: "Sync Operation Expired",
+        status: 409,
+        detail: "Older than 120d.",
+        instance: "urn:travel-partner:occurrence:req-exp",
+        code: "SYNC_OPERATION_EXPIRED",
+        request_id: "req-exp",
+        max_offline_days: 120,
+      }).getCurrentAccount()
+    ).rejects.toMatchObject({
+      code: "SYNC_OPERATION_EXPIRED",
+      maxOfflineDays: 120,
+    });
+
+    // 410 SYNC_CURSOR_EXPIRED + attached entitlement_events
+    await expect(
+      mkClient(410, {
+        type: "urn:travel-partner:problem:sync-cursor-expired",
+        title: "Sync Cursor Expired",
+        status: 410,
+        detail: "Resync required.",
+        instance: "urn:travel-partner:occurrence:req-410",
+        code: "SYNC_CURSOR_EXPIRED",
+        request_id: "req-410",
+        min_retained_cursor: "100:5",
+        resync_required: true,
+        next_control_cursor: "100:2",
+        entitlement_events: [
+          {
+            control_seq: 2,
+            control_cursor: "100:2",
+            scope_id: "trip:t1",
+            scope_version: 2,
+            key_epoch: 1,
+            status: "REVOKED",
+            occurred_at: "2026-12-04T10:00:00Z",
+          },
+        ],
+      }).pullSyncChanges({ cursor: "0:0" })
+    ).rejects.toMatchObject({
+      code: "SYNC_CURSOR_EXPIRED",
+      status: 410,
+      minRetainedCursor: "100:5",
+      resyncRequired: true,
+      nextControlCursor: "100:2",
+      entitlementEvents: [{ scope_id: "trip:t1", status: "REVOKED" }],
+    });
+
+    // 426 SYNC_PROTOCOL_UNSUPPORTED + supported_versions
+    await expect(
+      mkClient(426, {
+        type: "urn:travel-partner:problem:sync-protocol-unsupported",
+        title: "Upgrade Required",
+        status: 426,
+        detail: "Unsupported protocol.",
+        instance: "urn:travel-partner:occurrence:req-426",
+        code: "SYNC_PROTOCOL_UNSUPPORTED",
+        request_id: "req-426",
+        supported_versions: [1],
+      }).getSyncSnapshot({ protocolVersion: 99 })
+    ).rejects.toMatchObject({
+      code: "SYNC_PROTOCOL_UNSUPPORTED",
+      status: 426,
+      supportedVersions: [1],
+    });
+  });
+
+  it("executes all R1.0 account, trip, and sync endpoints cleanly without X-Device-ID or apikey headers", async () => {
+    const sampleTrip = {
+      id: "11111111-1111-4111-8111-111111111111",
+      scope_id: "trip:11111111-1111-4111-8111-111111111111",
+      mode: "SOLO" as const,
+      status: "EXPLORING" as const,
+      title: "Đà Nẵng Solo",
+      destination_summary: "Đà Nẵng, Vietnam",
+      notes: "",
+      base_currency: "VND",
+      currency_registry_version: "iso4217-subset/v1",
+      expected_travelers: 1,
+      version: 1,
+      deleted_at: null,
+      created_at: "2026-12-04T10:00:00Z",
+      updated_at: "2026-12-04T10:00:00Z",
+    };
+    const sampleAccount = {
+      account_id: "22222222-2222-4222-8222-222222222222",
+      display_name: "Minh",
+      preferred_locale: "en",
+      preferred_currency: "VND",
+      home_timezone: "Asia/Ho_Chi_Minh",
+      status: "ACTIVE" as const,
+      session_epoch: 1,
+      current_session_id: "33333333-3333-4333-8333-333333333333",
+      version: 1,
+      created_at: "2026-12-04T10:00:00Z",
+      updated_at: "2026-12-04T10:00:00Z",
+    };
+
+    const seenHeaders: Headers[] = [];
+    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      seenHeaders.push(headers);
+
+      if (url.endsWith("/api/v1/account/bootstrap")) {
+        return jsonResponse(201, { ...sampleAccount, created: true });
+      }
+      if (url.endsWith("/api/v1/account/session-status")) {
+        expect(headers.get("authorization")).toBe("Bearer eyJ.expired.override");
+        return jsonResponse(200, { session_status: "EXPIRED_NOT_REVOKED" });
+      }
+      if (url.endsWith("/api/v1/account") && method === "GET") {
+        return jsonResponse(200, sampleAccount);
+      }
+      if (url.endsWith("/api/v1/account") && method === "PATCH") {
+        return jsonResponse(200, { ...sampleAccount, version: 2, display_name: "Minh v2" });
+      }
+      if (url.endsWith("/api/v1/account/sessions")) {
+        return jsonResponse(200, {
+          sessions: [
+            {
+              id: sampleAccount.current_session_id,
+              device_id: "dev-1",
+              device_label: "Redmi",
+              status: "ACTIVE",
+              is_current: true,
+              last_seen_at: "2026-12-04T10:00:00Z",
+              revoked_at: null,
+              created_at: "2026-12-04T10:00:00Z",
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/v1/account/sessions/current/revoke") || url.includes("/revoke")) {
+        if (url.endsWith("/revoke-all")) {
+          return jsonResponse(200, {
+            session_epoch: 2,
+            revoked_before_utc: "2026-12-04T10:05:00Z",
+            revoked_count: 1,
+          });
+        }
+        return jsonResponse(200, {
+          session_id: sampleAccount.current_session_id,
+          status: "REVOKED",
+          revoked_at: "2026-12-04T10:05:00Z",
+        });
+      }
+      if (url.includes("/api/v1/trips/")) {
+        return jsonResponse(200, sampleTrip);
+      }
+      if (url.includes("/api/v1/trips")) {
+        return jsonResponse(200, { items: [sampleTrip], has_more: false, next_cursor: null });
+      }
+      if (url.endsWith("/api/v1/sync/commands")) {
+        return jsonResponse(201, {
+          operation_id: "op-1",
+          replayed: false,
+          entity_id: sampleTrip.id,
+          scope_id: sampleTrip.scope_id,
+          version: 1,
+          change_seq: 1,
+          deleted_at: null,
+          server_trip: sampleTrip,
+          applied_at: "2026-12-04T10:00:00Z",
+        });
+      }
+      if (url.includes("/api/v1/sync/changes")) {
+        return jsonResponse(200, {
+          protocol_version: 1,
+          entitlement_events: [],
+          next_control_cursor: "0:0",
+          changes: [],
+          next_cursor: "0:0",
+          has_more: false,
+          server_time: "2026-12-04T10:00:00Z",
+        });
+      }
+      if (url.includes("/api/v1/sync/snapshot")) {
+        return jsonResponse(200, {
+          protocol_version: 1,
+          snapshot_cursor: "0:0",
+          latest_control_cursor: "0:0",
+          authorized_scopes: [],
+          items: [sampleTrip],
+          tombstones: [],
+          checksum_sha256: "a".repeat(64),
+          generated_at: "2026-12-04T10:00:00Z",
+        });
+      }
+      throw new Error(`Unhandled ${method} ${url}`);
+    }) as unknown as typeof fetch;
+
+    const api = createTravelPartnerApiClient({
+      baseUrl: "http://127.0.0.1:8000",
+      tokenStore: new InMemoryTokenStore("eyJ.live.jwt"),
+      fetchImpl: fetchMock,
+    });
+
+    expect((await api.bootstrapAccount({ device_id: "dev-1" })).created).toBe(true);
+    expect((await api.checkAccountSessionStatus("eyJ.expired.override")).session_status).toBe(
+      "EXPIRED_NOT_REVOKED"
+    );
+    expect((await api.getCurrentAccount()).account_id).toBe(sampleAccount.account_id);
+    expect((await api.updateCurrentAccount({ expected_version: 1, display_name: "Minh v2" })).version).toBe(2);
+    expect((await api.listAccountSessions()).sessions).toHaveLength(1);
+    expect((await api.revokeCurrentAccountSession()).status).toBe("REVOKED");
+    expect((await api.revokeAccountSession(sampleAccount.current_session_id)).status).toBe("REVOKED");
+    expect((await api.revokeAllAccountSessions()).session_epoch).toBe(2);
+    expect((await api.listTrips({ limit: 10 })).items).toHaveLength(1);
+    expect((await api.getTrip(sampleTrip.id)).title).toBe("Đà Nẵng Solo");
+    expect(
+      (
+        await api.executeSyncCommand({
+          operation_id: "op-1",
+          device_id: "dev-1",
+          sync_protocol_version: 1,
+          command_type: "trip.create",
+          entity_id: sampleTrip.id,
+          base_version: 0,
+          client_created_at: "2026-12-04T10:00:00Z",
+          payload: { title: "Đà Nẵng Solo", destination_summary: "Đà Nẵng, Vietnam" },
+        })
+      ).version
+    ).toBe(1);
+    expect((await api.pullSyncChanges({ cursor: "0:0", controlCursor: "0:0", limit: 50 })).has_more).toBe(false);
+    expect((await api.getSyncSnapshot({ protocolVersion: 1 })).items).toHaveLength(1);
+
+    // Zero client-controlled X-Device-ID or Supabase apikey headers ever reach FastAPI!
+    for (const h of seenHeaders) {
+      expect(h.has("x-device-id")).toBe(false);
+      expect(h.has("apikey")).toBe(false);
+      expect(h.get("authorization")).toBeTruthy();
+      expect(h.get("x-correlation-id")).toBeTruthy();
+    }
+  });
 });

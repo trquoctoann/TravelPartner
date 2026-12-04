@@ -1,0 +1,223 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+// Load CommonJS Expo config plugin directly to test production Android hardening invariants.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const withAndroidSecurityHardening = require("../plugins/withAndroidSecurityHardening.cjs");
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const appJson = require("../app.json");
+
+const SAMPLE_MAIN_ACTIVITY_KT = `package com.travelpartner.mobile
+
+import android.os.Bundle
+import com.facebook.react.ReactActivity
+
+class MainActivity : ReactActivity() {
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(null)
+  }
+}
+`;
+
+const SAMPLE_MAIN_APPLICATION_KT = `package com.travelpartner.mobile
+
+import android.app.Application
+import com.facebook.react.PackageList
+import com.facebook.react.ReactApplication
+
+class MainApplication : Application(), ReactApplication {
+  override val reactNativeHost = object : DefaultReactNativeHost(this) {
+    override fun getPackages(): List<ReactPackage> =
+      PackageList(this).packages.apply {
+        // Packages that cannot be autolinked yet can be added manually here.
+      }
+    override fun getUseDeveloperSupport(): Boolean = BuildConfig.DEBUG
+  }
+}
+`;
+
+describe("withAndroidSecurityHardening production Expo config plugin", () => {
+  it("is registered in apps/mobile/app.json strictly after expo-secure-store", () => {
+    const plugins: unknown[] = appJson.expo.plugins;
+    const secureStoreIdx = plugins.indexOf("expo-secure-store");
+    const hardeningIdx = plugins.indexOf("./plugins/withAndroidSecurityHardening.cjs");
+    expect(secureStoreIdx).toBeGreaterThanOrEqual(0);
+    expect(hardeningIdx).toBeGreaterThan(secureStoreIdx);
+  });
+
+  it("gates debug loopback cleartext strictly to local environment by default", () => {
+    expect(
+      withAndroidSecurityHardening.resolveAllowDebugLoopbackCleartext(
+        {},
+        { EXPO_PUBLIC_ENVIRONMENT: "local" }
+      )
+    ).toBe(true);
+    expect(
+      withAndroidSecurityHardening.resolveAllowDebugLoopbackCleartext(
+        {},
+        { EXPO_PUBLIC_ENVIRONMENT: "staging" }
+      )
+    ).toBe(false);
+    expect(
+      withAndroidSecurityHardening.resolveAllowDebugLoopbackCleartext(
+        {},
+        { EXPO_PUBLIC_ENVIRONMENT: "production" }
+      )
+    ).toBe(false);
+    expect(
+      withAndroidSecurityHardening.resolveAllowDebugLoopbackCleartext(
+        { allowDebugLoopbackCleartext: false },
+        { EXPO_PUBLIC_ENVIRONMENT: "local" }
+      )
+    ).toBe(false);
+  });
+
+  it("injects FLAG_SECURE and RN 0.76 live fontScale Fabric cache invalidation idempotently into MainActivity.kt", () => {
+    const once = withAndroidSecurityHardening.injectSecurityIntoMainActivity(
+      SAMPLE_MAIN_ACTIVITY_KT
+    );
+    expect(once).toContain("import android.content.res.Configuration");
+    expect(once).toContain("import android.view.WindowManager");
+    expect(once).toContain("import com.facebook.react.uimanager.DisplayMetricsHolder");
+    expect(once).toContain("WindowManager.LayoutParams.FLAG_SECURE");
+    expect(once).toContain("DisplayMetricsHolder.initDisplayMetrics(this)");
+    expect(once).toContain("recordAndDetectFontScaleChange(resources.configuration.fontScale)");
+    expect(once).toContain("override fun onConfigurationChanged(newConfig: Configuration)");
+    expect(once).toContain('host.reload("System fontScale changed")');
+
+    // Re-running on already patched MainActivity must be idempotent.
+    const twice = withAndroidSecurityHardening.injectSecurityIntoMainActivity(once);
+    expect(twice).toBe(once);
+  });
+
+  it("registers TravelPartnerCryptoPackage in MainApplication.kt without test-only embedClosureApp overrides", () => {
+    const patched = withAndroidSecurityHardening.injectCryptoPackageIntoMainApplication(
+      SAMPLE_MAIN_APPLICATION_KT
+    );
+    expect(patched).toContain("add(TravelPartnerCryptoPackage())");
+    // Must preserve BuildConfig.DEBUG developer support (no closure-harness override).
+    expect(patched).toContain("override fun getUseDeveloperSupport(): Boolean = BuildConfig.DEBUG");
+    expect(patched).not.toContain("ClosureCrypto");
+
+    expect(withAndroidSecurityHardening.injectCryptoPackageIntoMainApplication(patched)).toBe(
+      patched
+    );
+  });
+
+  it("emits release-safe XML resources, local-only debug loopback overlay, and TravelPartnerCryptoModule.kt", async () => {
+    const tmpAndroidRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tp-android-hardening-"));
+    try {
+      const debugManifestDir = path.join(tmpAndroidRoot, "app", "src", "debug");
+      fs.mkdirSync(debugManifestDir, { recursive: true });
+      const debugManifestPath = path.join(debugManifestDir, "AndroidManifest.xml");
+      fs.writeFileSync(
+        debugManifestPath,
+        '<manifest><application android:usesCleartextTraffic="true" tools:replace="android:usesCleartextTraffic" /></manifest>',
+        "utf-8"
+      );
+
+      const runMods = async (opts: { allowDebugLoopbackCleartext: boolean }) => {
+        const baseConfig = {
+          name: "TravelPartner",
+          slug: "travel-partner",
+          android: { package: "com.travelpartner.mobile" },
+        };
+        const configured = withAndroidSecurityHardening(baseConfig, opts);
+        const mods = configured.mods.android;
+
+        const gradleRes = await mods.gradleProperties({
+          ...configured,
+          modResults: [],
+          modRequest: { platformProjectRoot: tmpAndroidRoot },
+        });
+        const manifestRes = await mods.manifest({
+          ...configured,
+          modResults: {
+            manifest: {
+              application: [
+                {
+                  $: {
+                    "android:name": ".MainApplication",
+                    "android:allowBackup": "true",
+                    "android:usesCleartextTraffic": "true",
+                  },
+                },
+              ],
+            },
+          },
+          modRequest: { platformProjectRoot: tmpAndroidRoot },
+        });
+        await mods.dangerous({
+          ...configured,
+          modResults: undefined,
+          modRequest: { platformProjectRoot: tmpAndroidRoot },
+        });
+        return { gradleRes, manifestRes };
+      };
+
+      // 1. Local debug build: main XML denies all cleartext, debug XML permits loopback only.
+      const localRun = await runMods({ allowDebugLoopbackCleartext: true });
+      expect(localRun.gradleRes.modResults).toContainEqual({
+        type: "property",
+        key: "expo.sqlite.useSQLCipher",
+        value: "true",
+      });
+      const appAttrs = localRun.manifestRes.modResults.manifest.application[0].$;
+      expect(appAttrs["android:allowBackup"]).toBe("false");
+      expect(appAttrs["android:fullBackupContent"]).toBe("@xml/tp_backup_rules");
+      expect(appAttrs["android:dataExtractionRules"]).toBe("@xml/tp_data_extraction_rules");
+      expect(appAttrs["android:networkSecurityConfig"]).toBe("@xml/tp_network_security_config");
+      expect(appAttrs["android:usesCleartextTraffic"]).toBeUndefined();
+
+      const mainNetCfg = fs.readFileSync(
+        path.join(tmpAndroidRoot, "app", "src", "main", "res", "xml", "tp_network_security_config.xml"),
+        "utf-8"
+      );
+      expect(mainNetCfg).toContain('cleartextTrafficPermitted="false"');
+      expect(mainNetCfg).not.toContain("127.0.0.1");
+
+      const debugNetCfgPath = path.join(
+        tmpAndroidRoot,
+        "app",
+        "src",
+        "debug",
+        "res",
+        "xml",
+        "tp_network_security_config.xml"
+      );
+      expect(fs.existsSync(debugNetCfgPath)).toBe(true);
+      const debugNetCfg = fs.readFileSync(debugNetCfgPath, "utf-8");
+      expect(debugNetCfg).toContain('cleartextTrafficPermitted="false"');
+      expect(debugNetCfg).toContain("127.0.0.1");
+      expect(debugNetCfg).toContain("localhost");
+
+      const scrubbedDebugManifest = fs.readFileSync(debugManifestPath, "utf-8");
+      expect(scrubbedDebugManifest).not.toContain("usesCleartextTraffic");
+
+      const cryptoKt = fs.readFileSync(
+        path.join(
+          tmpAndroidRoot,
+          "app",
+          "src",
+          "main",
+          "java",
+          "com",
+          "travelpartner",
+          "mobile",
+          "TravelPartnerCryptoModule.kt"
+        ),
+        "utf-8"
+      );
+      expect(cryptoKt).toContain('override fun getName(): String = "TravelPartnerCrypto"');
+      expect(cryptoKt).toContain("keyBytes?.fill(0)");
+      expect(cryptoKt).not.toContain("ClosureCrypto");
+
+      // 2. Non-local (staging/production) build: removes debug loopback overlay cleanly!
+      await runMods({ allowDebugLoopbackCleartext: false });
+      expect(fs.existsSync(debugNetCfgPath)).toBe(false);
+    } finally {
+      fs.rmSync(tmpAndroidRoot, { recursive: true, force: true });
+    }
+  });
+});
