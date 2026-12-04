@@ -232,8 +232,9 @@ export class AuthSessionManager {
 
     try {
       const tokens = await this.options.authClient.refreshSession(refreshToken);
-      await this.options.tokenStore.setAccessToken(tokens.accessToken);
+      // Persist rotated refresh_token first so a crash before setAccessToken never loses it.
       await this.options.tokenStore.setRefreshToken(tokens.refreshToken);
+      await this.options.tokenStore.setAccessToken(tokens.accessToken);
       return { status: "REFRESHED", tokens };
     } catch (error) {
       if (error instanceof AuthProviderError) {
@@ -257,13 +258,21 @@ export class AuthSessionManager {
    * 2. Immediately call `POST /api/v1/account/session-status` with the expired signed JWT.
    */
   private async handleTerminalRefreshRejection(): Promise<RefreshSessionOutcome> {
-    const knownCtx = await this.options.getKnownAccountContext();
-    const fallbackAccountId =
-      knownCtx?.accountId ?? (await this.options.tokenStore.getActiveAccountId()) ?? "unknown";
+    const knownCtx = await this.options.getKnownAccountContext().catch(() => null);
+    const storedAccountId = await this.options.tokenStore.getActiveAccountId().catch(() => null);
+    const candidateAccountId = knownCtx?.accountId ?? storedAccountId ?? "unknown";
+    const safeAccountId =
+      /^[A-Za-z0-9_-]{1,128}$/.test(candidateAccountId) && !candidateAccountId.startsWith("eyJ")
+        ? candidateAccountId
+        : "unknown";
+    const safeEpoch =
+      knownCtx && Number.isInteger(knownCtx.sessionEpoch) && knownCtx.sessionEpoch >= 1
+        ? knownCtx.sessionEpoch
+        : 1;
     const marker: AuthLockMarker = {
       state: "LOCKED_REAUTH_REQUIRED",
-      account_id: fallbackAccountId,
-      session_epoch: Math.max(1, knownCtx?.sessionEpoch ?? 1),
+      account_id: safeAccountId,
+      session_epoch: safeEpoch,
       locked_at_utc: this.nowIso(),
     };
     const nonceHex = await this.nonceFn();
@@ -378,9 +387,13 @@ export class AuthSessionManager {
 
     if (lockRead.locked) {
       if (lockRead.corrupt || !lockRead.marker || lockRead.marker.account_id === "unknown") {
-        // Corrupt or incomplete lock marker -> wipe prior account fail-safe before unlocking fresh session.
-        if (priorAccountId) {
-          await this.options.onWipeAccountData(priorAccountId, "REMOTE_SESSION_REVOKED");
+        // Corrupt or incomplete lock marker -> wipe both prior and target account fail-safe
+        // because local DB epoch cannot be verified.
+        const wipeTargets = [
+          ...new Set([priorAccountId, bootstrap.account_id].filter((v): v is string => Boolean(v))),
+        ];
+        for (const targetId of wipeTargets) {
+          await this.options.onWipeAccountData(targetId, "REMOTE_SESSION_REVOKED");
         }
         await clearAuthLockMarker(this.options.fileSystem);
         outcome = "WIPED_AND_REINITIALIZED";
@@ -391,22 +404,39 @@ export class AuthSessionManager {
         }
         await clearAuthLockMarker(this.options.fileSystem);
         outcome = "ACCOUNT_SWITCHED_AND_WIPED";
-      } else if (bootstrap.session_epoch > lockRead.marker.session_epoch) {
-        // Global revoke-all occurred while locked -> wipe stale local DB/vault before clean pull!
+      } else if (bootstrap.session_epoch !== lockRead.marker.session_epoch) {
+        // Epoch changed while locked (e.g. global revoke-all) -> wipe stale local DB/vault!
         await this.options.onWipeAccountData(
           lockRead.marker.account_id,
           "REMOTE_SESSION_REVOKED"
         );
         await clearAuthLockMarker(this.options.fileSystem);
-        outcome = "WIPED_EPOCH_ADVANCED";
+        outcome =
+          bootstrap.session_epoch > lockRead.marker.session_epoch
+            ? "WIPED_EPOCH_ADVANCED"
+            : "WIPED_AND_REINITIALIZED";
       } else {
-        // Matching (account_id, session_epoch) -> clear lock, unlock preserved encrypted DB!
+        // Exact matching (account_id, session_epoch) -> clear lock, unlock preserved encrypted DB!
         await clearAuthLockMarker(this.options.fileSystem);
         outcome = "UNLOCKED_PRESERVED_DRAFTS";
       }
     } else if (priorAccountId && priorAccountId !== bootstrap.account_id) {
       await this.options.onWipeAccountData(priorAccountId, "ACCOUNT_SWITCH");
       outcome = "ACCOUNT_SWITCHED_AND_WIPED";
+    } else {
+      const knownCtx = await this.options.getKnownAccountContext().catch(() => null);
+      if (
+        knownCtx &&
+        knownCtx.accountId === bootstrap.account_id &&
+        knownCtx.sessionEpoch !== bootstrap.session_epoch
+      ) {
+        // Global revoke-all occurred while device was offline-expired (REAUTH_REQUIRED).
+        await this.options.onWipeAccountData(bootstrap.account_id, "REMOTE_SESSION_REVOKED");
+        outcome =
+          bootstrap.session_epoch > knownCtx.sessionEpoch
+            ? "WIPED_EPOCH_ADVANCED"
+            : "WIPED_AND_REINITIALIZED";
+      }
     }
 
     await this.options.tokenStore.setAccessToken(params.tokens.accessToken);

@@ -902,7 +902,11 @@ export class SyncCoordinator {
     let detached = false;
 
     const handleTrigger = async (force: boolean, trigger: SyncTrigger): Promise<void> => {
-      if (detached || this.isOfflineFn()) {
+      if (
+        detached ||
+        this.isOfflineFn() ||
+        (await triggerOptions.connectivityMonitor.isCurrentlyOffline())
+      ) {
         return;
       }
       if (await this.options.authSessionManager.isProtectedDataLocked()) {
