@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-
 import { I18nextProvider } from "react-i18next";
 import { PaperProvider } from "react-native-paper";
 
-import HomeRoute from "../app/index";
+import HomeRoute from "../app/shell";
 import { AppProviders } from "@/bootstrap/providers";
 import { PRINCIPAL_QUERY_KEY } from "@/features/shell/authState";
 import { DiagnosticsScreen } from "@/features/shell/screens/DiagnosticsScreen";

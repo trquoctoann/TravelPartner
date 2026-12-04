@@ -476,6 +476,31 @@ export function AppProviders({
 
   const authSessionManagerRef = useRef<AuthSessionManager | null>(null);
 
+  const applySyncCycleResult = useCallback(
+    (result: SyncCycleResult): void => {
+      if (!mountedRef.current) {
+        return;
+      }
+      setLastSyncResult(result);
+      if (result.status === "REAUTH_REQUIRED") {
+        setAuthSyncState("REAUTH_REQUIRED");
+      } else if (result.status === "UPGRADE_REQUIRED") {
+        setProtocolState("UPGRADE_REQUIRED");
+      } else if (result.status === "OK") {
+        setAuthSyncState("AUTHENTICATED");
+        setProtocolState("OK");
+      }
+      if (
+        result.status !== "WIPED_SESSION_REVOKED" &&
+        result.status !== "LOCKED_REAUTH_REQUIRED" &&
+        result.status !== "STALE_SESSION"
+      ) {
+        void refreshLocalTrips().catch(() => undefined);
+      }
+    },
+    [refreshLocalTrips]
+  );
+
   const attachAccountRuntime = useCallback(
     async (opened: OpenedAccountStorage): Promise<SyncCoordinator> => {
       await closeActiveStorage();
@@ -504,25 +529,7 @@ export function AppProviders({
         connectivityMonitor,
         appState: AppState,
         onCycleComplete: (result) => {
-          if (!mountedRef.current) {
-            return;
-          }
-          setLastSyncResult(result);
-          if (result.status === "REAUTH_REQUIRED") {
-            setAuthSyncState("REAUTH_REQUIRED");
-          } else if (result.status === "UPGRADE_REQUIRED") {
-            setProtocolState("UPGRADE_REQUIRED");
-          } else if (result.status === "OK") {
-            setAuthSyncState("AUTHENTICATED");
-            setProtocolState("OK");
-          }
-          if (
-            result.status !== "WIPED_SESSION_REVOKED" &&
-            result.status !== "LOCKED_REAUTH_REQUIRED" &&
-            result.status !== "STALE_SESSION"
-          ) {
-            void refreshLocalTrips().catch(() => undefined);
-          }
+          applySyncCycleResult(result);
         },
       });
 
@@ -530,10 +537,10 @@ export function AppProviders({
     },
     [
       apiClient,
+      applySyncCycleResult,
       closeActiveStorage,
       connectivityMonitor,
       mintUuidV4,
-      refreshLocalTrips,
       sessionTokenStore,
     ]
   );
@@ -599,6 +606,7 @@ export function AppProviders({
         }
       },
       onAccountSessionReady: async ({ bootstrap, outcome }) => {
+        queryClient.clear();
         let storage = activeStorageRef.current;
         if (
           !storage ||
@@ -633,6 +641,7 @@ export function AppProviders({
     keyVault,
     mintNonceHex,
     openAccountStorage,
+    queryClient,
     refreshLocalTrips,
     sessionTokenStore,
     wipeAccountStorageOverride,
@@ -700,9 +709,28 @@ export function AppProviders({
       })
       .catch(() => undefined);
 
+    const appStateSub =
+      typeof AppState.addEventListener === "function"
+        ? AppState.addEventListener("change", (nextState) => {
+            if (!active || nextState !== "active" || isOfflineRef.current) {
+              return;
+            }
+            void authSessionManager
+              .isProtectedDataLocked()
+              .then((locked) => {
+                if (active && locked) {
+                  return authSessionManager.resolveLockedSessionStatus();
+                }
+                return undefined;
+              })
+              .catch(() => undefined);
+          })
+        : null;
+
     return () => {
       active = false;
       unsubscribe();
+      appStateSub?.remove();
     };
   }, [authSessionManager, connectivityMonitor, setIsOffline]);
 
@@ -746,15 +774,8 @@ export function AppProviders({
             }
             if (!isOfflineRef.current) {
               void coordinator.syncOnce({ trigger: "foreground" }).then((res) => {
-                if (active && mountedRef.current) {
-                  setLastSyncResult(res);
-                  if (
-                    res.status !== "WIPED_SESSION_REVOKED" &&
-                    res.status !== "LOCKED_REAUTH_REQUIRED" &&
-                    res.status !== "STALE_SESSION"
-                  ) {
-                    void refreshLocalTrips().catch(() => undefined);
-                  }
+                if (active) {
+                  applySyncCycleResult(res);
                 }
               });
             }
@@ -798,6 +819,7 @@ export function AppProviders({
       void localDb.close();
     };
   }, [
+    applySyncCycleResult,
     attachAccountRuntime,
     authSessionManager,
     clearInMemoryAccountViews,
