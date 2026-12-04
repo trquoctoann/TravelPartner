@@ -303,6 +303,8 @@ function main() {
 
   const gitState = readGitState();
   const startedAt = new Date().toISOString();
+  const packageJsonPath = path.join(MOBILE_ROOT, "package.json");
+  const originalPackageJson = fs.readFileSync(packageJsonPath);
 
   try {
     const expoCli = path.join(MOBILE_ROOT, "node_modules", "expo", "bin", "cli");
@@ -372,10 +374,9 @@ function main() {
     }
 
     const dexInfo = inspectBuiltApkDexSymbols(outApk);
-    const expectedLibEntry =
-      abiArg && abiArg !== "all"
-        ? `lib/${abiArg}/libexpo-sqlite.so`
-        : "lib/arm64-v8a/libexpo-sqlite.so";
+    const expectedAbi = abiArg && abiArg !== "all" ? abiArg : "arm64-v8a";
+    const expectedLibEntry = `lib/${expectedAbi}/libexpo-sqlite.so`;
+    const expectedCryptoLibEntry = `lib/${expectedAbi}/libcrypto.so`;
 
     const apkChecks = {
       badging_package_com_travelpartner_mobile: badging.includes(
@@ -394,6 +395,7 @@ function main() {
         "res/xml/tp_network_security_config.xml"
       ),
       has_native_expo_sqlite_so: apkEntries.includes(expectedLibEntry),
+      has_native_sqlcipher_libcrypto_so: apkEntries.includes(expectedCryptoLibEntry),
       has_embedded_js_bundle: apkEntries.includes("assets/index.android.bundle"),
       dex_has_travel_partner_crypto_module: Boolean(dexInfo.symbols?.TravelPartnerCryptoModule),
       dex_has_travel_partner_crypto_package: Boolean(dexInfo.symbols?.TravelPartnerCryptoPackage),
@@ -444,6 +446,7 @@ function main() {
       "has_tp_data_extraction_rules_xml",
       "has_tp_network_security_config_xml",
       "has_native_expo_sqlite_so",
+      "has_native_sqlcipher_libcrypto_so",
       "dex_has_travel_partner_crypto_module",
       "dex_has_travel_partner_crypto_package",
       "dex_has_expo_secure_store_module",
@@ -456,6 +459,15 @@ function main() {
       throw new Error(`Built production APK failed assertions: ${failedApkChecks.join(", ")}`);
     }
   } finally {
+    // Restore package.json if `expo prebuild` rewrote its android/ios scripts.
+    try {
+      const currentPackageJson = fs.readFileSync(packageJsonPath);
+      if (!currentPackageJson.equals(originalPackageJson)) {
+        fs.writeFileSync(packageJsonPath, originalPackageJson);
+      }
+    } catch (restoreErr) {
+      console.warn(`Warning: could not restore package.json: ${restoreErr.message}`);
+    }
     if (!keepAndroid && fs.existsSync(ANDROID_DIR)) {
       try {
         fs.rmSync(ANDROID_DIR, { recursive: true, force: true, maxRetries: 6, retryDelay: 500 });
