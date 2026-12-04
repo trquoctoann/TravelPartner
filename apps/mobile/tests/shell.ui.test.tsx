@@ -320,15 +320,49 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
     });
   }
 
+  function makeTestConfig(): {
+    environment: "local";
+    apiBaseUrl: string;
+    authBaseUrl: string;
+    authPublishableKey: string;
+    authRedirectUrl: string;
+    requestTimeoutMs: number;
+  } {
+    return {
+      environment: "local",
+      apiBaseUrl: "http://127.0.0.1:8000",
+      authBaseUrl: "http://127.0.0.1:8001/auth/v1",
+      authPublishableKey: "local-dev-publishable-key",
+      authRedirectUrl: "travelpartner://auth/callback",
+      requestTimeoutMs: 2000,
+    };
+  }
+
   function makeMockClient(opts: {
     status: () => Promise<BackendStatusSnapshot>;
     me: () => Promise<VerifiedPrincipal>;
   }): TravelPartnerApiClient {
+    const notUsed = async (): Promise<never> => {
+      throw new Error("Unexpected API call in shell UI test.");
+    };
     return {
       checkLiveness: async () => ({ status: "alive" }),
       checkReadiness: async () => ({ status: "ready" }),
       checkBackendStatus: jest.fn(opts.status),
       getCurrentPrincipal: jest.fn(opts.me),
+      bootstrapAccount: notUsed,
+      checkAccountSessionStatus: notUsed,
+      getCurrentAccount: notUsed,
+      updateCurrentAccount: notUsed,
+      listAccountSessions: notUsed,
+      revokeCurrentAccountSession: notUsed,
+      revokeAccountSession: notUsed,
+      revokeAllAccountSessions: notUsed,
+      listTrips: notUsed,
+      getTrip: notUsed,
+      executeSyncCommand: notUsed,
+      pullSyncChanges: notUsed,
+      getSyncSnapshot: notUsed,
     };
   }
 
@@ -365,11 +399,7 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
 
     const view = render(
       <AppProviders
-        config={{
-          environment: "local",
-          apiBaseUrl: "http://127.0.0.1:8000",
-          requestTimeoutMs: 2000,
-        }}
+        config={makeTestConfig()}
         queryClient={queryClient}
         apiClient={apiClient}
         tokenStore={tokenStore}
@@ -446,11 +476,7 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
 
     const view = render(
       <AppProviders
-        config={{
-          environment: "local",
-          apiBaseUrl: "http://127.0.0.1:8000",
-          requestTimeoutMs: 2000,
-        }}
+        config={makeTestConfig()}
         queryClient={queryClient}
         apiClient={apiClient}
         tokenStore={tokenStore}
@@ -498,11 +524,7 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
 
     const view = render(
       <AppProviders
-        config={{
-          environment: "local",
-          apiBaseUrl: "http://127.0.0.1:8000",
-          requestTimeoutMs: 2000,
-        }}
+        config={makeTestConfig()}
         apiClient={apiClient}
         tokenStore={new InMemoryTokenStore()}
         localDb={makeFakeLocalDb()}
@@ -556,11 +578,7 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
 
     const view = render(
       <AppProviders
-        config={{
-          environment: "local",
-          apiBaseUrl: "http://127.0.0.1:8000",
-          requestTimeoutMs: 2000,
-        }}
+        config={makeTestConfig()}
         apiClient={apiClient}
         tokenStore={new InMemoryTokenStore()}
         localDb={makeFakeLocalDb()}

@@ -45,8 +45,13 @@ describe("loadMobileConfig", () => {
     const prodCfg = loadMobileConfig({
       EXPO_PUBLIC_ENVIRONMENT: "production",
       EXPO_PUBLIC_API_BASE_URL: "https://api.travelpartner.example/",
+      EXPO_PUBLIC_AUTH_BASE_URL: "https://proj.supabase.co/auth/v1/",
+      EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY: "sb_publishable_example_key",
     });
     expect(prodCfg.apiBaseUrl).toBe("https://api.travelpartner.example");
+    expect(prodCfg.authBaseUrl).toBe("https://proj.supabase.co/auth/v1");
+    expect(prodCfg.authPublishableKey).toBe("sb_publishable_example_key");
+    expect(prodCfg.authRedirectUrl).toBe("travelpartner://auth/callback");
   });
 
   it("inlines EXPO_PUBLIC_* values under Expo production Babel transform", () => {
@@ -54,6 +59,9 @@ describe("loadMobileConfig", () => {
       NODE_ENV: process.env.NODE_ENV,
       EXPO_PUBLIC_ENVIRONMENT: process.env.EXPO_PUBLIC_ENVIRONMENT,
       EXPO_PUBLIC_API_BASE_URL: process.env.EXPO_PUBLIC_API_BASE_URL,
+      EXPO_PUBLIC_AUTH_BASE_URL: process.env.EXPO_PUBLIC_AUTH_BASE_URL,
+      EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY: process.env.EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY,
+      EXPO_PUBLIC_AUTH_REDIRECT_URL: process.env.EXPO_PUBLIC_AUTH_REDIRECT_URL,
       EXPO_PUBLIC_HTTP_TIMEOUT_MS: process.env.EXPO_PUBLIC_HTTP_TIMEOUT_MS,
     };
 
@@ -61,6 +69,9 @@ describe("loadMobileConfig", () => {
       process.env.NODE_ENV = "production";
       process.env.EXPO_PUBLIC_ENVIRONMENT = "production";
       process.env.EXPO_PUBLIC_API_BASE_URL = "https://api.travelpartner.example";
+      process.env.EXPO_PUBLIC_AUTH_BASE_URL = "https://proj.supabase.co/auth/v1";
+      process.env.EXPO_PUBLIC_AUTH_PUBLISHABLE_KEY = "sb_publishable_prod_key";
+      process.env.EXPO_PUBLIC_AUTH_REDIRECT_URL = "travelpartner://auth/callback";
       process.env.EXPO_PUBLIC_HTTP_TIMEOUT_MS = "8500";
 
       const configPath = path.resolve(__dirname, "..", "src", "bootstrap", "config.ts");
@@ -87,6 +98,9 @@ describe("loadMobileConfig", () => {
       expect(loadConfig()).toEqual({
         environment: "production",
         apiBaseUrl: "https://api.travelpartner.example",
+        authBaseUrl: "https://proj.supabase.co/auth/v1",
+        authPublishableKey: "sb_publishable_prod_key",
+        authRedirectUrl: "travelpartner://auth/callback",
         requestTimeoutMs: 8500,
       });
     } finally {

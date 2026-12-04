@@ -4,12 +4,37 @@ import type { components, paths } from "@contracts/generated/openapi";
 
 import type { TokenStore } from "../security/tokenStore";
 import {
+  type AccountProfileResponseDto,
+  type AccountSessionListResponseDto,
   ApiProblemError,
   ApiTransportError,
+  type BootstrapAccountRequestDto,
+  type BootstrapAccountResponseDto,
+  type ExecuteSyncCommandRequestDto,
+  isAccountProfilePayload,
+  isAccountSessionListPayload,
+  isBootstrapAccountPayload,
   isCurrentPrincipalPayload,
   isLivenessPayload,
   isReadinessPayload,
+  isRevokeAllSessionsPayload,
+  isRevokeSessionPayload,
+  isSessionStatusPayload,
+  isSyncChangesPayload,
+  isSyncCommandPayload,
+  isSyncSnapshotPayload,
+  isTripListPayload,
+  isTripPayload,
   mapErrorResponseToApiError,
+  type RevokeAllSessionsResponseDto,
+  type RevokeSessionResponseDto,
+  type SessionStatusResponseDto,
+  type SyncChangesResponseDto,
+  type SyncCommandResponseDto,
+  type SyncSnapshotResponseDto,
+  type TripListResponseDto,
+  type TripResponseDto,
+  type UpdateAccountRequestDto,
 } from "./errors";
 
 export interface VerifiedPrincipal {
@@ -27,6 +52,22 @@ export interface BackendStatusSnapshot {
   readonly transportError?: ApiTransportError;
 }
 
+export interface ListTripsQuery {
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
+export interface PullSyncChangesQuery {
+  readonly cursor?: string;
+  readonly controlCursor?: string;
+  readonly limit?: number;
+  readonly protocolVersion?: number;
+}
+
+export interface GetSyncSnapshotQuery {
+  readonly protocolVersion?: number;
+}
+
 export interface TravelPartnerApiClientOptions {
   readonly baseUrl: string;
   readonly tokenStore: TokenStore;
@@ -40,6 +81,23 @@ export interface TravelPartnerApiClient {
   checkReadiness(): Promise<{ status: "ready"; requestId?: string }>;
   checkBackendStatus(): Promise<BackendStatusSnapshot>;
   getCurrentPrincipal(): Promise<VerifiedPrincipal>;
+
+  // R1.0-B1 Accounts & Trusted Sessions
+  bootstrapAccount(body?: BootstrapAccountRequestDto): Promise<BootstrapAccountResponseDto>;
+  checkAccountSessionStatus(expiredAccessTokenOverride?: string): Promise<SessionStatusResponseDto>;
+  getCurrentAccount(): Promise<AccountProfileResponseDto>;
+  updateCurrentAccount(body: UpdateAccountRequestDto): Promise<AccountProfileResponseDto>;
+  listAccountSessions(): Promise<AccountSessionListResponseDto>;
+  revokeCurrentAccountSession(): Promise<RevokeSessionResponseDto>;
+  revokeAccountSession(sessionId: string): Promise<RevokeSessionResponseDto>;
+  revokeAllAccountSessions(): Promise<RevokeAllSessionsResponseDto>;
+
+  // R1.0-B2 Solo Trips & Authoritative Sync Protocol
+  listTrips(query?: ListTripsQuery): Promise<TripListResponseDto>;
+  getTrip(tripId: string): Promise<TripResponseDto>;
+  executeSyncCommand(body: ExecuteSyncCommandRequestDto): Promise<SyncCommandResponseDto>;
+  pullSyncChanges(query?: PullSyncChangesQuery): Promise<SyncChangesResponseDto>;
+  getSyncSnapshot(query?: GetSyncSnapshotQuery): Promise<SyncSnapshotResponseDto>;
 }
 
 const CORRELATION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -144,6 +202,16 @@ export function createTravelPartnerApiClient(
     fetch: timedFetch,
   });
 
+  async function buildAuthHeaders(tokenOverride?: string): Promise<Record<string, string>> {
+    const accessToken =
+      tokenOverride !== undefined ? tokenOverride.trim() : await options.tokenStore.getAccessToken();
+    const headers: Record<string, string> = {};
+    if (accessToken) {
+      headers.Authorization = `Bearer ${accessToken}`;
+    }
+    return headers;
+  }
+
   async function checkLiveness(): Promise<{ status: "alive"; requestId?: string }> {
     const { data, response } = await executeValidatedCall(
       () => client.GET("/health/live"),
@@ -217,12 +285,7 @@ export function createTravelPartnerApiClient(
   }
 
   async function getCurrentPrincipal(): Promise<VerifiedPrincipal> {
-    const accessToken = await options.tokenStore.getAccessToken();
-    const headers: Record<string, string> = {};
-    if (accessToken) {
-      headers.Authorization = `Bearer ${accessToken}`;
-    }
-
+    const headers = await buildAuthHeaders();
     const { data } = await executeValidatedCall(
       () => client.GET("/api/v1/me", { headers }),
       isCurrentPrincipalPayload,
@@ -231,10 +294,203 @@ export function createTravelPartnerApiClient(
     return mapPrincipalDto(data);
   }
 
+  async function bootstrapAccount(
+    body: BootstrapAccountRequestDto = {}
+  ): Promise<BootstrapAccountResponseDto> {
+    const headers = await buildAuthHeaders();
+    const { data } = await executeValidatedCall(
+      () => client.POST("/api/v1/account/bootstrap", { headers, body }),
+      isBootstrapAccountPayload,
+      "/api/v1/account/bootstrap"
+    );
+    return data;
+  }
+
+  async function checkAccountSessionStatus(
+    expiredAccessTokenOverride?: string
+  ): Promise<SessionStatusResponseDto> {
+    const headers = await buildAuthHeaders(expiredAccessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () => client.POST("/api/v1/account/session-status", { headers }),
+      isSessionStatusPayload,
+      "/api/v1/account/session-status"
+    );
+    return data;
+  }
+
+  async function getCurrentAccount(): Promise<AccountProfileResponseDto> {
+    const headers = await buildAuthHeaders();
+    const { data } = await executeValidatedCall(
+      () => client.GET("/api/v1/account", { headers }),
+      isAccountProfilePayload,
+      "/api/v1/account"
+    );
+    return data;
+  }
+
+  async function updateCurrentAccount(
+    body: UpdateAccountRequestDto
+  ): Promise<AccountProfileResponseDto> {
+    const headers = await buildAuthHeaders();
+    const { data } = await executeValidatedCall(
+      () => client.PATCH("/api/v1/account", { headers, body }),
+      isAccountProfilePayload,
+      "/api/v1/account"
+    );
+    return data;
+  }
+
+  async function listAccountSessions(): Promise<AccountSessionListResponseDto> {
+    const headers = await buildAuthHeaders();
+    const { data } = await executeValidatedCall(
+      () => client.GET("/api/v1/account/sessions", { headers }),
+      isAccountSessionListPayload,
+      "/api/v1/account/sessions"
+    );
+    return data;
+  }
+
+  async function revokeCurrentAccountSession(): Promise<RevokeSessionResponseDto> {
+    const headers = await buildAuthHeaders();
+    const { data } = await executeValidatedCall(
+      () => client.POST("/api/v1/account/sessions/current/revoke", { headers }),
+      isRevokeSessionPayload,
+      "/api/v1/account/sessions/current/revoke"
+    );
+    return data;
+  }
+
+  async function revokeAccountSession(sessionId: string): Promise<RevokeSessionResponseDto> {
+    const headers = await buildAuthHeaders();
+    const { data } = await executeValidatedCall(
+      () =>
+        client.POST("/api/v1/account/sessions/{session_id}/revoke", {
+          headers,
+          params: { path: { session_id: sessionId } },
+        }),
+      isRevokeSessionPayload,
+      "/api/v1/account/sessions/{session_id}/revoke"
+    );
+    return data;
+  }
+
+  async function revokeAllAccountSessions(): Promise<RevokeAllSessionsResponseDto> {
+    const headers = await buildAuthHeaders();
+    const { data } = await executeValidatedCall(
+      () => client.POST("/api/v1/account/sessions/revoke-all", { headers }),
+      isRevokeAllSessionsPayload,
+      "/api/v1/account/sessions/revoke-all"
+    );
+    return data;
+  }
+
+  async function listTrips(query?: ListTripsQuery): Promise<TripListResponseDto> {
+    const headers = await buildAuthHeaders();
+    const { data } = await executeValidatedCall(
+      () =>
+        client.GET("/api/v1/trips", {
+          headers,
+          params: {
+            query: {
+              ...(query?.limit !== undefined ? { limit: query.limit } : {}),
+              ...(query?.cursor !== undefined ? { cursor: query.cursor } : {}),
+            },
+          },
+        }),
+      isTripListPayload,
+      "/api/v1/trips"
+    );
+    return data;
+  }
+
+  async function getTrip(tripId: string): Promise<TripResponseDto> {
+    const headers = await buildAuthHeaders();
+    const { data } = await executeValidatedCall(
+      () =>
+        client.GET("/api/v1/trips/{trip_id}", {
+          headers,
+          params: { path: { trip_id: tripId } },
+        }),
+      isTripPayload,
+      "/api/v1/trips/{trip_id}"
+    );
+    return data;
+  }
+
+  async function executeSyncCommand(
+    body: ExecuteSyncCommandRequestDto
+  ): Promise<SyncCommandResponseDto> {
+    const headers = await buildAuthHeaders();
+    const { data } = await executeValidatedCall(
+      () => client.POST("/api/v1/sync/commands", { headers, body }),
+      isSyncCommandPayload,
+      "/api/v1/sync/commands"
+    );
+    return data;
+  }
+
+  async function pullSyncChanges(query?: PullSyncChangesQuery): Promise<SyncChangesResponseDto> {
+    const headers = await buildAuthHeaders();
+    const { data } = await executeValidatedCall(
+      () =>
+        client.GET("/api/v1/sync/changes", {
+          headers,
+          params: {
+            query: {
+              ...(query?.cursor !== undefined ? { cursor: query.cursor } : {}),
+              ...(query?.controlCursor !== undefined
+                ? { control_cursor: query.controlCursor }
+                : {}),
+              ...(query?.limit !== undefined ? { limit: query.limit } : {}),
+              ...(query?.protocolVersion !== undefined
+                ? { protocol_version: query.protocolVersion }
+                : {}),
+            },
+          },
+        }),
+      isSyncChangesPayload,
+      "/api/v1/sync/changes"
+    );
+    return data;
+  }
+
+  async function getSyncSnapshot(query?: GetSyncSnapshotQuery): Promise<SyncSnapshotResponseDto> {
+    const headers = await buildAuthHeaders();
+    const { data } = await executeValidatedCall(
+      () =>
+        client.GET("/api/v1/sync/snapshot", {
+          headers,
+          params: {
+            query: {
+              ...(query?.protocolVersion !== undefined
+                ? { protocol_version: query.protocolVersion }
+                : {}),
+            },
+          },
+        }),
+      isSyncSnapshotPayload,
+      "/api/v1/sync/snapshot"
+    );
+    return data;
+  }
+
   return {
     checkLiveness,
     checkReadiness,
     checkBackendStatus,
     getCurrentPrincipal,
+    bootstrapAccount,
+    checkAccountSessionStatus,
+    getCurrentAccount,
+    updateCurrentAccount,
+    listAccountSessions,
+    revokeCurrentAccountSession,
+    revokeAccountSession,
+    revokeAllAccountSessions,
+    listTrips,
+    getTrip,
+    executeSyncCommand,
+    pullSyncChanges,
+    getSyncSnapshot,
   };
 }
