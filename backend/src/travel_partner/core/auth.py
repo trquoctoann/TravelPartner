@@ -4,8 +4,9 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from travel_partner.core.errors import AppError, ErrorCode
 
@@ -52,6 +53,19 @@ def derive_external_identity_hash(issuer: str, subject: str) -> str:
     return f"ext:sha256:{digest}"
 
 
+def derive_external_session_hash(issuer: str, session_id: str) -> str:
+    """Derive a collision-free `sid:sha256:<hex>` key from verified `(issuer, session_id)`."""
+    clean_issuer = _validate_canonical_identity_part(issuer, field_name="issuer", max_length=None)
+    clean_session_id = _validate_canonical_identity_part(
+        session_id, field_name="session_id", max_length=None
+    )
+    encoded = json.dumps(
+        [clean_issuer, clean_session_id], separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    return f"sid:sha256:{digest}"
+
+
 def derive_actor_identity(principal: Principal) -> tuple[str, ActorType]:
     """Derive a collision-free canonical `(actor_id, actor_type)` pair from a verified Principal.
 
@@ -95,6 +109,9 @@ class Principal:
     scopes: frozenset[str] = frozenset()
     token_id: str | None = None
     internal_account_id: str | None = None
+    issued_at: datetime | None = None
+    session_id: str | None = None
+    token_role: str | None = None
 
     @property
     def external_identity(self) -> str:
@@ -113,14 +130,42 @@ class TokenVerifier(Protocol):
     async def verify(self, token: str) -> Principal: ...
 
 
+@runtime_checkable
+class ExpiredWindowTokenVerifier(TokenVerifier, Protocol):
+    """Verifier supporting bounded expired-token verification strictly for session-status checks."""
+
+    async def verify_allowing_expired(
+        self,
+        token: str,
+        *,
+        max_expired_seconds: int,
+    ) -> Principal: ...
+
+
 class UnconfiguredTokenVerifier:
     """Fail-closed verifier used when authentication is disabled in local development."""
 
-    async def verify(self, token: str) -> Principal:
-        _ = token
+    async def verify(
+        self,
+        token: str,
+        *,
+        allow_expired_within_seconds: int | None = None,
+    ) -> Principal:
+        _ = (token, allow_expired_within_seconds)
         raise AppError(
             code=ErrorCode.AUTH_NOT_CONFIGURED,
             detail="Authentication is not configured in this environment.",
+        )
+
+    async def verify_allowing_expired(
+        self,
+        token: str,
+        *,
+        max_expired_seconds: int,
+    ) -> Principal:
+        return await self.verify(
+            token,
+            allow_expired_within_seconds=max_expired_seconds,
         )
 
 

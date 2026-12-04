@@ -5,7 +5,7 @@ import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -116,6 +116,37 @@ def _parse_numeric_claim(value: Any) -> float | None:
     return numeric
 
 
+_DEFAULT_SESSION_ID_CLAIMS: tuple[str, ...] = ("session_id", "sid")
+
+
+def _parse_canonical_string_claim(value: Any) -> str | None:
+    if not isinstance(value, str) or not value or value != value.strip():
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return None
+    return value
+
+
+def _extract_session_id(claims: dict[str, Any], claim_names: tuple[str, ...]) -> str | None:
+    for claim_name in claim_names:
+        if claim_name not in claims or claims[claim_name] is None:
+            continue
+        return _parse_canonical_string_claim(claims[claim_name])
+    return None
+
+
+def _extract_issued_at(claims: dict[str, Any]) -> datetime | None:
+    if "iat" not in claims:
+        return None
+    iat_ts = _parse_numeric_claim(claims.get("iat"))
+    if iat_ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(iat_ts, tz=UTC)
+    except OverflowError, OSError, ValueError:
+        return None
+
+
 class JwksTokenVerifier:
     """Verifies asymmetric bearer JWTs against a trusted JWKS URL with TTL and bounded rotation."""
 
@@ -128,6 +159,7 @@ class JwksTokenVerifier:
         audience: Sequence[str],
         jwks_url: str,
         algorithms: Sequence[str],
+        session_id_claims: Sequence[str] = _DEFAULT_SESSION_ID_CLAIMS,
         jwks_ttl_seconds: int = 300,
         jwks_refresh_cooldown_seconds: int = 30,
         clock_skew_seconds: int = 30,
@@ -146,6 +178,15 @@ class JwksTokenVerifier:
             alg not in _SUPPORTED_ALGORITHMS for alg in resolved_algorithms
         ):
             raise ValueError("algorithms must be a non-empty subset of ES256 and RS256.")
+        resolved_session_id_claims = tuple(
+            cleaned
+            for raw in session_id_claims
+            if (cleaned := _parse_canonical_string_claim(raw)) is not None
+        )
+        if not resolved_session_id_claims or len(resolved_session_id_claims) != len(
+            tuple(session_id_claims)
+        ):
+            raise ValueError("session_id_claims must be a non-empty sequence of valid claim names.")
         if jwks_ttl_seconds < 1:
             raise ValueError("jwks_ttl_seconds must be positive.")
         if jwks_refresh_cooldown_seconds < 1:
@@ -161,6 +202,7 @@ class JwksTokenVerifier:
         self._audience = resolved_audience
         self._jwks_url = jwks_url
         self._algorithms = frozenset(resolved_algorithms)
+        self._session_id_claims = resolved_session_id_claims
         self._jwks_ttl = timedelta(seconds=jwks_ttl_seconds)
         self._refresh_cooldown = timedelta(seconds=jwks_refresh_cooldown_seconds)
         self._clock_skew_seconds = clock_skew_seconds
@@ -173,7 +215,30 @@ class JwksTokenVerifier:
         self._last_refresh_attempt_at: datetime | None = None
         self._last_failed_fetch_at: datetime | None = None
 
-    async def verify(self, token: str) -> Principal:
+    async def verify_allowing_expired(
+        self,
+        token: str,
+        *,
+        max_expired_seconds: int,
+    ) -> Principal:
+        return await self.verify(
+            token,
+            allow_expired_within_seconds=max_expired_seconds,
+        )
+
+    async def verify(
+        self,
+        token: str,
+        *,
+        allow_expired_within_seconds: int | None = None,
+    ) -> Principal:
+        if allow_expired_within_seconds is not None and (
+            isinstance(allow_expired_within_seconds, bool)
+            or not isinstance(allow_expired_within_seconds, int)
+            or allow_expired_within_seconds < 0
+        ):
+            raise ValueError("allow_expired_within_seconds must be a non-negative integer.")
+
         cleaned = token.strip()
         if not cleaned:
             raise _unauthenticated()
@@ -210,20 +275,22 @@ class JwksTokenVerifier:
                     "verify_signature": True,
                     "verify_iss": True,
                     "verify_aud": True,
-                    # Validate exp/nbf against the injected Clock for deterministic time semantics.
+                    # Validate exp/nbf/iat against injected Clock for deterministic time semantics.
                     "verify_exp": False,
                     "verify_nbf": False,
+                    "verify_iat": False,
                 },
             )
         except jwt.PyJWTError as exc:
             raise _unauthenticated() from exc
 
+        grace_seconds = 0 if allow_expired_within_seconds is None else allow_expired_within_seconds
         now_ts = self._clock.now().timestamp()
         exp_ts = _parse_numeric_claim(claims.get("exp"))
         if (
             exp_ts is None
-            or not math.isfinite(exp_ts + self._clock_skew_seconds)
-            or now_ts > exp_ts + self._clock_skew_seconds
+            or not math.isfinite(exp_ts + self._clock_skew_seconds + grace_seconds)
+            or now_ts > exp_ts + self._clock_skew_seconds + grace_seconds
         ):
             raise _unauthenticated()
 
@@ -234,6 +301,15 @@ class JwksTokenVerifier:
                 or not math.isfinite(nbf_ts)
                 or now_ts + self._clock_skew_seconds < nbf_ts
             ):
+                raise _unauthenticated()
+
+        issued_at: datetime | None = None
+        if "iat" in claims:
+            iat_ts = _parse_numeric_claim(claims.get("iat"))
+            if iat_ts is None or iat_ts > now_ts + self._clock_skew_seconds:
+                raise _unauthenticated()
+            issued_at = _extract_issued_at(claims)
+            if issued_at is None:
                 raise _unauthenticated()
 
         subject = claims.get("sub")
@@ -247,16 +323,18 @@ class JwksTokenVerifier:
         ):
             raise _unauthenticated()
 
-        raw_jti = claims.get("jti")
-        token_id = (
-            raw_jti if isinstance(raw_jti, str) and raw_jti and raw_jti == raw_jti.strip() else None
-        )
+        token_id = _parse_canonical_string_claim(claims.get("jti"))
+        session_id = _extract_session_id(claims, self._session_id_claims)
+        token_role = _parse_canonical_string_claim(claims.get("role"))
 
         return Principal(
             issuer=self._issuer,
             subject=subject,
             scopes=_extract_scopes(claims),
             token_id=token_id,
+            issued_at=issued_at,
+            session_id=session_id,
+            token_role=token_role,
         )
 
     async def _resolve_key(self, kid: str) -> _CachedJwkEntry | None:

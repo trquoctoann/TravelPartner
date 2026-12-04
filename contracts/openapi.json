@@ -1,6 +1,365 @@
 {
   "components": {
     "schemas": {
+      "AccountProfileResponse": {
+        "description": "Canonical profile representation for the authenticated account.",
+        "properties": {
+          "account_id": {
+            "description": "Immutable server-generated canonical account UUID.",
+            "format": "uuid",
+            "title": "Account Id",
+            "type": "string"
+          },
+          "created_at": {
+            "description": "UTC timestamp when the account was created.",
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "current_session_id": {
+            "description": "Server UUID of the caller's active session.",
+            "format": "uuid",
+            "title": "Current Session Id",
+            "type": "string"
+          },
+          "display_name": {
+            "description": "Trimmed Unicode account display name.",
+            "title": "Display Name",
+            "type": "string"
+          },
+          "home_timezone": {
+            "description": "Canonical IANA home timezone identifier.",
+            "title": "Home Timezone",
+            "type": "string"
+          },
+          "preferred_currency": {
+            "description": "Preferred ISO-4217 base currency code.",
+            "title": "Preferred Currency",
+            "type": "string"
+          },
+          "preferred_locale": {
+            "description": "Preferred UI locale.",
+            "title": "Preferred Locale",
+            "type": "string"
+          },
+          "session_epoch": {
+            "description": "Monotonic global revocation epoch.",
+            "minimum": 1.0,
+            "title": "Session Epoch",
+            "type": "integer"
+          },
+          "status": {
+            "description": "Current account lifecycle status.",
+            "enum": [
+              "ACTIVE",
+              "DELETION_PENDING",
+              "DELETED"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "UTC timestamp of the latest account update.",
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "description": "Optimistic concurrency version for profile updates.",
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "account_id",
+          "display_name",
+          "preferred_locale",
+          "preferred_currency",
+          "home_timezone",
+          "status",
+          "session_epoch",
+          "current_session_id",
+          "version",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "AccountProfileResponse",
+        "type": "object"
+      },
+      "AccountSessionListResponse": {
+        "description": "List of trusted sessions registered to the authenticated account.",
+        "properties": {
+          "sessions": {
+            "description": "Registered sessions ordered deterministically newest first.",
+            "items": {
+              "$ref": "#/components/schemas/AccountSessionResponse"
+            },
+            "title": "Sessions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "sessions"
+        ],
+        "title": "AccountSessionListResponse",
+        "type": "object"
+      },
+      "AccountSessionResponse": {
+        "description": "Public view of one registered trusted account session (never exposes session hash).",
+        "properties": {
+          "created_at": {
+            "description": "UTC timestamp when this session was created.",
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "device_id": {
+            "description": "Non-security client device installation identifier.",
+            "title": "Device Id",
+            "type": "string"
+          },
+          "device_label": {
+            "description": "Non-security Unicode device display label.",
+            "title": "Device Label",
+            "type": "string"
+          },
+          "id": {
+            "description": "Server UUID identifying this session.",
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "is_current": {
+            "description": "True if this row corresponds to the caller's JWT.",
+            "title": "Is Current",
+            "type": "boolean"
+          },
+          "last_seen_at": {
+            "description": "UTC timestamp when this session was last seen.",
+            "format": "date-time",
+            "title": "Last Seen At",
+            "type": "string"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "UTC timestamp when this session was revoked, if applicable.",
+            "title": "Revoked At"
+          },
+          "status": {
+            "description": "Current session status.",
+            "enum": [
+              "ACTIVE",
+              "REVOKED"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "device_id",
+          "device_label",
+          "status",
+          "is_current",
+          "last_seen_at",
+          "created_at"
+        ],
+        "title": "AccountSessionResponse",
+        "type": "object"
+      },
+      "BootstrapAccountRequest": {
+        "additionalProperties": false,
+        "description": "Strict payload for idempotent sign-in account bootstrap and trusted session registration.",
+        "properties": {
+          "device_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional non-security client device installation identifier.",
+            "title": "Device Id"
+          },
+          "device_label": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional non-security Unicode device display label.",
+            "title": "Device Label"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional initial Unicode display name used only on first account creation.",
+            "title": "Display Name"
+          },
+          "home_timezone": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional initial canonical IANA timezone identifier.",
+            "title": "Home Timezone"
+          },
+          "preferred_currency": {
+            "anyOf": [
+              {
+                "maxLength": 3,
+                "minLength": 3,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional initial ISO-4217 currency code from iso4217-subset/v1.",
+            "title": "Preferred Currency"
+          },
+          "preferred_locale": {
+            "anyOf": [
+              {
+                "maxLength": 16,
+                "minLength": 2,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional initial UI locale ('en' in R1).",
+            "title": "Preferred Locale"
+          }
+        },
+        "title": "BootstrapAccountRequest",
+        "type": "object"
+      },
+      "BootstrapAccountResponse": {
+        "description": "Account profile plus creation indicator returned by POST /api/v1/account/bootstrap.",
+        "properties": {
+          "account_id": {
+            "description": "Immutable server-generated canonical account UUID.",
+            "format": "uuid",
+            "title": "Account Id",
+            "type": "string"
+          },
+          "created": {
+            "description": "True when a new internal account row was provisioned.",
+            "title": "Created",
+            "type": "boolean"
+          },
+          "created_at": {
+            "description": "UTC timestamp when the account was created.",
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "current_session_id": {
+            "description": "Server UUID of the caller's active session.",
+            "format": "uuid",
+            "title": "Current Session Id",
+            "type": "string"
+          },
+          "display_name": {
+            "description": "Trimmed Unicode account display name.",
+            "title": "Display Name",
+            "type": "string"
+          },
+          "home_timezone": {
+            "description": "Canonical IANA home timezone identifier.",
+            "title": "Home Timezone",
+            "type": "string"
+          },
+          "preferred_currency": {
+            "description": "Preferred ISO-4217 base currency code.",
+            "title": "Preferred Currency",
+            "type": "string"
+          },
+          "preferred_locale": {
+            "description": "Preferred UI locale.",
+            "title": "Preferred Locale",
+            "type": "string"
+          },
+          "session_epoch": {
+            "description": "Monotonic global revocation epoch.",
+            "minimum": 1.0,
+            "title": "Session Epoch",
+            "type": "integer"
+          },
+          "status": {
+            "description": "Current account lifecycle status.",
+            "enum": [
+              "ACTIVE",
+              "DELETION_PENDING",
+              "DELETED"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "UTC timestamp of the latest account update.",
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "description": "Optimistic concurrency version for profile updates.",
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "account_id",
+          "display_name",
+          "preferred_locale",
+          "preferred_currency",
+          "home_timezone",
+          "status",
+          "session_epoch",
+          "current_session_id",
+          "version",
+          "created_at",
+          "updated_at",
+          "created"
+        ],
+        "title": "BootstrapAccountResponse",
+        "type": "object"
+      },
       "CurrentPrincipalResponse": {
         "description": "Minimal verified identity claims exposed by the foundation auth boundary.",
         "properties": {
@@ -59,6 +418,22 @@
             "title": "Detail",
             "type": "string"
           },
+          "entitlement_events": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Non-sensitive scope entitlement control events attached to 410 responses.",
+            "title": "Entitlement Events"
+          },
           "errors": {
             "anyOf": [
               {
@@ -79,15 +454,115 @@
             "title": "Instance",
             "type": "string"
           },
+          "max_offline_days": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Maximum offline command age in days when 409 SYNC_OPERATION_EXPIRED.",
+            "title": "Max Offline Days"
+          },
+          "min_retained_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Oldest retained sync cursor when 410 SYNC_CURSOR_EXPIRED.",
+            "title": "Min Retained Cursor"
+          },
+          "next_control_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Next entitlement control cursor attached to 410 responses.",
+            "title": "Next Control Cursor"
+          },
           "request_id": {
             "description": "Server-generated request identifier.",
             "title": "Request Id",
             "type": "string"
           },
+          "resync_required": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "True when the client must run a full snapshot resync.",
+            "title": "Resync Required"
+          },
+          "server_snapshot": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Authoritative non-sensitive server snapshot on 409 VERSION_CONFLICT.",
+            "title": "Server Snapshot"
+          },
+          "server_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Authoritative server entity version when status is 409 VERSION_CONFLICT.",
+            "title": "Server Version"
+          },
+          "session_revoked": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "True when the caller's signed session has been revoked.",
+            "title": "Session Revoked"
+          },
           "status": {
             "description": "HTTP status code for this occurrence.",
             "title": "Status",
             "type": "integer"
+          },
+          "supported_versions": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Supported sync protocol versions when 426 SYNC_PROTOCOL_UNSUPPORTED.",
+            "title": "Supported Versions"
           },
           "title": {
             "description": "Short human-readable summary of the problem type.",
@@ -125,6 +600,155 @@
           "status"
         ],
         "title": "ReadinessResponse",
+        "type": "object"
+      },
+      "RevokeAllSessionsResponse": {
+        "description": "Confirmation of account-wide global session revocation.",
+        "properties": {
+          "revoked_before_utc": {
+            "description": "UTC watermark at or before which all previously issued JWTs are revoked.",
+            "format": "date-time",
+            "title": "Revoked Before Utc",
+            "type": "string"
+          },
+          "revoked_count": {
+            "description": "Number of ACTIVE sessions transitioned.",
+            "minimum": 0.0,
+            "title": "Revoked Count",
+            "type": "integer"
+          },
+          "session_epoch": {
+            "description": "New monotonic account session epoch.",
+            "minimum": 1.0,
+            "title": "Session Epoch",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_epoch",
+          "revoked_count",
+          "revoked_before_utc"
+        ],
+        "title": "RevokeAllSessionsResponse",
+        "type": "object"
+      },
+      "RevokeSessionResponse": {
+        "description": "Confirmation of a single-session revocation.",
+        "properties": {
+          "revoked_at": {
+            "description": "UTC timestamp when revocation took effect.",
+            "format": "date-time",
+            "title": "Revoked At",
+            "type": "string"
+          },
+          "session_id": {
+            "description": "Revoked session UUID.",
+            "format": "uuid",
+            "title": "Session Id",
+            "type": "string"
+          },
+          "status": {
+            "const": "REVOKED",
+            "description": "Terminal revoked session status.",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "status",
+          "revoked_at"
+        ],
+        "title": "RevokeSessionResponse",
+        "type": "object"
+      },
+      "SessionStatusResponse": {
+        "description": "Zero-PII response returned strictly when a signed expired JWT is not revoked.",
+        "properties": {
+          "session_status": {
+            "const": "EXPIRED_NOT_REVOKED",
+            "description": "Confirms the account and session remain ACTIVE despite token expiration.",
+            "title": "Session Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_status"
+        ],
+        "title": "SessionStatusResponse",
+        "type": "object"
+      },
+      "UpdateAccountRequest": {
+        "additionalProperties": false,
+        "description": "Strict optimistic-concurrency patch payload for PATCH /api/v1/account.",
+        "properties": {
+          "display_name": {
+            "anyOf": [
+              {
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Updated trimmed Unicode display name.",
+            "title": "Display Name"
+          },
+          "expected_version": {
+            "description": "Expected current account profile version for optimistic concurrency.",
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "home_timezone": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Updated canonical IANA timezone identifier.",
+            "title": "Home Timezone"
+          },
+          "preferred_currency": {
+            "anyOf": [
+              {
+                "maxLength": 3,
+                "minLength": 3,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Updated ISO-4217 currency code from iso4217-subset/v1.",
+            "title": "Preferred Currency"
+          },
+          "preferred_locale": {
+            "anyOf": [
+              {
+                "maxLength": 16,
+                "minLength": 2,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Updated UI locale ('en' in R1).",
+            "title": "Preferred Locale"
+          }
+        },
+        "required": [
+          "expected_version"
+        ],
+        "title": "UpdateAccountRequest",
         "type": "object"
       },
       "ValidationIssue": {
@@ -169,6 +793,542 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/account": {
+      "get": {
+        "description": "Returns the caller's canonical account profile, session_epoch, and current session UUID after verifying an ACTIVE account and ACTIVE signed session.",
+        "operationId": "getCurrentAccount",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountProfileResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, inactive account, or scope."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Return authenticated account profile",
+        "tags": [
+          "Accounts"
+        ]
+      },
+      "patch": {
+        "description": "Updates display_name, preferred_currency, home_timezone, and/or preferred_locale using required expected_version optimistic concurrency.",
+        "operationId": "updateCurrentAccount",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAccountRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountProfileResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, inactive account, or scope."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Version conflict with server_version and server_snapshot extensions."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid JSON or field validation error."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Update authenticated account profile",
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
+    "/api/v1/account/bootstrap": {
+      "post": {
+        "description": "Idempotently resolves (issuer, subject) to an internal account and registers or refreshes the caller's trusted session bound strictly to the JWT's signed session_id/sid claim. Rejects revoked sessions with 401 SESSION_REVOKED.",
+        "operationId": "bootstrapAccount",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BootstrapAccountRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BootstrapAccountResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BootstrapAccountResponse"
+                }
+              }
+            },
+            "description": "New internal account and trusted session provisioned."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Missing/invalid Bearer token, missing signed session claim, or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient scopes or non-ACTIVE account."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid JSON or request payload validation failure."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Resolve or provision internal account and trusted session",
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
+    "/api/v1/account/session-status": {
+      "post": {
+        "description": "Read-only, zero-PII endpoint verifying JWKS signature, issuer, audience, and signed session_id/iat (tolerating exp up to 180 days past expiry strictly on this route) to distinguish revoked sessions (401 SESSION_REVOKED) from natural expiry.",
+        "operationId": "checkAccountSessionStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid/untrusted token or expired > 180d (UNAUTHENTICATED), or revoked/unknown session/account (SESSION_REVOKED)."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Check revocation status for an expired signed access token",
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
+    "/api/v1/account/sessions": {
+      "get": {
+        "description": "Returns registered sessions for the caller's account without exposing internal external_session_id_hash values.",
+        "operationId": "listAccountSessions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountSessionListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, inactive account, or scope."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List caller's trusted account sessions",
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
+    "/api/v1/account/sessions/current/revoke": {
+      "post": {
+        "description": "Marks the caller's currently authenticated signed session REVOKED and emits a transactional LOGOUT audit event.",
+        "operationId": "revokeCurrentAccountSession",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeSessionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or already revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, inactive account, or scope."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Revoke the caller's current signed session (logout)",
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
+    "/api/v1/account/sessions/revoke-all": {
+      "post": {
+        "description": "Increments session_epoch, sets session_revoked_before_utc to the current server timestamp, marks all ACTIVE sessions REVOKED, and emits an audit event.",
+        "operationId": "revokeAllAccountSessions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeAllSessionsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or already revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, inactive account, or scope."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Revoke all sessions for the authenticated account",
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
+    "/api/v1/account/sessions/{session_id}/revoke": {
+      "post": {
+        "description": "Marks the targeted owned session REVOKED and emits an audit event. Non-owned or missing session UUIDs return 404 NOT_FOUND for RLS concealment.",
+        "operationId": "revokeAccountSession",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeSessionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked caller session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, inactive account, or scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Session does not exist or is not owned by the caller."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid session_id UUID path parameter."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Revoke one owned account session by UUID",
+        "tags": [
+          "Accounts"
+        ]
+      }
+    },
     "/api/v1/me": {
       "get": {
         "description": "Verifies the caller Bearer JWT against the trusted JWKS configuration and returns minimal identity claims without exposing account lifecycle or membership policies.",

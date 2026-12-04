@@ -16,6 +16,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import Column, Integer, MetaData, String, Table, create_engine, insert, select, text
 from sqlalchemy.exc import ProgrammingError
 
+import travel_partner.modules.accounts.infrastructure.models  # noqa: F401
 from travel_partner.platform.database import (
     build_alembic_include_filters,
     create_async_db_engine,
@@ -82,6 +83,8 @@ async def test_alembic_migration_from_clean_state_and_readonly_version_table(
     assert "CREATE TABLE audit_events" in offline_up.stdout
     assert "CREATE TABLE outbox_messages" in offline_up.stdout
     assert "CREATE TABLE job_records" in offline_up.stdout
+    assert "CREATE TABLE accounts" in offline_up.stdout
+    assert "CREATE TABLE account_sessions" in offline_up.stdout
 
     offline_down = _run_alembic(migrator_db_url, "downgrade", "20261025_0002:base", "--sql")
     assert offline_down.returncode == 0, offline_down.stderr

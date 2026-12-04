@@ -6,6 +6,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import create_engine, pool
 
+import travel_partner.modules.accounts.infrastructure.models  # noqa: F401
 from travel_partner.bootstrap.config import load_migrator_settings
 from travel_partner.platform.database import (
     build_alembic_include_filters,

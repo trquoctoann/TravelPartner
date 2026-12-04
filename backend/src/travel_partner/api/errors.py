@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from travel_partner.core.errors import AppError, ErrorCode
+from travel_partner.core.errors import AppError, ErrorCode, validate_problem_extensions
 from travel_partner.platform.observability import get_request_id
 
 PROBLEM_MEDIA_TYPE = "application/problem+json"
@@ -26,6 +26,7 @@ _PRESERVED_PROTOCOL_HEADERS: frozenset[str] = frozenset(
 _STATUS_BY_CODE: dict[ErrorCode, int] = {
     ErrorCode.INVALID_HOST: 400,
     ErrorCode.UNAUTHENTICATED: 401,
+    ErrorCode.SESSION_REVOKED: 401,
     ErrorCode.FORBIDDEN: 403,
     ErrorCode.NOT_FOUND: 404,
     ErrorCode.METHOD_NOT_ALLOWED: 405,
@@ -33,9 +34,12 @@ _STATUS_BY_CODE: dict[ErrorCode, int] = {
     ErrorCode.REPREVIEW_REQUIRED: 409,
     ErrorCode.IDEMPOTENCY_MISMATCH: 409,
     ErrorCode.IDEMPOTENCY_IN_PROGRESS: 409,
+    ErrorCode.SYNC_OPERATION_EXPIRED: 409,
     ErrorCode.QUOTA_EXCEEDED: 409,
+    ErrorCode.SYNC_CURSOR_EXPIRED: 410,
     ErrorCode.PAYLOAD_TOO_LARGE: 413,
     ErrorCode.VALIDATION_ERROR: 422,
+    ErrorCode.SYNC_PROTOCOL_UNSUPPORTED: 426,
     ErrorCode.INTERNAL_ERROR: 500,
     ErrorCode.DEPENDENCY_UNAVAILABLE: 503,
     ErrorCode.READINESS_UNWIRED: 503,
@@ -45,6 +49,7 @@ _STATUS_BY_CODE: dict[ErrorCode, int] = {
 _TITLE_BY_CODE: dict[ErrorCode, str] = {
     ErrorCode.INVALID_HOST: "Invalid Host",
     ErrorCode.UNAUTHENTICATED: "Authentication Required",
+    ErrorCode.SESSION_REVOKED: "Session Revoked",
     ErrorCode.FORBIDDEN: "Forbidden",
     ErrorCode.NOT_FOUND: "Resource Not Found",
     ErrorCode.METHOD_NOT_ALLOWED: "Method Not Allowed",
@@ -52,9 +57,12 @@ _TITLE_BY_CODE: dict[ErrorCode, str] = {
     ErrorCode.REPREVIEW_REQUIRED: "Preview Refresh Required",
     ErrorCode.IDEMPOTENCY_MISMATCH: "Idempotency Conflict",
     ErrorCode.IDEMPOTENCY_IN_PROGRESS: "Operation In Progress",
+    ErrorCode.SYNC_OPERATION_EXPIRED: "Sync Operation Expired",
     ErrorCode.QUOTA_EXCEEDED: "Quota Exceeded",
+    ErrorCode.SYNC_CURSOR_EXPIRED: "Sync Cursor Expired",
     ErrorCode.PAYLOAD_TOO_LARGE: "Payload Too Large",
     ErrorCode.VALIDATION_ERROR: "Validation Failed",
+    ErrorCode.SYNC_PROTOCOL_UNSUPPORTED: "Sync Protocol Unsupported",
     ErrorCode.INTERNAL_ERROR: "Internal Server Error",
     ErrorCode.DEPENDENCY_UNAVAILABLE: "Service Unavailable",
     ErrorCode.READINESS_UNWIRED: "Readiness Checks Not Wired",
@@ -125,6 +133,42 @@ class ProblemDetails(BaseModel):
         default=None,
         description="Sanitized validation issues when status is 422.",
     )
+    session_revoked: bool | None = Field(
+        default=None,
+        description="True when the caller's signed session has been revoked.",
+    )
+    server_version: int | None = Field(
+        default=None,
+        description="Authoritative server entity version when status is 409 VERSION_CONFLICT.",
+    )
+    server_snapshot: dict[str, Any] | None = Field(
+        default=None,
+        description="Authoritative non-sensitive server snapshot on 409 VERSION_CONFLICT.",
+    )
+    max_offline_days: int | None = Field(
+        default=None,
+        description="Maximum offline command age in days when 409 SYNC_OPERATION_EXPIRED.",
+    )
+    min_retained_cursor: str | None = Field(
+        default=None,
+        description="Oldest retained sync cursor when 410 SYNC_CURSOR_EXPIRED.",
+    )
+    resync_required: bool | None = Field(
+        default=None,
+        description="True when the client must run a full snapshot resync.",
+    )
+    entitlement_events: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Non-sensitive scope entitlement control events attached to 410 responses.",
+    )
+    next_control_cursor: str | None = Field(
+        default=None,
+        description="Next entitlement control cursor attached to 410 responses.",
+    )
+    supported_versions: list[int] | None = Field(
+        default=None,
+        description="Supported sync protocol versions when 426 SYNC_PROTOCOL_UNSUPPORTED.",
+    )
 
 
 def problem_type_uri(code: ErrorCode | str) -> str:
@@ -152,9 +196,11 @@ def build_problem_details(
     status_code: int | None = None,
     title: str | None = None,
     errors: list[ValidationIssue] | None = None,
+    extensions: Mapping[str, Any] | None = None,
 ) -> ProblemDetails:
     resolved_status = status_code if status_code is not None else _STATUS_BY_CODE[code]
     resolved_title = title if title is not None else _TITLE_BY_CODE[code]
+    validated_extensions = validate_problem_extensions(extensions) or {}
     return ProblemDetails(
         type=problem_type_uri(code),
         title=resolved_title,
@@ -164,6 +210,7 @@ def build_problem_details(
         code=code.value,
         request_id=request_id,
         errors=errors,
+        **validated_extensions,
     )
 
 
@@ -185,6 +232,7 @@ def build_problem_response(
     status_code: int | None = None,
     title: str | None = None,
     errors: list[ValidationIssue] | None = None,
+    extensions: Mapping[str, Any] | None = None,
     headers: Mapping[str, str] | None = None,
 ) -> JSONResponse:
     problem = build_problem_details(
@@ -194,6 +242,7 @@ def build_problem_response(
         status_code=status_code,
         title=title,
         errors=errors,
+        extensions=extensions,
     )
     response_headers = _filter_protocol_headers(headers)
     response_headers["X-Request-ID"] = request_id
@@ -239,12 +288,26 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
         request_id = resolve_request_id(request)
         _record_error_code(request, exc.code)
+        issues = (
+            [
+                ValidationIssue(
+                    field=str(issue.get("field", "request")),
+                    code=str(issue.get("code", "invalid_value")),
+                    message=str(issue.get("message", "Invalid value.")),
+                )
+                for issue in exc.validation_issues
+            ]
+            if exc.validation_issues
+            else None
+        )
         return build_problem_response(
             code=exc.code,
             detail=exc.detail,
             request_id=request_id,
             status_code=exc.status_code,
             title=exc.title,
+            errors=issues,
+            extensions=exc.extensions,
             headers=exc.headers,
         )
 

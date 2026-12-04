@@ -9,6 +9,7 @@ from sqlalchemy import MetaData, create_engine, pool
 from sqlalchemy.types import NullType
 from tests.integration.spike_auth_data_01.prototype import GeometryPoint4326, SpikeBase
 
+import travel_partner.modules.accounts.infrastructure.models  # noqa: F401
 from travel_partner.bootstrap.config import load_migrator_settings
 from travel_partner.platform.database import (
     build_alembic_include_filters,

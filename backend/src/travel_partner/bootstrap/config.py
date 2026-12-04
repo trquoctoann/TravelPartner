@@ -429,6 +429,7 @@ class AppSettings(_RuntimeSharedSettings):
         AuthAlgorithm.ES256,
         AuthAlgorithm.RS256,
     )
+    auth_session_id_claims: Annotated[tuple[str, ...], NoDecode] = ("session_id", "sid")
     auth_jwks_ttl_seconds: int = Field(default=300, ge=1)
     auth_jwks_refresh_cooldown_seconds: int = Field(default=30, ge=1)
     auth_clock_skew_seconds: int = Field(default=30, ge=0, le=60)
@@ -456,7 +457,13 @@ class AppSettings(_RuntimeSharedSettings):
             return cleaned or None
         return value
 
-    @field_validator("cors_origins", "trusted_hosts", "auth_audience", mode="before")
+    @field_validator(
+        "cors_origins",
+        "trusted_hosts",
+        "auth_audience",
+        "auth_session_id_claims",
+        mode="before",
+    )
     @classmethod
     def _parse_str_tuple_fields(cls, value: Any) -> tuple[str, ...]:
         return _parse_string_sequence(value)
@@ -516,6 +523,14 @@ class AppSettings(_RuntimeSharedSettings):
 
         if not self.auth_algorithms:
             raise ValueError("TP_AUTH_ALGORITHMS must not be empty.")
+        if not self.auth_session_id_claims:
+            raise ValueError("TP_AUTH_SESSION_ID_CLAIMS must not be empty.")
+        for claim_name in self.auth_session_id_claims:
+            if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in claim_name):
+                raise ValueError(
+                    "TP_AUTH_SESSION_ID_CLAIMS entries must not contain whitespace or "
+                    "control characters."
+                )
 
         if is_deployed and not self.auth_enabled:
             raise ValueError("TP_AUTH_ENABLED must be true in staging and production.")
@@ -554,6 +569,7 @@ class AppSettings(_RuntimeSharedSettings):
             "database_url_configured": self.database_url is not None,
             "auth_enabled": self.auth_enabled,
             "auth_algorithms": [alg.value for alg in self.auth_algorithms],
+            "auth_session_id_claims": list(self.auth_session_id_claims),
             "storage_provider": self.storage_provider.value,
             "supabase_storage_key_configured": self.supabase_storage_key is not None,
             "s3_sse": self.s3_sse.value if self.storage_provider == StorageProvider.S3 else None,

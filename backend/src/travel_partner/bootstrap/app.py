@@ -28,13 +28,18 @@ from travel_partner.api.routes import (
 from travel_partner.bootstrap.config import AppSettings, Environment, load_app_settings
 from travel_partner.core.auth import (
     Authorizer,
-    DenyByDefaultAuthorizer,
     TokenVerifier,
     UnconfiguredTokenVerifier,
 )
 from travel_partner.core.clock import Clock, SystemUtcClock
 from travel_partner.core.ports import ReadinessChecker, UnwiredReadinessChecker
 from travel_partner.core.storage import ObjectStorage
+from travel_partner.modules.accounts.application.service import AccountsService
+from travel_partner.modules.accounts.domain.policies import R1PolicyAuthorizer
+from travel_partner.modules.accounts.infrastructure.repositories import (
+    SqlAlchemyAccountsUnitOfWorkFactory,
+)
+from travel_partner.modules.accounts.presentation.router import create_accounts_router
 from travel_partner.platform.database import (
     DatabaseReadinessChecker,
     create_async_db_engine,
@@ -67,6 +72,7 @@ class AppResources:
     metrics: ApiMetrics
     db_engine: AsyncEngine | None = None
     session_factory: async_sessionmaker[AsyncSession] | None = None
+    accounts_service: AccountsService | None = None
     closed: bool = False
 
 
@@ -101,6 +107,7 @@ def _build_token_verifier(
         audience=settings.auth_audience,
         jwks_url=settings.auth_jwks_url,
         algorithms=[alg.value for alg in settings.auth_algorithms],
+        session_id_claims=settings.auth_session_id_claims,
         jwks_ttl_seconds=settings.auth_jwks_ttl_seconds,
         jwks_refresh_cooldown_seconds=settings.auth_jwks_refresh_cooldown_seconds,
         clock_skew_seconds=settings.auth_clock_skew_seconds,
@@ -116,6 +123,7 @@ def create_app(
     readiness_checker: ReadinessChecker | None = None,
     token_verifier: TokenVerifier | None = None,
     authorizer: Authorizer | None = None,
+    accounts_service: AccountsService | None = None,
     object_storage: ObjectStorage | None = None,
     metrics: ApiMetrics | None = None,
     schema_manifest: SchemaManifest | None = None,
@@ -131,7 +139,7 @@ def create_app(
         log_file_backup_count=resolved_settings.log_file_backup_count,
     )
     resolved_clock = clock if clock is not None else SystemUtcClock()
-    resolved_authorizer = authorizer if authorizer is not None else DenyByDefaultAuthorizer()
+    resolved_authorizer = authorizer if authorizer is not None else R1PolicyAuthorizer()
     # Each FastAPI app owns an isolated CollectorRegistry to keep tests and instances independent.
     resolved_metrics = metrics if metrics is not None else ApiMetrics()
     client_factory = (
@@ -192,6 +200,19 @@ def create_app(
                     metric_observer=resolved_metrics.observe_provider_request,
                 )
             )
+            if accounts_service is not None:
+                active_accounts_service: AccountsService | None = accounts_service
+            elif session_factory is not None:
+                active_accounts_service = AccountsService(
+                    uow_factory=SqlAlchemyAccountsUnitOfWorkFactory(
+                        session_factory=session_factory,
+                        clock=resolved_clock,
+                    ),
+                    authorizer=resolved_authorizer,
+                    clock=resolved_clock,
+                )
+            else:
+                active_accounts_service = None
         except Exception:
             if db_engine is not None:
                 await db_engine.dispose()
@@ -209,6 +230,7 @@ def create_app(
             metrics=resolved_metrics,
             db_engine=db_engine,
             session_factory=session_factory,
+            accounts_service=active_accounts_service,
         )
         application.state.resources = resources
         application.state.readiness_checker = active_checker
@@ -216,6 +238,7 @@ def create_app(
         application.state.authorizer = resolved_authorizer
         application.state.object_storage = active_storage
         application.state.session_factory = session_factory
+        application.state.accounts_service = active_accounts_service
         log_event(
             logger,
             logging.INFO,
@@ -242,6 +265,7 @@ def create_app(
                         application.state.authorizer = None
                         application.state.object_storage = None
                         application.state.session_factory = None
+                        application.state.accounts_service = None
                         log_event(logger, logging.INFO, "app.stopped")
                         if resolved_settings.log_file_path is not None:
                             close_log_file_handlers(resolved_settings.log_file_path)
@@ -263,12 +287,14 @@ def create_app(
     app.state.authorizer = None
     app.state.object_storage = None
     app.state.session_factory = None
+    app.state.accounts_service = None
 
     register_exception_handlers(app)
     app.include_router(
         create_health_router(ready_timeout_seconds=resolved_settings.ready_timeout_seconds)
     )
     app.include_router(create_identity_router())
+    app.include_router(create_accounts_router())
     if resolved_settings.metrics_enabled:
         app.include_router(create_metrics_router())
 

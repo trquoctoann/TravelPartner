@@ -37,6 +37,17 @@ API_FORBIDDEN_IMPORTS = {
     "travel_partner.bootstrap",
 }
 
+MODULE_DOMAIN_FORBIDDEN_IMPORTS = CORE_FORBIDDEN_IMPORTS | {
+    "travel_partner.modules.accounts.application",
+    "travel_partner.modules.accounts.infrastructure",
+    "travel_partner.modules.accounts.presentation",
+}
+
+MODULE_APPLICATION_FORBIDDEN_IMPORTS = CORE_FORBIDDEN_IMPORTS | {
+    "travel_partner.modules.accounts.infrastructure",
+    "travel_partner.modules.accounts.presentation",
+}
+
 _TP_AWS_ENV_PREFIX = "TP_AWS_"
 FORBIDDEN_AWS_STATIC_KEYS = (
     f"{_TP_AWS_ENV_PREFIX}ACCESS_KEY_ID",
@@ -80,6 +91,40 @@ def test_api_layer_does_not_import_persistence_sdks_or_bootstrap() -> None:
             if _matches_forbidden(imported, API_FORBIDDEN_IMPORTS):
                 violations.append(f"{py_file.relative_to(SRC_ROOT)} imports {imported}")
     assert not violations, f"API dependency boundary violations: {violations}"
+
+
+def test_module_domain_and_application_layers_have_no_framework_or_outer_imports() -> None:
+    modules_dir = SRC_ROOT / "modules"
+    assert modules_dir.exists(), "Expected modular monolith packages under travel_partner/modules"
+
+    violations: list[str] = []
+    for module_dir in sorted(p for p in modules_dir.iterdir() if p.is_dir()):
+        domain_dir = module_dir / "domain"
+        if domain_dir.exists():
+            for py_file in sorted(domain_dir.rglob("*.py")):
+                for imported in sorted(_iter_imported_modules(py_file)):
+                    if _matches_forbidden(imported, MODULE_DOMAIN_FORBIDDEN_IMPORTS) or any(
+                        part in {"application", "infrastructure", "presentation"}
+                        for part in imported.split(".")
+                    ):
+                        violations.append(f"{py_file.relative_to(SRC_ROOT)} imports {imported}")
+
+        app_dir = module_dir / "application"
+        if app_dir.exists():
+            for py_file in sorted(app_dir.rglob("*.py")):
+                for imported in sorted(_iter_imported_modules(py_file)):
+                    if _matches_forbidden(imported, MODULE_APPLICATION_FORBIDDEN_IMPORTS) or any(
+                        part in {"infrastructure", "presentation"} for part in imported.split(".")
+                    ):
+                        violations.append(f"{py_file.relative_to(SRC_ROOT)} imports {imported}")
+
+    assert not violations, f"Module layer boundary violations: {violations}"
+
+    platform_models = SRC_ROOT / "platform" / "models.py"
+    for imported in sorted(_iter_imported_modules(platform_models)):
+        assert not _matches_forbidden(imported, {"travel_partner.modules"}), (
+            f"platform/models.py must stay decoupled from feature modules, found: {imported}"
+        )
 
 
 def test_no_static_aws_credential_keys_in_backend_source_or_templates() -> None:

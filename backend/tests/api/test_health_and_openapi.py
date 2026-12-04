@@ -162,20 +162,78 @@ def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
     assert text_a == text_b
 
     schema = json.loads(text_a)
-    assert set(schema["paths"].keys()) == {"/health/live", "/health/ready", "/api/v1/me"}
+    assert set(schema["paths"].keys()) == {
+        "/health/live",
+        "/health/ready",
+        "/api/v1/me",
+        "/api/v1/account",
+        "/api/v1/account/bootstrap",
+        "/api/v1/account/session-status",
+        "/api/v1/account/sessions",
+        "/api/v1/account/sessions/current/revoke",
+        "/api/v1/account/sessions/revoke-all",
+        "/api/v1/account/sessions/{session_id}/revoke",
+    }
     assert schema["paths"]["/health/live"]["get"]["operationId"] == "getLiveness"
     assert schema["paths"]["/health/ready"]["get"]["operationId"] == "getReadiness"
     assert schema["paths"]["/api/v1/me"]["get"]["operationId"] == "getCurrentPrincipal"
+    assert schema["paths"]["/api/v1/account"]["get"]["operationId"] == "getCurrentAccount"
+    assert schema["paths"]["/api/v1/account"]["patch"]["operationId"] == "updateCurrentAccount"
+    assert schema["paths"]["/api/v1/account/bootstrap"]["post"]["operationId"] == "bootstrapAccount"
+    assert (
+        schema["paths"]["/api/v1/account/session-status"]["post"]["operationId"]
+        == "checkAccountSessionStatus"
+    )
+    assert (
+        schema["paths"]["/api/v1/account/sessions"]["get"]["operationId"] == "listAccountSessions"
+    )
+    assert (
+        schema["paths"]["/api/v1/account/sessions/current/revoke"]["post"]["operationId"]
+        == "revokeCurrentAccountSession"
+    )
+    assert (
+        schema["paths"]["/api/v1/account/sessions/revoke-all"]["post"]["operationId"]
+        == "revokeAllAccountSessions"
+    )
+    assert (
+        schema["paths"]["/api/v1/account/sessions/{session_id}/revoke"]["post"]["operationId"]
+        == "revokeAccountSession"
+    )
     ready_503 = schema["paths"]["/health/ready"]["get"]["responses"]["503"]["content"]
     assert list(ready_503.keys()) == [PROBLEM_MEDIA_TYPE]
     me_401 = schema["paths"]["/api/v1/me"]["get"]["responses"]["401"]["content"]
     me_503 = schema["paths"]["/api/v1/me"]["get"]["responses"]["503"]["content"]
     assert list(me_401.keys()) == [PROBLEM_MEDIA_TYPE]
     assert list(me_503.keys()) == [PROBLEM_MEDIA_TYPE]
+    for path_key in (
+        "/api/v1/account",
+        "/api/v1/account/bootstrap",
+        "/api/v1/account/session-status",
+        "/api/v1/account/sessions",
+        "/api/v1/account/sessions/current/revoke",
+        "/api/v1/account/sessions/revoke-all",
+        "/api/v1/account/sessions/{session_id}/revoke",
+    ):
+        for op in schema["paths"][path_key].values():
+            for status_key, resp_obj in op["responses"].items():
+                if int(status_key) >= 400:
+                    assert list(resp_obj["content"].keys()) == [PROBLEM_MEDIA_TYPE]
     assert "BearerAuth" in schema["components"]["securitySchemes"]
     assert "CurrentPrincipalResponse" in schema["components"]["schemas"]
     assert "ProblemDetails" in schema["components"]["schemas"]
     assert "ValidationIssue" in schema["components"]["schemas"]
+    problem_props = set(schema["components"]["schemas"]["ProblemDetails"]["properties"].keys())
+    assert {
+        "session_revoked",
+        "server_version",
+        "server_snapshot",
+        "max_offline_days",
+        "min_retained_cursor",
+        "resync_required",
+        "entitlement_events",
+        "next_control_cursor",
+        "supported_versions",
+    }.issubset(problem_props)
 
     check_result = subprocess.run(  # noqa: S603
         [sys.executable, str(EXPORT_SCRIPT), "--check", "--output", str(CONTRACT_PATH)],

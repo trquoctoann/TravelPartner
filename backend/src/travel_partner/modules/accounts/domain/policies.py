@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+from travel_partner.core.auth import (
+    AuthorizationDecision,
+    AuthorizationRequest,
+    DenyByDefaultAuthorizer,
+    Principal,
+)
+
+_AUTHENTICATED_USER_ROLE = "authenticated"
+
+R1_DOMAIN_SCOPES: frozenset[str] = frozenset(
+    {
+        "account:read",
+        "account:write",
+        "trips:read",
+        "trips:write",
+    }
+)
+
+_OWNER_SCOPED_ACTION_REQUIREMENTS: dict[tuple[str, str], str] = {
+    ("account.read", "account"): "account:read",
+    ("account.update", "account"): "account:write",
+    ("account.sessions.list", "account_session"): "account:read",
+    ("account.sessions.revoke", "account_session"): "account:write",
+}
+
+
+def resolve_effective_scopes(principal: Principal) -> frozenset[str]:
+    """Deterministically resolve R1 domain scopes from verified JWT claims (fail-closed).
+
+    Rule 1: Explicit R1 domain scopes always win (so narrowed tokens such as `trips:read`
+            cannot escalate to writes even if `openid` or `role="authenticated"` is present).
+    Rule 2: Standard authenticated user tokens (`token_role == "authenticated"` from ordinary
+            Supabase Auth or `"openid"` in `scopes`) receive the full `R1_DOMAIN_SCOPES` set.
+    Rule 3: All other tokens (empty scopes, `anon`, unrecognized machine tokens) receive an
+            empty scope set and fail closed with 403 FORBIDDEN.
+    """
+    explicit = principal.scopes & R1_DOMAIN_SCOPES
+    if explicit:
+        return frozenset(explicit)
+    if principal.token_role == _AUTHENTICATED_USER_ROLE or "openid" in principal.scopes:
+        return R1_DOMAIN_SCOPES
+    return frozenset()
+
+
+class R1PolicyAuthorizer(DenyByDefaultAuthorizer):
+    """Fail-closed R1 authorization policy enforcing effective scopes and strict account ownership.
+
+    Subclasses DenyByDefaultAuthorizer so any unregistered (action, resource_type) delegates
+    directly to deny-by-default rejection.
+    """
+
+    async def authorize(self, request: AuthorizationRequest) -> AuthorizationDecision:
+        effective_scopes = resolve_effective_scopes(request.principal)
+
+        if (request.action, request.resource_type) == ("account.bootstrap", "account"):
+            if "account:write" not in effective_scopes:
+                return AuthorizationDecision(
+                    allowed=False,
+                    reason="Missing required account:write scope for account bootstrap.",
+                )
+            if (
+                request.owner_account_id is not None
+                and request.principal.internal_account_id != request.owner_account_id
+            ):
+                return AuthorizationDecision(
+                    allowed=False,
+                    reason="Account bootstrap target does not match caller account.",
+                )
+            return AuthorizationDecision(
+                allowed=True,
+                reason="Authenticated caller is permitted to bootstrap their own account.",
+            )
+
+        required_scope = _OWNER_SCOPED_ACTION_REQUIREMENTS.get(
+            (request.action, request.resource_type)
+        )
+        if required_scope is None:
+            return await super().authorize(request)
+
+        if required_scope not in effective_scopes:
+            return AuthorizationDecision(
+                allowed=False,
+                reason=f"Missing required scope {required_scope!r}.",
+            )
+
+        caller_account_id = request.principal.internal_account_id
+        if not caller_account_id:
+            return AuthorizationDecision(
+                allowed=False,
+                reason="Verified caller has no mapped internal account.",
+            )
+
+        if request.owner_account_id is None or request.owner_account_id != caller_account_id:
+            return AuthorizationDecision(
+                allowed=False,
+                reason="Caller does not own the requested resource.",
+            )
+
+        return AuthorizationDecision(
+            allowed=True,
+            reason="Verified owner with required scope is authorized.",
+        )
