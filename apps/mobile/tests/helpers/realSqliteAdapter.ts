@@ -45,6 +45,7 @@ export class RealSqliteBridgeAdapter implements EncryptedSqliteAdapter {
   >();
   private readonly exitPromise: Promise<void>;
   private nextId = 1;
+  private closing = false;
   private closed = false;
   private stderrChunks: string[] = [];
 
@@ -54,6 +55,12 @@ export class RealSqliteBridgeAdapter implements EncryptedSqliteAdapter {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       env: { ...process.env, PYTHONUTF8: "1" },
+    });
+
+    // Prevent uncaught Node.js stream `write EPIPE` events when a concurrent background sync
+    // races with `closeAsync()` / `SIGKILL` shutdown; callers receive the write callback rejection.
+    this.child.stdin.on("error", () => {
+      this.closed = true;
     });
 
     this.child.stderr.on("data", (chunk: Buffer) => {
@@ -101,7 +108,12 @@ export class RealSqliteBridgeAdapter implements EncryptedSqliteAdapter {
   }
 
   private send(op: string, sql = "", params: unknown[] = []): Promise<unknown> {
-    if (this.closed) {
+    if (
+      this.closed ||
+      (this.closing && op !== "close") ||
+      this.child.stdin.destroyed ||
+      !this.child.stdin.writable
+    ) {
       return Promise.reject(new Error("SQLite bridge adapter is already closed."));
     }
     const id = this.nextId++;
@@ -175,6 +187,7 @@ export class RealSqliteBridgeAdapter implements EncryptedSqliteAdapter {
   }
 
   async closeAsync(): Promise<void> {
+    this.closing = true;
     if (!this.closed) {
       try {
         await this.send("close");
