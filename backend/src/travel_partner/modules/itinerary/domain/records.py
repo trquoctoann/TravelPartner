@@ -1,0 +1,477 @@
+"""Pure-Python persisted aggregate records and canonical v2 sync DTOs for R1.1 Itinerary."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from travel_partner.modules.exploration.domain.entities import (
+    BookingStatus,
+    BookingTargetKind,
+    BoundaryKind,
+    BoundaryPoint,
+    BudgetBaselineStatus,
+    OvernightKind,
+    ScheduleFixity,
+    ScheduleItemStatus,
+    TransitOption,
+    TransitStatus,
+    TripState,
+)
+from travel_partner.modules.exploration.domain.records import (
+    boundary_to_dict,
+    transit_options_to_json,
+)
+from travel_partner.modules.itinerary.domain.entities import (
+    BookingRecord,
+    DayTripDestination,
+    InterLegTransit,
+    NeedsReviewEntry,
+    ScheduleItemRecord,
+    TripBoundaryTransit,
+    TripLeg,
+    TripPlan,
+)
+from travel_partner.modules.trips.domain.entities import format_utc_iso
+
+NeedsReviewSourceKind = Literal["HARD_BOOKING", "BOOKING", "TRANSIT", "DAY_TRIP", "SCHEDULE_ITEM"]
+NeedsReviewResolutionStatus = Literal["OPEN", "RESOLVED"]
+
+
+def bookings_to_json(bookings: tuple[BookingRecord, ...]) -> list[dict[str, Any]]:
+    return [
+        {
+            "booking_id": bk.booking_id,
+            "title": bk.title,
+            "is_hard_booking": bk.is_hard_booking,
+            "target_kind": bk.target_kind,
+            "target_id": bk.target_id,
+            "scheduled_day": bk.scheduled_day,
+            "status": bk.status,
+        }
+        for bk in bookings
+    ]
+
+
+def bookings_from_json(raw_list: list[dict[str, Any]]) -> tuple[BookingRecord, ...]:
+    result: list[BookingRecord] = []
+    for raw in raw_list:
+        tk_raw = str(raw["target_kind"])
+        tk: BookingTargetKind = (
+            "TRANSIT"
+            if tk_raw == "TRANSIT"
+            else (
+                "BOUNDARY_TRANSIT"
+                if tk_raw == "BOUNDARY_TRANSIT"
+                else ("DAY_TRIP" if tk_raw == "DAY_TRIP" else "LEG")
+            )
+        )
+        st_raw = str(raw.get("status", "ACTIVE"))
+        st: BookingStatus = "NEEDS_REVIEW" if st_raw == "NEEDS_REVIEW" else "ACTIVE"
+        day_raw = raw.get("scheduled_day")
+        result.append(
+            BookingRecord(
+                booking_id=str(raw["booking_id"]),
+                title=str(raw["title"]),
+                is_hard_booking=bool(raw["is_hard_booking"]),
+                target_kind=tk,
+                target_id=str(raw["target_id"]),
+                scheduled_day=int(day_raw) if day_raw is not None else None,
+                status=st,
+            )
+        )
+    return tuple(result)
+
+
+def schedule_items_to_json(items: tuple[ScheduleItemRecord, ...]) -> list[dict[str, Any]]:
+    return [
+        {
+            "item_id": it.item_id,
+            "leg_id": it.leg_id,
+            "day_trip_id": it.day_trip_id,
+            "title": it.title,
+            "day_index": it.day_index,
+            "start_minute": it.start_minute,
+            "end_minute": it.end_minute,
+            "fixity": it.fixity,
+            "booking_id": it.booking_id,
+            "place_id": it.place_id,
+            "participants": list(it.participants),
+            "status": it.status,
+        }
+        for it in items
+    ]
+
+
+def schedule_items_from_json(raw_list: list[dict[str, Any]]) -> tuple[ScheduleItemRecord, ...]:
+    result: list[ScheduleItemRecord] = []
+    for raw in raw_list:
+        fx_raw = str(raw.get("fixity", "FLEXIBLE"))
+        fixity: ScheduleFixity = (
+            "HARD_BOOKING"
+            if fx_raw == "HARD_BOOKING"
+            else ("PINNED" if fx_raw == "PINNED" else "FLEXIBLE")
+        )
+        st_raw = str(raw.get("status", "SCHEDULED"))
+        st: ScheduleItemStatus = (
+            "NEEDS_REVIEW"
+            if st_raw == "NEEDS_REVIEW"
+            else ("UNSCHEDULED" if st_raw == "UNSCHEDULED" else "SCHEDULED")
+        )
+        day_raw = raw.get("day_index")
+        result.append(
+            ScheduleItemRecord(
+                item_id=str(raw["item_id"]),
+                leg_id=str(raw["leg_id"]) if raw.get("leg_id") is not None else None,
+                day_trip_id=(
+                    str(raw["day_trip_id"]) if raw.get("day_trip_id") is not None else None
+                ),
+                title=str(raw["title"]),
+                day_index=int(day_raw) if day_raw is not None else None,
+                start_minute=int(raw["start_minute"]),
+                end_minute=int(raw["end_minute"]),
+                fixity=fixity,
+                booking_id=(str(raw["booking_id"]) if raw.get("booking_id") is not None else None),
+                place_id=str(raw["place_id"]) if raw.get("place_id") is not None else None,
+                participants=tuple(str(p) for p in raw.get("participants", ["owner"])),
+                status=st,
+            )
+        )
+    return tuple(result)
+
+
+@dataclass(frozen=True, slots=True)
+class StoredTripLeg:
+    id: UUID
+    plan_id: UUID
+    leg_key: str
+    position: int
+    city_code: str
+    country_code: str
+    timezone: str
+    start_day: int
+    end_day: int
+    nights: int
+    started: bool
+    estimated_minor: int | None
+    source_stop_key: str | None
+
+    def to_domain(self) -> TripLeg:
+        return TripLeg(
+            leg_id=self.leg_key,
+            city_code=self.city_code,
+            country_code=self.country_code,
+            timezone=self.timezone,
+            start_day=self.start_day,
+            end_day=self.end_day,
+            nights=self.nights,
+            started=self.started,
+            estimated_minor=self.estimated_minor,
+            source_stop_id=self.source_stop_key,
+        )
+
+    def to_sync_dto(self) -> dict[str, Any]:
+        return {
+            "leg_key": self.leg_key,
+            "position": self.position,
+            "city_code": self.city_code,
+            "country_code": self.country_code,
+            "timezone": self.timezone,
+            "start_day": self.start_day,
+            "end_day": self.end_day,
+            "nights": self.nights,
+            "requires_lodging": self.nights > 0,
+            "started": self.started,
+            "estimated_minor": (
+                str(self.estimated_minor) if self.estimated_minor is not None else None
+            ),
+            "source_stop_key": self.source_stop_key,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StoredInterLegTransit:
+    id: UUID
+    plan_id: UUID
+    transit_key: str
+    position: int
+    from_leg_key: str
+    to_leg_key: str
+    status: TransitStatus
+    options: tuple[TransitOption, ...]
+    selected_option_id: str | None
+    overnight_kind: OvernightKind
+    overnight_nights: int
+    departure_day: int | None
+    departure_minute_of_day: int | None
+    started: bool
+    estimated_minor: int | None
+    estimated_duration_minutes: int | None
+    included_in_main_ticket: bool
+
+    def to_domain(self) -> InterLegTransit:
+        return InterLegTransit(
+            transit_id=self.transit_key,
+            from_leg_id=self.from_leg_key,
+            to_leg_id=self.to_leg_key,
+            status=self.status,
+            options=self.options,
+            selected_option_id=self.selected_option_id,
+            overnight_kind=self.overnight_kind,
+            overnight_nights=self.overnight_nights,
+            departure_day=self.departure_day,
+            departure_minute_of_day=self.departure_minute_of_day,
+            started=self.started,
+            estimated_minor=self.estimated_minor,
+            estimated_duration_minutes=self.estimated_duration_minutes,
+            included_in_main_ticket=self.included_in_main_ticket,
+        )
+
+    def to_sync_dto(self) -> dict[str, Any]:
+        return {
+            "transit_key": self.transit_key,
+            "position": self.position,
+            "from_leg_key": self.from_leg_key,
+            "to_leg_key": self.to_leg_key,
+            "status": self.status,
+            "options": transit_options_to_json(self.options),
+            "selected_option_id": self.selected_option_id,
+            "overnight_kind": self.overnight_kind,
+            "overnight_nights": self.overnight_nights,
+            "departure_day": self.departure_day,
+            "departure_minute_of_day": self.departure_minute_of_day,
+            "started": self.started,
+            "estimated_minor": (
+                str(self.estimated_minor) if self.estimated_minor is not None else None
+            ),
+            "estimated_duration_minutes": self.estimated_duration_minutes,
+            "included_in_main_ticket": self.included_in_main_ticket,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StoredTripBoundaryTransit:
+    id: UUID
+    plan_id: UUID
+    boundary_key: str
+    boundary_kind: BoundaryKind
+    from_location_code: str
+    to_location_code: str
+    leg_key: str
+    status: TransitStatus
+    options: tuple[TransitOption, ...]
+    selected_option_id: str | None
+    departure_day: int | None
+
+    def to_domain(self) -> TripBoundaryTransit:
+        return TripBoundaryTransit(
+            boundary_transit_id=self.boundary_key,
+            boundary_kind=self.boundary_kind,
+            from_location_code=self.from_location_code,
+            to_location_code=self.to_location_code,
+            leg_id=self.leg_key,
+            status=self.status,
+            departure_day=self.departure_day,
+        )
+
+    def to_sync_dto(self) -> dict[str, Any]:
+        return {
+            "boundary_key": self.boundary_key,
+            "boundary_kind": self.boundary_kind,
+            "from_location_code": self.from_location_code,
+            "to_location_code": self.to_location_code,
+            "leg_key": self.leg_key,
+            "status": self.status,
+            "options": transit_options_to_json(self.options),
+            "selected_option_id": self.selected_option_id,
+            "departure_day": self.departure_day,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StoredDayTripDestination:
+    id: UUID
+    plan_id: UUID
+    day_trip_key: str
+    base_leg_key: str
+    city_code: str
+    country_code: str
+    scheduled_day: int | None
+    return_minute_of_day: int | None
+    place_ids: tuple[str, ...]
+    estimated_minor: int | None
+    notes: str
+
+    def to_domain(self) -> DayTripDestination:
+        return DayTripDestination(
+            day_trip_id=self.day_trip_key,
+            base_leg_id=self.base_leg_key,
+            city_code=self.city_code,
+            country_code=self.country_code,
+            scheduled_day=self.scheduled_day,
+            return_minute_of_day=self.return_minute_of_day,
+            place_ids=self.place_ids,
+            estimated_minor=self.estimated_minor,
+            notes=self.notes,
+        )
+
+    def to_sync_dto(self) -> dict[str, Any]:
+        return {
+            "day_trip_key": self.day_trip_key,
+            "base_leg_key": self.base_leg_key,
+            "city_code": self.city_code,
+            "country_code": self.country_code,
+            "scheduled_day": self.scheduled_day,
+            "return_minute_of_day": self.return_minute_of_day,
+            "place_ids": list(self.place_ids),
+            "estimated_minor": (
+                str(self.estimated_minor) if self.estimated_minor is not None else None
+            ),
+            "notes": self.notes,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StoredNeedsReviewEntry:
+    id: UUID
+    plan_id: UUID
+    entry_key: str
+    source_kind: NeedsReviewSourceKind
+    source_id: str
+    reason: str
+    original_target_id: str
+    resolution_status: NeedsReviewResolutionStatus
+    resolved_at: datetime | None
+
+    def to_domain(self) -> NeedsReviewEntry:
+        return NeedsReviewEntry(
+            entry_id=self.entry_key,
+            source_kind=self.source_kind,
+            source_id=self.source_id,
+            reason=self.reason,
+            original_target_id=self.original_target_id,
+        )
+
+    def to_sync_dto(self) -> dict[str, Any]:
+        return {
+            "entry_key": self.entry_key,
+            "source_kind": self.source_kind,
+            "source_id": self.source_id,
+            "reason": self.reason,
+            "original_target_id": self.original_target_id,
+            "resolution_status": self.resolution_status,
+            "resolved_at": (
+                format_utc_iso(self.resolved_at) if self.resolved_at is not None else None
+            ),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StoredTripPlan:
+    """Persisted structured TripPlan aggregate root."""
+
+    id: UUID
+    trip_id: UUID
+    scope_id: str
+    owner_account_id: UUID
+    plan_revision: int
+    plan_revision_id: str
+    rule_set_version: str
+    total_days: int
+    expected_travelers: int
+    start_boundary: BoundaryPoint | None
+    end_boundary: BoundaryPoint | None
+    day_budget_contexts: tuple[tuple[int, str], ...]
+    wishlist_place_ids: tuple[str, ...]
+    bookings: tuple[BookingRecord, ...]
+    schedule_items: tuple[ScheduleItemRecord, ...]
+    source_candidate_route_id: UUID | None
+    created_at: datetime
+    updated_at: datetime
+    legs: tuple[StoredTripLeg, ...] = ()
+    inter_leg_transits: tuple[StoredInterLegTransit, ...] = ()
+    boundary_transits: tuple[StoredTripBoundaryTransit, ...] = ()
+    day_trips: tuple[StoredDayTripDestination, ...] = ()
+    needs_review: tuple[StoredNeedsReviewEntry, ...] = ()
+
+    def to_domain(
+        self,
+        *,
+        trip_state: TripState = "PLANNING",
+        baseline_status: BudgetBaselineStatus = "UNSET",
+        baseline_minor: int | None = None,
+        forecast_revision: int = 1,
+    ) -> TripPlan:
+        return TripPlan(
+            plan_id=str(self.id),
+            plan_revision=self.plan_revision,
+            plan_revision_id=self.plan_revision_id,
+            trip_state=trip_state,
+            total_days=self.total_days,
+            expected_travelers=self.expected_travelers,
+            legs=tuple(leg.to_domain() for leg in sorted(self.legs, key=lambda x: x.position)),
+            inter_leg_transits=tuple(
+                tr.to_domain() for tr in sorted(self.inter_leg_transits, key=lambda x: x.position)
+            ),
+            boundary_transits=tuple(
+                bt.to_domain()
+                for bt in sorted(self.boundary_transits, key=lambda x: x.boundary_kind)
+            ),
+            day_trips=tuple(
+                dt.to_domain() for dt in sorted(self.day_trips, key=lambda x: x.day_trip_key)
+            ),
+            bookings=self.bookings,
+            schedule_items=self.schedule_items,
+            wishlist_place_ids=self.wishlist_place_ids,
+            needs_review=tuple(
+                nr.to_domain() for nr in sorted(self.needs_review, key=lambda x: x.entry_key)
+            ),
+            start_boundary=self.start_boundary,
+            end_boundary=self.end_boundary,
+            initial_target_budget_status=baseline_status,
+            initial_target_budget_minor=baseline_minor,
+            forecast_revision=forecast_revision,
+            source_candidate_route_id=(
+                str(self.source_candidate_route_id)
+                if self.source_candidate_route_id is not None
+                else None
+            ),
+            day_budget_contexts=tuple(sorted(self.day_budget_contexts)),
+        )
+
+    def to_sync_dto(self) -> dict[str, Any]:
+        ordered_legs = sorted(self.legs, key=lambda x: x.position)
+        ordered_transits = sorted(self.inter_leg_transits, key=lambda x: x.position)
+        ordered_boundaries = sorted(self.boundary_transits, key=lambda x: x.boundary_kind)
+        ordered_dts = sorted(self.day_trips, key=lambda x: x.day_trip_key)
+        ordered_nr = sorted(self.needs_review, key=lambda x: x.entry_key)
+        return {
+            "id": str(self.id),
+            "trip_id": str(self.trip_id),
+            "scope_id": self.scope_id,
+            "plan_revision": self.plan_revision,
+            "plan_revision_id": self.plan_revision_id,
+            "rule_set_version": self.rule_set_version,
+            "total_days": self.total_days,
+            "expected_travelers": self.expected_travelers,
+            "start_boundary": boundary_to_dict(self.start_boundary),
+            "end_boundary": boundary_to_dict(self.end_boundary),
+            "day_budget_contexts": [[d, sid] for d, sid in sorted(self.day_budget_contexts)],
+            "wishlist_place_ids": list(self.wishlist_place_ids),
+            "bookings": bookings_to_json(self.bookings),
+            "schedule_items": schedule_items_to_json(self.schedule_items),
+            "source_candidate_route_id": (
+                str(self.source_candidate_route_id)
+                if self.source_candidate_route_id is not None
+                else None
+            ),
+            "legs": [leg.to_sync_dto() for leg in ordered_legs],
+            "inter_leg_transits": [tr.to_sync_dto() for tr in ordered_transits],
+            "boundary_transits": [bt.to_sync_dto() for bt in ordered_boundaries],
+            "day_trips": [dt.to_sync_dto() for dt in ordered_dts],
+            "needs_review": [nr.to_sync_dto() for nr in ordered_nr],
+            "created_at": format_utc_iso(self.created_at),
+            "updated_at": format_utc_iso(self.updated_at),
+        }

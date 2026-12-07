@@ -9,6 +9,9 @@ from sqlalchemy import create_engine, pool
 from sqlalchemy.types import NullType
 
 import travel_partner.modules.accounts.infrastructure.models
+import travel_partner.modules.exploration.infrastructure.models
+import travel_partner.modules.finance.infrastructure.models
+import travel_partner.modules.itinerary.infrastructure.models
 import travel_partner.modules.sync.infrastructure.models
 import travel_partner.modules.trips.infrastructure.models  # noqa: F401
 from travel_partner.bootstrap.config import load_migrator_settings

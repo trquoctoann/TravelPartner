@@ -73,7 +73,11 @@ class SyncChangeModel(Base):
 
     __tablename__ = "sync_changes"
     __table_args__ = (
-        CheckConstraint("entity_type IN ('trip')", name="entity_type"),
+        CheckConstraint(
+            "entity_type IN ('trip', 'candidate_route', 'trip_plan', "
+            "'trip_budget', 'place', 'wishlist_item')",
+            name="entity_type",
+        ),
         CheckConstraint("change_type IN ('UPSERT', 'TOMBSTONE')", name="type"),
         CheckConstraint("entity_version >= 1", name="version"),
         Index("ix_sync_changes_commit_seq", "commit_xid", "change_seq"),
