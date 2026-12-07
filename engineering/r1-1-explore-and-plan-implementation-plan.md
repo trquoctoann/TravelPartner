@@ -3,7 +3,7 @@
 | Attribute | Value |
 | --- | --- |
 | Milestone / Target | **`R1.1 Explore & Plan`** (multi-leg route exploration, comparison, finalization, structured trip planning, budget baseline/forecast, and places/wishlist on top of accepted `R1.0`) |
-| Document Status | **Revised (`v1.1`, `2026-12-07`) — Closed all 4 P2 and 2 P3 `R1.1-B0` review findings; Ready for `R1.1-B0` Sign-Off & `R1.1-B1` Pure Domain-Kernel Promotion** *(protocol `v2` sync wire details and native MapLibre SDK integration explicitly gated to their target batches)* |
+| Document Status | **In Execution (`v1.2`, `2026-12-07`) — `R1.1-B0` (`34efbf6`) & `R1.1-B1` (`5df64c2`) Accepted Locally; Sync `v2` Contract Locked ([sync-v2-contract.md](sync-v2-contract.md)) for `R1.1-B2` Implementation** *(native MapLibre SDK integration remains explicitly gated to pre-`R1.1-B7`)* |
 | Accepted `R1.0` Baseline | **`ab72091`** ([R1.0 Walking Skeleton Plan](r1-0-walking-skeleton-plan.md), [R1.0 Verification Evidence](r1-0-walking-skeleton-evidence.md)) |
 | Foundation & Gate A Baselines | `BASE-READY` (`a384cc6`, [base-ready-evidence.md](base-ready-evidence.md)), [ADR-002 (Accepted)](adr/002-mobile-native-architecture-and-local-storage.md), [ADR-003 (Accepted)](adr/003-postgres-rls-and-data-access.md), [ADR-004 (Accepted)](adr/004-sync-protocol-and-offline-engine.md), [ADR-005 (Accepted)](adr/005-route-time-and-money-invariants.md), [ADR-006 (Accepted)](adr/006-offline-security-and-private-vault-storage.md) |
 | `R1.1` Pre-Slice Discovery | `MAP-01` — [MAP-01 Discovery Evidence](spikes/map-01-evidence.md), [ADR-008 (Proposed)](adr/008-map-geocoding-routing-and-fallback.md); `ROUTE-01` / `TIME-01` — [Evidence](spikes/route-01-time-01-evidence.md); `MONEY-01` — [Evidence](spikes/money-01-evidence.md) |
@@ -260,7 +260,9 @@ To deliver user-visible end-to-end value earliest without Big-Bang integration:
 - [x] **`MAP-01` Completed Within 1-Day Timebox**: Live Vietnam + international probes (`13/13` forward, `2/2` reverse, `3/3` OSRM routes, OpenFreeMap style) and licensing/caching/cost comparison documented in [map-01-evidence.md](spikes/map-01-evidence.md) with `$0` spend.
 - [x] **`ADR-008` Authored & Revised (`v1.1`)**: [008-map-geocoding-routing-and-fallback.md](adr/008-map-geocoding-routing-and-fallback.md) proposes adapter ports, Geoapify + zero-key dev + Haversine/manual fallback, and list-first core with explicitly gated MapLibre + OpenFreeMap.
 - [x] **All Six Core `R1.1` Domain Invariants Locked**: `N -> N - 1`, 0-night/Day-Trip/Waypoint distinctions, Estimate vs Booking/Actual separation, Finalization baseline/forecast semantics, Two-Phase Preview/Apply data preservation (both `CandidateRoute` and `TripPlan`), and Solo offline `RepreviewRequired` draft preservation.
-- [ ] **Owner / Reviewer Sign-Off on `v2` Sync Wire / Multi-Entity Protocol (`R1.1-B2`–`B5`) and Native Map SDK Gate (`R1.1-B7`)** *(does not block authorized `R1.1-B1` pure domain-kernel promotion)*.
+- [x] **`R1.1-B1` Pure Domain-Kernel Promotion Accepted (`5df64c2`)**: `ROUTE-01`, `TIME-01`, `MONEY-01` pure backend kernels, Hermes-safe mobile TypeScript mirrors, and shared `contracts/conformance/` fixtures verified (`269` backend tests + `11` mobile conformance suites + destination/boundary/HardBooking regressions).
+- [x] **Sync `v2` Wire & Multi-Entity Contract Published**: [sync-v2-contract.md](sync-v2-contract.md) locks `protocol_version in {1, 2}`, `v2:<xid>:<seq>` cursor silent-skip guard (`410`), multi-entity `affected_entities` & `server_bundle`, zero-PII replay hydration, and `v2` JCS snapshot checksum for `R1.1-B2`–`R1.1-B5`.
+- [ ] **Native Map SDK Gate (`R1.1-B7`)**: Pre-`R1.1-B7` SDK compatibility decision remains open (does not block `R1.1-B2`–`R1.1-B6`).
 
 ### 6.4. Genuine Unresolved Decisions Requiring Owner Confirmation Before `R1.1-B1` / `R1.1-B4`
 
