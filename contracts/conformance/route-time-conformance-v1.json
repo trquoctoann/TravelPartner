@@ -1,0 +1,2795 @@
+{
+  "fixture_version": "route-time-conformance/v1",
+  "jcs_preview_hash_vectors": [
+    {
+      "name": "unicode-and-unsorted-keys",
+      "payload": {
+        "rule_set_version": "route-rules/v1",
+        "base_plan_revision": 3,
+        "command": {
+          "type": "InsertTripLeg",
+          "insert_index": 1,
+          "city_label": "Đà Nẵng / 東京",
+          "nights": 2,
+          "keep_hard_bookings": true,
+          "optional_note": null
+        }
+      },
+      "expected_jcs": "{\"base_plan_revision\":3,\"command\":{\"city_label\":\"Đà Nẵng / 東京\",\"insert_index\":1,\"keep_hard_bookings\":true,\"nights\":2,\"optional_note\":null,\"type\":\"InsertTripLeg\"},\"rule_set_version\":\"route-rules/v1\"}",
+      "expected_sha256": "169ade307835c752a85a35db16575c9a43807ce88f4466601a8aebf1916d7c82"
+    }
+  ],
+  "route_validation_vectors": [
+    {
+      "name": "valid-zero-night-stop-with-day-trip",
+      "route": {
+        "route_id": "vec-kamakura",
+        "route_revision": 1,
+        "total_days": 5,
+        "expected_travelers": 2,
+        "main_stops": [
+          {
+            "stop_id": "tyo",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 2,
+            "estimated_minor": 80000
+          },
+          {
+            "stop_id": "kam",
+            "city_code": "KAMAKURA",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 0,
+            "estimated_minor": 5000
+          },
+          {
+            "stop_id": "kyo",
+            "city_code": "KYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 2,
+            "estimated_minor": 70000
+          }
+        ],
+        "transits": [
+          {
+            "transit_id": "t1",
+            "from_stop_id": "tyo",
+            "to_stop_id": "kam",
+            "status": "SPECIFIED",
+            "estimated_minor": 1000,
+            "estimated_duration_minutes": 60,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "t2",
+            "from_stop_id": "kam",
+            "to_stop_id": "kyo",
+            "status": "SPECIFIED",
+            "estimated_minor": 13000,
+            "estimated_duration_minutes": 150,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          }
+        ],
+        "day_trips": [
+          {
+            "day_trip_id": "dt-nikko",
+            "base_stop_id": "tyo",
+            "city_code": "NIKKO",
+            "country_code": "JP",
+            "estimated_minor": 6000
+          }
+        ],
+        "day_budget_contexts": [
+          [
+            1,
+            "tyo"
+          ],
+          [
+            2,
+            "tyo"
+          ],
+          [
+            3,
+            "kam"
+          ],
+          [
+            4,
+            "kyo"
+          ],
+          [
+            5,
+            "kyo"
+          ]
+        ],
+        "start_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "end_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        }
+      },
+      "expected": {
+        "is_structurally_valid": true,
+        "is_complete_for_standard_finalize": true,
+        "estimate_status": "COMPLETE",
+        "distinct_countries": [
+          "JP"
+        ],
+        "country_reentry_warnings": [],
+        "total_allocated_nights": 4,
+        "expected_nights": 4
+      }
+    },
+    {
+      "name": "adjacent-duplicate-city-rejected",
+      "route": {
+        "route_id": "vec-adj-dup",
+        "route_revision": 1,
+        "total_days": 4,
+        "expected_travelers": 1,
+        "main_stops": [
+          {
+            "stop_id": "t1",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 2,
+            "estimated_minor": 50000
+          },
+          {
+            "stop_id": "t2",
+            "city_code": "tyo",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 1,
+            "estimated_minor": 50000
+          }
+        ],
+        "transits": [
+          {
+            "transit_id": "tr1",
+            "from_stop_id": "t1",
+            "to_stop_id": "t2",
+            "status": "SPECIFIED",
+            "estimated_minor": 0,
+            "estimated_duration_minutes": 20,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          }
+        ],
+        "day_trips": [],
+        "day_budget_contexts": [
+          [
+            1,
+            "t1"
+          ],
+          [
+            2,
+            "t1"
+          ],
+          [
+            3,
+            "t2"
+          ],
+          [
+            4,
+            "t2"
+          ]
+        ],
+        "start_boundary": {
+          "location_code": "TYO",
+          "country_code": "JP",
+          "timezone": "Asia/Tokyo"
+        },
+        "end_boundary": {
+          "location_code": "TYO",
+          "country_code": "JP",
+          "timezone": "Asia/Tokyo"
+        }
+      },
+      "expected": {
+        "is_structurally_valid": false,
+        "is_complete_for_standard_finalize": false,
+        "estimate_status": "INCOMPLETE_ESTIMATE",
+        "required_structural_error_prefixes": [
+          "ADJACENT_DUPLICATE_CITY"
+        ]
+      }
+    },
+    {
+      "name": "country-reentry-and-known-route-incomplete-estimate",
+      "route": {
+        "route_id": "vec-reentry-known",
+        "route_revision": 1,
+        "total_days": 6,
+        "expected_travelers": 2,
+        "main_stops": [
+          {
+            "stop_id": "tyo",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 2,
+            "estimated_minor": null
+          },
+          {
+            "stop_id": "sel",
+            "city_code": "SEL",
+            "country_code": "KR",
+            "timezone": "Asia/Seoul",
+            "nights": 2,
+            "estimated_minor": null
+          },
+          {
+            "stop_id": "osa",
+            "city_code": "OSA",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 1,
+            "estimated_minor": null
+          }
+        ],
+        "transits": [
+          {
+            "transit_id": "t1",
+            "from_stop_id": "tyo",
+            "to_stop_id": "sel",
+            "status": "UNSPECIFIED",
+            "estimated_minor": null,
+            "estimated_duration_minutes": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "t2",
+            "from_stop_id": "sel",
+            "to_stop_id": "osa",
+            "status": "UNSPECIFIED",
+            "estimated_minor": null,
+            "estimated_duration_minutes": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          }
+        ],
+        "day_trips": [],
+        "day_budget_contexts": [],
+        "start_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "end_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        }
+      },
+      "expected": {
+        "is_structurally_valid": true,
+        "is_complete_for_standard_finalize": false,
+        "estimate_status": "INCOMPLETE_ESTIMATE",
+        "distinct_countries": [
+          "JP",
+          "KR"
+        ],
+        "country_reentry_warnings": [
+          "JP"
+        ],
+        "total_allocated_nights": 5,
+        "expected_nights": 5
+      }
+    },
+    {
+      "name": "unknown-selected-option-with-empty-options-rejected",
+      "route": {
+        "route_id": "vec-unknown-opt",
+        "route_revision": 1,
+        "total_days": 5,
+        "expected_travelers": 1,
+        "main_stops": [
+          {
+            "stop_id": "tyo",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 2,
+            "estimated_minor": 60000
+          },
+          {
+            "stop_id": "kyo",
+            "city_code": "KYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 2,
+            "estimated_minor": 50000
+          }
+        ],
+        "transits": [
+          {
+            "transit_id": "t1",
+            "from_stop_id": "tyo",
+            "to_stop_id": "kyo",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": "opt-missing",
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          }
+        ],
+        "day_trips": [],
+        "day_budget_contexts": [
+          [
+            1,
+            "tyo"
+          ],
+          [
+            2,
+            "tyo"
+          ],
+          [
+            3,
+            "tyo"
+          ],
+          [
+            4,
+            "kyo"
+          ],
+          [
+            5,
+            "kyo"
+          ]
+        ],
+        "start_boundary": {
+          "location_code": "TYO",
+          "country_code": "JP",
+          "timezone": "Asia/Tokyo"
+        },
+        "end_boundary": {
+          "location_code": "KYO",
+          "country_code": "JP",
+          "timezone": "Asia/Tokyo"
+        }
+      },
+      "expected": {
+        "is_structurally_valid": false,
+        "is_complete_for_standard_finalize": false,
+        "estimate_status": "INCOMPLETE_ESTIMATE",
+        "required_structural_error_prefixes": [
+          "UNKNOWN_SELECTED_OPTION:t1"
+        ]
+      }
+    },
+    {
+      "name": "invalid-transit-option-overnight-rejected",
+      "route": {
+        "route_id": "vec-bad-opt-overnight",
+        "route_revision": 1,
+        "total_days": 5,
+        "expected_travelers": 1,
+        "main_stops": [
+          {
+            "stop_id": "tyo",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 2,
+            "estimated_minor": 60000
+          },
+          {
+            "stop_id": "kyo",
+            "city_code": "KYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 2,
+            "estimated_minor": 50000
+          }
+        ],
+        "transits": [
+          {
+            "transit_id": "t1",
+            "from_stop_id": "tyo",
+            "to_stop_id": "kyo",
+            "status": "SPECIFIED",
+            "options": [
+              {
+                "option_id": "opt-bad",
+                "label": "Broken Night Spec",
+                "mode": "TRAIN",
+                "segments": [
+                  {
+                    "segment_id": "seg-1",
+                    "origin_code": "TYO",
+                    "destination_code": "KYO",
+                    "mode": "TRAIN",
+                    "duration_minutes": 135,
+                    "waypoints": []
+                  }
+                ],
+                "overnight_kind": "NONE",
+                "overnight_nights": 1
+              }
+            ],
+            "selected_option_id": "opt-bad",
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          }
+        ],
+        "day_trips": [],
+        "day_budget_contexts": [
+          [
+            1,
+            "tyo"
+          ],
+          [
+            2,
+            "tyo"
+          ],
+          [
+            3,
+            "tyo"
+          ],
+          [
+            4,
+            "kyo"
+          ],
+          [
+            5,
+            "kyo"
+          ]
+        ],
+        "start_boundary": {
+          "location_code": "TYO",
+          "country_code": "JP",
+          "timezone": "Asia/Tokyo"
+        },
+        "end_boundary": {
+          "location_code": "KYO",
+          "country_code": "JP",
+          "timezone": "Asia/Tokyo"
+        }
+      },
+      "expected": {
+        "is_structurally_valid": false,
+        "is_complete_for_standard_finalize": false,
+        "estimate_status": "INCOMPLETE_ESTIMATE",
+        "required_structural_error_prefixes": [
+          "INVALID_OPTION_OVERNIGHT:opt-bad"
+        ]
+      }
+    }
+  ],
+  "time_probe_vectors": [
+    {
+      "name": "unambiguous-hcm",
+      "local_date": "2026-05-10",
+      "local_time": "14:30:00",
+      "iana_timezone": "Asia/Ho_Chi_Minh",
+      "expected_status": "UNAMBIGUOUS",
+      "expected_utc_candidates": [
+        "2026-05-10T07:30:00Z"
+      ],
+      "expected_offset_seconds": [
+        25200
+      ]
+    },
+    {
+      "name": "us-spring-forward-gap",
+      "local_date": "2026-03-08",
+      "local_time": "02:30:00",
+      "iana_timezone": "America/New_York",
+      "expected_status": "NONEXISTENT_LOCAL_TIME",
+      "expected_next_valid_utc": "2026-03-08T07:00:00Z",
+      "expected_gap_duration_seconds": 3600
+    },
+    {
+      "name": "us-fall-back-fold",
+      "local_date": "2026-11-01",
+      "local_time": "01:30:00",
+      "iana_timezone": "America/New_York",
+      "expected_status": "AMBIGUOUS_LOCAL_TIME",
+      "expected_utc_candidates": [
+        "2026-11-01T05:30:00Z",
+        "2026-11-01T06:30:00Z"
+      ],
+      "expected_offset_seconds": [
+        -14400,
+        -18000
+      ]
+    },
+    {
+      "name": "paris-fall-back-fold",
+      "local_date": "2026-10-25",
+      "local_time": "02:30:00",
+      "iana_timezone": "Europe/Paris",
+      "expected_status": "AMBIGUOUS_LOCAL_TIME",
+      "expected_utc_candidates": [
+        "2026-10-25T00:30:00Z",
+        "2026-10-25T01:30:00Z"
+      ],
+      "expected_offset_seconds": [
+        7200,
+        3600
+      ]
+    },
+    {
+      "name": "sydney-spring-forward-gap",
+      "local_date": "2026-10-04",
+      "local_time": "02:30:00",
+      "iana_timezone": "Australia/Sydney",
+      "expected_status": "NONEXISTENT_LOCAL_TIME",
+      "expected_next_valid_utc": "2026-10-03T16:00:00Z",
+      "expected_gap_duration_seconds": 3600
+    },
+    {
+      "name": "lord-howe-half-hour-gap",
+      "local_date": "2026-10-04",
+      "local_time": "02:15:00",
+      "iana_timezone": "Australia/Lord_Howe",
+      "expected_status": "NONEXISTENT_LOCAL_TIME",
+      "expected_next_valid_utc": "2026-10-03T15:30:00Z",
+      "expected_gap_duration_seconds": 1800
+    },
+    {
+      "name": "chatham-quarter-hour-gap",
+      "local_date": "2026-09-27",
+      "local_time": "03:00:00",
+      "iana_timezone": "Pacific/Chatham",
+      "expected_status": "NONEXISTENT_LOCAL_TIME",
+      "expected_next_valid_utc": "2026-09-26T14:00:00Z",
+      "expected_gap_duration_seconds": 3600
+    }
+  ],
+  "dateline_transit_vectors": [
+    {
+      "name": "eastbound-auckland-to-pago-pago-minus-1-day",
+      "departure": {
+        "local_date": "2026-05-10",
+        "local_time": "08:00:00",
+        "iana_timezone": "Pacific/Auckland"
+      },
+      "arrival": {
+        "local_date": "2026-05-09",
+        "local_time": "13:00:00",
+        "iana_timezone": "Pacific/Pago_Pago"
+      },
+      "expected_elapsed_minutes": 240,
+      "expected_local_calendar_day_delta": -1,
+      "expected_badge": "(-1 day)"
+    },
+    {
+      "name": "westbound-honolulu-to-tokyo-plus-1-day",
+      "departure": {
+        "local_date": "2026-05-10",
+        "local_time": "12:00:00",
+        "iana_timezone": "Pacific/Honolulu"
+      },
+      "arrival": {
+        "local_date": "2026-05-11",
+        "local_time": "15:30:00",
+        "iana_timezone": "Asia/Tokyo"
+      },
+      "expected_elapsed_minutes": 510,
+      "expected_local_calendar_day_delta": 1,
+      "expected_badge": "(+1 day)"
+    }
+  ],
+  "candidate_route_structure_preview_vectors": [
+    {
+      "name": "remove-middle-stop-adjacent-merge-and-reusable-transit",
+      "now_utc": "2026-12-07T12:00:00Z",
+      "route": {
+        "route_id": "cr-japan-1",
+        "route_revision": 2,
+        "total_days": 6,
+        "expected_travelers": 2,
+        "main_stops": [
+          {
+            "stop_id": "s-tyo1",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 2,
+            "estimated_minor": 60000
+          },
+          {
+            "stop_id": "s-kyo",
+            "city_code": "KYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 1,
+            "estimated_minor": 35000
+          },
+          {
+            "stop_id": "s-tyo2",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 1,
+            "estimated_minor": 30000
+          },
+          {
+            "stop_id": "s-osa",
+            "city_code": "OSA",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 1,
+            "estimated_minor": 30000
+          }
+        ],
+        "transits": [
+          {
+            "transit_id": "ct-1",
+            "from_stop_id": "s-tyo1",
+            "to_stop_id": "s-kyo",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "ct-2",
+            "from_stop_id": "s-kyo",
+            "to_stop_id": "s-tyo2",
+            "status": "UNSPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "estimated_minor": null,
+            "estimated_duration_minutes": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "ct-3",
+            "from_stop_id": "s-tyo2",
+            "to_stop_id": "s-osa",
+            "status": "SPECIFIED",
+            "options": [
+              {
+                "option_id": "opt-shinkansen",
+                "label": "Shinkansen Nozomi",
+                "mode": "TRAIN",
+                "segments": [
+                  {
+                    "segment_id": "seg-1",
+                    "origin_code": "TYO",
+                    "destination_code": "OSA",
+                    "mode": "TRAIN",
+                    "duration_minutes": 150,
+                    "waypoints": []
+                  }
+                ],
+                "overnight_kind": "NONE",
+                "overnight_nights": 0,
+                "included_in_main_ticket": false,
+                "estimated_minor": 14500
+              }
+            ],
+            "selected_option_id": "opt-shinkansen",
+            "estimated_minor": 14500,
+            "estimated_duration_minutes": 150,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          }
+        ],
+        "day_trips": [
+          {
+            "day_trip_id": "dt-nara",
+            "base_stop_id": "s-kyo",
+            "city_code": "NARA",
+            "country_code": "JP",
+            "estimated_minor": 5000
+          },
+          {
+            "day_trip_id": "dt-nikko",
+            "base_stop_id": "s-tyo2",
+            "city_code": "NIKKO",
+            "country_code": "JP",
+            "estimated_minor": 6000
+          }
+        ],
+        "day_budget_contexts": [
+          [
+            1,
+            "s-tyo1"
+          ],
+          [
+            2,
+            "s-tyo1"
+          ],
+          [
+            3,
+            "s-kyo"
+          ],
+          [
+            4,
+            "s-tyo2"
+          ],
+          [
+            5,
+            "s-osa"
+          ],
+          [
+            6,
+            "s-osa"
+          ]
+        ],
+        "start_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "end_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        }
+      },
+      "command": {
+        "type": "CandidateRemoveStop",
+        "stop_id": "s-kyo"
+      },
+      "expected": {
+        "command_type": "CandidateRemoveStop",
+        "route_id": "cr-japan-1",
+        "base_route_revision": 2,
+        "rule_set_version": "route-rules/v1",
+        "preview_input_hash": "a945f7bd6739a55ecfdf713dd8aa2ed928827bde003e9b13e5cb285ad84c3f37",
+        "preview_token": "cprev_0b6609956940bceb11dd3a5d",
+        "expires_at_utc": "2026-12-07T12:15:00Z",
+        "resulting_stop_count": 2,
+        "resulting_total_days": 6,
+        "blocking_reasons": [],
+        "broken_transits_with_data_ids": [
+          "ct-1",
+          "ct-3"
+        ],
+        "reusable_broken_transit_ids": [
+          "ct-3"
+        ],
+        "orphaned_day_trip_ids": [
+          "dt-nara"
+        ],
+        "adjacent_merge_pairs": [
+          [
+            "s-tyo1",
+            "s-tyo2"
+          ]
+        ],
+        "country_reentry_warnings": [],
+        "resulting_estimate_status": "INCOMPLETE_ESTIMATE",
+        "can_proceed_with_decisions": true
+      }
+    },
+    {
+      "name": "insert-zero-night-stop-between-specified-transit",
+      "now_utc": "2026-12-07T12:00:00Z",
+      "route": {
+        "route_id": "cr-japan-1",
+        "route_revision": 2,
+        "total_days": 6,
+        "expected_travelers": 2,
+        "main_stops": [
+          {
+            "stop_id": "s-tyo1",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 2,
+            "estimated_minor": 60000
+          },
+          {
+            "stop_id": "s-kyo",
+            "city_code": "KYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 1,
+            "estimated_minor": 35000
+          },
+          {
+            "stop_id": "s-tyo2",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 1,
+            "estimated_minor": 30000
+          },
+          {
+            "stop_id": "s-osa",
+            "city_code": "OSA",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 1,
+            "estimated_minor": 30000
+          }
+        ],
+        "transits": [
+          {
+            "transit_id": "ct-1",
+            "from_stop_id": "s-tyo1",
+            "to_stop_id": "s-kyo",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "ct-2",
+            "from_stop_id": "s-kyo",
+            "to_stop_id": "s-tyo2",
+            "status": "UNSPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "estimated_minor": null,
+            "estimated_duration_minutes": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "ct-3",
+            "from_stop_id": "s-tyo2",
+            "to_stop_id": "s-osa",
+            "status": "SPECIFIED",
+            "options": [
+              {
+                "option_id": "opt-shinkansen",
+                "label": "Shinkansen Nozomi",
+                "mode": "TRAIN",
+                "segments": [
+                  {
+                    "segment_id": "seg-1",
+                    "origin_code": "TYO",
+                    "destination_code": "OSA",
+                    "mode": "TRAIN",
+                    "duration_minutes": 150,
+                    "waypoints": []
+                  }
+                ],
+                "overnight_kind": "NONE",
+                "overnight_nights": 0,
+                "included_in_main_ticket": false,
+                "estimated_minor": 14500
+              }
+            ],
+            "selected_option_id": "opt-shinkansen",
+            "estimated_minor": 14500,
+            "estimated_duration_minutes": 150,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          }
+        ],
+        "day_trips": [
+          {
+            "day_trip_id": "dt-nara",
+            "base_stop_id": "s-kyo",
+            "city_code": "NARA",
+            "country_code": "JP",
+            "estimated_minor": 5000
+          },
+          {
+            "day_trip_id": "dt-nikko",
+            "base_stop_id": "s-tyo2",
+            "city_code": "NIKKO",
+            "country_code": "JP",
+            "estimated_minor": 6000
+          }
+        ],
+        "day_budget_contexts": [
+          [
+            1,
+            "s-tyo1"
+          ],
+          [
+            2,
+            "s-tyo1"
+          ],
+          [
+            3,
+            "s-kyo"
+          ],
+          [
+            4,
+            "s-tyo2"
+          ],
+          [
+            5,
+            "s-osa"
+          ],
+          [
+            6,
+            "s-osa"
+          ]
+        ],
+        "start_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "end_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        }
+      },
+      "command": {
+        "type": "CandidateInsertStop",
+        "insert_index": 1,
+        "stop": {
+          "stop_id": "s-kam",
+          "city_code": "KAMAKURA",
+          "country_code": "JP",
+          "timezone": "Asia/Tokyo",
+          "nights": 0,
+          "estimated_minor": 5000
+        }
+      },
+      "expected": {
+        "command_type": "CandidateInsertStop",
+        "route_id": "cr-japan-1",
+        "base_route_revision": 2,
+        "rule_set_version": "route-rules/v1",
+        "preview_input_hash": "c89b20201ae8e6433d5cf82b855e1f1c57beab65b9a7be3057215636d316e17b",
+        "preview_token": "cprev_43a7c4fce21aea927a307fd8",
+        "expires_at_utc": "2026-12-07T12:15:00Z",
+        "resulting_stop_count": 5,
+        "resulting_total_days": 6,
+        "blocking_reasons": [],
+        "broken_transits_with_data_ids": [
+          "ct-1"
+        ],
+        "reusable_broken_transit_ids": [],
+        "orphaned_day_trip_ids": [],
+        "adjacent_merge_pairs": [],
+        "country_reentry_warnings": [],
+        "resulting_estimate_status": "INCOMPLETE_ESTIMATE",
+        "can_proceed_with_decisions": true
+      }
+    },
+    {
+      "name": "reorder-stops-with-international-reentry",
+      "now_utc": "2026-12-07T12:00:00Z",
+      "route": {
+        "route_id": "cr-jp-kr",
+        "route_revision": 1,
+        "total_days": 5,
+        "expected_travelers": 2,
+        "main_stops": [
+          {
+            "stop_id": "s-tyo",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 2,
+            "estimated_minor": 50000
+          },
+          {
+            "stop_id": "s-osa",
+            "city_code": "OSA",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 1,
+            "estimated_minor": 30000
+          },
+          {
+            "stop_id": "s-sel",
+            "city_code": "SEL",
+            "country_code": "KR",
+            "timezone": "Asia/Seoul",
+            "nights": 1,
+            "estimated_minor": 30000
+          }
+        ],
+        "transits": [
+          {
+            "transit_id": "ct-a",
+            "from_stop_id": "s-tyo",
+            "to_stop_id": "s-osa",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 150,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "ct-b",
+            "from_stop_id": "s-osa",
+            "to_stop_id": "s-sel",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "estimated_minor": 25000,
+            "estimated_duration_minutes": 110,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          }
+        ],
+        "day_trips": [],
+        "day_budget_contexts": [],
+        "start_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "end_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        }
+      },
+      "command": {
+        "type": "CandidateReorderStops",
+        "ordered_stop_ids": [
+          "s-tyo",
+          "s-sel",
+          "s-osa"
+        ]
+      },
+      "expected": {
+        "command_type": "CandidateReorderStops",
+        "route_id": "cr-jp-kr",
+        "base_route_revision": 1,
+        "rule_set_version": "route-rules/v1",
+        "preview_input_hash": "5f98de4ac92a980123a951abf44414c53a70ef2a22fdfa9930284ab9899ef10d",
+        "preview_token": "cprev_3ace3450008f79b1ec3869b3",
+        "expires_at_utc": "2026-12-07T12:15:00Z",
+        "resulting_stop_count": 3,
+        "resulting_total_days": 5,
+        "blocking_reasons": [],
+        "broken_transits_with_data_ids": [
+          "ct-a",
+          "ct-b"
+        ],
+        "reusable_broken_transit_ids": [],
+        "orphaned_day_trip_ids": [],
+        "adjacent_merge_pairs": [],
+        "country_reentry_warnings": [
+          "JP"
+        ],
+        "resulting_estimate_status": "INCOMPLETE_ESTIMATE",
+        "can_proceed_with_decisions": true
+      }
+    },
+    {
+      "name": "remove-day-trip-preserves-n-minus-1",
+      "now_utc": "2026-12-07T12:00:00Z",
+      "route": {
+        "route_id": "cr-japan-1",
+        "route_revision": 2,
+        "total_days": 6,
+        "expected_travelers": 2,
+        "main_stops": [
+          {
+            "stop_id": "s-tyo1",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 2,
+            "estimated_minor": 60000
+          },
+          {
+            "stop_id": "s-kyo",
+            "city_code": "KYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 1,
+            "estimated_minor": 35000
+          },
+          {
+            "stop_id": "s-tyo2",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 1,
+            "estimated_minor": 30000
+          },
+          {
+            "stop_id": "s-osa",
+            "city_code": "OSA",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "nights": 1,
+            "estimated_minor": 30000
+          }
+        ],
+        "transits": [
+          {
+            "transit_id": "ct-1",
+            "from_stop_id": "s-tyo1",
+            "to_stop_id": "s-kyo",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "ct-2",
+            "from_stop_id": "s-kyo",
+            "to_stop_id": "s-tyo2",
+            "status": "UNSPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "estimated_minor": null,
+            "estimated_duration_minutes": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "ct-3",
+            "from_stop_id": "s-tyo2",
+            "to_stop_id": "s-osa",
+            "status": "SPECIFIED",
+            "options": [
+              {
+                "option_id": "opt-shinkansen",
+                "label": "Shinkansen Nozomi",
+                "mode": "TRAIN",
+                "segments": [
+                  {
+                    "segment_id": "seg-1",
+                    "origin_code": "TYO",
+                    "destination_code": "OSA",
+                    "mode": "TRAIN",
+                    "duration_minutes": 150,
+                    "waypoints": []
+                  }
+                ],
+                "overnight_kind": "NONE",
+                "overnight_nights": 0,
+                "included_in_main_ticket": false,
+                "estimated_minor": 14500
+              }
+            ],
+            "selected_option_id": "opt-shinkansen",
+            "estimated_minor": 14500,
+            "estimated_duration_minutes": 150,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          }
+        ],
+        "day_trips": [
+          {
+            "day_trip_id": "dt-nara",
+            "base_stop_id": "s-kyo",
+            "city_code": "NARA",
+            "country_code": "JP",
+            "estimated_minor": 5000
+          },
+          {
+            "day_trip_id": "dt-nikko",
+            "base_stop_id": "s-tyo2",
+            "city_code": "NIKKO",
+            "country_code": "JP",
+            "estimated_minor": 6000
+          }
+        ],
+        "day_budget_contexts": [
+          [
+            1,
+            "s-tyo1"
+          ],
+          [
+            2,
+            "s-tyo1"
+          ],
+          [
+            3,
+            "s-kyo"
+          ],
+          [
+            4,
+            "s-tyo2"
+          ],
+          [
+            5,
+            "s-osa"
+          ],
+          [
+            6,
+            "s-osa"
+          ]
+        ],
+        "start_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "end_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        }
+      },
+      "command": {
+        "type": "CandidateRemoveDayTrip",
+        "day_trip_id": "dt-nara"
+      },
+      "expected": {
+        "command_type": "CandidateRemoveDayTrip",
+        "route_id": "cr-japan-1",
+        "base_route_revision": 2,
+        "rule_set_version": "route-rules/v1",
+        "preview_input_hash": "2a1b6bcbeeda6a2594197ab2897d789ac3983287339695419fa67101a7301f50",
+        "preview_token": "cprev_e755f148daab8ca222e20547",
+        "expires_at_utc": "2026-12-07T12:15:00Z",
+        "resulting_stop_count": 4,
+        "resulting_total_days": 6,
+        "blocking_reasons": [],
+        "broken_transits_with_data_ids": [],
+        "reusable_broken_transit_ids": [],
+        "orphaned_day_trip_ids": [],
+        "adjacent_merge_pairs": [],
+        "country_reentry_warnings": [],
+        "resulting_estimate_status": "INCOMPLETE_ESTIMATE",
+        "can_proceed_with_decisions": true
+      }
+    }
+  ],
+  "trip_plan_structure_preview_vectors": [
+    {
+      "name": "remove-leg-with-adjacent-merge-reusable-transit-and-hard-bookings",
+      "now_utc": "2026-12-07T12:00:00Z",
+      "plan": {
+        "plan_id": "plan-jp-1",
+        "plan_revision": 3,
+        "trip_state": "PLANNING",
+        "total_days": 7,
+        "expected_travelers": 2,
+        "legs": [
+          {
+            "leg_id": "leg-tyo1",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 1,
+            "end_day": 3,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": 60000
+          },
+          {
+            "leg_id": "leg-kyo",
+            "city_code": "KYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 3,
+            "end_day": 4,
+            "nights": 1,
+            "started": false,
+            "estimated_minor": 35000
+          },
+          {
+            "leg_id": "leg-tyo2",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 4,
+            "end_day": 5,
+            "nights": 1,
+            "started": false,
+            "estimated_minor": 30000
+          },
+          {
+            "leg_id": "leg-osa",
+            "city_code": "OSA",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 5,
+            "end_day": 7,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": 50000
+          }
+        ],
+        "inter_leg_transits": [
+          {
+            "transit_id": "tr-1",
+            "from_leg_id": "leg-tyo1",
+            "to_leg_id": "leg-kyo",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 3,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "tr-2",
+            "from_leg_id": "leg-kyo",
+            "to_leg_id": "leg-tyo2",
+            "status": "UNSPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 4,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": null,
+            "estimated_duration_minutes": null,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "tr-3",
+            "from_leg_id": "leg-tyo2",
+            "to_leg_id": "leg-osa",
+            "status": "SPECIFIED",
+            "options": [
+              {
+                "option_id": "opt-nozomi",
+                "label": "Nozomi",
+                "mode": "TRAIN",
+                "segments": [
+                  {
+                    "segment_id": "seg-n",
+                    "origin_code": "TYO",
+                    "destination_code": "OSA",
+                    "mode": "TRAIN",
+                    "duration_minutes": 150,
+                    "waypoints": []
+                  }
+                ],
+                "overnight_kind": "NONE",
+                "overnight_nights": 0,
+                "included_in_main_ticket": false,
+                "estimated_minor": 14500
+              }
+            ],
+            "selected_option_id": "opt-nozomi",
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 5,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": 14500,
+            "estimated_duration_minutes": 150,
+            "included_in_main_ticket": false
+          }
+        ],
+        "boundary_transits": [
+          {
+            "boundary_transit_id": "bt-start-leg-tyo1",
+            "boundary_kind": "START",
+            "from_location_code": "SGN",
+            "to_location_code": "TYO",
+            "leg_id": "leg-tyo1",
+            "status": "SPECIFIED",
+            "departure_day": 1
+          },
+          {
+            "boundary_transit_id": "bt-end-leg-osa",
+            "boundary_kind": "END",
+            "from_location_code": "OSA",
+            "to_location_code": "SGN",
+            "leg_id": "leg-osa",
+            "status": "SPECIFIED",
+            "departure_day": 7
+          }
+        ],
+        "day_trips": [
+          {
+            "day_trip_id": "dt-nara",
+            "base_leg_id": "leg-kyo",
+            "city_code": "NARA",
+            "country_code": "JP",
+            "scheduled_day": 3,
+            "return_minute_of_day": null,
+            "estimated_minor": 5000
+          },
+          {
+            "day_trip_id": "dt-nikko",
+            "base_leg_id": "leg-tyo1",
+            "city_code": "NIKKO",
+            "country_code": "JP",
+            "scheduled_day": 2,
+            "return_minute_of_day": null,
+            "estimated_minor": 6000
+          }
+        ],
+        "bookings": [
+          {
+            "booking_id": "bk-kyo-hotel",
+            "title": "Kyoto Ryokan",
+            "is_hard_booking": true,
+            "target_kind": "LEG",
+            "target_id": "leg-kyo",
+            "scheduled_day": 3,
+            "status": "ACTIVE"
+          },
+          {
+            "booking_id": "bk-tr1-jr",
+            "title": "Shinkansen TYO-KYO",
+            "is_hard_booking": true,
+            "target_kind": "TRANSIT",
+            "target_id": "tr-1",
+            "scheduled_day": 3,
+            "status": "ACTIVE"
+          }
+        ],
+        "schedule_items": [
+          {
+            "item_id": "it-kyo-walk",
+            "leg_id": "leg-kyo",
+            "day_trip_id": null,
+            "title": "Gion Walk",
+            "day_index": 3,
+            "start_minute": 600,
+            "end_minute": 720,
+            "fixity": "FLEXIBLE",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          },
+          {
+            "item_id": "it-tyo-dinner",
+            "leg_id": "leg-tyo1",
+            "day_trip_id": null,
+            "title": "Sushi Omakase",
+            "day_index": 2,
+            "start_minute": 1080,
+            "end_minute": 1200,
+            "fixity": "HARD_BOOKING",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          },
+          {
+            "item_id": "it-tyo-shop",
+            "leg_id": "leg-tyo1",
+            "day_trip_id": null,
+            "title": "Shibuya Shopping",
+            "day_index": 1,
+            "start_minute": 1100,
+            "end_minute": 1220,
+            "fixity": "FLEXIBLE",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          }
+        ],
+        "start_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "end_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        }
+      },
+      "command": {
+        "type": "RemoveTripLeg",
+        "leg_id": "leg-kyo"
+      },
+      "expected": {
+        "command_type": "RemoveTripLeg",
+        "base_plan_revision": 3,
+        "rule_set_version": "route-rules/v1",
+        "preview_input_hash": "e690f017dc66f30798af074dad979cc205e226afd328e3a5cbef47b08ccf5427",
+        "preview_token": "prev_6102bb0d4e15a3702e14d4e2",
+        "expires_at_utc": "2026-12-07T12:15:00Z",
+        "resulting_leg_count": 2,
+        "resulting_total_days": 7,
+        "blocking_reasons": [],
+        "affected_hard_booking_ids": [
+          "bk-kyo-hotel",
+          "bk-tr1-jr"
+        ],
+        "affected_soft_booking_ids": [],
+        "broken_transits_with_data_ids": [
+          "tr-1",
+          "tr-3"
+        ],
+        "reusable_broken_transit_ids": [
+          "tr-3"
+        ],
+        "orphaned_day_trip_ids": [
+          "dt-nara"
+        ],
+        "unscheduled_item_ids": [
+          "it-kyo-walk"
+        ],
+        "preserved_hard_booking_ids_on_original_slot": [],
+        "red_conflict_item_ids": [],
+        "adjacent_merge_pairs": [
+          [
+            "leg-tyo1",
+            "leg-tyo2"
+          ]
+        ],
+        "boundaries_changed": [],
+        "visa_reentry_warnings": [],
+        "budget_forecast_revision_needed": true,
+        "affected_hard_booking_item_ids": [],
+        "can_proceed_with_decisions": true
+      }
+    },
+    {
+      "name": "insert-zero-night-leg-extending-trip",
+      "now_utc": "2026-12-07T12:00:00Z",
+      "plan": {
+        "plan_id": "plan-jp-1",
+        "plan_revision": 3,
+        "trip_state": "PLANNING",
+        "total_days": 7,
+        "expected_travelers": 2,
+        "legs": [
+          {
+            "leg_id": "leg-tyo1",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 1,
+            "end_day": 3,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": 60000
+          },
+          {
+            "leg_id": "leg-kyo",
+            "city_code": "KYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 3,
+            "end_day": 4,
+            "nights": 1,
+            "started": false,
+            "estimated_minor": 35000
+          },
+          {
+            "leg_id": "leg-tyo2",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 4,
+            "end_day": 5,
+            "nights": 1,
+            "started": false,
+            "estimated_minor": 30000
+          },
+          {
+            "leg_id": "leg-osa",
+            "city_code": "OSA",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 5,
+            "end_day": 7,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": 50000
+          }
+        ],
+        "inter_leg_transits": [
+          {
+            "transit_id": "tr-1",
+            "from_leg_id": "leg-tyo1",
+            "to_leg_id": "leg-kyo",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 3,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "tr-2",
+            "from_leg_id": "leg-kyo",
+            "to_leg_id": "leg-tyo2",
+            "status": "UNSPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 4,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": null,
+            "estimated_duration_minutes": null,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "tr-3",
+            "from_leg_id": "leg-tyo2",
+            "to_leg_id": "leg-osa",
+            "status": "SPECIFIED",
+            "options": [
+              {
+                "option_id": "opt-nozomi",
+                "label": "Nozomi",
+                "mode": "TRAIN",
+                "segments": [
+                  {
+                    "segment_id": "seg-n",
+                    "origin_code": "TYO",
+                    "destination_code": "OSA",
+                    "mode": "TRAIN",
+                    "duration_minutes": 150,
+                    "waypoints": []
+                  }
+                ],
+                "overnight_kind": "NONE",
+                "overnight_nights": 0,
+                "included_in_main_ticket": false,
+                "estimated_minor": 14500
+              }
+            ],
+            "selected_option_id": "opt-nozomi",
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 5,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": 14500,
+            "estimated_duration_minutes": 150,
+            "included_in_main_ticket": false
+          }
+        ],
+        "boundary_transits": [
+          {
+            "boundary_transit_id": "bt-start-leg-tyo1",
+            "boundary_kind": "START",
+            "from_location_code": "SGN",
+            "to_location_code": "TYO",
+            "leg_id": "leg-tyo1",
+            "status": "SPECIFIED",
+            "departure_day": 1
+          },
+          {
+            "boundary_transit_id": "bt-end-leg-osa",
+            "boundary_kind": "END",
+            "from_location_code": "OSA",
+            "to_location_code": "SGN",
+            "leg_id": "leg-osa",
+            "status": "SPECIFIED",
+            "departure_day": 7
+          }
+        ],
+        "day_trips": [
+          {
+            "day_trip_id": "dt-nara",
+            "base_leg_id": "leg-kyo",
+            "city_code": "NARA",
+            "country_code": "JP",
+            "scheduled_day": 3,
+            "return_minute_of_day": null,
+            "estimated_minor": 5000
+          },
+          {
+            "day_trip_id": "dt-nikko",
+            "base_leg_id": "leg-tyo1",
+            "city_code": "NIKKO",
+            "country_code": "JP",
+            "scheduled_day": 2,
+            "return_minute_of_day": null,
+            "estimated_minor": 6000
+          }
+        ],
+        "bookings": [
+          {
+            "booking_id": "bk-kyo-hotel",
+            "title": "Kyoto Ryokan",
+            "is_hard_booking": true,
+            "target_kind": "LEG",
+            "target_id": "leg-kyo",
+            "scheduled_day": 3,
+            "status": "ACTIVE"
+          },
+          {
+            "booking_id": "bk-tr1-jr",
+            "title": "Shinkansen TYO-KYO",
+            "is_hard_booking": true,
+            "target_kind": "TRANSIT",
+            "target_id": "tr-1",
+            "scheduled_day": 3,
+            "status": "ACTIVE"
+          }
+        ],
+        "schedule_items": [
+          {
+            "item_id": "it-kyo-walk",
+            "leg_id": "leg-kyo",
+            "day_trip_id": null,
+            "title": "Gion Walk",
+            "day_index": 3,
+            "start_minute": 600,
+            "end_minute": 720,
+            "fixity": "FLEXIBLE",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          },
+          {
+            "item_id": "it-tyo-dinner",
+            "leg_id": "leg-tyo1",
+            "day_trip_id": null,
+            "title": "Sushi Omakase",
+            "day_index": 2,
+            "start_minute": 1080,
+            "end_minute": 1200,
+            "fixity": "HARD_BOOKING",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          },
+          {
+            "item_id": "it-tyo-shop",
+            "leg_id": "leg-tyo1",
+            "day_trip_id": null,
+            "title": "Shibuya Shopping",
+            "day_index": 1,
+            "start_minute": 1100,
+            "end_minute": 1220,
+            "fixity": "FLEXIBLE",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          }
+        ],
+        "start_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "end_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        }
+      },
+      "command": {
+        "type": "InsertTripLeg",
+        "insert_index": 1,
+        "duration_strategy": "EXTEND_TRIP",
+        "added_days": 0,
+        "new_leg": {
+          "leg_id": "leg-kam",
+          "city_code": "KAMAKURA",
+          "country_code": "JP",
+          "timezone": "Asia/Tokyo",
+          "start_day": 3,
+          "end_day": 3,
+          "nights": 0,
+          "estimated_minor": 5000
+        }
+      },
+      "expected": {
+        "command_type": "InsertTripLeg",
+        "base_plan_revision": 3,
+        "rule_set_version": "route-rules/v1",
+        "preview_input_hash": "9503ca877ce52ad8053801188a80f863bdd95963ef3830811a1045f7b4638790",
+        "preview_token": "prev_c4f564f2f98dbb9182e64e6d",
+        "expires_at_utc": "2026-12-07T12:15:00Z",
+        "resulting_leg_count": 5,
+        "resulting_total_days": 7,
+        "blocking_reasons": [],
+        "affected_hard_booking_ids": [
+          "bk-tr1-jr"
+        ],
+        "affected_soft_booking_ids": [],
+        "broken_transits_with_data_ids": [
+          "tr-1"
+        ],
+        "reusable_broken_transit_ids": [],
+        "orphaned_day_trip_ids": [],
+        "unscheduled_item_ids": [],
+        "preserved_hard_booking_ids_on_original_slot": [],
+        "red_conflict_item_ids": [],
+        "adjacent_merge_pairs": [],
+        "boundaries_changed": [],
+        "visa_reentry_warnings": [],
+        "budget_forecast_revision_needed": true,
+        "affected_hard_booking_item_ids": [],
+        "can_proceed_with_decisions": true
+      }
+    },
+    {
+      "name": "promote-day-trip-splitting-base-leg",
+      "now_utc": "2026-12-07T12:00:00Z",
+      "plan": {
+        "plan_id": "plan-jp-1",
+        "plan_revision": 3,
+        "trip_state": "PLANNING",
+        "total_days": 7,
+        "expected_travelers": 2,
+        "legs": [
+          {
+            "leg_id": "leg-tyo1",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 1,
+            "end_day": 3,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": 60000
+          },
+          {
+            "leg_id": "leg-kyo",
+            "city_code": "KYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 3,
+            "end_day": 4,
+            "nights": 1,
+            "started": false,
+            "estimated_minor": 35000
+          },
+          {
+            "leg_id": "leg-tyo2",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 4,
+            "end_day": 5,
+            "nights": 1,
+            "started": false,
+            "estimated_minor": 30000
+          },
+          {
+            "leg_id": "leg-osa",
+            "city_code": "OSA",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 5,
+            "end_day": 7,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": 50000
+          }
+        ],
+        "inter_leg_transits": [
+          {
+            "transit_id": "tr-1",
+            "from_leg_id": "leg-tyo1",
+            "to_leg_id": "leg-kyo",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 3,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "tr-2",
+            "from_leg_id": "leg-kyo",
+            "to_leg_id": "leg-tyo2",
+            "status": "UNSPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 4,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": null,
+            "estimated_duration_minutes": null,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "tr-3",
+            "from_leg_id": "leg-tyo2",
+            "to_leg_id": "leg-osa",
+            "status": "SPECIFIED",
+            "options": [
+              {
+                "option_id": "opt-nozomi",
+                "label": "Nozomi",
+                "mode": "TRAIN",
+                "segments": [
+                  {
+                    "segment_id": "seg-n",
+                    "origin_code": "TYO",
+                    "destination_code": "OSA",
+                    "mode": "TRAIN",
+                    "duration_minutes": 150,
+                    "waypoints": []
+                  }
+                ],
+                "overnight_kind": "NONE",
+                "overnight_nights": 0,
+                "included_in_main_ticket": false,
+                "estimated_minor": 14500
+              }
+            ],
+            "selected_option_id": "opt-nozomi",
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 5,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": 14500,
+            "estimated_duration_minutes": 150,
+            "included_in_main_ticket": false
+          }
+        ],
+        "boundary_transits": [
+          {
+            "boundary_transit_id": "bt-start-leg-tyo1",
+            "boundary_kind": "START",
+            "from_location_code": "SGN",
+            "to_location_code": "TYO",
+            "leg_id": "leg-tyo1",
+            "status": "SPECIFIED",
+            "departure_day": 1
+          },
+          {
+            "boundary_transit_id": "bt-end-leg-osa",
+            "boundary_kind": "END",
+            "from_location_code": "OSA",
+            "to_location_code": "SGN",
+            "leg_id": "leg-osa",
+            "status": "SPECIFIED",
+            "departure_day": 7
+          }
+        ],
+        "day_trips": [
+          {
+            "day_trip_id": "dt-nara",
+            "base_leg_id": "leg-kyo",
+            "city_code": "NARA",
+            "country_code": "JP",
+            "scheduled_day": 3,
+            "return_minute_of_day": null,
+            "estimated_minor": 5000
+          },
+          {
+            "day_trip_id": "dt-nikko",
+            "base_leg_id": "leg-tyo1",
+            "city_code": "NIKKO",
+            "country_code": "JP",
+            "scheduled_day": 2,
+            "return_minute_of_day": null,
+            "estimated_minor": 6000
+          }
+        ],
+        "bookings": [
+          {
+            "booking_id": "bk-kyo-hotel",
+            "title": "Kyoto Ryokan",
+            "is_hard_booking": true,
+            "target_kind": "LEG",
+            "target_id": "leg-kyo",
+            "scheduled_day": 3,
+            "status": "ACTIVE"
+          },
+          {
+            "booking_id": "bk-tr1-jr",
+            "title": "Shinkansen TYO-KYO",
+            "is_hard_booking": true,
+            "target_kind": "TRANSIT",
+            "target_id": "tr-1",
+            "scheduled_day": 3,
+            "status": "ACTIVE"
+          }
+        ],
+        "schedule_items": [
+          {
+            "item_id": "it-kyo-walk",
+            "leg_id": "leg-kyo",
+            "day_trip_id": null,
+            "title": "Gion Walk",
+            "day_index": 3,
+            "start_minute": 600,
+            "end_minute": 720,
+            "fixity": "FLEXIBLE",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          },
+          {
+            "item_id": "it-tyo-dinner",
+            "leg_id": "leg-tyo1",
+            "day_trip_id": null,
+            "title": "Sushi Omakase",
+            "day_index": 2,
+            "start_minute": 1080,
+            "end_minute": 1200,
+            "fixity": "HARD_BOOKING",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          },
+          {
+            "item_id": "it-tyo-shop",
+            "leg_id": "leg-tyo1",
+            "day_trip_id": null,
+            "title": "Shibuya Shopping",
+            "day_index": 1,
+            "start_minute": 1100,
+            "end_minute": 1220,
+            "fixity": "FLEXIBLE",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          }
+        ],
+        "start_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "end_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        }
+      },
+      "command": {
+        "type": "PromoteDayTripToTripLeg",
+        "day_trip_id": "dt-nikko",
+        "new_leg_id": "leg-nikko",
+        "new_leg_timezone": "Asia/Tokyo",
+        "nights": 1,
+        "split_base_leg": true,
+        "return_leg_id": "leg-tyo1-ret",
+        "added_days": 1,
+        "duration_strategy": "EXTEND_TRIP"
+      },
+      "expected": {
+        "command_type": "PromoteDayTripToTripLeg",
+        "base_plan_revision": 3,
+        "rule_set_version": "route-rules/v1",
+        "preview_input_hash": "54f6d2145e2cc5daed120875475632fa6430f6ba6611aa7bcdabb00cfcf969d5",
+        "preview_token": "prev_c109a9b4dddeb5644372317b",
+        "expires_at_utc": "2026-12-07T12:15:00Z",
+        "resulting_leg_count": 6,
+        "resulting_total_days": 8,
+        "blocking_reasons": [],
+        "affected_hard_booking_ids": [
+          "bk-kyo-hotel",
+          "bk-tr1-jr"
+        ],
+        "affected_soft_booking_ids": [],
+        "broken_transits_with_data_ids": [
+          "tr-1"
+        ],
+        "reusable_broken_transit_ids": [
+          "tr-1"
+        ],
+        "orphaned_day_trip_ids": [],
+        "unscheduled_item_ids": [],
+        "preserved_hard_booking_ids_on_original_slot": [],
+        "red_conflict_item_ids": [],
+        "adjacent_merge_pairs": [],
+        "boundaries_changed": [],
+        "visa_reentry_warnings": [],
+        "budget_forecast_revision_needed": true,
+        "affected_hard_booking_item_ids": [],
+        "can_proceed_with_decisions": true
+      }
+    },
+    {
+      "name": "full-day-swap-preserves-hard-booking-and-flags-red-conflict",
+      "now_utc": "2026-12-07T12:00:00Z",
+      "plan": {
+        "plan_id": "plan-jp-1",
+        "plan_revision": 3,
+        "trip_state": "PLANNING",
+        "total_days": 7,
+        "expected_travelers": 2,
+        "legs": [
+          {
+            "leg_id": "leg-tyo1",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 1,
+            "end_day": 3,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": 60000
+          },
+          {
+            "leg_id": "leg-kyo",
+            "city_code": "KYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 3,
+            "end_day": 4,
+            "nights": 1,
+            "started": false,
+            "estimated_minor": 35000
+          },
+          {
+            "leg_id": "leg-tyo2",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 4,
+            "end_day": 5,
+            "nights": 1,
+            "started": false,
+            "estimated_minor": 30000
+          },
+          {
+            "leg_id": "leg-osa",
+            "city_code": "OSA",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 5,
+            "end_day": 7,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": 50000
+          }
+        ],
+        "inter_leg_transits": [
+          {
+            "transit_id": "tr-1",
+            "from_leg_id": "leg-tyo1",
+            "to_leg_id": "leg-kyo",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 3,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "tr-2",
+            "from_leg_id": "leg-kyo",
+            "to_leg_id": "leg-tyo2",
+            "status": "UNSPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 4,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": null,
+            "estimated_duration_minutes": null,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "tr-3",
+            "from_leg_id": "leg-tyo2",
+            "to_leg_id": "leg-osa",
+            "status": "SPECIFIED",
+            "options": [
+              {
+                "option_id": "opt-nozomi",
+                "label": "Nozomi",
+                "mode": "TRAIN",
+                "segments": [
+                  {
+                    "segment_id": "seg-n",
+                    "origin_code": "TYO",
+                    "destination_code": "OSA",
+                    "mode": "TRAIN",
+                    "duration_minutes": 150,
+                    "waypoints": []
+                  }
+                ],
+                "overnight_kind": "NONE",
+                "overnight_nights": 0,
+                "included_in_main_ticket": false,
+                "estimated_minor": 14500
+              }
+            ],
+            "selected_option_id": "opt-nozomi",
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 5,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": 14500,
+            "estimated_duration_minutes": 150,
+            "included_in_main_ticket": false
+          }
+        ],
+        "boundary_transits": [
+          {
+            "boundary_transit_id": "bt-start-leg-tyo1",
+            "boundary_kind": "START",
+            "from_location_code": "SGN",
+            "to_location_code": "TYO",
+            "leg_id": "leg-tyo1",
+            "status": "SPECIFIED",
+            "departure_day": 1
+          },
+          {
+            "boundary_transit_id": "bt-end-leg-osa",
+            "boundary_kind": "END",
+            "from_location_code": "OSA",
+            "to_location_code": "SGN",
+            "leg_id": "leg-osa",
+            "status": "SPECIFIED",
+            "departure_day": 7
+          }
+        ],
+        "day_trips": [
+          {
+            "day_trip_id": "dt-nara",
+            "base_leg_id": "leg-kyo",
+            "city_code": "NARA",
+            "country_code": "JP",
+            "scheduled_day": 3,
+            "return_minute_of_day": null,
+            "estimated_minor": 5000
+          },
+          {
+            "day_trip_id": "dt-nikko",
+            "base_leg_id": "leg-tyo1",
+            "city_code": "NIKKO",
+            "country_code": "JP",
+            "scheduled_day": 2,
+            "return_minute_of_day": null,
+            "estimated_minor": 6000
+          }
+        ],
+        "bookings": [
+          {
+            "booking_id": "bk-kyo-hotel",
+            "title": "Kyoto Ryokan",
+            "is_hard_booking": true,
+            "target_kind": "LEG",
+            "target_id": "leg-kyo",
+            "scheduled_day": 3,
+            "status": "ACTIVE"
+          },
+          {
+            "booking_id": "bk-tr1-jr",
+            "title": "Shinkansen TYO-KYO",
+            "is_hard_booking": true,
+            "target_kind": "TRANSIT",
+            "target_id": "tr-1",
+            "scheduled_day": 3,
+            "status": "ACTIVE"
+          }
+        ],
+        "schedule_items": [
+          {
+            "item_id": "it-kyo-walk",
+            "leg_id": "leg-kyo",
+            "day_trip_id": null,
+            "title": "Gion Walk",
+            "day_index": 3,
+            "start_minute": 600,
+            "end_minute": 720,
+            "fixity": "FLEXIBLE",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          },
+          {
+            "item_id": "it-tyo-dinner",
+            "leg_id": "leg-tyo1",
+            "day_trip_id": null,
+            "title": "Sushi Omakase",
+            "day_index": 2,
+            "start_minute": 1080,
+            "end_minute": 1200,
+            "fixity": "HARD_BOOKING",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          },
+          {
+            "item_id": "it-tyo-shop",
+            "leg_id": "leg-tyo1",
+            "day_trip_id": null,
+            "title": "Shibuya Shopping",
+            "day_index": 1,
+            "start_minute": 1100,
+            "end_minute": 1220,
+            "fixity": "FLEXIBLE",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          }
+        ],
+        "start_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "end_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        }
+      },
+      "command": {
+        "type": "FullDaySwap",
+        "leg_id": "leg-tyo1",
+        "day_a": 1,
+        "day_b": 2
+      },
+      "expected": {
+        "command_type": "FullDaySwap",
+        "base_plan_revision": 3,
+        "rule_set_version": "route-rules/v1",
+        "preview_input_hash": "53d6c26d4d381d49735726aad60669b2aea6cd540fe5ac878fad7a782577b760",
+        "preview_token": "prev_db93a148ecf98023fa9adbbe",
+        "expires_at_utc": "2026-12-07T12:15:00Z",
+        "resulting_leg_count": 4,
+        "resulting_total_days": 7,
+        "blocking_reasons": [],
+        "affected_hard_booking_ids": [],
+        "affected_soft_booking_ids": [],
+        "broken_transits_with_data_ids": [],
+        "reusable_broken_transit_ids": [],
+        "orphaned_day_trip_ids": [],
+        "unscheduled_item_ids": [],
+        "preserved_hard_booking_ids_on_original_slot": [
+          "it-tyo-dinner"
+        ],
+        "red_conflict_item_ids": [
+          "it-tyo-shop"
+        ],
+        "adjacent_merge_pairs": [],
+        "boundaries_changed": [],
+        "visa_reentry_warnings": [],
+        "budget_forecast_revision_needed": false,
+        "affected_hard_booking_item_ids": [],
+        "can_proceed_with_decisions": true
+      }
+    },
+    {
+      "name": "active-started-leg-remove-blocked",
+      "now_utc": "2026-12-07T12:00:00Z",
+      "plan": {
+        "plan_id": "plan-active-1",
+        "plan_revision": 4,
+        "trip_state": "ACTIVE",
+        "total_days": 5,
+        "expected_travelers": 1,
+        "legs": [
+          {
+            "leg_id": "leg-1",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 1,
+            "end_day": 3,
+            "nights": 2,
+            "started": true,
+            "estimated_minor": null
+          },
+          {
+            "leg_id": "leg-2",
+            "city_code": "KYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 3,
+            "end_day": 5,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": null
+          }
+        ],
+        "inter_leg_transits": [
+          {
+            "transit_id": "tr-12",
+            "from_leg_id": "leg-1",
+            "to_leg_id": "leg-2",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 3,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "included_in_main_ticket": false
+          }
+        ],
+        "boundary_transits": [],
+        "day_trips": [],
+        "bookings": [],
+        "schedule_items": [],
+        "start_boundary": null,
+        "end_boundary": null
+      },
+      "command": {
+        "type": "RemoveTripLeg",
+        "leg_id": "leg-1"
+      },
+      "expected": {
+        "command_type": "RemoveTripLeg",
+        "base_plan_revision": 4,
+        "rule_set_version": "route-rules/v1",
+        "preview_input_hash": "4dfe7e744d5c4b5abdc0515d5d22d71c59101b4eb22b6347794e64258ed712f1",
+        "preview_token": "prev_ad5b2d86d6b9576c131cdd02",
+        "expires_at_utc": "2026-12-07T12:15:00Z",
+        "resulting_leg_count": 1,
+        "resulting_total_days": 5,
+        "blocking_reasons": [
+          "ACTIVE_PAST_OR_STARTED_LEG_LOCKED"
+        ],
+        "affected_hard_booking_ids": [],
+        "affected_soft_booking_ids": [],
+        "broken_transits_with_data_ids": [
+          "tr-12"
+        ],
+        "reusable_broken_transit_ids": [],
+        "orphaned_day_trip_ids": [],
+        "unscheduled_item_ids": [],
+        "preserved_hard_booking_ids_on_original_slot": [],
+        "red_conflict_item_ids": [],
+        "adjacent_merge_pairs": [],
+        "boundaries_changed": [],
+        "visa_reentry_warnings": [],
+        "budget_forecast_revision_needed": true,
+        "affected_hard_booking_item_ids": [],
+        "can_proceed_with_decisions": false
+      }
+    },
+    {
+      "name": "move-legs-merges-adjacent-tyo-and-preserves-boundaries",
+      "now_utc": "2026-12-07T12:00:00Z",
+      "plan": {
+        "plan_id": "plan-jp-1",
+        "plan_revision": 3,
+        "trip_state": "PLANNING",
+        "total_days": 7,
+        "expected_travelers": 2,
+        "legs": [
+          {
+            "leg_id": "leg-tyo1",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 1,
+            "end_day": 3,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": 60000
+          },
+          {
+            "leg_id": "leg-kyo",
+            "city_code": "KYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 3,
+            "end_day": 4,
+            "nights": 1,
+            "started": false,
+            "estimated_minor": 35000
+          },
+          {
+            "leg_id": "leg-tyo2",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 4,
+            "end_day": 5,
+            "nights": 1,
+            "started": false,
+            "estimated_minor": 30000
+          },
+          {
+            "leg_id": "leg-osa",
+            "city_code": "OSA",
+            "country_code": "JP",
+            "timezone": "Asia/Tokyo",
+            "start_day": 5,
+            "end_day": 7,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": 50000
+          }
+        ],
+        "inter_leg_transits": [
+          {
+            "transit_id": "tr-1",
+            "from_leg_id": "leg-tyo1",
+            "to_leg_id": "leg-kyo",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 3,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": 14000,
+            "estimated_duration_minutes": 135,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "tr-2",
+            "from_leg_id": "leg-kyo",
+            "to_leg_id": "leg-tyo2",
+            "status": "UNSPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 4,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": null,
+            "estimated_duration_minutes": null,
+            "included_in_main_ticket": false
+          },
+          {
+            "transit_id": "tr-3",
+            "from_leg_id": "leg-tyo2",
+            "to_leg_id": "leg-osa",
+            "status": "SPECIFIED",
+            "options": [
+              {
+                "option_id": "opt-nozomi",
+                "label": "Nozomi",
+                "mode": "TRAIN",
+                "segments": [
+                  {
+                    "segment_id": "seg-n",
+                    "origin_code": "TYO",
+                    "destination_code": "OSA",
+                    "mode": "TRAIN",
+                    "duration_minutes": 150,
+                    "waypoints": []
+                  }
+                ],
+                "overnight_kind": "NONE",
+                "overnight_nights": 0,
+                "included_in_main_ticket": false,
+                "estimated_minor": 14500
+              }
+            ],
+            "selected_option_id": "opt-nozomi",
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 5,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": 14500,
+            "estimated_duration_minutes": 150,
+            "included_in_main_ticket": false
+          }
+        ],
+        "boundary_transits": [
+          {
+            "boundary_transit_id": "bt-start-leg-tyo1",
+            "boundary_kind": "START",
+            "from_location_code": "SGN",
+            "to_location_code": "TYO",
+            "leg_id": "leg-tyo1",
+            "status": "SPECIFIED",
+            "departure_day": 1
+          },
+          {
+            "boundary_transit_id": "bt-end-leg-osa",
+            "boundary_kind": "END",
+            "from_location_code": "OSA",
+            "to_location_code": "SGN",
+            "leg_id": "leg-osa",
+            "status": "SPECIFIED",
+            "departure_day": 7
+          }
+        ],
+        "day_trips": [
+          {
+            "day_trip_id": "dt-nara",
+            "base_leg_id": "leg-kyo",
+            "city_code": "NARA",
+            "country_code": "JP",
+            "scheduled_day": 3,
+            "return_minute_of_day": null,
+            "estimated_minor": 5000
+          },
+          {
+            "day_trip_id": "dt-nikko",
+            "base_leg_id": "leg-tyo1",
+            "city_code": "NIKKO",
+            "country_code": "JP",
+            "scheduled_day": 2,
+            "return_minute_of_day": null,
+            "estimated_minor": 6000
+          }
+        ],
+        "bookings": [
+          {
+            "booking_id": "bk-kyo-hotel",
+            "title": "Kyoto Ryokan",
+            "is_hard_booking": true,
+            "target_kind": "LEG",
+            "target_id": "leg-kyo",
+            "scheduled_day": 3,
+            "status": "ACTIVE"
+          },
+          {
+            "booking_id": "bk-tr1-jr",
+            "title": "Shinkansen TYO-KYO",
+            "is_hard_booking": true,
+            "target_kind": "TRANSIT",
+            "target_id": "tr-1",
+            "scheduled_day": 3,
+            "status": "ACTIVE"
+          }
+        ],
+        "schedule_items": [
+          {
+            "item_id": "it-kyo-walk",
+            "leg_id": "leg-kyo",
+            "day_trip_id": null,
+            "title": "Gion Walk",
+            "day_index": 3,
+            "start_minute": 600,
+            "end_minute": 720,
+            "fixity": "FLEXIBLE",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          },
+          {
+            "item_id": "it-tyo-dinner",
+            "leg_id": "leg-tyo1",
+            "day_trip_id": null,
+            "title": "Sushi Omakase",
+            "day_index": 2,
+            "start_minute": 1080,
+            "end_minute": 1200,
+            "fixity": "HARD_BOOKING",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          },
+          {
+            "item_id": "it-tyo-shop",
+            "leg_id": "leg-tyo1",
+            "day_trip_id": null,
+            "title": "Shibuya Shopping",
+            "day_index": 1,
+            "start_minute": 1100,
+            "end_minute": 1220,
+            "fixity": "FLEXIBLE",
+            "booking_id": null,
+            "participants": [
+              "owner"
+            ],
+            "status": "SCHEDULED"
+          }
+        ],
+        "start_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "end_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        }
+      },
+      "command": {
+        "type": "MoveTripLeg",
+        "new_leg_order": [
+          "leg-tyo1",
+          "leg-tyo2",
+          "leg-kyo",
+          "leg-osa"
+        ]
+      },
+      "expected": {
+        "command_type": "MoveTripLeg",
+        "base_plan_revision": 3,
+        "rule_set_version": "route-rules/v1",
+        "preview_input_hash": "36ac4293af42521db5099a45d55c88328a5dbc0d17e6c8c4f075d722848cfad0",
+        "preview_token": "prev_5cec730c76e444af9ad1b183",
+        "expires_at_utc": "2026-12-07T12:15:00Z",
+        "resulting_leg_count": 3,
+        "resulting_total_days": 7,
+        "blocking_reasons": [],
+        "affected_hard_booking_ids": [
+          "bk-kyo-hotel",
+          "bk-tr1-jr"
+        ],
+        "affected_soft_booking_ids": [],
+        "broken_transits_with_data_ids": [
+          "tr-3"
+        ],
+        "reusable_broken_transit_ids": [],
+        "orphaned_day_trip_ids": [],
+        "unscheduled_item_ids": [],
+        "preserved_hard_booking_ids_on_original_slot": [],
+        "red_conflict_item_ids": [],
+        "adjacent_merge_pairs": [
+          [
+            "leg-tyo1",
+            "leg-tyo2"
+          ]
+        ],
+        "boundaries_changed": [],
+        "visa_reentry_warnings": [],
+        "budget_forecast_revision_needed": true,
+        "affected_hard_booking_item_ids": [],
+        "can_proceed_with_decisions": true
+      }
+    }
+  ]
+}
