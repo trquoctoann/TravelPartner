@@ -102,6 +102,8 @@ Pop-Location
 
 ### Terminal 3 — Production FastAPI Backend (`127.0.0.1:8000`)
 
+Use the `travel-partner-api` entry point rather than bare `uvicorn` on Windows so `psycopg` async runs on `SelectorEventLoop`:
+
 ```powershell
 Push-Location backend
 $env:TP_ENVIRONMENT = "local"
@@ -114,7 +116,7 @@ $env:TP_AUTH_AUDIENCE = "authenticated"
 $env:TP_AUTH_ALGORITHMS = "ES256"
 $env:TP_HTTP_HOST = "127.0.0.1"
 $env:TP_HTTP_PORT = "8000"
-.\.venv\Scripts\uvicorn.exe travel_partner.bootstrap.app:create_app --factory --host 127.0.0.1 --port 8000
+.\.venv\Scripts\travel-partner-api.exe
 Pop-Location
 ```
 
@@ -133,6 +135,10 @@ Install the standalone-offline production APK (recommended because it supports *
 
 ```powershell
 & $ADB -s $SERIAL install -r .local\r1-0-b6-apk\app-debug-standalone-offline.apk
+# Fallback on Xiaomi HyperOS if the 10s on-device install dialog times out (INSTALL_FAILED_USER_RESTRICTED):
+# & $ADB -s $SERIAL push .local\r1-0-b6-apk\app-debug-standalone-offline.apk /sdcard/Download/TravelPartner-R1.0-B6-standalone-offline.apk
+# & $ADB -s $SERIAL shell sha256sum /sdcard/Download/TravelPartner-R1.0-B6-standalone-offline.apk
+# Install manually via File Manager -> Downloads, then delete the temporary file during cleanup.
 & $ADB -s $SERIAL logcat -c
 & $ADB -s $SERIAL shell am start -n com.travelpartner.mobile/.MainActivity
 ```
