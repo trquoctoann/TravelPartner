@@ -357,16 +357,14 @@ When a non-production Supabase project (asymmetric `ES256`/`RS256` JWT Signing K
 
 ## 6. Post-E2E Spike Retirement Plan & Dependency Gate
 
-> [!WARNING]
-> **Hard Gate**: Do **NOT** retire or delete any legacy spike code, spike migrations, or spike tests until **both** the physical Android E2E acceptance checklist (§4) and live Supabase Auth verification (§5) pass and **`R1.0-B6`** receives sign-off.
+> [!NOTE]
+> **Retirement Completed (`b76566a`, `2026-12-07`)**: Executed after both physical Android E2E (`8d02d90`) and live non-production Supabase Auth (`f8af89b` / `a73a918`) acceptance. All four R1.0-superseded legacy spike suites below have been retired while preserving historical Gate A evidence under `engineering/spikes/` and future-slice prototypes (`spike_route_time_01`, `spike_money_01`, and backend `DOC-01` `spike_offsec_doc_00`).
 
-When `R1.0-B6` physical E2E passes, retire legacy spikes cleanly in a dedicated post-E2E cleanup commit while preserving historical Gate A evidence under `engineering/spikes/`:
-
-| Legacy Spike | Locations to Retire After `R1.0-B6` E2E Passes | Replacement Already Verified in Production |
+| Legacy Spike | Retired Locations (`b76566a`) | Replacement Verified in Production |
 | --- | --- | --- |
 | `spike_auth_data_01` | `backend/tests/integration/spike_auth_data_01/`, spike-only Alembic branch helpers | `backend/src/travel_partner/modules/accounts/`, `backend/migrations/versions/0003_*`, `backend/tests/integration/test_accounts_db.py` |
-| `spike_arch_sync_01` | `backend/tests/integration/spike_arch_sync_01/`, `apps/mobile/tests/spike_arch_sync_01/` (migrate any remaining unique fault assertions into `apps/mobile/tests/` first) | `backend/src/travel_partner/modules/sync/`, `backend/migrations/versions/0004_*`, `backend/tests/integration/test_trips_and_sync_db.py`, `apps/mobile/src/platform/sync/` |
-| `spike_android_closure` | `apps/mobile/tests/spike_android_closure/` (closure app entry, `withAndroidClosureSecurity.cjs`, `ClosureCryptoModule`, spike APK build script) | `apps/mobile/plugins/withAndroidSecurityHardening.cjs`, `apps/mobile/scripts/build-r1-android-apk.mjs`, `apps/mobile/src/shared/ui/fontLayout.ts`, `apps/mobile/app/` |
-| `spike_offsec_doc_00` | `apps/mobile/tests/spike_offsec_doc_00/` (retain security invariants in `apps/mobile/tests/security.storage.test.ts`; note `DOC-01` attachment encryption specs stay documented for `R1.3`) | `apps/mobile/src/platform/security/`, `apps/mobile/tests/security.storage.test.ts` |
+| `spike_arch_sync_01` | `backend/tests/integration/spike_arch_sync_01/`, `apps/mobile/tests/spike_arch_sync_01/` (`RealSqliteBridgeAdapter` + `sqlite_bridge.py` promoted to `apps/mobile/tests/helpers/`; `SIGKILL` WAL recovery & `conftest` PG guards migrated) | `backend/src/travel_partner/modules/sync/`, `backend/migrations/versions/0004_*`, `backend/tests/integration/test_trips_and_sync_db.py`, `apps/mobile/src/platform/sync/` |
+| `spike_android_closure` | `apps/mobile/tests/spike_android_closure/`, `backend/tests/integration/spike_android_closure/`, `backend/tests/unit/test_android_closure_wiring.py` | `apps/mobile/plugins/withAndroidSecurityHardening.cjs`, `apps/mobile/scripts/build-r1-android-apk.mjs`, `apps/mobile/src/shared/ui/fontLayout.ts`, `apps/mobile/app/` |
+| `spike_offsec_doc_00` (mobile) | `apps/mobile/tests/spike_offsec_doc_00/` (cross-account/cross-scope ciphertext transplantation & `primitives.ts` parity migrated to `apps/mobile/tests/security.storage.test.ts`; backend `DOC-01` prototype retained for `R1.3`) | `apps/mobile/src/platform/security/`, `apps/mobile/tests/security.storage.test.ts` |
 
 *(Historical closure records in `engineering/spikes/` — including `android-physical-closure-evidence.md` and `arch-01-physical-device-plan.md` — remain preserved permanently as audit evidence for `GATE-A-PASSED`.)*
