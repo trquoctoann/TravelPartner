@@ -14,7 +14,7 @@
 | **`R1.0-B3`** | Mobile contracts, ordinary Supabase Auth client, encrypted storage promotion, crash-safe `auth_lock_marker.json` startup enforcement, Android security hardening plugin, pre-bundle privileged-key guard | `93d1d33` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B4`** | Production mobile sync engine (`SyncStore`, `SyncCoordinator`), single-flight refresh with session-bound dispatch & lifecycle fencing, durable write-ahead lock + `session-status` resolution, upfront two-phase logout/revocation cleanup recovery, backoff, and fault tests | `9385bff` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B5`** | Native English R1.0 auth/Trip/session/conflict UI, `fontLayout.ts`, production runtime wiring, RNTL + mocked `200%` layout tests, real Expo Router recovery deep-link routing, and dev-only GoTrue/JWKS parity stub | `5d462b0` | **ACCEPTED** | `2026-12-04` |
-| **`R1.0-B6`** | Production native Android APK build, device-independent verification, live Supabase Auth staging smoke, physical Android E2E, and post-E2E spike cleanup | *Physical Android accepted (`8d02d90`), 10/10 live Supabase Auth accepted (`f8af89b`/`a73a918`), legacy spike retirement verified (`b76566a`)* | **READY FOR FINAL SIGN-OFF** | `2026-12-07` |
+| **`R1.0-B6`** | Production native Android APK build, device-independent verification, live Supabase Auth staging smoke, physical Android E2E, and post-E2E spike cleanup | *Physical Android accepted (`8d02d90`), 10/10 live Supabase Auth accepted (`f8af89b`/`a73a918`), legacy spike retirement & concurrency ports verified (`b76566a`/`4ceec22`)* | **READY FOR FINAL SIGN-OFF** | `2026-12-07` |
 
 ## 2. `R1.0-B1` Verification Evidence (`0d6f1ff`)
 
@@ -109,7 +109,7 @@ Technical review of the B5 implementation (`79ae4b6`–`c19d634`) and review-dri
 ## 7. `R1.0-B6` Device-Independent Verification Evidence (`3e11d87`)
 
 > [!IMPORTANT]
-> **`R1.0-B6` Verification & Gated Spike Retirement Complete — Ready for Final `R1.0` Sign-Off (`2026-12-07`).** Device-independent verification (`3e11d87` / `d770f4a`), rebuilt production native Android APKs (`3e11d87`), **all 7 physical Android E2E acceptance categories (`8d02d90`, accepted at HyperOS OEM max `1.45` across all 11 screens)**, **all 10 live non-production Supabase Auth checks (`f8af89b` / `a73a918`, accepted, `exit 0`)**, and **post-E2E legacy spike retirement (`b76566a`, §7.6)** have all **PASSED**. Explicit non-blocking deferrals (native `200%` physical Android font scaling, StrongBox attestation, iOS physical verification, and native Android recovery callback delivery from a live Supabase Cloud email) remain transparently tracked in §8.
+> **`R1.0-B6` Verification & Gated Spike Retirement Complete — Ready for Final `R1.0` Sign-Off (`2026-12-07`).** Device-independent verification (`3e11d87` / `d770f4a`), rebuilt production native Android APKs (`3e11d87`), **all 7 physical Android E2E acceptance categories (`8d02d90`, accepted at HyperOS OEM max `1.45` across all 11 screens)**, **all 10 live non-production Supabase Auth checks (`f8af89b` / `a73a918`, accepted, `exit 0`)**, and **post-E2E legacy spike retirement & concurrency test ports (`b76566a` / `4ceec22`, §7.6)** have all **PASSED**. Explicit non-blocking deferrals (native `200%` physical Android font scaling, StrongBox attestation, iOS physical verification, and native Android recovery callback delivery from a live Supabase Cloud email) remain transparently tracked in §8.
 
 Continuation procedure: [R1.0-B6 Physical Android E2E & Live Supabase Runbook](r1-0-b6-runbook.md).
 
@@ -216,16 +216,17 @@ Executed on the same unmodified production APK (`44b74baa...`) and Redmi Note 13
 | 10 | `AccountSessions` | Active `1.45` session (multiple runs) | `font145/font145_10_account_sessions.xml`, `font_live_145_sessions.xml` | `15–18` TextViews (`Account & Devices`, profile metadata, active session cards, revoke/sign-out controls) | `0` |
 | 11 | `Diagnostics` | Cold `1.45` & active `1.45` session | `font145/font145_11_diagnostics.xml`, `font_cold_145_diag.xml` | `16` TextViews (`Foundation Diagnostics`, soft-broken URLs, Hardware Keystore card) | `0` |
 
-### 7.6. Post-E2E Legacy Spike Retirement & Final Regression Matrix (`PASS` — `b76566a`, `2026-12-07`)
+### 7.6. Post-E2E Legacy Spike Retirement & Final Regression Matrix (`PASS` — `b76566a` / `4ceec22`, `2026-12-07`)
 
 Executed strictly **after** review acceptance of both physical Android E2E (`8d02d90`) and live non-production Supabase Auth (`f8af89b` / `a73a918`):
 
 - **Retired R1.0-Superseded Legacy Spike Suites (`b76566a`, `-19,203` lines across 44 deleted files)**:
   - `backend/tests/integration/spike_auth_data_01/` (prototype, spike Alembic branch, 5 DB tests — superseded by `modules/accounts/`, migration `0003`, `test_accounts_db.py`).
-  - `backend/tests/integration/spike_arch_sync_01/` (prototype, spike Alembic branch, 12 DB tests — superseded by `modules/trips/`, `modules/sync/`, migration `0004`, `test_trips_and_sync_db.py`).
+  - `backend/tests/integration/spike_arch_sync_01/` (prototype, spike Alembic branch, 12 DB tests — superseded by `modules/trips/`, `modules/sync/`, migration `0004`, `test_trips_and_sync_db.py`, including the two `xid8` concurrency tests ported in `4ceec22`).
   - `backend/tests/integration/spike_android_closure/` & `backend/tests/unit/test_android_closure_wiring.py` (Gate A closure server runner & wiring tests).
   - `apps/mobile/tests/spike_arch_sync_01/`, `apps/mobile/tests/spike_android_closure/`, and `apps/mobile/tests/spike_offsec_doc_00/` (superseded by production `apps/mobile/src/platform/{sync,security,database}/`, `apps/mobile/plugins/withAndroidSecurityHardening.cjs`, `apps/mobile/scripts/build-r1-android-apk.mjs`, `apps/mobile/app/`, and production test suites).
-- **Promoted Test Helpers & Preserved Unique Coverage**:
+- **Promoted Test Helpers & Preserved Unique Coverage (`b76566a` & `4ceec22`)**:
+  - Ported **reversed revocation-event commit ordering** (`test_reversed_concurrent_commits_never_skip_revocation_control_events`) and **snapshot during an open transaction with late domain + `REVOKED` control catch-up** (`test_snapshot_during_open_transaction_never_skips_late_domain_and_revocation_catchup`) directly into `backend/tests/integration/test_trips_and_sync_db.py` (`4ceec22`) under real production `tp_app` RLS, PostgreSQL 17 `xid8` / `pg_snapshot_xmin`, and RFC 8785 JCS checksum verification.
   - Promoted `RealSqliteBridgeAdapter` + `sqlite_bridge.py` into `apps/mobile/tests/helpers/` implementing production `EncryptedSqliteAdapter` (zero spike dependencies).
   - Migrated real OS-level `SIGKILL` SQLite WAL mid-transaction hard-crash recovery into `apps/mobile/tests/sync.store.test.ts` against production `SyncStore`.
   - Migrated cross-account/cross-scope AEAD ciphertext transplantation rejection, zero-plaintext disk assertions, pure-TS `primitives.ts` parity against Node `crypto`/`Buffer`, and static zero-`node:`/`Buffer.` source scan across `apps/mobile/src/` + `apps/mobile/app/` into `apps/mobile/tests/security.storage.test.ts`.
@@ -235,15 +236,15 @@ Executed strictly **after** review acceptance of both physical Android E2E (`8d0
   - Future-slice spike prototypes not yet implemented in `R1.0`: `spike_route_time_01` (`R1.1`), `spike_money_01` (`R1.3`), and `backend/tests/unit/spike_offsec_doc_00/` (`R1.3` `DOC-01` attachment vault/scan/quota prototype).
   - Production APK negative regression guards in `apps/mobile/scripts/build-r1-android-apk.mjs` and `apps/mobile/tests/android.security.plugin.test.ts` confirming legacy closure artifacts never re-enter production builds.
 
-| Category | Exact Command | Actual Time (`+07:00`) | Observed Post-Retirement Result (`b76566a`) | Status |
+| Category | Exact Command | Actual Time (`+07:00`) | Observed Post-Retirement Result (`b76566a` / `4ceec22`) | Status |
 | --- | --- | --- | --- | --- |
-| Mobile TypeScript strict check | `corepack pnpm --dir apps/mobile run typecheck` | `2026-12-07 10:06` | `tsc --noEmit` (`0` errors) | **PASS** |
+| Mobile TypeScript strict check | `corepack pnpm --dir apps/mobile run typecheck` | `2026-12-07 10:06` | `tsc --noEmit` (`0` errors; `apps/mobile/` unchanged since `b76566a`) | **PASS** |
 | Mobile Jest unit, sync, security, router & mocked `200%` suite | `corepack pnpm --dir apps/mobile test` | `2026-12-07 10:09` | **`15 suites passed, 113 tests passed`** (`24.738s`, **0 `act(...)` warnings**, including migrated `SIGKILL` WAL recovery, cross-account ciphertext transplantation, and `primitives.ts` parity/zero-`node:` scan) | **PASS** |
 | Mobile API drift, Expo SDK 52 deps & Android Hermes bundle | `check:api-drift`, `check:expo-deps`, `check:bundle:android` (`apps/mobile/`) | `2026-12-07 10:09` | Zero TS drift; Expo deps up to date; Android Hermes export byte-identical to `3e11d87` (`entry-f1b30ce6c364aa194308b676b07b5e6d.hbc`, `1,243` modules, `3,989,041` bytes) | **PASS** |
-| Backend unit, API, architecture & operational handoff suite | `.\.venv\Scripts\python.exe -m pytest tests -m "not integration" -q` (`backend/`) | `2026-12-07 10:10` | **`254 passed, 29 deselected`** (`25.06s`, including updated `test_db_actor_context.py`, `7 passed` smoke runner unit tests, and `3 passed` operational handoff zero-broken-link checks) | **PASS** |
-| Backend lint, format, cross-platform `mypy` & OpenAPI drift | `ruff check`, `ruff format --check` (incl. `sqlite_bridge.py`), `mypy --platform linux` & `--platform win32`, `export_openapi.py --check` | `2026-12-07 10:10–10:11` | `All checks passed!`, `143 files already formatted`, `Success: no issues found in 133 source files` (Linux & Windows), `OpenAPI contract is up to date` | **PASS** |
-| Isolated PostgreSQL `17.11` integration suite (`travel_partner_test`) | `docker compose up -d --wait postgres`, `pytest tests -m integration -v --tb=short`, `docker compose stop postgres` | `2026-12-07 10:11–10:12` | **`29 passed, 254 deselected`** (`49.24s`); `travel_partner_test` contains only the 13 production tables at `20261204_0004` (`0` `spike_*` or `alembic_version_spike_*` tables); `travel_partner` dev DB verified untouched (`20261009_0001`); Postgres container stopped cleanly | **PASS** |
-| Repository hygiene & diff cleanliness | `check_repo_hygiene.py`, `git diff --check` | `2026-12-07 10:12` | `Repository hygiene guard passed.`, clean diff | **PASS** |
+| Backend unit, API, architecture & operational handoff suite | `.\.venv\Scripts\python.exe -m pytest tests -m "not integration" -q` (`backend/`) | `2026-12-07 10:31` | **`254 passed, 31 deselected`** (`36.71s`, including updated `test_db_actor_context.py`, `7 passed` smoke runner unit tests, and `3 passed` operational handoff zero-broken-link checks) | **PASS** |
+| Backend lint, format, cross-platform `mypy` & OpenAPI drift | `ruff check`, `ruff format --check`, `mypy --platform linux` & `--platform win32`, `export_openapi.py --check` | `2026-12-07 10:29–10:33` | `All checks passed!`, `142 files already formatted`, `Success: no issues found in 133 source files` (Linux & Windows), `OpenAPI contract is up to date` | **PASS** |
+| Isolated PostgreSQL `17.11` integration suite (`travel_partner_test`) | `docker compose up -d --wait postgres`, `pytest tests -m integration -v --tb=short`, `docker compose stop postgres` | `2026-12-07 10:30–10:31` | **`31 passed, 254 deselected`** (`46.28s`, including both newly ported `xid8` reversed-revocation and open-tx snapshot catch-up tests in `test_trips_and_sync_db.py`); `travel_partner_test` contains only the 13 production tables at `20261204_0004` (`0` `spike_*` or `alembic_version_spike_*` tables); `travel_partner` dev DB verified untouched (`20261009_0001`); Postgres container stopped cleanly | **PASS** |
+| Repository hygiene & diff cleanliness | `check_repo_hygiene.py`, `git diff --check` | `2026-12-07 10:33` | `Repository hygiene guard passed.`, clean diff | **PASS** |
 
 ## 8. Open Deferred Items Carried Forward
 
