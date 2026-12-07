@@ -14,7 +14,7 @@
 | **`R1.0-B3`** | Mobile contracts, ordinary Supabase Auth client, encrypted storage promotion, crash-safe `auth_lock_marker.json` startup enforcement, Android security hardening plugin, pre-bundle privileged-key guard | `93d1d33` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B4`** | Production mobile sync engine (`SyncStore`, `SyncCoordinator`), single-flight refresh with session-bound dispatch & lifecycle fencing, durable write-ahead lock + `session-status` resolution, upfront two-phase logout/revocation cleanup recovery, backoff, and fault tests | `9385bff` | **ACCEPTED** | `2026-12-04` |
 | **`R1.0-B5`** | Native English R1.0 auth/Trip/session/conflict UI, `fontLayout.ts`, production runtime wiring, RNTL + mocked `200%` layout tests, real Expo Router recovery deep-link routing, and dev-only GoTrue/JWKS parity stub | `5d462b0` | **ACCEPTED** | `2026-12-04` |
-| **`R1.0-B6`** | Production native Android APK build, device-independent verification, live Supabase Auth staging smoke, physical Android E2E, and post-E2E spike cleanup | *Physical Android accepted (`8d02d90`), 10/10 live Supabase Auth accepted (`f8af89b`/`a73a918`), legacy spike retirement & concurrency ports verified (`b76566a`/`4ceec22`)* | **READY FOR FINAL SIGN-OFF** | `2026-12-07` |
+| **`R1.0-B6`** | Production native Android APK build, device-independent verification, live Supabase Auth staging smoke, physical Android E2E, and post-E2E spike cleanup | `ab72091` *(physical Android `8d02d90`, 10/10 live Supabase `f8af89b`/`a73a918`, spike retirement & `xid8` concurrency ports `b76566a`/`4ceec22`)* | **ACCEPTED (`R1.0` COMPLETE)** | `2026-12-07` |
 
 ## 2. `R1.0-B1` Verification Evidence (`0d6f1ff`)
 
@@ -109,7 +109,7 @@ Technical review of the B5 implementation (`79ae4b6`–`c19d634`) and review-dri
 ## 7. `R1.0-B6` Device-Independent Verification Evidence (`3e11d87`)
 
 > [!IMPORTANT]
-> **`R1.0-B6` Verification & Gated Spike Retirement Complete — Ready for Final `R1.0` Sign-Off (`2026-12-07`).** Device-independent verification (`3e11d87` / `d770f4a`), rebuilt production native Android APKs (`3e11d87`), **all 7 physical Android E2E acceptance categories (`8d02d90`, accepted at HyperOS OEM max `1.45` across all 11 screens)**, **all 10 live non-production Supabase Auth checks (`f8af89b` / `a73a918`, accepted, `exit 0`)**, and **post-E2E legacy spike retirement & concurrency test ports (`b76566a` / `4ceec22`, §7.6)** have all **PASSED**. Explicit non-blocking deferrals (native `200%` physical Android font scaling, StrongBox attestation, iOS physical verification, and native Android recovery callback delivery from a live Supabase Cloud email) remain transparently tracked in §8.
+> **`R1.0-B6` and `R1.0 Walking Skeleton` ACCEPTED (`ab72091`, `2026-12-07`).** Device-independent verification (`3e11d87` / `d770f4a`), rebuilt production native Android APKs (`3e11d87`), **all 7 physical Android E2E acceptance categories (`8d02d90`, accepted at HyperOS OEM max `1.45` across all 11 screens)**, **all 10 live non-production Supabase Auth checks (`f8af89b` / `a73a918`, accepted, `exit 0`)**, and **post-E2E legacy spike retirement & `xid8` concurrency test ports (`b76566a` / `4ceec22` / `ab72091`, §7.6)** have all **PASSED** and been accepted. Explicit staging and hardware deferrals carried forward into `R1.1+` are tracked with their target gates in §8.
 
 Continuation procedure: [R1.0-B6 Physical Android E2E & Live Supabase Runbook](r1-0-b6-runbook.md).
 
@@ -246,11 +246,11 @@ Executed strictly **after** review acceptance of both physical Android E2E (`8d0
 | Isolated PostgreSQL `17.11` integration suite (`travel_partner_test`) | `docker compose up -d --wait postgres`, `pytest tests -m integration -v --tb=short`, `docker compose stop postgres` | `2026-12-07 10:30–10:31` | **`31 passed, 254 deselected`** (`46.28s`, including both newly ported `xid8` reversed-revocation and open-tx snapshot catch-up tests in `test_trips_and_sync_db.py`); `travel_partner_test` contains only the 13 production tables at `20261204_0004` (`0` `spike_*` or `alembic_version_spike_*` tables); `travel_partner` dev DB verified untouched (`20261009_0001`); Postgres container stopped cleanly | **PASS** |
 | Repository hygiene & diff cleanliness | `check_repo_hygiene.py`, `git diff --check` | `2026-12-07 10:33` | `Repository hygiene guard passed.`, clean diff | **PASS** |
 
-## 8. Open Deferred Items Carried Forward
+## 8. Open Deferred Items Carried Forward From Accepted `R1.0` (`ab72091`)
 
-| Item | Status | Target Batch / Gate |
+| Item | Status | Target Gate |
 | --- | --- | --- |
-| Native Android recovery callback delivery from a live Supabase Cloud email (`travelpartner://auth/callback`) | **PENDING_NATIVE_RUNTIME** (live Supabase redirect allowlist verified via Mailtrap link inspection in §7.4 Check #10; native Android deep-link routing to `ResetPassword` verified against local dev stub in §7.5.1) | Staging mobile build on physical Android hardware |
-| Native `200%` (`font_scale = 2.0`) physical Android Fabric font-scale verification | **DEFERRED HARDWARE CHECK** (`145%` HyperOS OEM max verified on Redmi Note 13 Pro+ 5G in Gate A & B6; host RNTL `200%` tests check layout/style invariants only) | `200%`-capable Android 14–16 hardware prior to general release |
-| StrongBox hardware keystore attestation | **DEFERRED HARDWARE CHECK** (KeyMint 2.0 Hardware TEE verified on Redmi Note 13 Pro+ 5G in Gate A & B6; `hasStrongBoxFeature=false`) | StrongBox-capable Android hardware when available |
-| iOS physical-device verification (Keychain, SQLCipher, Dynamic Type) | **NOT RUN** | macOS / EAS + physical iOS hardware |
+| Native Android recovery callback delivery from a live Supabase Cloud email (`travelpartner://auth/callback`) | **PENDING_NATIVE_RUNTIME** (live Supabase redirect allowlist verified via Mailtrap link inspection in §7.4 Check #10; native Android deep-link routing to `ResetPassword` verified against local dev stub in §7.5.1) | Staging Android build on physical hardware (prior to staging/beta sign-off) |
+| Native `200%` (`font_scale = 2.0`) physical Android Fabric font-scale verification | **DEFERRED HARDWARE CHECK** (`145%` HyperOS OEM max verified across all 11 screens on Redmi Note 13 Pro+ 5G in Gate A & B6; host RNTL `200%` tests check layout/style invariants only) | `200%`-capable Android 14–16 hardware (e.g., AOSP/Pixel) prior to general release |
+| StrongBox hardware keystore attestation | **DEFERRED HARDWARE CHECK** (KeyMint 2.0 Hardware TEE verified on Redmi Note 13 Pro+ 5G in Gate A & B6; `hasStrongBoxFeature=false`) | StrongBox-capable Android hardware when available (opportunistic) |
+| iOS physical-device verification (Keychain, SQLCipher, `NSURLIsExcludedFromBackupKey`, Dynamic Type) | **NOT RUN** | macOS / EAS build + physical iOS hardware prior to iOS release |
