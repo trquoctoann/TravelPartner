@@ -21,7 +21,7 @@ import {
 } from "@/platform/sync/cursor";
 import { LOCAL_ACCOUNT_SCHEMA_VERSION, SyncStore } from "@/platform/sync/syncStore";
 
-import { RealSqliteBridgeAdapter } from "./spike_arch_sync_01/realSqliteAdapter";
+import { RealSqliteBridgeAdapter } from "./helpers/realSqliteAdapter";
 
 function makeTripDto(overrides: Partial<TripResponseDto> = {}): TripResponseDto {
   const id = overrides.id ?? "11111111-1111-4111-8111-111111111111";
@@ -658,5 +658,45 @@ describe("SyncStore (real on-disk SQLite 3)", () => {
     });
     const dependent = await store.getPendingOperation("op-dependent");
     expect(dependent?.baseVersion).toBe(2);
+  });
+
+  it("recovers real on-disk SQLite WAL cleanly after OS SIGKILL mid-transaction without losing prior pending ops", async () => {
+    const dbPath = db.dbPath;
+    const committedTripId = "88888888-8888-4888-8888-888888888888";
+    await store.queueCreateTrip({
+      operationId: "op-before-crash",
+      tripId: committedTripId,
+      title: "Committed Before Crash",
+      destinationSummary: "Dalat",
+      notes: "Safe in WAL",
+      baseCurrency: "VND",
+      expectedTravelers: 1,
+      startTimezone: "Asia/Ho_Chi_Minh",
+      endTimezone: "Asia/Ho_Chi_Minh",
+      clientCreatedAtIso: "2026-12-07T03:00:00Z",
+    });
+
+    // Write an uncommitted pending op inside BEGIN IMMEDIATE and hard-kill the SQLite OS process.
+    await db.simulateHardCrashMidTransaction(
+      "INSERT INTO pending_operations " +
+        "(operation_id, entity_id, scope_id, command_type, base_version, payload_json, client_created_at, status) " +
+        "VALUES (?, ?, ?, 'trip.create', NULL, ?, ?, 'PENDING')",
+      "op-uncommitted-crash",
+      "99999999-9999-4999-8999-999999999999",
+      "trip:99999999-9999-4999-8999-999999999999",
+      JSON.stringify({ title: "Half Written", destination_summary: "Nowhere" }),
+      "2026-12-07T03:01:00Z"
+    );
+
+    // Reopen the exact same on-disk .db file with a fresh SQLite process and verify WAL recovery.
+    db = await RealSqliteBridgeAdapter.open(dbPath);
+    expect(await db.integrityCheck()).toBe("ok");
+
+    const recoveredStore = new SyncStore(db);
+    const pending = await recoveredStore.listAllPendingOperations();
+    expect(pending.map((op) => op.operationId)).toEqual(["op-before-crash"]);
+    expect((await recoveredStore.listVisibleTrips()).map((t) => t.title)).toEqual([
+      "Committed Before Crash",
+    ]);
   });
 });

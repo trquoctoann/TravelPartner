@@ -133,15 +133,13 @@ async def test_idempotency_service_rejects_mismatched_actor_context() -> None:
         )
 
 
-def test_server_runner_rejects_unsafe_pg_env_overrides_before_db_access(
+def test_integration_conftest_rejects_unsafe_pg_env_overrides_and_dev_db_target(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tests.integration.conftest import (
         DEFAULT_LOCAL_APP_DB_URL,
-        DEFAULT_LOCAL_MIGRATOR_DB_URL,
-    )
-    from tests.integration.spike_arch_sync_01.server_runner import (
-        validate_runtime_database_targets,
+        assert_no_unsafe_pg_env_overrides,
+        assert_safe_test_database_url,
     )
 
     for env_key, env_val in (
@@ -151,8 +149,11 @@ def test_server_runner_rejects_unsafe_pg_env_overrides_before_db_access(
     ):
         monkeypatch.setenv(env_key, env_val)
         with pytest.raises(ValueError, match=env_key):
-            validate_runtime_database_targets(
-                DEFAULT_LOCAL_APP_DB_URL,
-                DEFAULT_LOCAL_MIGRATOR_DB_URL,
-            )
+            assert_no_unsafe_pg_env_overrides()
         monkeypatch.delenv(env_key)
+
+    assert_safe_test_database_url(DEFAULT_LOCAL_APP_DB_URL)
+    with pytest.raises(ValueError, match="travel_partner_test"):
+        assert_safe_test_database_url(
+            "postgresql+psycopg://tp_app:secret@127.0.0.1:5432/travel_partner"
+        )

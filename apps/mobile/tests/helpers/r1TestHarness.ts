@@ -39,7 +39,7 @@ import { SecureTokenStore } from "@/platform/security/tokenStore";
 import { computeSnapshotChecksum, tripScopeId, ZERO_CURSOR } from "@/platform/sync/cursor";
 import { SyncStore } from "@/platform/sync/syncStore";
 
-import { RealSqliteBridgeAdapter } from "../spike_arch_sync_01/realSqliteAdapter";
+import { RealSqliteBridgeAdapter } from "./realSqliteAdapter";
 
 export const TEST_MOBILE_CONFIG: MobileConfig = {
   environment: "local",

@@ -47,7 +47,7 @@ import {
 } from "@/platform/sync/syncCoordinator";
 import { SyncStore } from "@/platform/sync/syncStore";
 
-import { RealSqliteBridgeAdapter } from "./spike_arch_sync_01/realSqliteAdapter";
+import { RealSqliteBridgeAdapter } from "./helpers/realSqliteAdapter";
 
 async function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs;

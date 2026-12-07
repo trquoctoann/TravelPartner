@@ -3,9 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 
-import type { SpikeSqliteAdapter } from "./sqliteTypes";
-
-export type { SpikeSqliteAdapter };
+import type { EncryptedSqliteAdapter } from "../../src/platform/database/sqlite";
 
 interface BridgeResponse {
   readonly id: number;
@@ -36,9 +34,9 @@ function resolvePythonExecutable(): string {
 
 /**
  * Test-only adapter backed by a real on-disk SQLite 3 database via CPython's stdlib sqlite3 C
- * library (WAL mode, foreign keys, ACID transactions, and true OS-level crash recovery).
+ * library (WAL mode, foreign keys, ACID transactions, and true OS-level SIGKILL crash recovery).
  */
-export class RealSqliteBridgeAdapter implements SpikeSqliteAdapter {
+export class RealSqliteBridgeAdapter implements EncryptedSqliteAdapter {
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly rl: readline.Interface;
   private readonly pending = new Map<
@@ -98,7 +96,6 @@ export class RealSqliteBridgeAdapter implements SpikeSqliteAdapter {
 
   static async open(dbPath: string): Promise<RealSqliteBridgeAdapter> {
     const adapter = new RealSqliteBridgeAdapter(dbPath, resolvePythonExecutable());
-    // Probe connection immediately so startup errors surface early.
     await adapter.getFirstAsync<{ ok: number }>("SELECT 1 AS ok");
     return adapter;
   }
@@ -138,7 +135,7 @@ export class RealSqliteBridgeAdapter implements SpikeSqliteAdapter {
     return this.send("run", source, params);
   }
 
-  async withTransactionAsync<T>(fn: (tx: SpikeSqliteAdapter) => Promise<T>): Promise<T> {
+  async withTransactionAsync<T>(fn: (tx: EncryptedSqliteAdapter) => Promise<T>): Promise<T> {
     await this.send("begin");
     try {
       const value = await fn(this);

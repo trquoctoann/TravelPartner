@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import nodeFs from "node:fs";
+import path from "node:path";
 import React from "react";
 import { render, waitFor } from "@testing-library/react-native";
 import type { SQLiteRunResult } from "expo-sqlite";
@@ -34,6 +36,7 @@ import {
 import {
   base64ToBytes,
   bytesToBase64,
+  bytesToHex,
   formatUuidV4,
   sha256HexPure,
   utf8Decode,
@@ -429,6 +432,38 @@ describe("EncryptedAccountVault & recoverPendingWipes", () => {
       expectedSha256: blob1.sha256,
     });
     expect(utf8Decode(plain1)).toBe("Secret Tokyo itinerary — 京都");
+
+    // Zero plaintext leaks anywhere in on-disk encrypted storage.
+    for (const rawContent of fs.files.values()) {
+      expect(rawContent).not.toContain("Secret Tokyo itinerary");
+      expect(rawContent).not.toContain("Secret Hanoi itinerary");
+    }
+
+    // Cross-scope ciphertext transplantation MUST fail closed (AEAD AAD binds scopeId).
+    await expect(
+      vaultA.readEncryptedBlob({
+        scopeId: "trip:t2",
+        cacheId: blob1.cacheId,
+        expectedSha256: blob1.sha256,
+      })
+    ).rejects.toMatchObject({ code: "DECRYPTION_OR_INTEGRITY_FAILED" });
+
+    // Cross-account ciphertext transplantation MUST fail closed (AEAD AAD + per-account DEK).
+    await vaultB.writeEncryptedBlob({
+      scopeId: "trip:t1",
+      documentId: "doc-b-seed",
+      content: utf8Encode("Bravo own scope seed"),
+    });
+    const transplantedUri = joinUri(vaultB.cacheDirUri, `${blob1.cacheId}.enc`);
+    const alphaRawCipher = await fs.readAsStringAsync(blob1.blobUri);
+    await fs.writeAsStringAsync(transplantedUri, alphaRawCipher);
+    await expect(
+      vaultB.readEncryptedBlob({
+        scopeId: "trip:t1",
+        cacheId: blob1.cacheId,
+        expectedSha256: blob1.sha256,
+      })
+    ).rejects.toMatchObject({ code: "DECRYPTION_OR_INTEGRITY_FAILED" });
 
     // Selective scope wipe destroys trip:t1 DEK & blob without affecting trip:t2.
     await vaultA.wipeScope("trip:t1", { targetCacheIds: [blob1.cacheId] });
@@ -877,5 +912,52 @@ describe("AndroidNativeAeadCipher (TravelPartnerCrypto), primitives & log redact
       reason: "AUTH_LOCKED",
       statusCode: 401,
     });
+  });
+
+  it("verifies pure-TS primitives parity against Node crypto/Buffer with zero node:* or Buffer leaks in src/ and app/", () => {
+    const samples = [
+      "",
+      "abc",
+      "The quick brown fox jumps over the lazy dog",
+      "Tiếng Việt — 東京 — ✈️".repeat(12),
+      "x".repeat(256),
+    ];
+    for (const sample of samples) {
+      const expectedSha = crypto.createHash("sha256").update(sample, "utf-8").digest("hex");
+      expect(sha256HexPure(sample)).toBe(expectedSha);
+
+      const encodedBytes = utf8Encode(sample);
+      expect(Buffer.from(encodedBytes).equals(Buffer.from(sample, "utf-8"))).toBe(true);
+      expect(utf8Decode(encodedBytes)).toBe(sample);
+      expect(bytesToHex(encodedBytes)).toBe(Buffer.from(sample, "utf-8").toString("hex"));
+
+      const b64 = bytesToBase64(encodedBytes);
+      expect(b64).toBe(Buffer.from(sample, "utf-8").toString("base64"));
+      expect(Buffer.from(base64ToBytes(b64)).equals(Buffer.from(sample, "utf-8"))).toBe(true);
+    }
+
+    const mobileRoot = path.resolve(__dirname, "..");
+    const productionDirs = [path.join(mobileRoot, "src"), path.join(mobileRoot, "app")];
+    const collectTsFiles = (dir: string): string[] => {
+      const entries = nodeFs.readdirSync(dir, { withFileTypes: true });
+      const out: string[] = [];
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          out.push(...collectTsFiles(full));
+        } else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) {
+          out.push(full);
+        }
+      }
+      return out;
+    };
+
+    const sourceFiles = productionDirs.flatMap(collectTsFiles);
+    expect(sourceFiles.length).toBeGreaterThan(20);
+    for (const filePath of sourceFiles) {
+      const src = nodeFs.readFileSync(filePath, "utf-8");
+      expect(src).not.toMatch(/["']node:[^"']+["']/);
+      expect(src).not.toMatch(/\bBuffer\./);
+    }
   });
 });

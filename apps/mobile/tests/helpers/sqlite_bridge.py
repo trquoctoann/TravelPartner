@@ -1,4 +1,4 @@
-"""Real SQLite 3 JSON-RPC worker for mobile ARCH-01/SYNC-01 tests (stdlib sqlite3 only)."""
+"""Real SQLite 3 JSON-RPC worker for mobile production offline sync tests (stdlib sqlite3 only)."""
 
 from __future__ import annotations
 
@@ -54,8 +54,6 @@ def main() -> int:
                 params = req.get("params", [])
 
                 if op == "exec":
-                    # Run semicolon-separated DDL statements without implicit executescript commit
-                    # side-effects when used outside transactions.
                     conn.executescript(sql)
                     _write_response({"id": req_id, "ok": True, "result": None})
                 elif op == "run":
@@ -106,7 +104,6 @@ def main() -> int:
                             "result": {"pid": os.getpid(), "state": "uncommitted_waiting_for_kill"},
                         }
                     )
-                    # Wait indefinitely until OS kills this process (never commits!).
                     while True:
                         time.sleep(60)
                 elif op == "close":
