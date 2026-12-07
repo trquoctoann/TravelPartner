@@ -30,6 +30,16 @@ from travel_partner.core.canonical_json import compute_command_fingerprint
 from travel_partner.core.clock import Clock
 from travel_partner.modules.sync.domain.entities import compute_snapshot_checksum
 from travel_partner.modules.sync.infrastructure.models import SyncChangeModel
+from travel_partner.modules.sync.infrastructure.repositories import SqlAlchemySyncDomainRepository
+from travel_partner.modules.trips.domain.entities import (
+    MembershipRole,
+    MembershipStatus,
+    Trip,
+    TripMembership,
+    TripMode,
+    TripStatus,
+    trip_scope_id,
+)
 from travel_partner.modules.trips.domain.validators import CURRENCY_REGISTRY_VERSION
 from travel_partner.platform.database import create_async_db_engine, create_session_factory
 from travel_partner.platform.models import AuditEventModel, IdempotencyRecordModel
@@ -1434,5 +1444,417 @@ async def test_xid8_reversed_commits_compaction_410_snapshot_jcs_and_single_pool
                         assert seen_ids == {str(trip_a1)}
                     else:
                         assert seen_ids == {str(trip_b1)}
+    finally:
+        await _cleanup_trips_and_sync_tables(migrator_db_url)
+
+
+async def test_reversed_concurrent_commits_never_skip_revocation_control_events(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    """Uncommitted REVOKED control event in Tx1 must never be skipped when Tx2 commits first."""
+    await _cleanup_trips_and_sync_tables(migrator_db_url)
+    clock = _MutableClock(datetime(2026, 12, 7, 3, 20, tzinfo=UTC))
+    try:
+        with _running_ec_jwks() as (jwks_server, ec_priv):
+            settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                db_pool_size=2,
+                db_max_overflow=0,
+                auth_enabled=True,
+                auth_issuer=jwks_server.issuer,
+                auth_audience="authenticated",
+                auth_algorithm=AuthAlgorithm.ES256,
+                auth_jwks_url=jwks_server.jwks_url,
+            )
+            app = create_app(settings, clock=clock)
+            alpha_tok = _sign_es256(
+                ec_priv,
+                issuer=jwks_server.issuer,
+                subject="pg-b6-rev-ctrl-alpha",
+                session_id="pg-b6-rev-ctrl-s1",
+                iat=clock.now(),
+                exp=clock.now() + timedelta(hours=2),
+            )
+            trip_1 = uuid4()
+            trip_2 = uuid4()
+            scope_1 = trip_scope_id(trip_1)
+            scope_2 = trip_scope_id(trip_2)
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                alpha_id, _ = await _bootstrap_user(
+                    client,
+                    token=alpha_tok,
+                    device_id="alpha-ctrl-dev",
+                    display_name="Alpha Ctrl",
+                )
+                for tid, op_id, title in (
+                    (trip_1, "op-ctrl-seed-1", "Control Trip 1"),
+                    (trip_2, "op-ctrl-seed-2", "Control Trip 2"),
+                ):
+                    created = await client.post(
+                        "/api/v1/sync/commands",
+                        json=_make_create_command(
+                            entity_id=tid,
+                            operation_id=op_id,
+                            created_at=clock.now(),
+                            title=title,
+                            device_id="alpha-ctrl-dev",
+                        ),
+                        headers={"Authorization": f"Bearer {alpha_tok}"},
+                    )
+                    assert created.status_code == 201
+
+                init_resp = await client.get(
+                    "/api/v1/sync/changes",
+                    params={"cursor": "0:0", "control_cursor": "0:0"},
+                    headers={"Authorization": f"Bearer {alpha_tok}"},
+                )
+                assert init_resp.status_code == 200
+                init_body = init_resp.json()
+                assert len(init_body["entitlement_events"]) == 2
+                base_cursor = init_body["next_cursor"]
+                base_ctrl_cursor = init_body["next_control_cursor"]
+
+                alpha_ctx = DbActorContext(
+                    actor_id=f"acct:{alpha_id}",
+                    actor_type=ActorType.ACCOUNT,
+                    account_id=UUID(alpha_id),
+                )
+                tx1_engine = create_async_db_engine(
+                    app_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                tx2_engine = create_async_db_engine(
+                    app_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    tx1_sf = create_session_factory(tx1_engine)
+                    tx2_sf = create_session_factory(tx2_engine)
+
+                    # Tx1 revokes scope_1 (allocating older commit_xid) and stays OPEN.
+                    async with SqlAlchemyUnitOfWork(tx1_sf, actor_context=alpha_ctx) as tx1_uow:
+                        upd = await tx1_uow.session.execute(
+                            text(
+                                "UPDATE public.trip_memberships "
+                                "SET status = 'REVOKED', scope_version = 2, key_epoch = 2, "
+                                "updated_at = :now "
+                                "WHERE scope_id = :scope AND account_id = :acct "
+                                "RETURNING status"
+                            ),
+                            {"scope": scope_1, "acct": alpha_id, "now": clock.now()},
+                        )
+                        assert upd.scalar_one() == "REVOKED"
+                        tx1_ev = await SqlAlchemySyncDomainRepository(
+                            tx1_uow.session
+                        ).append_entitlement_event(
+                            target_account_id=UUID(alpha_id),
+                            scope_id=scope_1,
+                            scope_version=2,
+                            key_epoch=2,
+                            status=MembershipStatus.REVOKED.value,
+                            occurred_at=clock.now(),
+                        )
+
+                        # Tx2 emits a newer control event on scope_2 and COMMITS FIRST.
+                        async with SqlAlchemyUnitOfWork(tx2_sf, actor_context=alpha_ctx) as tx2_uow:
+                            tx2_ev = await SqlAlchemySyncDomainRepository(
+                                tx2_uow.session
+                            ).append_entitlement_event(
+                                target_account_id=UUID(alpha_id),
+                                scope_id=scope_2,
+                                scope_version=2,
+                                key_epoch=2,
+                                status=MembershipStatus.ACTIVE.value,
+                                occurred_at=clock.now(),
+                            )
+                            await tx2_uow.commit()
+
+                        assert tx1_ev.commit_xid < tx2_ev.commit_xid
+
+                        # While Tx1 is STILL uncommitted, control cursor MUST wait for xmin.
+                        mid_resp = await client.get(
+                            "/api/v1/sync/changes",
+                            params={"cursor": base_cursor, "control_cursor": base_ctrl_cursor},
+                            headers={"Authorization": f"Bearer {alpha_tok}"},
+                        )
+                        assert mid_resp.status_code == 200
+                        mid_body = mid_resp.json()
+                        assert mid_body["entitlement_events"] == []
+                        assert mid_body["next_control_cursor"] == base_ctrl_cursor
+
+                        await tx1_uow.commit()
+                finally:
+                    await tx1_engine.dispose()
+                    await tx2_engine.dispose()
+
+                # Once Tx1 commits, catch-up MUST deliver REVOKED (scope_1) then ACTIVE (scope_2).
+                after_resp = await client.get(
+                    "/api/v1/sync/changes",
+                    params={"cursor": base_cursor, "control_cursor": base_ctrl_cursor},
+                    headers={"Authorization": f"Bearer {alpha_tok}"},
+                )
+                assert after_resp.status_code == 200
+                after_body = after_resp.json()
+                delivered = after_body["entitlement_events"]
+                assert [
+                    (ev["scope_id"], ev["status"], ev["scope_version"], ev["key_epoch"])
+                    for ev in delivered
+                ] == [
+                    (scope_1, "REVOKED", 2, 2),
+                    (scope_2, "ACTIVE", 2, 2),
+                ]
+                assert after_body["next_control_cursor"] == delivered[-1]["control_cursor"]
+
+                # Follow-up poll from advanced control cursor is empty.
+                settled_resp = await client.get(
+                    "/api/v1/sync/changes",
+                    params={
+                        "cursor": after_body["next_cursor"],
+                        "control_cursor": after_body["next_control_cursor"],
+                    },
+                    headers={"Authorization": f"Bearer {alpha_tok}"},
+                )
+                assert settled_resp.status_code == 200
+                assert settled_resp.json()["entitlement_events"] == []
+    finally:
+        await _cleanup_trips_and_sync_tables(migrator_db_url)
+
+
+async def test_snapshot_during_open_transaction_never_skips_late_domain_and_revocation_catchup(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    """Snapshot taken while earlier Tx1 is open anchors below xmin so catch-up delivers Tx1."""
+    await _cleanup_trips_and_sync_tables(migrator_db_url)
+    clock = _MutableClock(datetime(2026, 12, 7, 3, 25, tzinfo=UTC))
+    try:
+        with _running_ec_jwks() as (jwks_server, ec_priv):
+            settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                db_pool_size=2,
+                db_max_overflow=0,
+                auth_enabled=True,
+                auth_issuer=jwks_server.issuer,
+                auth_audience="authenticated",
+                auth_algorithm=AuthAlgorithm.ES256,
+                auth_jwks_url=jwks_server.jwks_url,
+            )
+            app = create_app(settings, clock=clock)
+            alpha_tok = _sign_es256(
+                ec_priv,
+                issuer=jwks_server.issuer,
+                subject="pg-b6-snap-open-alpha",
+                session_id="pg-b6-snap-open-s1",
+                iat=clock.now(),
+                exp=clock.now() + timedelta(hours=2),
+            )
+            trip_0 = uuid4()
+            trip_1 = uuid4()
+            trip_2 = uuid4()
+            scope_0 = trip_scope_id(trip_0)
+            scope_1 = trip_scope_id(trip_1)
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                alpha_id, _ = await _bootstrap_user(
+                    client,
+                    token=alpha_tok,
+                    device_id="alpha-snap-dev",
+                    display_name="Alpha Snap",
+                )
+
+                # Commit baseline Trip 0 before the concurrent race.
+                seed_resp = await client.post(
+                    "/api/v1/sync/commands",
+                    json=_make_create_command(
+                        entity_id=trip_0,
+                        operation_id="op-snap-seed-0",
+                        created_at=clock.now(),
+                        title="Baseline Trip 0",
+                        device_id="alpha-snap-dev",
+                    ),
+                    headers={"Authorization": f"Bearer {alpha_tok}"},
+                )
+                assert seed_resp.status_code == 201
+
+                alpha_ctx = DbActorContext(
+                    actor_id=f"acct:{alpha_id}",
+                    actor_type=ActorType.ACCOUNT,
+                    account_id=UUID(alpha_id),
+                )
+                tx1_engine = create_async_db_engine(
+                    app_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    tx1_sf = create_session_factory(tx1_engine)
+                    async with SqlAlchemyUnitOfWork(tx1_sf, actor_context=alpha_ctx) as tx1_uow:
+                        repo = SqlAlchemySyncDomainRepository(tx1_uow.session)
+                        now = clock.now()
+                        trip_1_entity = Trip(
+                            id=trip_1,
+                            owner_account_id=UUID(alpha_id),
+                            scope_id=scope_1,
+                            mode=TripMode.SOLO,
+                            status=TripStatus.EXPLORING,
+                            title="Tx1 Concurrent Trip 1",
+                            destination_summary="Hue",
+                            notes="Created inside open Tx1",
+                            base_currency="USD",
+                            currency_registry_version=CURRENCY_REGISTRY_VERSION,
+                            expected_travelers=1,
+                            start_timezone="UTC",
+                            end_timezone="UTC",
+                            start_at_utc=None,
+                            end_at_utc=None,
+                            version=1,
+                            deleted_at=None,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                        await repo.create_trip(trip_1_entity)
+                        await repo.create_membership(
+                            TripMembership(
+                                scope_id=scope_1,
+                                account_id=UUID(alpha_id),
+                                trip_id=trip_1,
+                                role=MembershipRole.OWNER,
+                                status=MembershipStatus.ACTIVE,
+                                scope_version=1,
+                                key_epoch=1,
+                                created_at=now,
+                                updated_at=now,
+                            )
+                        )
+                        await repo.append_entitlement_event(
+                            target_account_id=UUID(alpha_id),
+                            scope_id=scope_1,
+                            scope_version=1,
+                            key_epoch=1,
+                            status=MembershipStatus.ACTIVE.value,
+                            occurred_at=now,
+                        )
+                        tx1_change = await repo.append_sync_change(
+                            scope_id=scope_1,
+                            entity_type="trip",
+                            entity_id=trip_1,
+                            change_type="UPSERT",
+                            entity_version=1,
+                            origin_operation_id="op-snap-tx1-trip1",
+                            payload_json={"id": str(trip_1), "title": "Tx1 Concurrent Trip 1"},
+                            occurred_at=now,
+                        )
+                        upd_rev = await tx1_uow.session.execute(
+                            text(
+                                "UPDATE public.trip_memberships "
+                                "SET status = 'REVOKED', scope_version = 2, key_epoch = 2, "
+                                "updated_at = :now "
+                                "WHERE scope_id = :scope AND account_id = :acct "
+                                "RETURNING status"
+                            ),
+                            {"scope": scope_0, "acct": alpha_id, "now": now},
+                        )
+                        assert upd_rev.scalar_one() == "REVOKED"
+                        await repo.append_entitlement_event(
+                            target_account_id=UUID(alpha_id),
+                            scope_id=scope_0,
+                            scope_version=2,
+                            key_epoch=2,
+                            status=MembershipStatus.REVOKED.value,
+                            occurred_at=now,
+                        )
+                        tx1_xid = tx1_change.commit_xid
+
+                        # Tx2 starts later and commits Trip 2 FIRST via HTTP while Tx1 stays open.
+                        tx2_resp = await client.post(
+                            "/api/v1/sync/commands",
+                            json=_make_create_command(
+                                entity_id=trip_2,
+                                operation_id="op-snap-tx2-trip2",
+                                created_at=now,
+                                title="Tx2 Committed Trip 2",
+                                device_id="alpha-snap-dev",
+                            ),
+                            headers={"Authorization": f"Bearer {alpha_tok}"},
+                        )
+                        assert tx2_resp.status_code == 201
+
+                        # Fetch /api/v1/sync/snapshot while Tx1 is STILL uncommitted.
+                        snap_resp = await client.get(
+                            "/api/v1/sync/snapshot",
+                            headers={"Authorization": f"Bearer {alpha_tok}"},
+                        )
+                        assert snap_resp.status_code == 200
+                        snap = snap_resp.json()
+                        assert {item["id"] for item in snap["items"]} == {
+                            str(trip_0),
+                            str(trip_2),
+                        }
+                        expected_sha = compute_snapshot_checksum(
+                            snapshot_cursor=snap["snapshot_cursor"],
+                            authorized_scopes=snap["authorized_scopes"],
+                            items=snap["items"],
+                            tombstones=snap["tombstones"],
+                        )
+                        assert snap["checksum_sha256"] == expected_sha
+                        # Both snapshot cursors MUST remain strictly below open Tx1's xmin.
+                        assert int(snap["snapshot_cursor"].split(":")[0]) < tx1_xid
+                        assert int(snap["latest_control_cursor"].split(":")[0]) < tx1_xid
+
+                        # Commit Tx1 AFTER the snapshot has completed.
+                        await tx1_uow.commit()
+                finally:
+                    await tx1_engine.dispose()
+
+                # Incremental catch-up from snapshot cursors MUST deliver both Tx1's late Trip 1
+                # domain change AND Tx1's late REVOKED control event for Trip 0.
+                catchup_resp = await client.get(
+                    "/api/v1/sync/changes",
+                    params={
+                        "cursor": snap["snapshot_cursor"],
+                        "control_cursor": snap["latest_control_cursor"],
+                    },
+                    headers={"Authorization": f"Bearer {alpha_tok}"},
+                )
+                assert catchup_resp.status_code == 200
+                catchup = catchup_resp.json()
+                assert [ch["origin_operation_id"] for ch in catchup["changes"]] == [
+                    "op-snap-tx1-trip1",
+                    "op-snap-tx2-trip2",
+                ]
+                assert str(trip_1) in {ch["entity_id"] for ch in catchup["changes"]}
+                revoked_events = [
+                    ev
+                    for ev in catchup["entitlement_events"]
+                    if ev["scope_id"] == scope_0 and ev["status"] == "REVOKED"
+                ]
+                assert len(revoked_events) == 1
+                assert revoked_events[0]["scope_version"] == 2
+                assert revoked_events[0]["key_epoch"] == 2
+
+                # Revoked Trip 0 is now concealed by RLS while Trip 1 and Trip 2 are visible.
+                trips_resp = await client.get(
+                    "/api/v1/trips",
+                    headers={"Authorization": f"Bearer {alpha_tok}"},
+                )
+                assert trips_resp.status_code == 200
+                assert {item["id"] for item in trips_resp.json()["items"]} == {
+                    str(trip_1),
+                    str(trip_2),
+                }
     finally:
         await _cleanup_trips_and_sync_tables(migrator_db_url)
