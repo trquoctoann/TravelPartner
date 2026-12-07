@@ -908,14 +908,24 @@ def test_finalization_preserves_plan_data_and_restores_unchanged_known_route() -
             decisions=RefinalizeDecisions(hard_booking_actions=(("bk-dad", "CANCEL_OPERATION"),)),
         )
 
-    # Missing decision when require_explicit_hard_booking_decisions=True fails closed.
-    with pytest.raises(DecisionRequiredError):
+    # Missing HardBooking decision fails closed BY DEFAULT (ADR-005).
+    with pytest.raises(DecisionRequiredError) as default_err:
         finalize_candidate_route(
             single_stop_route,
             plan_id="plan-std",
             existing_plan=enriched_plan,
-            decisions=RefinalizeDecisions(require_explicit_hard_booking_decisions=True),
         )
+    assert default_err.value.code == "HARD_BOOKING_DECISION_REQUIRED"
+
+    # REATTACH_IF_VALID on an already-displaced HardBooking fails closed.
+    with pytest.raises(HardBookingProtectionError) as reattach_err:
+        finalize_candidate_route(
+            single_stop_route,
+            plan_id="plan-std",
+            existing_plan=enriched_plan,
+            decisions=RefinalizeDecisions(hard_booking_actions=(("bk-dad", "REATTACH_IF_VALID"),)),
+        )
+    assert reattach_err.value.code == "HARD_BOOKING_REATTACH_INVALID"
 
     # Re-finalizing with KEEP_IN_NEEDS_REVIEW preserves ALL items, wishlist, and prior reviews.
     replaced_plan = finalize_candidate_route(
@@ -924,7 +934,6 @@ def test_finalization_preserves_plan_data_and_restores_unchanged_known_route() -
         existing_plan=enriched_plan,
         decisions=RefinalizeDecisions(
             hard_booking_actions=(("bk-dad", "KEEP_IN_NEEDS_REVIEW"),),
-            require_explicit_hard_booking_decisions=True,
         ),
     )
     assert replaced_plan.initial_target_budget_minor == 380
@@ -946,6 +955,300 @@ def test_finalization_preserves_plan_data_and_restores_unchanged_known_route() -
     assert "nr-refinalize-bk-dad" in nr_ids
     assert "nr-refinalize-transit-ilt-ct1" in nr_ids
     assert_plan_invariants(replaced_plan)
+
+
+def test_refinalize_reconciles_destination_boundary_and_default_hard_booking_decisions() -> None:
+    """Regressions for B1 review P2s: leg/day-trip destinations, boundaries, default decisions."""
+    route = CandidateRoute(
+        route_id="cr-vn",
+        route_revision=1,
+        total_days=4,
+        expected_travelers=2,
+        main_stops=(
+            CandidateMainStop("a", "HAN", "VN", "Asia/Ho_Chi_Minh", 2, 100),
+            CandidateMainStop("b", "DAD", "VN", "Asia/Ho_Chi_Minh", 1, 200),
+        ),
+        transits=(
+            CandidateTransit(
+                "ct1",
+                "a",
+                "b",
+                "SPECIFIED",
+                estimated_minor=50,
+                estimated_duration_minutes=80,
+            ),
+        ),
+        day_trips=(CandidateDayTrip("dt1", "a", "NINHBINH", "VN", 30),),
+        day_budget_contexts=((1, "a"), (2, "a"), (3, "a"), (4, "b")),
+        start_boundary=BoundaryPoint("SGN", "VN", "Asia/Ho_Chi_Minh"),
+        end_boundary=BoundaryPoint("SGN", "VN", "Asia/Ho_Chi_Minh"),
+    )
+    base_plan = finalize_candidate_route(route, plan_id="plan-vn")
+    assert [leg.leg_id for leg in base_plan.legs] == ["leg-a", "leg-b"]
+    assert [bt.boundary_transit_id for bt in base_plan.boundary_transits] == [
+        "bt-start-leg-a",
+        "bt-end-leg-b",
+    ]
+    assert [dt.day_trip_id for dt in base_plan.day_trips] == ["dt-dt1"]
+
+    enriched_plan = replace(
+        base_plan,
+        day_trips=(
+            replace(
+                base_plan.day_trips[0],
+                scheduled_day=2,
+                place_ids=("place-trang-an",),
+            ),
+        ),
+        bookings=(
+            BookingRecord("bk-han-hotel", "Hanoi Hotel", True, "LEG", "leg-a", scheduled_day=1),
+            BookingRecord("bk-dad-hotel", "Da Nang Resort", True, "LEG", "leg-b", scheduled_day=4),
+            BookingRecord(
+                "bk-flight-han-dad",
+                "HAN->DAD Flight",
+                True,
+                "TRANSIT",
+                "ilt-ct1",
+                scheduled_day=3,
+            ),
+            BookingRecord(
+                "bk-dt-nb",
+                "Ninh Binh Boat Tour",
+                True,
+                "DAY_TRIP",
+                "dt-dt1",
+                scheduled_day=2,
+            ),
+            BookingRecord(
+                "bk-bt-start",
+                "SGN->HAN Flight",
+                True,
+                "BOUNDARY_TRANSIT",
+                "bt-start-leg-a",
+                scheduled_day=1,
+            ),
+            BookingRecord(
+                "bk-bt-end",
+                "DAD->SGN Flight",
+                True,
+                "BOUNDARY_TRANSIT",
+                "bt-end-leg-b",
+                scheduled_day=4,
+            ),
+        ),
+        schedule_items=(
+            ScheduleItemRecord(
+                "it-hb-han",
+                "leg-a",
+                None,
+                "Hanoi Check-in",
+                1,
+                840,
+                900,
+                "HARD_BOOKING",
+                booking_id="bk-han-hotel",
+                status="SCHEDULED",
+            ),
+            ScheduleItemRecord(
+                "it-hb-standalone",
+                "leg-a",
+                None,
+                "Non-refundable Hanoi Tasting Menu",
+                2,
+                1140,
+                1260,
+                "HARD_BOOKING",
+                booking_id=None,
+                status="SCHEDULED",
+            ),
+        ),
+    )
+    assert_plan_invariants(enriched_plan)
+    mirrored = return_plan_to_exploring(enriched_plan, new_route_id="cr-vn-mirror")
+
+    # 1a. Leg destination change on mirrored stop 'a' (HAN -> HUE) must allocate a fresh leg ID,
+    # detect all displaced bookings/items, and require explicit dispositions by default.
+    hue_route = replace(
+        mirrored,
+        main_stops=(
+            replace(mirrored.main_stops[0], city_code="HUE"),
+            mirrored.main_stops[1],
+        ),
+    )
+    hue_preview = preview_refinalize_candidate_route(hue_route, enriched_plan)
+    assert hue_preview.is_exact_restore is False
+    assert hue_preview.displaced_hard_booking_ids == (
+        "bk-bt-start",
+        "bk-dt-nb",
+        "bk-flight-han-dad",
+        "bk-han-hotel",
+    )
+    assert hue_preview.displaced_hard_schedule_item_ids == ("it-hb-han", "it-hb-standalone")
+    assert hue_preview.displaced_day_trip_ids == ("dt-dt1",)
+
+    with pytest.raises(DecisionRequiredError) as hue_default_err:
+        finalize_candidate_route(hue_route, plan_id="plan-vn", existing_plan=enriched_plan)
+    assert hue_default_err.value.code == "HARD_BOOKING_DECISION_REQUIRED"
+
+    # Supplying decisions for bookings only (omitting standalone HARD_BOOKING item) fails closed.
+    with pytest.raises(DecisionRequiredError) as standalone_err:
+        finalize_candidate_route(
+            hue_route,
+            plan_id="plan-vn",
+            existing_plan=enriched_plan,
+            decisions=RefinalizeDecisions(
+                hard_booking_actions=(
+                    ("bk-han-hotel", "KEEP_IN_NEEDS_REVIEW"),
+                    ("bk-flight-han-dad", "KEEP_IN_NEEDS_REVIEW"),
+                    ("bk-dt-nb", "KEEP_IN_NEEDS_REVIEW"),
+                    ("bk-bt-start", "KEEP_IN_NEEDS_REVIEW"),
+                )
+            ),
+        )
+    assert standalone_err.value.code == "HARD_BOOKING_DECISION_REQUIRED"
+
+    hue_plan = finalize_candidate_route(
+        hue_route,
+        plan_id="plan-vn",
+        existing_plan=enriched_plan,
+        decisions=RefinalizeDecisions(
+            hard_booking_actions=(
+                ("bk-han-hotel", "KEEP_IN_NEEDS_REVIEW"),
+                ("bk-flight-han-dad", "KEEP_IN_NEEDS_REVIEW"),
+                ("bk-dt-nb", "KEEP_IN_NEEDS_REVIEW"),
+                ("bk-bt-start", "KEEP_IN_NEEDS_REVIEW"),
+                ("it-hb-standalone", "KEEP_IN_NEEDS_REVIEW"),
+            )
+        ),
+    )
+    assert hue_plan.legs[0].city_code == "HUE"
+    assert hue_plan.legs[0].leg_id != "leg-a"
+    assert hue_plan.legs[1].leg_id == "leg-b"
+    assert {bk.booking_id: bk.status for bk in hue_plan.bookings} == {
+        "bk-han-hotel": "NEEDS_REVIEW",
+        "bk-dad-hotel": "ACTIVE",
+        "bk-flight-han-dad": "NEEDS_REVIEW",
+        "bk-dt-nb": "NEEDS_REVIEW",
+        "bk-bt-start": "NEEDS_REVIEW",
+        "bk-bt-end": "ACTIVE",
+    }
+    assert {it.item_id: it.status for it in hue_plan.schedule_items} == {
+        "it-hb-han": "NEEDS_REVIEW",
+        "it-hb-standalone": "NEEDS_REVIEW",
+    }
+    assert_plan_invariants(hue_plan)
+
+    # 1b. Day-Trip destination change (NINHBINH -> HALONG) on BOTH mirrored ('from-dt-dt1')
+    # and direct ('dt1') routes must displace the Day-Trip HardBooking and allocate a fresh ID.
+    mirrored_halong = replace(
+        mirrored,
+        day_trips=(replace(mirrored.day_trips[0], city_code="HALONG"),),
+    )
+    direct_halong = replace(
+        route,
+        day_trips=(CandidateDayTrip("dt1", "a", "HALONG", "VN", 30),),
+    )
+    for halong_route in (mirrored_halong, direct_halong):
+        dt_preview = preview_refinalize_candidate_route(halong_route, enriched_plan)
+        assert dt_preview.displaced_hard_booking_ids == ("bk-dt-nb",)
+        assert dt_preview.displaced_day_trip_ids == ("dt-dt1",)
+
+        with pytest.raises(DecisionRequiredError) as dt_default_err:
+            finalize_candidate_route(halong_route, plan_id="plan-vn", existing_plan=enriched_plan)
+        assert dt_default_err.value.code == "HARD_BOOKING_DECISION_REQUIRED"
+
+        halong_plan = finalize_candidate_route(
+            halong_route,
+            plan_id="plan-vn",
+            existing_plan=enriched_plan,
+            decisions=RefinalizeDecisions(
+                hard_booking_actions=(("bk-dt-nb", "KEEP_IN_NEEDS_REVIEW"),)
+            ),
+        )
+        assert len(halong_plan.day_trips) == 1
+        assert halong_plan.day_trips[0].city_code == "HALONG"
+        assert halong_plan.day_trips[0].day_trip_id != "dt-dt1"
+        assert {bk.booking_id: bk.status for bk in halong_plan.bookings} == {
+            "bk-han-hotel": "ACTIVE",
+            "bk-dad-hotel": "ACTIVE",
+            "bk-flight-han-dad": "ACTIVE",
+            "bk-dt-nb": "NEEDS_REVIEW",
+            "bk-bt-start": "ACTIVE",
+            "bk-bt-end": "ACTIVE",
+        }
+        assert "place-trang-an" in halong_plan.wishlist_place_ids
+        assert_plan_invariants(halong_plan)
+
+    # 2a. Start boundary endpoint change (SGN -> SIN) must allocate a fresh boundary-transit ID,
+    # report the original SGN->HAN flight booking as displaced, and require explicit disposition.
+    sin_start_route = replace(
+        mirrored,
+        start_boundary=BoundaryPoint("SIN", "SG", "Asia/Singapore"),
+    )
+    start_bt_preview = preview_refinalize_candidate_route(sin_start_route, enriched_plan)
+    assert start_bt_preview.displaced_hard_booking_ids == ("bk-bt-start",)
+
+    with pytest.raises(DecisionRequiredError) as start_bt_err:
+        finalize_candidate_route(sin_start_route, plan_id="plan-vn", existing_plan=enriched_plan)
+    assert start_bt_err.value.code == "HARD_BOOKING_DECISION_REQUIRED"
+
+    sin_start_plan = finalize_candidate_route(
+        sin_start_route,
+        plan_id="plan-vn",
+        existing_plan=enriched_plan,
+        decisions=RefinalizeDecisions(
+            hard_booking_actions=(("bk-bt-start", "KEEP_IN_NEEDS_REVIEW"),)
+        ),
+    )
+    new_start_bt = next(
+        bt for bt in sin_start_plan.boundary_transits if bt.boundary_kind == "START"
+    )
+    assert new_start_bt.from_location_code == "SIN"
+    assert new_start_bt.to_location_code == "HAN"
+    assert new_start_bt.boundary_transit_id != "bt-start-leg-a"
+    assert {bk.booking_id: bk.status for bk in sin_start_plan.bookings} == {
+        "bk-han-hotel": "ACTIVE",
+        "bk-dad-hotel": "ACTIVE",
+        "bk-flight-han-dad": "ACTIVE",
+        "bk-dt-nb": "ACTIVE",
+        "bk-bt-start": "NEEDS_REVIEW",
+        "bk-bt-end": "ACTIVE",
+    }
+    assert_plan_invariants(sin_start_plan)
+
+    # 2b. End boundary endpoint change (SGN -> SIN) similarly displaces DAD->SGN booking.
+    sin_end_route = replace(
+        mirrored,
+        end_boundary=BoundaryPoint("SIN", "SG", "Asia/Singapore"),
+    )
+    end_bt_preview = preview_refinalize_candidate_route(sin_end_route, enriched_plan)
+    assert end_bt_preview.displaced_hard_booking_ids == ("bk-bt-end",)
+
+    with pytest.raises(DecisionRequiredError) as end_bt_err:
+        finalize_candidate_route(sin_end_route, plan_id="plan-vn", existing_plan=enriched_plan)
+    assert end_bt_err.value.code == "HARD_BOOKING_DECISION_REQUIRED"
+
+    sin_end_plan = finalize_candidate_route(
+        sin_end_route,
+        plan_id="plan-vn",
+        existing_plan=enriched_plan,
+        decisions=RefinalizeDecisions(
+            hard_booking_actions=(("bk-bt-end", "KEEP_IN_NEEDS_REVIEW"),)
+        ),
+    )
+    new_end_bt = next(bt for bt in sin_end_plan.boundary_transits if bt.boundary_kind == "END")
+    assert new_end_bt.from_location_code == "DAD"
+    assert new_end_bt.to_location_code == "SIN"
+    assert new_end_bt.boundary_transit_id != "bt-end-leg-b"
+    assert {bk.booking_id: bk.status for bk in sin_end_plan.bookings} == {
+        "bk-han-hotel": "ACTIVE",
+        "bk-dad-hotel": "ACTIVE",
+        "bk-flight-han-dad": "ACTIVE",
+        "bk-dt-nb": "ACTIVE",
+        "bk-bt-start": "ACTIVE",
+        "bk-bt-end": "NEEDS_REVIEW",
+    }
+    assert_plan_invariants(sin_end_plan)
 
 
 def test_trip_plan_structure_hard_booking_promotion_and_unsupported_demotion() -> None:

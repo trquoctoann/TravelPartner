@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from travel_partner.modules.exploration.domain.entities import (
+    BoundaryPoint,
     BudgetBaselineStatus,
     CandidateDayTrip,
     CandidateMainStop,
@@ -46,7 +47,6 @@ class RefinalizeDecisions:
     """Explicit Owner dispositions when re-finalizing a structurally changed route (`BR-ST04`)."""
 
     hard_booking_actions: tuple[tuple[str, HardBookingAction], ...] = ()
-    require_explicit_hard_booking_decisions: bool = False
 
     def booking_action(self, target_id: str) -> HardBookingAction | None:
         return dict(self.hard_booking_actions).get(target_id)
@@ -195,6 +195,31 @@ def _allocate_unique_id(base: str, used: set[str]) -> str:
     return candidate
 
 
+def _same_destination(
+    city_a: str,
+    country_a: str,
+    city_b: str,
+    country_b: str,
+) -> bool:
+    return normalize_city(city_a) == normalize_city(city_b) and normalize_country(
+        country_a
+    ) == normalize_country(country_b)
+
+
+def _same_boundary_point(
+    old_point: BoundaryPoint | None,
+    new_point: BoundaryPoint | None,
+) -> bool:
+    if old_point is None or new_point is None:
+        return old_point is None and new_point is None
+    return _same_destination(
+        old_point.location_code,
+        old_point.country_code,
+        new_point.location_code,
+        new_point.country_code,
+    )
+
+
 def _build_reconciled_plan_topology(
     route: CandidateRoute,
     existing_plan: TripPlan | None,
@@ -204,9 +229,19 @@ def _build_reconciled_plan_topology(
     tuple[TripBoundaryTransit, ...],
     tuple[DayTripDestination, ...],
 ]:
-    """Build legs, transits, boundaries, and day-trips while preserving existing IDs on match."""
+    """Build legs, transits, boundaries, and day-trips while preserving IDs only on semantic match.
+
+    Existing IDs are reserved upfront so an unmatched or destination-changed entity never collides
+    with a retired leg, transit, day-trip, or boundary-transit ID.
+    """
     ranges = _derive_leg_day_ranges(route)
-    used_leg_ids: set[str] = set()
+    used_leg_ids: set[str] = (
+        {old_leg.leg_id for old_leg in existing_plan.legs}
+        | {bk.target_id for bk in existing_plan.bookings if bk.target_kind == "LEG"}
+        | {it.leg_id for it in existing_plan.schedule_items if it.leg_id is not None}
+        if existing_plan is not None
+        else set()
+    )
     claimed_old_legs: set[str] = set()
     stop_to_leg_id: dict[str, str] = {}
 
@@ -216,7 +251,9 @@ def _build_reconciled_plan_topology(
             for old_leg in existing_plan.legs:
                 if old_leg.leg_id in claimed_old_legs:
                     continue
-                if normalize_city(old_leg.city_code) != normalize_city(s.city_code):
+                if not _same_destination(
+                    old_leg.city_code, old_leg.country_code, s.city_code, s.country_code
+                ):
                     continue
                 if s.stop_id in {old_leg.source_stop_id, old_leg.leg_id} or (
                     f"leg-{s.stop_id}" == old_leg.leg_id
@@ -248,20 +285,53 @@ def _build_reconciled_plan_topology(
         for s in route.main_stops
     )
     leg_by_id = {leg.leg_id: leg for leg in legs}
+    old_leg_by_id: dict[str, TripLeg] = (
+        {old_leg.leg_id: old_leg for old_leg in existing_plan.legs}
+        if existing_plan is not None
+        else {}
+    )
 
     old_transit_by_pair: dict[tuple[str, str], InterLegTransit] = (
         {(t.from_leg_id, t.to_leg_id): t for t in existing_plan.inter_leg_transits}
         if existing_plan is not None
         else {}
     )
-    used_transit_ids: set[str] = set()
+    used_transit_ids: set[str] = (
+        {t.transit_id for t in existing_plan.inter_leg_transits}
+        | {bk.target_id for bk in existing_plan.bookings if bk.target_kind == "TRANSIT"}
+        if existing_plan is not None
+        else set()
+    )
+    claimed_old_transits: set[str] = set()
     transits_list: list[InterLegTransit] = []
     for t in route.transits:
         from_leg_id = stop_to_leg_id[t.from_stop_id]
         to_leg_id = stop_to_leg_id[t.to_stop_id]
         old_tr = old_transit_by_pair.get((from_leg_id, to_leg_id))
-        if old_tr is not None and old_tr.transit_id not in used_transit_ids:
+        old_from_leg = old_leg_by_id.get(from_leg_id)
+        old_to_leg = old_leg_by_id.get(to_leg_id)
+        new_from_leg = leg_by_id[from_leg_id]
+        new_to_leg = leg_by_id[to_leg_id]
+        if (
+            old_tr is not None
+            and old_tr.transit_id not in claimed_old_transits
+            and old_from_leg is not None
+            and old_to_leg is not None
+            and _same_destination(
+                old_from_leg.city_code,
+                old_from_leg.country_code,
+                new_from_leg.city_code,
+                new_from_leg.country_code,
+            )
+            and _same_destination(
+                old_to_leg.city_code,
+                old_to_leg.country_code,
+                new_to_leg.city_code,
+                new_to_leg.country_code,
+            )
+        ):
             tid = old_tr.transit_id
+            claimed_old_transits.add(tid)
             used_transit_ids.add(tid)
             dep_min = old_tr.departure_minute_of_day
         else:
@@ -286,7 +356,13 @@ def _build_reconciled_plan_topology(
         )
     transits = tuple(transits_list)
 
-    used_dt_ids: set[str] = set()
+    used_dt_ids: set[str] = (
+        {old_dt.day_trip_id for old_dt in existing_plan.day_trips}
+        | {bk.target_id for bk in existing_plan.bookings if bk.target_kind == "DAY_TRIP"}
+        | {it.day_trip_id for it in existing_plan.schedule_items if it.day_trip_id is not None}
+        if existing_plan is not None
+        else set()
+    )
     claimed_old_dts: set[str] = set()
     day_trips_list: list[DayTripDestination] = []
     for dt in route.day_trips:
@@ -294,16 +370,24 @@ def _build_reconciled_plan_topology(
         base_leg = leg_by_id[base_leg_id]
         matched_dt: DayTripDestination | None = None
         if existing_plan is not None:
-            for old_dt in existing_plan.day_trips:
-                if old_dt.day_trip_id in claimed_old_dts:
-                    continue
-                if old_dt.base_leg_id != base_leg_id:
-                    continue
-                if dt.day_trip_id == f"from-{old_dt.day_trip_id}" or normalize_city(
-                    old_dt.city_code
-                ) == normalize_city(dt.city_code):
+            semantic_candidates = [
+                old_dt
+                for old_dt in existing_plan.day_trips
+                if old_dt.day_trip_id not in claimed_old_dts
+                and old_dt.base_leg_id == base_leg_id
+                and _same_destination(
+                    old_dt.city_code, old_dt.country_code, dt.city_code, dt.country_code
+                )
+            ]
+            for old_dt in semantic_candidates:
+                if (
+                    dt.day_trip_id in {old_dt.day_trip_id, f"from-{old_dt.day_trip_id}"}
+                    or f"dt-{dt.day_trip_id}" == old_dt.day_trip_id
+                ):
                     matched_dt = old_dt
                     break
+            if matched_dt is None and semantic_candidates:
+                matched_dt = semantic_candidates[0]
         if matched_dt is not None:
             claimed_old_dts.add(matched_dt.day_trip_id)
             used_dt_ids.add(matched_dt.day_trip_id)
@@ -342,12 +426,40 @@ def _build_reconciled_plan_topology(
             )
     day_trips = tuple(day_trips_list)
 
+    reserved_bt_ids: frozenset[str] = (
+        frozenset(
+            {bt.boundary_transit_id for bt in existing_plan.boundary_transits}
+            | {
+                bk.target_id
+                for bk in existing_plan.bookings
+                if bk.target_kind == "BOUNDARY_TRANSIT"
+            }
+        )
+        if existing_plan is not None
+        else frozenset()
+    )
+    reusable_existing_boundaries: tuple[TripBoundaryTransit, ...] = ()
+    if existing_plan is not None:
+        reusable_list: list[TripBoundaryTransit] = []
+        for old_bt in existing_plan.boundary_transits:
+            if old_bt.boundary_kind == "START" and not _same_boundary_point(
+                existing_plan.start_boundary, route.start_boundary
+            ):
+                continue
+            if old_bt.boundary_kind == "END" and not _same_boundary_point(
+                existing_plan.end_boundary, route.end_boundary
+            ):
+                continue
+            reusable_list.append(old_bt)
+        reusable_existing_boundaries = tuple(reusable_list)
+
     boundary_transits = build_boundary_transits(
         legs,
         route.start_boundary,
         route.end_boundary,
-        existing=existing_plan.boundary_transits if existing_plan is not None else (),
+        existing=reusable_existing_boundaries,
         total_days=route.total_days,
+        reserved_ids=reserved_bt_ids,
     )
     return legs, transits, boundary_transits, day_trips
 
@@ -355,21 +467,57 @@ def _build_reconciled_plan_topology(
 def _is_booking_valid_on_topology(
     bk: BookingRecord,
     *,
+    existing_plan: TripPlan,
     leg_by_id: dict[str, TripLeg],
     transit_by_id: dict[str, InterLegTransit],
     boundary_by_id: dict[str, TripBoundaryTransit],
     day_trip_by_id: dict[str, DayTripDestination],
+    old_leg_by_id: dict[str, TripLeg],
+    old_transit_by_id: dict[str, InterLegTransit],
+    old_boundary_by_id: dict[str, TripBoundaryTransit],
+    old_day_trip_by_id: dict[str, DayTripDestination],
+    new_start_boundary: BoundaryPoint | None,
+    new_end_boundary: BoundaryPoint | None,
     total_days: int,
 ) -> bool:
     if bk.target_kind == "LEG":
         leg = leg_by_id.get(bk.target_id)
         if leg is None:
             return False
+        old_leg = old_leg_by_id.get(bk.target_id)
+        if old_leg is not None and not _same_destination(
+            old_leg.city_code, old_leg.country_code, leg.city_code, leg.country_code
+        ):
+            return False
         return bk.scheduled_day is None or (leg.start_day <= bk.scheduled_day <= leg.end_day)
     if bk.target_kind == "TRANSIT":
         tr = transit_by_id.get(bk.target_id)
         if tr is None:
             return False
+        old_tr = old_transit_by_id.get(bk.target_id)
+        if old_tr is not None:
+            if old_tr.from_leg_id != tr.from_leg_id or old_tr.to_leg_id != tr.to_leg_id:
+                return False
+            old_from = old_leg_by_id.get(old_tr.from_leg_id)
+            old_to = old_leg_by_id.get(old_tr.to_leg_id)
+            new_from = leg_by_id.get(tr.from_leg_id)
+            new_to = leg_by_id.get(tr.to_leg_id)
+            if (
+                old_from is None
+                or old_to is None
+                or new_from is None
+                or new_to is None
+                or not _same_destination(
+                    old_from.city_code,
+                    old_from.country_code,
+                    new_from.city_code,
+                    new_from.country_code,
+                )
+                or not _same_destination(
+                    old_to.city_code, old_to.country_code, new_to.city_code, new_to.country_code
+                )
+            ):
+                return False
         return (
             bk.scheduled_day is None
             or tr.departure_day is None
@@ -382,6 +530,20 @@ def _is_booking_valid_on_topology(
         base_leg = leg_by_id.get(dt.base_leg_id)
         if base_leg is None:
             return False
+        old_dt = old_day_trip_by_id.get(bk.target_id)
+        if old_dt is not None:
+            if old_dt.base_leg_id != dt.base_leg_id or not _same_destination(
+                old_dt.city_code, old_dt.country_code, dt.city_code, dt.country_code
+            ):
+                return False
+            old_base = old_leg_by_id.get(old_dt.base_leg_id)
+            if old_base is not None and not _same_destination(
+                old_base.city_code,
+                old_base.country_code,
+                base_leg.city_code,
+                base_leg.country_code,
+            ):
+                return False
         if bk.scheduled_day is None:
             return True
         return (base_leg.start_day <= bk.scheduled_day <= base_leg.end_day) and (
@@ -393,6 +555,28 @@ def _is_booking_valid_on_topology(
     bt_leg = leg_by_id.get(bt.leg_id)
     if bt_leg is None:
         return False
+    old_bt = old_boundary_by_id.get(bk.target_id)
+    if old_bt is not None:
+        if (
+            old_bt.boundary_kind != bt.boundary_kind
+            or old_bt.leg_id != bt.leg_id
+            or normalize_city(old_bt.from_location_code) != normalize_city(bt.from_location_code)
+            or normalize_city(old_bt.to_location_code) != normalize_city(bt.to_location_code)
+        ):
+            return False
+        old_bt_leg = old_leg_by_id.get(old_bt.leg_id)
+        if old_bt_leg is not None and not _same_destination(
+            old_bt_leg.city_code, old_bt_leg.country_code, bt_leg.city_code, bt_leg.country_code
+        ):
+            return False
+        if bt.boundary_kind == "START" and not _same_boundary_point(
+            existing_plan.start_boundary, new_start_boundary
+        ):
+            return False
+        if bt.boundary_kind == "END" and not _same_boundary_point(
+            existing_plan.end_boundary, new_end_boundary
+        ):
+            return False
     return bk.scheduled_day is None or is_boundary_booking_day_valid(
         bt, bt_leg, bk.scheduled_day, total_days
     )
@@ -405,6 +589,8 @@ def _reconcile_existing_plan_details(
     transits: tuple[InterLegTransit, ...],
     boundary_transits: tuple[TripBoundaryTransit, ...],
     day_trips: tuple[DayTripDestination, ...],
+    new_start_boundary: BoundaryPoint | None,
+    new_end_boundary: BoundaryPoint | None,
     total_days: int,
     decisions: RefinalizeDecisions,
     enforce_decisions: bool,
@@ -425,6 +611,10 @@ def _reconcile_existing_plan_details(
     transit_by_id = {t.transit_id: t for t in transits}
     boundary_by_id = {bt.boundary_transit_id: bt for bt in boundary_transits}
     day_trip_by_id = {dt.day_trip_id: dt for dt in day_trips}
+    old_leg_by_id = {leg.leg_id: leg for leg in existing_plan.legs}
+    old_transit_by_id = {t.transit_id: t for t in existing_plan.inter_leg_transits}
+    old_boundary_by_id = {bt.boundary_transit_id: bt for bt in existing_plan.boundary_transits}
+    old_day_trip_by_id = {dt.day_trip_id: dt for dt in existing_plan.day_trips}
 
     carried_review: list[NeedsReviewEntry] = list(existing_plan.needs_review)
     existing_review_ids = {entry.entry_id for entry in carried_review}
@@ -444,6 +634,7 @@ def _reconcile_existing_plan_details(
 
     carried_bookings: list[BookingRecord] = []
     displaced_hard_bookings: list[str] = []
+    displaced_hard_booking_ids: set[str] = set()
     displaced_soft_bookings: list[str] = []
     displaced_booking_ids: set[str] = set()
 
@@ -453,10 +644,17 @@ def _reconcile_existing_plan_details(
             continue
         if _is_booking_valid_on_topology(
             bk,
+            existing_plan=existing_plan,
             leg_by_id=leg_by_id,
             transit_by_id=transit_by_id,
             boundary_by_id=boundary_by_id,
             day_trip_by_id=day_trip_by_id,
+            old_leg_by_id=old_leg_by_id,
+            old_transit_by_id=old_transit_by_id,
+            old_boundary_by_id=old_boundary_by_id,
+            old_day_trip_by_id=old_day_trip_by_id,
+            new_start_boundary=new_start_boundary,
+            new_end_boundary=new_end_boundary,
             total_days=total_days,
         ):
             carried_bookings.append(bk)
@@ -465,17 +663,24 @@ def _reconcile_existing_plan_details(
         displaced_booking_ids.add(bk.booking_id)
         if bk.is_hard_booking:
             displaced_hard_bookings.append(bk.booking_id)
+            displaced_hard_booking_ids.add(bk.booking_id)
             if enforce_decisions:
                 action = decisions.booking_action(bk.booking_id)
+                if action is None:
+                    raise DecisionRequiredError(
+                        "HARD_BOOKING_DECISION_REQUIRED",
+                        f"HardBooking {bk.booking_id} requires an explicit disposition.",
+                    )
                 if action == "CANCEL_OPERATION":
                     raise HardBookingProtectionError(
                         "OPERATION_CANCELLED_BY_HARD_BOOKING_DECISION",
                         f"Re-finalization cancelled by HardBooking {bk.booking_id} decision.",
                     )
-                if decisions.require_explicit_hard_booking_decisions and action is None:
-                    raise DecisionRequiredError(
-                        "HARD_BOOKING_DECISION_REQUIRED",
-                        f"HardBooking {bk.booking_id} requires an explicit disposition.",
+                if action == "REATTACH_IF_VALID":
+                    raise HardBookingProtectionError(
+                        "HARD_BOOKING_REATTACH_INVALID",
+                        f"HardBooking {bk.booking_id} target {bk.target_id} is no longer valid "
+                        "on the updated candidate route.",
                     )
         else:
             displaced_soft_bookings.append(bk.booking_id)
@@ -511,11 +716,43 @@ def _reconcile_existing_plan_details(
 
         # status == "SCHEDULED"
         leg_ok = it.leg_id is None or it.leg_id in leg_by_id
+        if leg_ok and it.leg_id is not None:
+            old_it_leg = old_leg_by_id.get(it.leg_id)
+            new_it_leg = leg_by_id[it.leg_id]
+            if old_it_leg is not None and not _same_destination(
+                old_it_leg.city_code,
+                old_it_leg.country_code,
+                new_it_leg.city_code,
+                new_it_leg.country_code,
+            ):
+                leg_ok = False
         dt_ok = it.day_trip_id is None or it.day_trip_id in day_trip_by_id
+        if dt_ok and it.day_trip_id is not None:
+            old_it_dt = old_day_trip_by_id.get(it.day_trip_id)
+            new_it_dt = day_trip_by_id[it.day_trip_id]
+            if old_it_dt is not None and (
+                old_it_dt.base_leg_id != new_it_dt.base_leg_id
+                or not _same_destination(
+                    old_it_dt.city_code,
+                    old_it_dt.country_code,
+                    new_it_dt.city_code,
+                    new_it_dt.country_code,
+                )
+            ):
+                dt_ok = False
         day_ok = True
-        if it.leg_id is not None and it.leg_id in leg_by_id and it.day_index is not None:
+        if leg_ok and it.leg_id is not None and it.day_index is not None:
             target_leg = leg_by_id[it.leg_id]
             day_ok = target_leg.start_day <= it.day_index <= target_leg.end_day
+        if day_ok and dt_ok and it.day_trip_id is not None and it.day_index is not None:
+            target_dt = day_trip_by_id[it.day_trip_id]
+            dt_base_leg = leg_by_id.get(target_dt.base_leg_id)
+            if (
+                dt_base_leg is None
+                or not (dt_base_leg.start_day <= it.day_index <= dt_base_leg.end_day)
+                or (target_dt.scheduled_day is not None and it.day_index != target_dt.scheduled_day)
+            ):
+                day_ok = False
         linked_booking_ok = it.booking_id is None or it.booking_id not in displaced_booking_ids
 
         if leg_ok and dt_ok and day_ok and linked_booking_ok:
@@ -525,19 +762,24 @@ def _reconcile_existing_plan_details(
         if it.fixity == "HARD_BOOKING":
             displaced_hard_items.append(it.item_id)
             if enforce_decisions:
-                action = (
+                linked_already_handled = (
+                    it.booking_id is not None and it.booking_id in displaced_hard_booking_ids
+                )
+                action = decisions.booking_action(it.item_id) or (
                     decisions.booking_action(it.booking_id) if it.booking_id is not None else None
-                ) or decisions.booking_action(it.item_id)
+                )
                 if action == "CANCEL_OPERATION":
                     raise HardBookingProtectionError(
                         "OPERATION_CANCELLED_BY_HARD_BOOKING_DECISION",
                         f"Re-finalization cancelled by HardBooking item {it.item_id} decision.",
                     )
-                if (
-                    decisions.require_explicit_hard_booking_decisions
-                    and action is None
-                    and (it.booking_id is None or it.booking_id not in displaced_booking_ids)
-                ):
+                if action == "REATTACH_IF_VALID":
+                    raise HardBookingProtectionError(
+                        "HARD_BOOKING_REATTACH_INVALID",
+                        f"HardBooking schedule item {it.item_id} is no longer valid on the "
+                        "updated candidate route.",
+                    )
+                if action is None and not linked_already_handled:
                     raise DecisionRequiredError(
                         "HARD_BOOKING_DECISION_REQUIRED",
                         f"HardBooking schedule item {it.item_id} requires an explicit disposition.",
@@ -554,8 +796,8 @@ def _reconcile_existing_plan_details(
             )
         else:
             unscheduled_items.append(it.item_id)
-            new_leg_id = it.leg_id if it.leg_id in leg_by_id else None
-            new_dt_id = it.day_trip_id if it.day_trip_id in day_trip_by_id else None
+            new_leg_id = it.leg_id if leg_ok and it.leg_id in leg_by_id else None
+            new_dt_id = it.day_trip_id if dt_ok and it.day_trip_id in day_trip_by_id else None
             carried_items.append(
                 replace(
                     it,
@@ -669,6 +911,8 @@ def preview_refinalize_candidate_route(
         transits=transits,
         boundary_transits=boundary_transits,
         day_trips=day_trips,
+        new_start_boundary=route.start_boundary,
+        new_end_boundary=route.end_boundary,
         total_days=route.total_days,
         decisions=RefinalizeDecisions(),
         enforce_decisions=False,
@@ -760,6 +1004,8 @@ def finalize_candidate_route(
             transits=transits,
             boundary_transits=boundary_transits,
             day_trips=day_trips,
+            new_start_boundary=route.start_boundary,
+            new_end_boundary=route.end_boundary,
             total_days=route.total_days,
             decisions=decisions,
             enforce_decisions=True,

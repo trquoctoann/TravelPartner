@@ -437,6 +437,16 @@ def assert_plan_invariants(plan: TripPlan) -> None:
                 )
 
 
+def _allocate_unique_boundary_id(base: str, used: set[str]) -> str:
+    candidate = base
+    suffix = 1
+    while candidate in used:
+        suffix += 1
+        candidate = f"{base}-{suffix}"
+    used.add(candidate)
+    return candidate
+
+
 def build_boundary_transits(
     legs: tuple[TripLeg, ...],
     start_boundary: BoundaryPoint | None,
@@ -444,8 +454,10 @@ def build_boundary_transits(
     existing: tuple[TripBoundaryTransit, ...] = (),
     *,
     total_days: int | None = None,
+    reserved_ids: frozenset[str] = frozenset(),
 ) -> tuple[TripBoundaryTransit, ...]:
     existing_by_kind = {bt.boundary_kind: bt for bt in existing}
+    used_ids: set[str] = {bt.boundary_transit_id for bt in existing} | set(reserved_ids)
     result: list[TripBoundaryTransit] = []
     if start_boundary is not None and normalize_city(
         start_boundary.location_code
@@ -455,6 +467,7 @@ def build_boundary_transits(
             prev is not None
             and normalize_city(prev.from_location_code)
             == normalize_city(start_boundary.location_code)
+            and normalize_city(prev.to_location_code) == normalize_city(legs[0].city_code)
             and prev.leg_id == legs[0].leg_id
         ):
             if prev.departure_day is not None and prev.departure_day > legs[0].start_day:
@@ -462,9 +475,10 @@ def build_boundary_transits(
             else:
                 result.append(prev)
         else:
+            bt_id = _allocate_unique_boundary_id(f"bt-start-{legs[0].leg_id}", used_ids)
             result.append(
                 TripBoundaryTransit(
-                    boundary_transit_id=f"bt-start-{legs[0].leg_id}",
+                    boundary_transit_id=bt_id,
                     boundary_kind="START",
                     from_location_code=start_boundary.location_code,
                     to_location_code=legs[0].city_code,
@@ -478,6 +492,7 @@ def build_boundary_transits(
         prev = existing_by_kind.get("END")
         if (
             prev is not None
+            and normalize_city(prev.from_location_code) == normalize_city(legs[-1].city_code)
             and normalize_city(prev.to_location_code) == normalize_city(end_boundary.location_code)
             and prev.leg_id == legs[-1].leg_id
         ):
@@ -490,9 +505,10 @@ def build_boundary_transits(
             else:
                 result.append(prev)
         else:
+            bt_id = _allocate_unique_boundary_id(f"bt-end-{legs[-1].leg_id}", used_ids)
             result.append(
                 TripBoundaryTransit(
-                    boundary_transit_id=f"bt-end-{legs[-1].leg_id}",
+                    boundary_transit_id=bt_id,
                     boundary_kind="END",
                     from_location_code=legs[-1].city_code,
                     to_location_code=end_boundary.location_code,
