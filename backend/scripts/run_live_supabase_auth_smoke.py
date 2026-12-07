@@ -29,6 +29,7 @@ import argparse
 import asyncio
 import base64
 import json
+import math
 import os
 import re
 import uuid
@@ -85,6 +86,7 @@ class SmokeConfig:
     observed_recovery_link: str | None = None
     allow_local_stub: bool = False
     timeout_seconds: float = 15.0
+    recovery_delay_seconds: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,7 +147,11 @@ def inspect_expired_jwt_claim(
 
 
 def extract_recovery_redirect_target(observed_link: str) -> str | None:
-    """Extract the redirect target from an emitted recovery email link without returning secrets."""
+    """Extract the redirect target from an emitted recovery email link without returning secrets.
+
+    Rejects bare redirect-URL placeholders (e.g. `travelpartner://auth/callback`) that carry
+    neither Supabase `/verify` token parameters nor post-redirect callback credentials.
+    """
     trimmed = observed_link.strip()
     if not trimmed:
         return None
@@ -155,10 +161,22 @@ def extract_recovery_redirect_target(observed_link: str) -> str | None:
     query_params = parse_qs(parsed.query)
     redirect_values = query_params.get("redirect_to")
     if redirect_values and redirect_values[0].strip():
+        has_verify_token = bool(query_params.get("token") or query_params.get("token_hash"))
+        link_type = (query_params.get("type") or [""])[0].strip().lower()
+        if not has_verify_token or (link_type and link_type != "recovery"):
+            return None
         target = urlparse(redirect_values[0].strip())
         if not target.scheme:
             return None
         return f"{target.scheme}://{target.netloc}{target.path}".rstrip("/")
+
+    fragment_params = parse_qs(parsed.fragment)
+    has_callback_material = any(
+        fragment_params.get(key) or query_params.get(key)
+        for key in ("access_token", "token_hash", "code", "token")
+    )
+    if not has_callback_material:
+        return None
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
 
 
@@ -196,7 +214,43 @@ def validate_auth_base_url(url: str, *, allow_local_stub: bool) -> str:
     host = (parsed.hostname or "").lower()
     if parsed.scheme == "http" and not (allow_local_stub and host in LOOPBACK_HOSTS):
         raise ValueError("TP_SMOKE_AUTH_BASE_URL must use HTTPS for live Supabase verification.")
-    return url.strip().rstrip("/")
+    clean = url.strip().rstrip("/")
+    if host.endswith(".supabase.co") and not parsed.path.rstrip("/").endswith("/auth/v1"):
+        raise ValueError(
+            "TP_SMOKE_AUTH_BASE_URL for *.supabase.co must include the '/auth/v1' path."
+        )
+    return clean
+
+
+def parse_recovery_delay_seconds(raw_value: str | float | None) -> float:
+    if raw_value is None:
+        return 0.0
+    if isinstance(raw_value, str):
+        trimmed = raw_value.strip()
+        if not trimmed:
+            return 0.0
+        try:
+            delay = float(trimmed)
+        except ValueError as exc:
+            raise ValueError("TP_SMOKE_RECOVERY_DELAY_SECONDS must be a finite number.") from exc
+    else:
+        delay = float(raw_value)
+    if not math.isfinite(delay) or delay < 0.0 or delay > 120.0:
+        raise ValueError("TP_SMOKE_RECOVERY_DELAY_SECONDS must be between 0 and 120 seconds.")
+    return delay
+
+
+def _safe_gotrue_error_code(resp: httpx.Response) -> str | None:
+    try:
+        payload = resp.json() if resp.content else {}
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("error_code") or payload.get("error")
+    if isinstance(raw, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", raw):
+        return raw
+    return None
 
 
 def check_prerequisites(
@@ -236,6 +290,7 @@ def check_prerequisites(
             validate_public_key_for_smoke(
                 env["TP_SMOKE_AUTH_PUBLISHABLE_KEY"], allow_local_stub=allow_local_stub
             )
+            parse_recovery_delay_seconds(env.get("TP_SMOKE_RECOVERY_DELAY_SECONDS"))
         except ValueError as exc:
             missing.append(f"INVALID_CONFIG: {exc}")
 
@@ -266,6 +321,7 @@ def load_config_from_env(env: dict[str, str], *, allow_local_stub: bool = False)
     signup_password = env.get("TP_SMOKE_SIGNUP_PASSWORD", "").strip() or None
     expired_jwt = env.get("TP_SMOKE_EXPIRED_JWT", "").strip() or None
     observed_recovery_link = env.get("TP_SMOKE_OBSERVED_RECOVERY_LINK", "").strip() or None
+    recovery_delay = parse_recovery_delay_seconds(env.get("TP_SMOKE_RECOVERY_DELAY_SECONDS"))
 
     return SmokeConfig(
         auth_base_url=auth_base_url,
@@ -282,6 +338,7 @@ def load_config_from_env(env: dict[str, str], *, allow_local_stub: bool = False)
         expired_jwt=expired_jwt,
         observed_recovery_link=observed_recovery_link,
         allow_local_stub=allow_local_stub,
+        recovery_delay_seconds=recovery_delay,
     )
 
 
@@ -355,12 +412,15 @@ async def run_smoke(
                         )
                     )
                 else:
+                    err_code = _safe_gotrue_error_code(signup_resp)
+                    suffix = f" ({err_code})" if err_code else ""
                     results.append(
                         CheckResult(
                             name="signup_or_confirmation_behavior",
                             status="FAIL",
                             detail=(
-                                f"POST /signup returned unexpected HTTP {signup_resp.status_code}."
+                                f"POST /signup returned unexpected HTTP "
+                                f"{signup_resp.status_code}{suffix}."
                             ),
                             transport="direct_gotrue_http",
                         )
@@ -964,6 +1024,8 @@ async def run_smoke(
         #    to SiteURL when redirect_to is not allowlisted. Mark PASS only when the emitted
         #    recovery link target is inspected and matches auth_redirect_url; otherwise UNVERIFIED.
         try:
+            if config.recovery_delay_seconds > 0:
+                await asyncio.sleep(config.recovery_delay_seconds)
             rec_resp = await auth_client.post(
                 f"/recover?redirect_to={quote(config.auth_redirect_url, safe='')}",
                 headers=_gotrue_headers(config.auth_publishable_key),
@@ -1022,11 +1084,16 @@ async def run_smoke(
                         )
                     )
             else:
+                err_code = _safe_gotrue_error_code(rec_resp)
+                suffix = f" ({err_code})" if err_code else ""
                 results.append(
                     CheckResult(
                         name="recovery_redirect_configuration",
                         status="FAIL",
-                        detail=f"POST /recover returned unexpected HTTP {rec_resp.status_code}.",
+                        detail=(
+                            f"POST /recover returned unexpected HTTP "
+                            f"{rec_resp.status_code}{suffix}."
+                        ),
                         transport="direct_gotrue_http",
                     )
                 )
@@ -1094,9 +1161,20 @@ def main(argv: list[str] | None = None) -> int:
             "never live cloud proof)."
         ),
     )
+    parser.add_argument(
+        "--recovery-delay-seconds",
+        type=float,
+        default=None,
+        help=(
+            "Optional pacing delay (0..120s) before POST /recover to avoid bursting "
+            "rate-limited sandbox SMTP providers after Check #1 POST /signup."
+        ),
+    )
     args = parser.parse_args(argv)
 
     env = dict(os.environ)
+    if args.recovery_delay_seconds is not None:
+        env["TP_SMOKE_RECOVERY_DELAY_SECONDS"] = str(args.recovery_delay_seconds)
     ok, missing, warnings = check_prerequisites(env, allow_local_stub=args.allow_local_stub)
 
     if args.check_prereqs or not ok:

@@ -34,6 +34,7 @@ from run_live_supabase_auth_smoke import (  # noqa: E402
     exit_code_for_report,
     extract_recovery_redirect_target,
     inspect_expired_jwt_claim,
+    parse_recovery_delay_seconds,
     redact_sensitive_text,
     run_smoke,
     validate_auth_base_url,
@@ -120,6 +121,15 @@ def test_prerequisite_privileged_key_expired_claim_and_recovery_link_guards() ->
     with pytest.raises(ValueError, match="HTTPS"):
         validate_auth_base_url("http://127.0.0.1:8001/auth/v1", allow_local_stub=False)
 
+    with pytest.raises(ValueError, match="/auth/v1"):
+        validate_auth_base_url("https://nonprod.supabase.co", allow_local_stub=False)
+
+    assert parse_recovery_delay_seconds(None) == 0.0
+    assert parse_recovery_delay_seconds("15") == 15.0
+    for bad_delay in ("-1", "121", "nan", "inf", "abc"):
+        with pytest.raises(ValueError, match="TP_SMOKE_RECOVERY_DELAY_SECONDS"):
+            parse_recovery_delay_seconds(bad_delay)
+
     validate_public_key_for_smoke("sb_publishable_nonprod_abcdef1234", allow_local_stub=False)
     validate_public_key_for_smoke(
         _make_fake_jwt_with_claims({"role": "anon"}), allow_local_stub=False
@@ -161,6 +171,21 @@ def test_prerequisite_privileged_key_expired_claim_and_recovery_link_guards() ->
             "travelpartner://auth/callback#access_token=rec_secret_999&type=recovery"
         )
         == "travelpartner://auth/callback"
+    )
+    # Bare redirect URL placeholders and non-recovery / tokenless verify links MUST be rejected
+    assert extract_recovery_redirect_target("travelpartner://auth/callback") is None
+    assert (
+        extract_recovery_redirect_target(
+            "https://proj.supabase.co/auth/v1/verify?redirect_to=travelpartner%3A%2F%2Fauth%2Fcallback"
+        )
+        is None
+    )
+    assert (
+        extract_recovery_redirect_target(
+            "https://proj.supabase.co/auth/v1/verify?token=secret123&type=signup"
+            "&redirect_to=travelpartner%3A%2F%2Fauth%2Fcallback"
+        )
+        is None
     )
 
 
@@ -401,4 +426,53 @@ async def test_recovery_redirect_is_unverified_without_link_and_fails_on_siteurl
         checks_fallback = {c["name"]: c for c in report_fallback["checks"]}
         assert checks_fallback["recovery_redirect_configuration"]["status"] == "FAIL"
         assert "SiteURL fallback" in checks_fallback["recovery_redirect_configuration"]["detail"]
-        assert report_fallback["overall_status"] == "FAIL"
+        # Case 3: Bare placeholder URL (no verify token or callback credentials) MUST FAIL
+        report_placeholder = await run_smoke(
+            config,
+            auth_transport=auth_transport,
+            backend_transport=backend_transport,
+            recovery_link_observer=lambda: "travelpartner://auth/callback",
+        )
+        checks_placeholder = {c["name"]: c for c in report_placeholder["checks"]}
+        assert checks_placeholder["recovery_redirect_configuration"]["status"] == "FAIL"
+        assert report_placeholder["overall_status"] == "FAIL"
+
+        # Case 4: Recovery delay and sanitized GoTrue error_code on /recover 500
+        class _FailingRecoverTransport(httpx.AsyncBaseTransport):
+            def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+                self._inner = inner
+
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/recover"):
+                    return httpx.Response(
+                        500,
+                        json={
+                            "error_code": "unexpected_failure",
+                            "msg": "Error sending recovery email",
+                        },
+                    )
+                return await self._inner.handle_async_request(request)
+
+        delayed_config = SmokeConfig(
+            auth_base_url=issuer,
+            auth_publishable_key=DEFAULT_PUBLISHABLE_KEY,
+            auth_issuer=issuer,
+            auth_jwks_url=f"{issuer}/.well-known/jwks.json",
+            auth_audience="authenticated",
+            auth_redirect_url="travelpartner://auth/callback",
+            test_email="smoke-primary@example.com",
+            test_password="StrongSmokePassword!2026",
+            allow_local_stub=True,
+            recovery_delay_seconds=0.01,
+        )
+        report_recover_500 = await run_smoke(
+            delayed_config,
+            auth_transport=_FailingRecoverTransport(auth_transport),
+            backend_transport=backend_transport,
+        )
+        checks_500 = {c["name"]: c for c in report_recover_500["checks"]}
+        assert checks_500["recovery_redirect_configuration"]["status"] == "FAIL"
+        assert (
+            "HTTP 500 (unexpected_failure)"
+            in checks_500["recovery_redirect_configuration"]["detail"]
+        )

@@ -347,8 +347,11 @@ When a non-production Supabase project (asymmetric `ES256`/`RS256` JWT Signing K
    # $env:TP_SMOKE_OBSERVED_RECOVERY_LINK = "<CAPTURED_RECOVERY_EMAIL_LINK_FROM_TEST_MAILBOX>"
 
    backend\.venv\Scripts\python.exe backend\scripts\run_live_supabase_auth_smoke.py --output .local\live-supabase-smoke.json
+   # For rate-limited sandbox SMTP providers (e.g. Mailtrap Free Sandbox), add pacing between
+   # Check #1 (POST /signup) and Check #10 (POST /recover):
+   # backend\.venv\Scripts\python.exe backend\scripts\run_live_supabase_auth_smoke.py --recovery-delay-seconds 15 --output .local\live-supabase-smoke.json
    ```
-5. Record the sanitized output from `.local/live-supabase-smoke.json` in `engineering/r1-0-walking-skeleton-evidence.md`. Exit codes: `0 = PASS` (all 10 checks verified, including genuine `TP_SMOKE_EXPIRED_JWT` and `TP_SMOKE_OBSERVED_RECOVERY_LINK`), `3 = PASS_WITH_UNVERIFIED` (zero failures, one or more checks `UNVERIFIED` or `NOT RUN`, e.g., when `TP_SMOKE_EXPIRED_JWT` or `TP_SMOKE_OBSERVED_RECOVERY_LINK` is omitted), `2 = missing/invalid prerequisites`, `1 = FAIL`. Native Android callback delivery for `travelpartner://auth/callback` remains **`PENDING_NATIVE_RUNTIME`** until verified on a physical Android device.
+5. Record the sanitized output from `.local/live-supabase-smoke.json` in `engineering/r1-0-walking-skeleton-evidence.md`. Note that `TP_SMOKE_AUTH_BASE_URL` for `*.supabase.co` must include `/auth/v1`, and `TP_SMOKE_OBSERVED_RECOVERY_LINK` must be an actual emitted recovery link (bare redirect URL placeholders are rejected). Exit codes: `0 = PASS` (all 10 checks verified, including genuine `TP_SMOKE_EXPIRED_JWT` and `TP_SMOKE_OBSERVED_RECOVERY_LINK`), `3 = PASS_WITH_UNVERIFIED` (zero failures, one or more checks `UNVERIFIED` or `NOT RUN`, e.g., when `TP_SMOKE_EXPIRED_JWT` or `TP_SMOKE_OBSERVED_RECOVERY_LINK` is omitted), `2 = missing/invalid prerequisites`, `1 = FAIL`. Native Android callback delivery for `travelpartner://auth/callback` remains **`PENDING_NATIVE_RUNTIME`** until verified on a physical Android device.
 
 ---
 
