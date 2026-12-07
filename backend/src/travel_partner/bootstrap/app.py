@@ -40,12 +40,28 @@ from travel_partner.modules.accounts.infrastructure.repositories import (
     SqlAlchemyAccountsUnitOfWorkFactory,
 )
 from travel_partner.modules.accounts.presentation.router import create_accounts_router
+from travel_partner.modules.exploration.application.service import ExplorationService
+from travel_partner.modules.exploration.infrastructure.repositories import (
+    SqlAlchemyExplorationReadUnitOfWorkFactory,
+)
+from travel_partner.modules.exploration.presentation.router import create_exploration_router
+from travel_partner.modules.finance.application.service import FinanceService
+from travel_partner.modules.finance.infrastructure.repositories import (
+    SqlAlchemyFinanceReadUnitOfWorkFactory,
+)
+from travel_partner.modules.finance.presentation.router import create_finance_router
+from travel_partner.modules.itinerary.application.service import ItineraryService
+from travel_partner.modules.itinerary.infrastructure.repositories import (
+    SqlAlchemyItineraryReadUnitOfWorkFactory,
+)
+from travel_partner.modules.itinerary.presentation.router import create_itinerary_router
 from travel_partner.modules.sync.application.service import SyncService
 from travel_partner.modules.sync.infrastructure.repositories import (
     SqlAlchemySyncIdempotencyCoordinator,
     SqlAlchemySyncUnitOfWorkFactory,
 )
 from travel_partner.modules.sync.presentation.router import create_sync_router
+from travel_partner.modules.sync.presentation.schemas import SyncTripCommandPayload
 from travel_partner.modules.trips.application.service import TripsService
 from travel_partner.modules.trips.infrastructure.repositories import (
     SqlAlchemyTripsReadUnitOfWorkFactory,
@@ -86,6 +102,9 @@ class AppResources:
     accounts_service: AccountsService | None = None
     trips_service: TripsService | None = None
     sync_service: SyncService | None = None
+    exploration_service: ExplorationService | None = None
+    itinerary_service: ItineraryService | None = None
+    finance_service: FinanceService | None = None
     closed: bool = False
 
 
@@ -139,6 +158,9 @@ def create_app(
     accounts_service: AccountsService | None = None,
     trips_service: TripsService | None = None,
     sync_service: SyncService | None = None,
+    exploration_service: ExplorationService | None = None,
+    itinerary_service: ItineraryService | None = None,
+    finance_service: FinanceService | None = None,
     object_storage: ObjectStorage | None = None,
     metrics: ApiMetrics | None = None,
     schema_manifest: SchemaManifest | None = None,
@@ -258,6 +280,42 @@ def create_app(
                 )
             else:
                 active_sync_service = None
+
+            if exploration_service is not None:
+                active_exploration_service: ExplorationService | None = exploration_service
+            elif session_factory is not None:
+                active_exploration_service = ExplorationService(
+                    uow_factory=SqlAlchemyExplorationReadUnitOfWorkFactory(
+                        session_factory=session_factory,
+                    ),
+                    authorizer=resolved_authorizer,
+                )
+            else:
+                active_exploration_service = None
+
+            if itinerary_service is not None:
+                active_itinerary_service: ItineraryService | None = itinerary_service
+            elif session_factory is not None:
+                active_itinerary_service = ItineraryService(
+                    uow_factory=SqlAlchemyItineraryReadUnitOfWorkFactory(
+                        session_factory=session_factory,
+                    ),
+                    authorizer=resolved_authorizer,
+                )
+            else:
+                active_itinerary_service = None
+
+            if finance_service is not None:
+                active_finance_service: FinanceService | None = finance_service
+            elif session_factory is not None:
+                active_finance_service = FinanceService(
+                    uow_factory=SqlAlchemyFinanceReadUnitOfWorkFactory(
+                        session_factory=session_factory,
+                    ),
+                    authorizer=resolved_authorizer,
+                )
+            else:
+                active_finance_service = None
         except Exception:
             if db_engine is not None:
                 await db_engine.dispose()
@@ -278,6 +336,9 @@ def create_app(
             accounts_service=active_accounts_service,
             trips_service=active_trips_service,
             sync_service=active_sync_service,
+            exploration_service=active_exploration_service,
+            itinerary_service=active_itinerary_service,
+            finance_service=active_finance_service,
         )
         application.state.resources = resources
         application.state.readiness_checker = active_checker
@@ -288,6 +349,9 @@ def create_app(
         application.state.accounts_service = active_accounts_service
         application.state.trips_service = active_trips_service
         application.state.sync_service = active_sync_service
+        application.state.exploration_service = active_exploration_service
+        application.state.itinerary_service = active_itinerary_service
+        application.state.finance_service = active_finance_service
         log_event(
             logger,
             logging.INFO,
@@ -317,6 +381,9 @@ def create_app(
                         application.state.accounts_service = None
                         application.state.trips_service = None
                         application.state.sync_service = None
+                        application.state.exploration_service = None
+                        application.state.itinerary_service = None
+                        application.state.finance_service = None
                         log_event(logger, logging.INFO, "app.stopped")
                         if resolved_settings.log_file_path is not None:
                             close_log_file_handlers(resolved_settings.log_file_path)
@@ -341,6 +408,9 @@ def create_app(
     app.state.accounts_service = None
     app.state.trips_service = None
     app.state.sync_service = None
+    app.state.exploration_service = None
+    app.state.itinerary_service = None
+    app.state.finance_service = None
 
     register_exception_handlers(app)
     app.include_router(
@@ -349,6 +419,9 @@ def create_app(
     app.include_router(create_identity_router())
     app.include_router(create_accounts_router())
     app.include_router(create_trips_router())
+    app.include_router(create_exploration_router())
+    app.include_router(create_itinerary_router())
+    app.include_router(create_finance_router())
     app.include_router(create_sync_router())
     if resolved_settings.metrics_enabled:
         app.include_router(create_metrics_router())
@@ -396,6 +469,20 @@ def _attach_problem_details_openapi(app: FastAPI) -> None:
             for def_name, def_schema in defs.items():
                 schemas.setdefault(def_name, def_schema)
             schemas["ProblemDetails"] = problem_schema
+
+        if "SyncTripCommandPayload" not in schemas:
+            trip_payload_schema = SyncTripCommandPayload.model_json_schema(
+                ref_template="#/components/schemas/{model}"
+            )
+            defs = trip_payload_schema.pop("$defs", {})
+            for def_name, def_schema in defs.items():
+                schemas.setdefault(def_name, def_schema)
+            # Match FastAPI's input OpenAPI rendering: omit `"default": null` so
+            # nullable optional fields remain optional in generated TypeScript types.
+            for prop_schema in trip_payload_schema.get("properties", {}).values():
+                if isinstance(prop_schema, dict) and prop_schema.get("default") is None:
+                    prop_schema.pop("default", None)
+            schemas["SyncTripCommandPayload"] = trip_payload_schema
 
         for path_item in schema.get("paths", {}).values():
             if not isinstance(path_item, dict):

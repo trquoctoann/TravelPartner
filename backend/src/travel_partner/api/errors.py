@@ -169,6 +169,54 @@ class ProblemDetails(BaseModel):
         default=None,
         description="Supported sync protocol versions when 426 SYNC_PROTOCOL_UNSUPPORTED.",
     )
+    rule_set_version: str | None = Field(
+        default=None,
+        description="Authoritative domain rule-set version for structural preview/apply.",
+    )
+    current_plan_revision: int | None = Field(
+        default=None,
+        description="Current authoritative TripPlan revision on structural drift.",
+    )
+    current_route_revision: int | None = Field(
+        default=None,
+        description="Current authoritative CandidateRoute revision on structural drift.",
+    )
+    conflict_entity_type: str | None = Field(
+        default=None,
+        description="Entity type that triggered a 409 VERSION_CONFLICT or REPREVIEW_REQUIRED.",
+    )
+    conflict_entity_id: str | None = Field(
+        default=None,
+        description="Entity UUID that triggered a 409 conflict.",
+    )
+    server_bundle: dict[str, Any] | None = Field(
+        default=None,
+        description="Authoritative multi-entity server bundle returned on multi-entity 409.",
+    )
+    impact_preview: dict[str, Any] | None = Field(
+        default=None,
+        description="Fresh server structural impact preview returned on 409 REPREVIEW_REQUIRED.",
+    )
+    blocking_reasons: list[str] | None = Field(
+        default=None,
+        description="Machine-readable domain invariant or completeness blocking reason codes.",
+    )
+    required_decisions: list[str] | None = Field(
+        default=None,
+        description="Entity or HardBooking identifiers requiring explicit Owner disposition.",
+    )
+    duplicate_candidates: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Potential nearby duplicate places returned on soft-duplicate check.",
+    )
+    provider_status: str | None = Field(
+        default=None,
+        description="Degraded upstream provider state for graceful fallback messaging.",
+    )
+    retry_after_seconds: int | None = Field(
+        default=None,
+        description="Suggested retry delay in seconds for transient contention or throttling.",
+    )
 
 
 def problem_type_uri(code: ErrorCode | str) -> str:

@@ -19,6 +19,9 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.types import NullType
 
 import travel_partner.modules.accounts.infrastructure.models
+import travel_partner.modules.exploration.infrastructure.models
+import travel_partner.modules.finance.infrastructure.models
+import travel_partner.modules.itinerary.infrastructure.models
 import travel_partner.modules.sync.infrastructure.models
 import travel_partner.modules.trips.infrastructure.models  # noqa: F401
 from travel_partner.modules.sync.infrastructure.models import Xid8Type
@@ -108,6 +111,24 @@ async def test_alembic_migration_from_clean_state_and_readonly_version_table(
     assert "CREATE TABLE sync_changes" in offline_up.stdout
     assert "CREATE TABLE entitlement_events" in offline_up.stdout
     assert "CREATE TABLE sync_watermarks" in offline_up.stdout
+    for r1_1_table in (
+        "fx_rate_snapshots",
+        "candidate_routes",
+        "candidate_main_stops",
+        "candidate_transits",
+        "candidate_day_trips",
+        "route_cost_lines",
+        "trip_plans",
+        "trip_legs",
+        "inter_leg_transits",
+        "trip_boundary_transits",
+        "day_trip_destinations",
+        "needs_review_entries",
+        "trip_budget_states",
+        "forecast_revision_snapshots",
+        "budget_estimate_items",
+    ):
+        assert f"CREATE TABLE {r1_1_table}" in offline_up.stdout
 
     offline_down = _run_alembic(migrator_db_url, "downgrade", "20261025_0002:base", "--sql")
     assert offline_down.returncode == 0, offline_down.stderr

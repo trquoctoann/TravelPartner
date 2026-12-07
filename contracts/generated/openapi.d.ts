@@ -174,8 +174,8 @@ export type paths = {
             cookie?: never;
         };
         /**
-         * Pull commit-safe incremental sync changes and entitlement events
-         * @description Executes inside REPEATABLE READ READ ONLY using pg_snapshot_xmin so reversed concurrent commits are never skipped. Returns 410 SYNC_CURSOR_EXPIRED with attached entitlement_events when cursor falls behind server retention.
+         * Pull commit-safe incremental sync changes and entitlement events (v1 & v2)
+         * @description Executes inside REPEATABLE READ READ ONLY using pg_snapshot_xmin so reversed concurrent commits are never skipped. Returns 410 SYNC_CURSOR_EXPIRED with attached entitlement_events when cursor falls behind retention or when a non-zero bare v1 cursor is passed on protocol_version=2.
          */
         get: operations["pullSyncChanges"];
         put?: never;
@@ -196,8 +196,8 @@ export type paths = {
         get?: never;
         put?: never;
         /**
-         * Execute or replay an idempotent Solo Trip sync command
-         * @description Single authoritative write path for R1.0 Solo Trip mutations (`trip.create`, `trip.update`, `trip.delete`). Enforces signed session checks, active ownership, 180-day UNIQUE(actor_id, operation_id) idempotency, 120-day offline age cutoff, optimistic base_version concurrency, and atomic domain/change-feed/audit commits.
+         * Execute or replay an idempotent sync command (v1 & v2)
+         * @description Single authoritative write path for Solo Trip, CandidateRoute, Finalization, and Budget commands. Enforces signed session checks, active ownership, 180-day UNIQUE(actor_id, operation_id) idempotency, 120-day offline age cutoff, optimistic base_version concurrency, and atomic multi-entity commits.
          */
         post: operations["executeSyncCommand"];
         delete?: never;
@@ -214,8 +214,8 @@ export type paths = {
             cookie?: never;
         };
         /**
-         * Fetch consistent full resync snapshot with JCS SHA-256 checksum
-         * @description Executes inside REPEATABLE READ READ ONLY anchored strictly below pg_snapshot_xmin, returning authorized scopes, active Solo Trips, minimal tombstones, and a canonical RFC 8785 JCS SHA-256 checksum.
+         * Fetch consistent full resync snapshot with JCS SHA-256 checksum (v1 & v2)
+         * @description Executes inside REPEATABLE READ READ ONLY anchored strictly below pg_snapshot_xmin, returning authorized scopes, active Trips (and R1.1 CandidateRoutes, TripPlans, TripBudgetStates when protocol_version=2), minimal tombstones, and a canonical RFC 8785 JCS SHA-256 checksum.
          */
         get: operations["getSyncSnapshot"];
         put?: never;
@@ -258,6 +258,86 @@ export type paths = {
          * @description Returns a single caller-owned non-deleted Solo Trip. Missing, soft-deleted, revoked, or cross-account trip UUIDs return 404 NOT_FOUND for RLS concealment.
          */
         get: operations["getTrip"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/budget": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Three-View Trip Budget report for an owned Trip
+         * @description Returns InitialTargetBaseline (UNSET|SET), CurrentForecast (forecast_revision + BudgetEstimateItems + revision history), and ActualSpending (strictly 0 in R1.1).
+         */
+        get: operations["getTripBudget"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read active finalized TripPlan for an owned Trip
+         * @description Returns the active structured TripPlan including ordered TripLegs, N-1 InterLegTransits, TripBoundaryTransits, DayTripDestinations, and NeedsReviewEntries.
+         */
+        get: operations["getTripPlan"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/routes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List caller-owned CandidateRoutes for a Trip
+         * @description Returns active CandidateRoutes for an owned Trip with structural/completeness validation and 4-level cost rollups in the Trip's base_currency.
+         */
+        get: operations["listCandidateRoutes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/routes/comparison": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Compare active CandidateRoutes against the Trip Anchor route
+         * @description Computes the side-by-side Comparison Matrix vs Anchor across Group, Per-Person, and Per-Person/Day totals with signed deltas, FX dates, re-entry warnings, and completeness status.
+         */
+        get: operations["compareCandidateRoutes"];
         put?: never;
         post?: never;
         delete?: never;
@@ -437,6 +517,68 @@ export type components = {
              */
             status: "ACTIVE" | "REVOKED";
         };
+        /** ActualSpendingResponse */
+        ActualSpendingResponse: {
+            /** Active Expense Count */
+            active_expense_count: number;
+            /** Gross Expense Minor */
+            gross_expense_minor: string;
+            /** Total Amount */
+            total_amount: string;
+            /** Total Minor */
+            total_minor: string;
+            /** Total Refund Minor */
+            total_refund_minor: string;
+            /** Variance Vs Baseline Bps */
+            variance_vs_baseline_bps?: number | null;
+            /** Variance Vs Baseline Minor */
+            variance_vs_baseline_minor?: string | null;
+        };
+        /**
+         * AffectedEntityAckResponse
+         * @description Per-entity committed version and snapshot in multi-entity SyncCommandResponse.
+         */
+        AffectedEntityAckResponse: {
+            /**
+             * Change Seq
+             * @description Committed sync_changes identity sequence number.
+             */
+            change_seq: number;
+            /**
+             * Committed Version
+             * @description Exact committed version for dependent-op rebasing (preserved on replay).
+             */
+            committed_version: number;
+            /**
+             * Deleted At
+             * @description Tombstone timestamp if soft-deleted; null otherwise.
+             */
+            deleted_at?: string | null;
+            /**
+             * Entity Id
+             * Format: uuid
+             * @description Mutated domain entity UUID.
+             */
+            entity_id: string;
+            /**
+             * Entity Type
+             * @description Mutated domain entity type.
+             * @enum {string}
+             */
+            entity_type: "trip" | "candidate_route" | "trip_plan" | "trip_budget" | "place" | "wishlist_item";
+            /**
+             * Scope Id
+             * @description Canonical scope identifier ('trip:<uuid>').
+             */
+            scope_id: string;
+            /**
+             * Snapshot
+             * @description Canonical authoritative entity or tombstone snapshot.
+             */
+            snapshot: {
+                [key: string]: unknown;
+            };
+        };
         /**
          * AuthorizedScopeResponse
          * @description Active scope entitlement descriptor included in consistent full snapshots.
@@ -565,6 +707,200 @@ export type components = {
              */
             version: number;
         };
+        /** CandidateRouteComparisonEntryResponse */
+        CandidateRouteComparisonEntryResponse: {
+            breakdown: components["schemas"]["RouteCostBreakdownResponse"];
+            /** Completeness Issues */
+            completeness_issues: string[];
+            /** Country Reentry Warnings */
+            country_reentry_warnings: string[];
+            /** Delta Vs Anchor Group Amount */
+            delta_vs_anchor_group_amount: string;
+            /** Delta Vs Anchor Group Minor */
+            delta_vs_anchor_group_minor: string;
+            /** Delta Vs Anchor Per Person Amount */
+            delta_vs_anchor_per_person_amount: string;
+            /** Delta Vs Anchor Per Person Minor */
+            delta_vs_anchor_per_person_minor: string;
+            /** Delta Vs Anchor Per Person Per Day Amount */
+            delta_vs_anchor_per_person_per_day_amount: string;
+            /** Delta Vs Anchor Per Person Per Day Minor */
+            delta_vs_anchor_per_person_per_day_minor: string;
+            /** Distinct Countries */
+            distinct_countries: string[];
+            /**
+             * Estimate Status
+             * @enum {string}
+             */
+            estimate_status: "COMPLETE" | "INCOMPLETE_ESTIMATE";
+            /** Expected Travelers */
+            expected_travelers: number;
+            /** Fx Observed Dates Utc */
+            fx_observed_dates_utc: string[];
+            /** Group Total Amount */
+            group_total_amount: string;
+            /** Group Total Minor */
+            group_total_minor: string;
+            /** Is Anchor */
+            is_anchor: boolean;
+            /** Is Complete For Standard Finalize */
+            is_complete_for_standard_finalize: boolean;
+            /** Per Person Amount */
+            per_person_amount: string;
+            /** Per Person Minor */
+            per_person_minor: string;
+            /** Per Person Per Day Amount */
+            per_person_per_day_amount: string;
+            /** Per Person Per Day Minor */
+            per_person_per_day_minor: string;
+            /**
+             * Route Id
+             * Format: uuid
+             */
+            route_id: string;
+            /** Title */
+            title: string;
+            /** Total Days */
+            total_days: number;
+        };
+        /**
+         * CandidateRouteComparisonResponse
+         * @description Side-by-side CandidateRoute Comparison Matrix vs Anchor.
+         */
+        CandidateRouteComparisonResponse: {
+            /**
+             * Anchor Route Id
+             * @description Anchor CandidateRoute UUID used as the comparison baseline.
+             */
+            anchor_route_id?: string | null;
+            /** Currency Registry Version */
+            currency_registry_version: string;
+            /** Entries */
+            entries: components["schemas"]["CandidateRouteComparisonEntryResponse"][];
+            /** Trip Currency */
+            trip_currency: string;
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
+        };
+        /** CandidateRouteListResponse */
+        CandidateRouteListResponse: {
+            /** Currency Registry Version */
+            currency_registry_version: string;
+            /** Items */
+            items: components["schemas"]["CandidateRouteResponse"][];
+            /** Trip Currency */
+            trip_currency: string;
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
+        };
+        /**
+         * CandidateRouteResponse
+         * @description Full Exploring CandidateRoute with validation status and 4-level cost rollup.
+         */
+        CandidateRouteResponse: {
+            /** Cost Lines */
+            cost_lines: {
+                [key: string]: unknown;
+            }[];
+            cost_rollup: components["schemas"]["RouteCostBreakdownResponse"];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Day Budget Contexts */
+            day_budget_contexts: unknown[][];
+            /** Day Trips */
+            day_trips: {
+                [key: string]: unknown;
+            }[];
+            /** End Boundary */
+            end_boundary?: {
+                [key: string]: unknown;
+            } | null;
+            /** Expected Travelers */
+            expected_travelers: number;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Is Anchor */
+            is_anchor: boolean;
+            /** Main Stops */
+            main_stops: {
+                [key: string]: unknown;
+            }[];
+            /** Notes */
+            notes: string;
+            /** Scope Id */
+            scope_id: string;
+            /** Source Plan Revision Id */
+            source_plan_revision_id?: string | null;
+            /** Start Boundary */
+            start_boundary?: {
+                [key: string]: unknown;
+            } | null;
+            /** Title */
+            title: string;
+            /** Total Days */
+            total_days: number;
+            /** Transits */
+            transits: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            validation: components["schemas"]["RouteValidationSummaryResponse"];
+            /** Version */
+            version: number;
+        };
+        /** CurrentForecastResponse */
+        CurrentForecastResponse: {
+            /**
+             * Alert Status
+             * @enum {string}
+             */
+            alert_status: "UNAVAILABLE" | "OK" | "WARNING_80" | "EXCEEDED_100";
+            /** Confirmed Bookings Minor */
+            confirmed_bookings_minor: string;
+            /** Estimates */
+            estimates: {
+                [key: string]: unknown;
+            }[];
+            /** Forecast Revision */
+            forecast_revision: number;
+            /** Included In Main Ticket Estimate Ids */
+            included_in_main_ticket_estimate_ids: string[];
+            /** Progress Vs Forecast Bps */
+            progress_vs_forecast_bps?: number | null;
+            /** Revision History */
+            revision_history: {
+                [key: string]: unknown;
+            }[];
+            /** Total Amount */
+            total_amount: string;
+            /** Total Minor */
+            total_minor: string;
+            /** Unbooked Estimates Minor */
+            unbooked_estimates_minor: string;
+            /** Variance Vs Baseline Minor */
+            variance_vs_baseline_minor?: string | null;
+        };
         /**
          * CurrentPrincipalResponse
          * @description Minimal verified identity claims exposed by the foundation auth boundary.
@@ -631,7 +967,7 @@ export type components = {
         };
         /**
          * ExecuteSyncCommandRequest
-         * @description Strict authoritative write command envelope for POST /api/v1/sync/commands.
+         * @description Strict authoritative write command envelope for POST /api/v1/sync/commands (v1 & v2).
          */
         ExecuteSyncCommandRequest: {
             /**
@@ -647,10 +983,10 @@ export type components = {
             client_created_at: string;
             /**
              * Command Type
-             * @description Authoritative R1.0 Solo Trip command type.
+             * @description Authoritative Solo Trip, CandidateRoute, Finalization, or Budget command type.
              * @enum {string}
              */
-            command_type: "trip.create" | "trip.update" | "trip.delete";
+            command_type: "trip.create" | "trip.update" | "trip.delete" | "route.create" | "route.update_meta" | "route.set_anchor" | "route.stop.update_details" | "route.transit.upsert" | "route.day_trip.upsert" | "route.cost_line.upsert" | "route.cost_line.remove" | "route.delete" | "trip.finalize_route" | "trip.start_known_route" | "trip.return_to_exploring" | "budget.confirm_initial_baseline" | "budget.estimate.upsert";
             /**
              * Device Id
              * @description Non-security client installation identifier recorded for audit metadata.
@@ -659,7 +995,7 @@ export type components = {
             /**
              * Entity Id
              * Format: uuid
-             * @description Client-generated UUIDv4 (on create) or existing Trip UUID.
+             * @description Primary target aggregate UUID (trip_id, route_id, or budget_id).
              */
             entity_id: string;
             /**
@@ -667,13 +1003,29 @@ export type components = {
              * @description Client-generated unique operation ID scoped by (actor_id, operation_id).
              */
             operation_id: string;
-            /** @description Strict command-specific payload (empty object for trip.delete). */
-            payload?: components["schemas"]["SyncTripCommandPayload"];
+            /** @description Strict command-specific payload validated per command_type (extra fields forbidden). */
+            payload?: components["schemas"]["SyncCommandPayload"];
             /**
              * Sync Protocol Version
-             * @description Client sync protocol version (1 in R1.0).
+             * @description Client sync protocol version (1 for R1.0 trips, 2 for R1.1+).
              */
             sync_protocol_version: number;
+        };
+        /** InitialTargetBaselineResponse */
+        InitialTargetBaselineResponse: {
+            /** Amount */
+            amount?: string | null;
+            /** Amount Minor */
+            amount_minor?: string | null;
+            /** Set At Utc */
+            set_at_utc?: string | null;
+            /** Source Revision */
+            source_revision?: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "UNSET" | "SET";
         };
         /** LivenessResponse */
         LivenessResponse: {
@@ -690,15 +1042,47 @@ export type components = {
          */
         ProblemDetails: {
             /**
+             * Blocking Reasons
+             * @description Machine-readable domain invariant or completeness blocking reason codes.
+             */
+            blocking_reasons?: string[] | null;
+            /**
              * Code
              * @description Stable machine-readable TravelPartner error code.
              */
             code: string;
             /**
+             * Conflict Entity Id
+             * @description Entity UUID that triggered a 409 conflict.
+             */
+            conflict_entity_id?: string | null;
+            /**
+             * Conflict Entity Type
+             * @description Entity type that triggered a 409 VERSION_CONFLICT or REPREVIEW_REQUIRED.
+             */
+            conflict_entity_type?: string | null;
+            /**
+             * Current Plan Revision
+             * @description Current authoritative TripPlan revision on structural drift.
+             */
+            current_plan_revision?: number | null;
+            /**
+             * Current Route Revision
+             * @description Current authoritative CandidateRoute revision on structural drift.
+             */
+            current_route_revision?: number | null;
+            /**
              * Detail
              * @description Safe, redacted explanation specific to this occurrence.
              */
             detail: string;
+            /**
+             * Duplicate Candidates
+             * @description Potential nearby duplicate places returned on soft-duplicate check.
+             */
+            duplicate_candidates?: {
+                [key: string]: unknown;
+            }[] | null;
             /**
              * Entitlement Events
              * @description Non-sensitive scope entitlement control events attached to 410 responses.
@@ -711,6 +1095,13 @@ export type components = {
              * @description Sanitized validation issues when status is 422.
              */
             errors?: components["schemas"]["ValidationIssue"][] | null;
+            /**
+             * Impact Preview
+             * @description Fresh server structural impact preview returned on 409 REPREVIEW_REQUIRED.
+             */
+            impact_preview?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Instance
              * @description Opaque occurrence reference bound to the request ID.
@@ -732,15 +1123,42 @@ export type components = {
              */
             next_control_cursor?: string | null;
             /**
+             * Provider Status
+             * @description Degraded upstream provider state for graceful fallback messaging.
+             */
+            provider_status?: string | null;
+            /**
              * Request Id
              * @description Server-generated request identifier.
              */
             request_id: string;
             /**
+             * Required Decisions
+             * @description Entity or HardBooking identifiers requiring explicit Owner disposition.
+             */
+            required_decisions?: string[] | null;
+            /**
              * Resync Required
              * @description True when the client must run a full snapshot resync.
              */
             resync_required?: boolean | null;
+            /**
+             * Retry After Seconds
+             * @description Suggested retry delay in seconds for transient contention or throttling.
+             */
+            retry_after_seconds?: number | null;
+            /**
+             * Rule Set Version
+             * @description Authoritative domain rule-set version for structural preview/apply.
+             */
+            rule_set_version?: string | null;
+            /**
+             * Server Bundle
+             * @description Authoritative multi-entity server bundle returned on multi-entity 409.
+             */
+            server_bundle?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Server Snapshot
              * @description Authoritative non-sensitive server snapshot on 409 VERSION_CONFLICT.
@@ -834,6 +1252,61 @@ export type components = {
              */
             status: "REVOKED";
         };
+        /** RouteCostBreakdownResponse */
+        RouteCostBreakdownResponse: {
+            /** Country Visa Total Amount */
+            country_visa_total_amount: string;
+            /** Country Visa Total Minor */
+            country_visa_total_minor: string;
+            /** Destination Total Amount */
+            destination_total_amount: string;
+            /** Destination Total Minor */
+            destination_total_minor: string;
+            /** Group Total Amount */
+            group_total_amount: string;
+            /** Group Total Minor */
+            group_total_minor: string;
+            /** Included In Main Ticket Line Ids */
+            included_in_main_ticket_line_ids: string[];
+            /** Internal Transit Total Amount */
+            internal_transit_total_amount: string;
+            /** Internal Transit Total Minor */
+            internal_transit_total_minor: string;
+            /** Per Person Amount */
+            per_person_amount: string;
+            /** Per Person Minor */
+            per_person_minor: string;
+            /** Per Person Per Day Amount */
+            per_person_per_day_amount: string;
+            /** Per Person Per Day Minor */
+            per_person_per_day_minor: string;
+            /** Trip Currency */
+            trip_currency: string;
+            /** Trip Level Total Amount */
+            trip_level_total_amount: string;
+            /** Trip Level Total Minor */
+            trip_level_total_minor: string;
+        };
+        /** RouteValidationSummaryResponse */
+        RouteValidationSummaryResponse: {
+            /** Completeness Issues */
+            completeness_issues: string[];
+            /** Country Reentry Warnings */
+            country_reentry_warnings: string[];
+            /** Distinct Countries */
+            distinct_countries: string[];
+            /**
+             * Estimate Status
+             * @enum {string}
+             */
+            estimate_status: "COMPLETE" | "INCOMPLETE_ESTIMATE";
+            /** Is Complete For Standard Finalize */
+            is_complete_for_standard_finalize: boolean;
+            /** Is Structurally Valid */
+            is_structurally_valid: boolean;
+            /** Structural Errors */
+            structural_errors: string[];
+        };
         /**
          * SessionStatusResponse
          * @description Zero-PII response returned strictly when a signed expired JWT is not revoked.
@@ -864,7 +1337,7 @@ export type components = {
             change_type: "UPSERT" | "TOMBSTONE";
             /**
              * Cursor
-             * @description Composite '<commit_xid>:<change_seq>' cursor.
+             * @description Composite '<commit_xid>:<change_seq>' (v1) or 'v2:<xid>:<seq>' (v2) cursor.
              */
             cursor: string;
             /**
@@ -876,9 +1349,9 @@ export type components = {
             /**
              * Entity Type
              * @description Changed domain entity type.
-             * @constant
+             * @enum {string}
              */
-            entity_type: "trip";
+            entity_type: "trip" | "candidate_route" | "trip_plan" | "trip_budget" | "place" | "wishlist_item";
             /**
              * Entity Version
              * @description Committed entity version.
@@ -951,10 +1424,68 @@ export type components = {
             server_time: string;
         };
         /**
+         * SyncCommandPayload
+         * @description Top-level command payload envelope validated strictly per command_type at dispatch.
+         */
+        SyncCommandPayload: {
+            /**
+             * Base Currency
+             * @description Optional uppercase ISO-4217 currency code from iso4217-subset/v1.
+             */
+            base_currency?: string | null;
+            /**
+             * Destination Summary
+             * @description Trimmed Unicode destination summary label.
+             */
+            destination_summary?: string | null;
+            /**
+             * End At Utc
+             * @description Optional timezone-aware UTC end boundary instant.
+             */
+            end_at_utc?: string | null;
+            /**
+             * End Timezone
+             * @description Optional canonical IANA end timezone.
+             */
+            end_timezone?: string | null;
+            /**
+             * Expected Travelers
+             * @description Optional Solo budget traveler estimate (1..20).
+             */
+            expected_travelers?: number | null;
+            /**
+             * Notes
+             * @description Optional Unicode trip notes.
+             */
+            notes?: string | null;
+            /**
+             * Start At Utc
+             * @description Optional timezone-aware UTC start boundary instant.
+             */
+            start_at_utc?: string | null;
+            /**
+             * Start Timezone
+             * @description Optional canonical IANA start timezone.
+             */
+            start_timezone?: string | null;
+            /**
+             * Title
+             * @description Trimmed Unicode trip title.
+             */
+            title?: string | null;
+        } & {
+            [key: string]: unknown;
+        };
+        /**
          * SyncCommandResponse
-         * @description Authoritative ACK returned by POST /api/v1/sync/commands.
+         * @description Authoritative ACK returned by POST /api/v1/sync/commands (v1 & v2).
          */
         SyncCommandResponse: {
+            /**
+             * Affected Entities
+             * @description Ordered list of every entity mutated atomically by this command (v2).
+             */
+            affected_entities?: components["schemas"]["AffectedEntityAckResponse"][] | null;
             /**
              * Applied At
              * Format: date-time
@@ -963,20 +1494,25 @@ export type components = {
             applied_at: string;
             /**
              * Change Seq
-             * @description Committed sync_changes identity sequence number.
+             * @description Highest committed sync_changes sequence number.
              */
             change_seq: number;
             /**
              * Deleted At
-             * @description Tombstone timestamp if soft-deleted; null otherwise.
+             * @description Tombstone timestamp if primary entity was soft-deleted; null otherwise.
              */
             deleted_at?: string | null;
             /**
              * Entity Id
              * Format: uuid
-             * @description Affected Trip UUID.
+             * @description Primary affected entity UUID.
              */
             entity_id: string;
+            /**
+             * Entity Type
+             * @description Primary mutated domain entity type (always populated by server).
+             */
+            entity_type?: ("trip" | "candidate_route" | "trip_plan" | "trip_budget" | "place" | "wishlist_item") | null;
             /**
              * Operation Id
              * @description Confirmed operation identifier.
@@ -992,11 +1528,11 @@ export type components = {
              * @description Canonical scope identifier ('trip:<uuid>').
              */
             scope_id: string;
-            /** @description Authoritative server Trip representation. */
+            /** @description Authoritative server Trip representation for the owning trip. */
             server_trip: components["schemas"]["TripResponse"];
             /**
              * Version
-             * @description Confirmed Trip version for this operation.
+             * @description Confirmed primary entity version for this operation.
              */
             version: number;
         };
@@ -1010,6 +1546,18 @@ export type components = {
              * @description Caller's active authorized trip scopes ordered by scope_id.
              */
             authorized_scopes: components["schemas"]["AuthorizedScopeResponse"][];
+            /**
+             * Candidate Route Tombstones
+             * @description Minimal CandidateRoute tombstones (populated when protocol_version >= 2).
+             */
+            candidate_route_tombstones?: components["schemas"]["TripTombstoneResponse"][] | null;
+            /**
+             * Candidate Routes
+             * @description Active CandidateRoutes ordered by id (populated when protocol_version >= 2).
+             */
+            candidate_routes?: {
+                [key: string]: unknown;
+            }[] | null;
             /**
              * Checksum Sha256
              * @description Lowercase hex RFC 8785 JCS SHA-256 digest of snapshot contents.
@@ -1033,19 +1581,33 @@ export type components = {
             latest_control_cursor: string;
             /**
              * Protocol Version
-             * @description Active sync protocol version.
+             * @description Active sync protocol version (1 or 2).
              */
             protocol_version: number;
             /**
              * Snapshot Cursor
-             * @description Safe xid8:seq anchor cursor for incremental catch-up.
+             * @description Safe anchor cursor ('<xid>:<seq>' for v1, 'v2:<xid>:<seq>' for v2).
              */
             snapshot_cursor: string;
             /**
              * Tombstones
-             * @description Minimal deletion markers preserving tombstone versions.
+             * @description Minimal Trip deletion markers preserving tombstone versions.
              */
             tombstones: components["schemas"]["TripTombstoneResponse"][];
+            /**
+             * Trip Budgets
+             * @description Active TripBudgetStates ordered by id (populated when protocol_version >= 2).
+             */
+            trip_budgets?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Trip Plans
+             * @description Active TripPlans ordered by id (populated when protocol_version >= 2).
+             */
+            trip_plans?: {
+                [key: string]: unknown;
+            }[] | null;
         };
         /**
          * SyncTripCommandPayload
@@ -1099,6 +1661,43 @@ export type components = {
             title?: string | null;
         };
         /**
+         * TripBudgetResponse
+         * @description Three-View Trip Budget report preserving strict Baseline / Forecast / Actual separation.
+         */
+        TripBudgetResponse: {
+            actual_spending: components["schemas"]["ActualSpendingResponse"];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Currency Registry Version */
+            currency_registry_version: string;
+            current_forecast: components["schemas"]["CurrentForecastResponse"];
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            initial_target_baseline: components["schemas"]["InitialTargetBaselineResponse"];
+            /** Scope Id */
+            scope_id: string;
+            /** Trip Currency */
+            trip_currency: string;
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Version */
+            version: number;
+        };
+        /**
          * TripListResponse
          * @description Cursor-paginated list of caller-owned active Solo Trips.
          */
@@ -1118,6 +1717,88 @@ export type components = {
              * @description Opaque pagination cursor for fetching the next page, if any.
              */
             next_cursor?: string | null;
+        };
+        /**
+         * TripPlanResponse
+         * @description Active Planning/Active TripPlan with legs, N-1 transits, boundaries, and Needs Review.
+         */
+        TripPlanResponse: {
+            /** Bookings */
+            bookings: {
+                [key: string]: unknown;
+            }[];
+            /** Boundary Transits */
+            boundary_transits: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Day Budget Contexts */
+            day_budget_contexts: unknown[][];
+            /** Day Trips */
+            day_trips: {
+                [key: string]: unknown;
+            }[];
+            /** End Boundary */
+            end_boundary?: {
+                [key: string]: unknown;
+            } | null;
+            /** Expected Travelers */
+            expected_travelers: number;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Inter Leg Transits */
+            inter_leg_transits: {
+                [key: string]: unknown;
+            }[];
+            /** Legs */
+            legs: {
+                [key: string]: unknown;
+            }[];
+            /** Needs Review */
+            needs_review: {
+                [key: string]: unknown;
+            }[];
+            /** Plan Revision */
+            plan_revision: number;
+            /** Plan Revision Id */
+            plan_revision_id: string;
+            /** Rule Set Version */
+            rule_set_version: string;
+            /** Schedule Items */
+            schedule_items: {
+                [key: string]: unknown;
+            }[];
+            /** Scope Id */
+            scope_id: string;
+            /** Source Candidate Route Id */
+            source_candidate_route_id?: string | null;
+            /** Start Boundary */
+            start_boundary?: {
+                [key: string]: unknown;
+            } | null;
+            /** Total Days */
+            total_days: number;
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
+            /** Trip State */
+            trip_state: string;
+            /**
+             * Updated At
+             * Format: date-time
+             */
+            updated_at: string;
+            /** Wishlist Place Ids */
+            wishlist_place_ids: string[];
         };
         /**
          * TripResponse
@@ -1234,7 +1915,7 @@ export type components = {
             /**
              * Id
              * Format: uuid
-             * @description Deleted Trip UUID.
+             * @description Deleted entity UUID.
              */
             id: string;
             /**
@@ -1786,11 +2467,11 @@ export interface operations {
             query?: {
                 /** @description Composite '<commit_xid>:<control_seq>' entitlement control cursor. */
                 control_cursor?: string;
-                /** @description Composite '<commit_xid>:<change_seq>' domain cursor. */
+                /** @description Composite '<commit_xid>:<change_seq>' (v1) or 'v2:<xid>:<seq>' (v2). */
                 cursor?: string;
                 /** @description Maximum number of domain changes to return (1..200). */
                 limit?: number;
-                /** @description Client sync protocol version. */
+                /** @description Client sync protocol version (1 or 2). */
                 protocol_version?: number;
             };
             header?: never;
@@ -1826,7 +2507,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Requested cursor expired below server compaction watermark; snapshot required. */
+            /** @description Requested cursor expired or bare v1 cursor used on v2; snapshot required. */
             410: {
                 headers: {
                     [name: string]: unknown;
@@ -1886,7 +2567,7 @@ export interface operations {
                     "application/json": components["schemas"]["SyncCommandResponse"];
                 };
             };
-            /** @description New Solo Trip created atomically with membership and sync log. */
+            /** @description New Trip or CandidateRoute created atomically with sync log. */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -1913,7 +2594,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Target trip does not exist or is not owned by the caller. */
+            /** @description Target entity does not exist or is not owned by the caller. */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -1963,7 +2644,7 @@ export interface operations {
     getSyncSnapshot: {
         parameters: {
             query?: {
-                /** @description Client sync protocol version. */
+                /** @description Client sync protocol version (1 or 2). */
                 protocol_version?: number;
             };
             header?: never;
@@ -2146,6 +2827,274 @@ export interface operations {
                 };
             };
             /** @description Authentication is not configured or a required dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    getTripBudget: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripBudgetResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip or TripBudgetState was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid trip_id UUID path parameter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    getTripPlan: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripPlanResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip or finalized TripPlan was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid trip_id UUID path parameter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    listCandidateRoutes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CandidateRouteListResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip does not exist, was deleted, or is not owned by caller. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid trip_id UUID path parameter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    compareCandidateRoutes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CandidateRouteComparisonResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip does not exist, was deleted, or is not owned by caller. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid trip_id UUID path parameter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
             503: {
                 headers: {
                     [name: string]: unknown;

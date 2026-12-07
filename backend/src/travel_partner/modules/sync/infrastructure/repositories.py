@@ -18,6 +18,15 @@ from travel_partner.modules.accounts.infrastructure.repositories import (
     SqlAlchemyAccountRepository,
     SqlAlchemyAccountSessionRepository,
 )
+from travel_partner.modules.exploration.infrastructure.repositories import (
+    SqlAlchemyExplorationRepository,
+)
+from travel_partner.modules.finance.infrastructure.repositories import (
+    SqlAlchemyFinanceRepository,
+)
+from travel_partner.modules.itinerary.infrastructure.repositories import (
+    SqlAlchemyItineraryRepository,
+)
 from travel_partner.modules.sync.application.ports import (
     DuplicateTripIdentifierError,
     SyncIdempotentHandler,
@@ -191,6 +200,7 @@ class SqlAlchemySyncDomainRepository:
             update(TripModel)
             .where(TripModel.id == trip.id)
             .values(
+                status=trip.status.value,
                 title=trip.title,
                 destination_summary=trip.destination_summary,
                 notes=trip.notes,
@@ -320,42 +330,52 @@ class SqlAlchemySyncDomainRepository:
         safe_xmin: int,
         after_cursor: SyncCursor,
         limit: int,
+        entity_types: tuple[str, ...] | None = None,
     ) -> list[SyncChange]:
         safe_xmin_param = bindparam("safe_xmin", value=safe_xmin, type_=Xid8Type())
         cur_xid_param = bindparam("cur_xid", value=after_cursor.xid, type_=Xid8Type())
-        rows = (
-            await self._session.scalars(
-                select(SyncChangeModel)
-                .where(
-                    SyncChangeModel.commit_xid < safe_xmin_param,
-                    tuple_(
-                        SyncChangeModel.commit_xid,
-                        SyncChangeModel.change_seq,
-                    )
-                    > tuple_(cur_xid_param, after_cursor.seq),
-                )
-                .order_by(
-                    SyncChangeModel.commit_xid.asc(),
-                    SyncChangeModel.change_seq.asc(),
-                )
-                .limit(limit)
+        stmt = select(SyncChangeModel).where(
+            SyncChangeModel.commit_xid < safe_xmin_param,
+            tuple_(
+                SyncChangeModel.commit_xid,
+                SyncChangeModel.change_seq,
             )
-        ).all()
+            > tuple_(cur_xid_param, after_cursor.seq),
+        )
+        if entity_types is not None:
+            stmt = stmt.where(SyncChangeModel.entity_type.in_(entity_types))
+        stmt = stmt.order_by(
+            SyncChangeModel.commit_xid.asc(),
+            SyncChangeModel.change_seq.asc(),
+        ).limit(limit)
+        rows = (await self._session.scalars(stmt)).all()
         return [_to_sync_change_entity(row) for row in rows]
 
-    async def get_latest_safe_change_cursor(self, *, safe_xmin: int) -> SyncCursor:
-        safe_xmin_param = bindparam("safe_xmin", value=safe_xmin, type_=Xid8Type())
+    async def get_sync_change_by_seq(self, *, change_seq: int) -> SyncChange | None:
         row = (
-            await self._session.execute(
-                select(SyncChangeModel.commit_xid, SyncChangeModel.change_seq)
-                .where(SyncChangeModel.commit_xid < safe_xmin_param)
-                .order_by(
-                    SyncChangeModel.commit_xid.desc(),
-                    SyncChangeModel.change_seq.desc(),
-                )
-                .limit(1)
+            await self._session.scalars(
+                select(SyncChangeModel).where(SyncChangeModel.change_seq == change_seq)
             )
         ).one_or_none()
+        return _to_sync_change_entity(row) if row is not None else None
+
+    async def get_latest_safe_change_cursor(
+        self,
+        *,
+        safe_xmin: int,
+        entity_types: tuple[str, ...] | None = None,
+    ) -> SyncCursor:
+        safe_xmin_param = bindparam("safe_xmin", value=safe_xmin, type_=Xid8Type())
+        stmt = select(SyncChangeModel.commit_xid, SyncChangeModel.change_seq).where(
+            SyncChangeModel.commit_xid < safe_xmin_param
+        )
+        if entity_types is not None:
+            stmt = stmt.where(SyncChangeModel.entity_type.in_(entity_types))
+        stmt = stmt.order_by(
+            SyncChangeModel.commit_xid.desc(),
+            SyncChangeModel.change_seq.desc(),
+        ).limit(1)
+        row = (await self._session.execute(stmt)).one_or_none()
         if row is None:
             return ZERO_CURSOR
         return SyncCursor(xid=int(row[0]), seq=int(row[1]))
@@ -387,6 +407,9 @@ class _BorrowedSyncUnitOfWork:
         self._accounts = SqlAlchemyAccountRepository(uow.session)
         self._sessions = SqlAlchemyAccountSessionRepository(uow.session)
         self._sync = SqlAlchemySyncDomainRepository(uow.session)
+        self._exploration = SqlAlchemyExplorationRepository(uow.session)
+        self._itinerary = SqlAlchemyItineraryRepository(uow.session)
+        self._finance = SqlAlchemyFinanceRepository(uow.session)
 
     @property
     def accounts(self) -> SqlAlchemyAccountRepository:
@@ -399,6 +422,18 @@ class _BorrowedSyncUnitOfWork:
     @property
     def sync(self) -> SqlAlchemySyncDomainRepository:
         return self._sync
+
+    @property
+    def exploration(self) -> SqlAlchemyExplorationRepository:
+        return self._exploration
+
+    @property
+    def itinerary(self) -> SqlAlchemyItineraryRepository:
+        return self._itinerary
+
+    @property
+    def finance(self) -> SqlAlchemyFinanceRepository:
+        return self._finance
 
     async def elevate_to_account(self, principal: Principal) -> None:
         await self._uow.bind_actor_context(DbActorContext.from_principal(principal))
@@ -470,6 +505,9 @@ class SqlAlchemySyncUnitOfWork:
         self._accounts: SqlAlchemyAccountRepository | None = None
         self._sessions: SqlAlchemyAccountSessionRepository | None = None
         self._sync: SqlAlchemySyncDomainRepository | None = None
+        self._exploration: SqlAlchemyExplorationRepository | None = None
+        self._itinerary: SqlAlchemyItineraryRepository | None = None
+        self._finance: SqlAlchemyFinanceRepository | None = None
 
     @property
     def accounts(self) -> SqlAlchemyAccountRepository:
@@ -488,6 +526,24 @@ class SqlAlchemySyncUnitOfWork:
         if self._sync is None:
             raise RuntimeError("SqlAlchemySyncUnitOfWork is not active.")
         return self._sync
+
+    @property
+    def exploration(self) -> SqlAlchemyExplorationRepository:
+        if self._exploration is None:
+            raise RuntimeError("SqlAlchemySyncUnitOfWork is not active.")
+        return self._exploration
+
+    @property
+    def itinerary(self) -> SqlAlchemyItineraryRepository:
+        if self._itinerary is None:
+            raise RuntimeError("SqlAlchemySyncUnitOfWork is not active.")
+        return self._itinerary
+
+    @property
+    def finance(self) -> SqlAlchemyFinanceRepository:
+        if self._finance is None:
+            raise RuntimeError("SqlAlchemySyncUnitOfWork is not active.")
+        return self._finance
 
     async def elevate_to_account(self, principal: Principal) -> None:
         await self._uow.bind_actor_context(DbActorContext.from_principal(principal))
@@ -540,6 +596,9 @@ class SqlAlchemySyncUnitOfWork:
             self._accounts = SqlAlchemyAccountRepository(self._uow.session)
             self._sessions = SqlAlchemyAccountSessionRepository(self._uow.session)
             self._sync = SqlAlchemySyncDomainRepository(self._uow.session)
+            self._exploration = SqlAlchemyExplorationRepository(self._uow.session)
+            self._itinerary = SqlAlchemyItineraryRepository(self._uow.session)
+            self._finance = SqlAlchemyFinanceRepository(self._uow.session)
         except BaseException:
             await self._uow.__aexit__(None, None, None)
             raise
@@ -557,6 +616,9 @@ class SqlAlchemySyncUnitOfWork:
             self._accounts = None
             self._sessions = None
             self._sync = None
+            self._exploration = None
+            self._itinerary = None
+            self._finance = None
 
 
 class SqlAlchemySyncUnitOfWorkFactory:

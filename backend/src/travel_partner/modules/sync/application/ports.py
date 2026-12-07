@@ -13,6 +13,9 @@ from travel_partner.modules.accounts.application.ports import (
     AccountRepository,
     AccountSessionRepository,
 )
+from travel_partner.modules.exploration.application.ports import ExplorationRepository
+from travel_partner.modules.finance.application.ports import FinanceRepository
+from travel_partner.modules.itinerary.application.ports import ItineraryRepository
 from travel_partner.modules.sync.domain.entities import (
     EntitlementEvent,
     SyncChange,
@@ -98,15 +101,23 @@ class SyncDomainRepository(Protocol):
         safe_xmin: int,
         after_cursor: SyncCursor,
         limit: int,
+        entity_types: tuple[str, ...] | None = None,
     ) -> list[SyncChange]: ...
 
-    async def get_latest_safe_change_cursor(self, *, safe_xmin: int) -> SyncCursor: ...
+    async def get_sync_change_by_seq(self, *, change_seq: int) -> SyncChange | None: ...
+
+    async def get_latest_safe_change_cursor(
+        self,
+        *,
+        safe_xmin: int,
+        entity_types: tuple[str, ...] | None = None,
+    ) -> SyncCursor: ...
 
     async def get_latest_safe_control_cursor(self, *, safe_xmin: int) -> SyncCursor: ...
 
 
 class SyncUnitOfWork(Protocol):
-    """Transaction boundary exposing account/session checks, sync repos, and audit writing."""
+    """Transaction boundary exposing account/session checks, sync & R1.1 repos, and audit."""
 
     @property
     def accounts(self) -> AccountRepository: ...
@@ -116,6 +127,15 @@ class SyncUnitOfWork(Protocol):
 
     @property
     def sync(self) -> SyncDomainRepository: ...
+
+    @property
+    def exploration(self) -> ExplorationRepository: ...
+
+    @property
+    def itinerary(self) -> ItineraryRepository: ...
+
+    @property
+    def finance(self) -> FinanceRepository: ...
 
     async def elevate_to_account(self, principal: Principal) -> None: ...
 

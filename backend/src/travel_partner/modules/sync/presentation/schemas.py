@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from travel_partner.modules.sync.domain.entities import (
+    AffectedEntityAck,
     AuthorizedScopeState,
     EntitlementEvent,
     SyncChange,
@@ -15,6 +16,35 @@ from travel_partner.modules.sync.domain.entities import (
 )
 from travel_partner.modules.trips.domain.entities import MembershipStatus
 from travel_partner.modules.trips.presentation.schemas import TripResponse
+
+SyncCommandTypeLiteral = Literal[
+    "trip.create",
+    "trip.update",
+    "trip.delete",
+    "route.create",
+    "route.update_meta",
+    "route.set_anchor",
+    "route.stop.update_details",
+    "route.transit.upsert",
+    "route.day_trip.upsert",
+    "route.cost_line.upsert",
+    "route.cost_line.remove",
+    "route.delete",
+    "trip.finalize_route",
+    "trip.start_known_route",
+    "trip.return_to_exploring",
+    "budget.confirm_initial_baseline",
+    "budget.estimate.upsert",
+]
+
+SyncEntityTypeLiteral = Literal[
+    "trip",
+    "candidate_route",
+    "trip_plan",
+    "trip_budget",
+    "place",
+    "wishlist_item",
+]
 
 
 class SyncTripCommandPayload(BaseModel):
@@ -73,15 +103,21 @@ class SyncTripCommandPayload(BaseModel):
     )
 
 
+class SyncCommandPayload(SyncTripCommandPayload):
+    """Top-level command payload envelope validated strictly per command_type at dispatch."""
+
+    model_config = ConfigDict(extra="allow")
+
+
 class ExecuteSyncCommandRequest(BaseModel):
-    """Strict authoritative write command envelope for POST /api/v1/sync/commands."""
+    """Strict authoritative write command envelope for POST /api/v1/sync/commands (v1 & v2)."""
 
     model_config = ConfigDict(extra="forbid")
 
     operation_id: str = Field(
         min_length=1,
         max_length=128,
-        description=("Client-generated unique operation ID scoped by (actor_id, operation_id)."),
+        description="Client-generated unique operation ID scoped by (actor_id, operation_id).",
     )
     device_id: str = Field(
         min_length=1,
@@ -90,13 +126,13 @@ class ExecuteSyncCommandRequest(BaseModel):
     )
     sync_protocol_version: StrictInt = Field(
         ge=0,
-        description="Client sync protocol version (1 in R1.0).",
+        description="Client sync protocol version (1 for R1.0 trips, 2 for R1.1+).",
     )
-    command_type: Literal["trip.create", "trip.update", "trip.delete"] = Field(
-        description="Authoritative R1.0 Solo Trip command type."
+    command_type: SyncCommandTypeLiteral = Field(
+        description="Authoritative Solo Trip, CandidateRoute, Finalization, or Budget command type."
     )
     entity_id: UUID = Field(
-        description="Client-generated UUIDv4 (on create) or existing Trip UUID."
+        description="Primary target aggregate UUID (trip_id, route_id, or budget_id)."
     )
     base_version: StrictInt | None = Field(
         default=None,
@@ -110,26 +146,70 @@ class ExecuteSyncCommandRequest(BaseModel):
             "Timezone-aware UTC timestamp when client created this command (120d cutoff)."
         ),
     )
-    payload: SyncTripCommandPayload = Field(
-        default_factory=SyncTripCommandPayload,
-        description="Strict command-specific payload (empty object for trip.delete).",
+    payload: SyncCommandPayload = Field(
+        default_factory=SyncCommandPayload,
+        description=(
+            "Strict command-specific payload validated per command_type (extra fields forbidden)."
+        ),
     )
 
 
-class SyncCommandResponse(BaseModel):
-    """Authoritative ACK returned by POST /api/v1/sync/commands."""
+class AffectedEntityAckResponse(BaseModel):
+    """Per-entity committed version and snapshot in multi-entity SyncCommandResponse."""
 
-    operation_id: str = Field(description="Confirmed operation identifier.")
-    replayed: bool = Field(description="True when served from a committed idempotency record.")
-    entity_id: UUID = Field(description="Affected Trip UUID.")
+    entity_type: SyncEntityTypeLiteral = Field(description="Mutated domain entity type.")
+    entity_id: UUID = Field(description="Mutated domain entity UUID.")
     scope_id: str = Field(description="Canonical scope identifier ('trip:<uuid>').")
-    version: int = Field(ge=1, description="Confirmed Trip version for this operation.")
+    committed_version: int = Field(
+        ge=1,
+        description="Exact committed version for dependent-op rebasing (preserved on replay).",
+    )
     change_seq: int = Field(ge=1, description="Committed sync_changes identity sequence number.")
     deleted_at: datetime | None = Field(
         default=None,
         description="Tombstone timestamp if soft-deleted; null otherwise.",
     )
-    server_trip: TripResponse = Field(description="Authoritative server Trip representation.")
+    snapshot: dict[str, Any] = Field(
+        description="Canonical authoritative entity or tombstone snapshot."
+    )
+
+    @classmethod
+    def from_domain(cls, item: AffectedEntityAck) -> AffectedEntityAckResponse:
+        return cls(
+            entity_type=cast(SyncEntityTypeLiteral, item.entity_type),
+            entity_id=item.entity_id,
+            scope_id=item.scope_id,
+            committed_version=item.committed_version,
+            change_seq=item.change_seq,
+            deleted_at=item.deleted_at,
+            snapshot=dict(item.snapshot),
+        )
+
+
+class SyncCommandResponse(BaseModel):
+    """Authoritative ACK returned by POST /api/v1/sync/commands (v1 & v2)."""
+
+    operation_id: str = Field(description="Confirmed operation identifier.")
+    replayed: bool = Field(description="True when served from a committed idempotency record.")
+    entity_type: SyncEntityTypeLiteral | None = Field(
+        default=None,
+        description="Primary mutated domain entity type (always populated by server).",
+    )
+    entity_id: UUID = Field(description="Primary affected entity UUID.")
+    scope_id: str = Field(description="Canonical scope identifier ('trip:<uuid>').")
+    version: int = Field(ge=1, description="Confirmed primary entity version for this operation.")
+    change_seq: int = Field(ge=1, description="Highest committed sync_changes sequence number.")
+    deleted_at: datetime | None = Field(
+        default=None,
+        description="Tombstone timestamp if primary entity was soft-deleted; null otherwise.",
+    )
+    server_trip: TripResponse = Field(
+        description="Authoritative server Trip representation for the owning trip."
+    )
+    affected_entities: list[AffectedEntityAckResponse] | None = Field(
+        default=None,
+        description="Ordered list of every entity mutated atomically by this command (v2).",
+    )
     applied_at: datetime = Field(description="UTC server timestamp when the command committed.")
 
     @classmethod
@@ -137,12 +217,16 @@ class SyncCommandResponse(BaseModel):
         return cls(
             operation_id=ack.operation_id,
             replayed=ack.replayed,
+            entity_type=cast(SyncEntityTypeLiteral, ack.entity_type),
             entity_id=ack.entity_id,
             scope_id=ack.scope_id,
             version=ack.version,
             change_seq=ack.change_seq,
             deleted_at=ack.deleted_at,
             server_trip=TripResponse.from_domain(ack.server_trip),
+            affected_entities=[
+                AffectedEntityAckResponse.from_domain(item) for item in ack.affected_entities
+            ],
             applied_at=ack.applied_at,
         )
 
@@ -178,9 +262,11 @@ class SyncChangeResponse(BaseModel):
     """Single committed domain change event from the commit-safe xid8 feed."""
 
     change_seq: int = Field(ge=1, description="Monotonic sync_changes sequence number.")
-    cursor: str = Field(description="Composite '<commit_xid>:<change_seq>' cursor.")
+    cursor: str = Field(
+        description="Composite '<commit_xid>:<change_seq>' (v1) or 'v2:<xid>:<seq>' (v2) cursor."
+    )
     scope_id: str = Field(description="Trip scope identifier.")
-    entity_type: Literal["trip"] = Field(description="Changed domain entity type.")
+    entity_type: SyncEntityTypeLiteral = Field(description="Changed domain entity type.")
     entity_id: UUID = Field(description="Changed entity UUID.")
     change_type: Literal["UPSERT", "TOMBSTONE"] = Field(description="UPSERT or TOMBSTONE.")
     entity_version: int = Field(ge=1, description="Committed entity version.")
@@ -189,15 +275,20 @@ class SyncChangeResponse(BaseModel):
     occurred_at: datetime = Field(description="UTC server commit timestamp.")
 
     @classmethod
-    def from_domain(cls, change: SyncChange) -> SyncChangeResponse:
+    def from_domain(
+        cls,
+        change: SyncChange,
+        *,
+        protocol_version: int = 1,
+    ) -> SyncChangeResponse:
         change_literal: Literal["UPSERT", "TOMBSTONE"] = (
             "TOMBSTONE" if change.change_type == SyncChangeType.TOMBSTONE else "UPSERT"
         )
         return cls(
             change_seq=change.change_seq,
-            cursor=change.cursor,
+            cursor=change.cursor_for_protocol(protocol_version),
             scope_id=change.scope_id,
-            entity_type="trip",
+            entity_type=cast(SyncEntityTypeLiteral, change.entity_type),
             entity_id=change.entity_id,
             change_type=change_literal,
             entity_version=change.entity_version,
@@ -242,7 +333,7 @@ class AuthorizedScopeResponse(BaseModel):
 class TripTombstoneResponse(BaseModel):
     """Minimal deletion marker preserving tombstone version in consistent full snapshots."""
 
-    id: UUID = Field(description="Deleted Trip UUID.")
+    id: UUID = Field(description="Deleted entity UUID.")
     scope_id: str = Field(description="Canonical scope identifier.")
     version: int = Field(ge=1, description="Tombstone entity version.")
     deleted_at: datetime = Field(description="UTC soft-delete timestamp.")
@@ -252,9 +343,9 @@ class TripTombstoneResponse(BaseModel):
 class SyncSnapshotResponse(BaseModel):
     """Consistent REPEATABLE READ full snapshot with RFC 8785 JCS SHA-256 integrity checksum."""
 
-    protocol_version: int = Field(ge=1, description="Active sync protocol version.")
+    protocol_version: int = Field(ge=1, description="Active sync protocol version (1 or 2).")
     snapshot_cursor: str = Field(
-        description="Safe xid8:seq anchor cursor for incremental catch-up."
+        description="Safe anchor cursor ('<xid>:<seq>' for v1, 'v2:<xid>:<seq>' for v2)."
     )
     latest_control_cursor: str = Field(
         description="Safe control_cursor anchor for control catch-up."
@@ -266,7 +357,23 @@ class SyncSnapshotResponse(BaseModel):
         description="Caller's active non-deleted Solo Trips ordered by id."
     )
     tombstones: list[TripTombstoneResponse] = Field(
-        description="Minimal deletion markers preserving tombstone versions."
+        description="Minimal Trip deletion markers preserving tombstone versions."
+    )
+    candidate_routes: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Active CandidateRoutes ordered by id (populated when protocol_version >= 2).",
+    )
+    candidate_route_tombstones: list[TripTombstoneResponse] | None = Field(
+        default=None,
+        description="Minimal CandidateRoute tombstones (populated when protocol_version >= 2).",
+    )
+    trip_plans: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Active TripPlans ordered by id (populated when protocol_version >= 2).",
+    )
+    trip_budgets: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Active TripBudgetStates ordered by id (populated when protocol_version >= 2).",
     )
     checksum_sha256: str = Field(
         description="Lowercase hex RFC 8785 JCS SHA-256 digest of snapshot contents."

@@ -175,6 +175,10 @@ def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
         "/api/v1/account/sessions/{session_id}/revoke",
         "/api/v1/trips",
         "/api/v1/trips/{trip_id}",
+        "/api/v1/trips/{trip_id}/routes",
+        "/api/v1/trips/{trip_id}/routes/comparison",
+        "/api/v1/trips/{trip_id}/plan",
+        "/api/v1/trips/{trip_id}/budget",
         "/api/v1/sync/commands",
         "/api/v1/sync/changes",
         "/api/v1/sync/snapshot",
@@ -206,6 +210,18 @@ def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
     )
     assert schema["paths"]["/api/v1/trips"]["get"]["operationId"] == "listTrips"
     assert schema["paths"]["/api/v1/trips/{trip_id}"]["get"]["operationId"] == "getTrip"
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/routes"]["get"]["operationId"]
+        == "listCandidateRoutes"
+    )
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/routes/comparison"]["get"]["operationId"]
+        == "compareCandidateRoutes"
+    )
+    assert schema["paths"]["/api/v1/trips/{trip_id}/plan"]["get"]["operationId"] == "getTripPlan"
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/budget"]["get"]["operationId"] == "getTripBudget"
+    )
     assert schema["paths"]["/api/v1/sync/commands"]["post"]["operationId"] == "executeSyncCommand"
     assert schema["paths"]["/api/v1/sync/changes"]["get"]["operationId"] == "pullSyncChanges"
     assert schema["paths"]["/api/v1/sync/snapshot"]["get"]["operationId"] == "getSyncSnapshot"

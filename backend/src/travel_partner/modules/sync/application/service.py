@@ -22,6 +22,7 @@ from travel_partner.modules.accounts.application.service import (
 )
 from travel_partner.modules.accounts.domain.entities import SessionStatus
 from travel_partner.modules.accounts.domain.validators import validate_device_id
+from travel_partner.modules.exploration.domain.entities import ROUTE_RULE_SET_VERSION
 from travel_partner.modules.sync.application.ports import (
     DuplicateTripIdentifierError,
     SyncIdempotencyCoordinator,
@@ -29,13 +30,20 @@ from travel_partner.modules.sync.application.ports import (
     SyncUnitOfWork,
     SyncUnitOfWorkFactory,
 )
+from travel_partner.modules.sync.application.r1_1_handlers import (
+    CommandExecutionContext,
+    execute_r1_1_sync_command,
+    validate_and_canonicalize_r1_1_command,
+)
 from travel_partner.modules.sync.domain.entities import (
     DEFAULT_SYNC_CHANGES_LIMIT,
     IDEMPOTENCY_RESPONSE_RETENTION_DAYS,
     IDEMPOTENCY_RETENTION_DAYS,
     MAX_OFFLINE_COMMAND_AGE_DAYS,
     MAX_SYNC_CHANGES_LIMIT,
+    V1_SYNC_COMMAND_TYPES,
     ZERO_CURSOR,
+    AffectedEntityAck,
     AuthorizedScopeState,
     SyncChangesResult,
     SyncChangeType,
@@ -44,6 +52,8 @@ from travel_partner.modules.sync.domain.entities import (
     SyncCursor,
     SyncSnapshotResult,
     compute_snapshot_checksum,
+    compute_snapshot_checksum_v2,
+    ensure_command_protocol_version,
     ensure_supported_protocol_version,
 )
 from travel_partner.modules.trips.domain.entities import (
@@ -117,6 +127,17 @@ class SyncTripPayloadInput:
     provided_fields: frozenset[str] = frozenset()
 
 
+_V1_SYNC_ENTITY_TYPES: tuple[str, ...] = ("trip",)
+_V2_SYNC_ENTITY_TYPES: tuple[str, ...] = (
+    "trip",
+    "candidate_route",
+    "trip_plan",
+    "trip_budget",
+    "place",
+    "wishlist_item",
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ExecuteSyncCommandInput:
     operation_id: str
@@ -126,7 +147,8 @@ class ExecuteSyncCommandInput:
     entity_id: UUID
     base_version: int | None
     client_created_at: datetime
-    payload: SyncTripPayloadInput
+    payload: SyncTripPayloadInput = SyncTripPayloadInput()
+    raw_payload: dict[str, Any] | None = None
 
 
 class SyncService:
@@ -153,7 +175,7 @@ class SyncService:
         request_id: str | None = None,
         correlation_id: str | None = None,
     ) -> SyncCommandAck:
-        ensure_supported_protocol_version(command.sync_protocol_version)
+        ensure_command_protocol_version(command.command_type, command.sync_protocol_version)
         operation_id = _validate_operation_id(command.operation_id)
         device_id = validate_device_id(command.device_id, field="body.device_id")
 
@@ -165,24 +187,39 @@ class SyncService:
             )
         client_created_at_utc = command.client_created_at.astimezone(UTC)
 
-        validated_payload, canonical_payload = self._validate_and_canonicalize_command(command)
-
-        scope_id = trip_scope_id(command.entity_id)
+        is_v1_trip_cmd = command.command_type in V1_SYNC_COMMAND_TYPES
+        if is_v1_trip_cmd:
+            validated_payload, canonical_payload = self._validate_and_canonicalize_command(command)
+            r1_1_canonical: dict[str, Any] | None = None
+            rule_set_version = CURRENCY_REGISTRY_VERSION
+        else:
+            validated_payload = SyncTripPayloadInput()
+            r1_1_canonical = validate_and_canonicalize_r1_1_command(
+                command_type=command.command_type,
+                entity_id=command.entity_id,
+                base_version=command.base_version,
+                raw_payload=command.raw_payload if command.raw_payload is not None else {},
+            )
+            canonical_payload = r1_1_canonical
+            rule_set_version = ROUTE_RULE_SET_VERSION
 
         # Pre-check ACTIVE account, ACTIVE signed session, and scope membership BEFORE claiming
         # or replaying any idempotency record (FND-06 + ADR-006 anti-bypass).
         async with self._uow_factory.open_for_principal(principal) as pre_uow:
             auth = await resolve_authenticated_account_session(pre_uow, principal)
+            target_trip_id = await self._resolve_command_trip_id(
+                pre_uow=pre_uow,
+                command=command,
+                r1_1_canonical=r1_1_canonical,
+            )
+            scope_id = trip_scope_id(target_trip_id)
             membership = await pre_uow.sync.get_membership(
                 scope_id=scope_id,
                 account_id=auth.account.id,
             )
             membership_status = membership.status if membership is not None else None
 
-        if (
-            command.command_type in {SyncCommandType.TRIP_UPDATE, SyncCommandType.TRIP_DELETE}
-            and membership_status is None
-        ):
+        if command.command_type != SyncCommandType.TRIP_CREATE and membership_status is None:
             raise AppError(
                 code=ErrorCode.NOT_FOUND,
                 detail="The requested trip was not found.",
@@ -202,7 +239,7 @@ class SyncService:
             principal=auth.principal,
             action=f"sync.command.{command.command_type.value}",
             resource_type="trip",
-            resource_id=str(command.entity_id),
+            resource_id=str(target_trip_id),
             owner_account_id=authorized_owner_id,
         )
 
@@ -210,7 +247,7 @@ class SyncService:
             fingerprint = compute_command_fingerprint(
                 command_type=command.command_type.value,
                 schema_version=str(command.sync_protocol_version),
-                rule_set_version=CURRENCY_REGISTRY_VERSION,
+                rule_set_version=rule_set_version,
                 payload=canonical_payload,
             )
         except CanonicalJsonError as exc:
@@ -220,6 +257,7 @@ class SyncService:
             ) from exc
 
         fresh_trip_holder: list[Trip] = []
+        r1_1_ctx = CommandExecutionContext()
         session_id_claim = principal.session_id
         ext_session_hash = (
             derive_external_session_hash(principal.issuer, session_id_claim)
@@ -294,18 +332,37 @@ class SyncService:
                     fresh_trip_holder=fresh_trip_holder,
                 )
 
-            return await self._apply_trip_delete(
+            if command.command_type == SyncCommandType.TRIP_DELETE:
+                return await self._apply_trip_delete(
+                    domain_uow=domain_uow,
+                    auth_principal=auth.principal,
+                    entity_id=command.entity_id,
+                    scope_id=scope_id,
+                    base_version=command.base_version,
+                    operation_id=operation_id,
+                    device_id=device_id,
+                    now=now,
+                    request_id=request_id,
+                    correlation_id=correlation_id,
+                    fresh_trip_holder=fresh_trip_holder,
+                )
+
+            if r1_1_canonical is None:
+                raise RuntimeError("Missing canonical payload for R1.1 sync command.")
+            return await execute_r1_1_sync_command(
                 domain_uow=domain_uow,
                 auth_principal=auth.principal,
+                trip_id=target_trip_id,
+                command_type=command.command_type,
                 entity_id=command.entity_id,
-                scope_id=scope_id,
                 base_version=command.base_version,
                 operation_id=operation_id,
                 device_id=device_id,
+                canonical_payload=r1_1_canonical,
                 now=now,
                 request_id=request_id,
                 correlation_id=correlation_id,
-                fresh_trip_holder=fresh_trip_holder,
+                ctx=r1_1_ctx,
             )
 
         execution = await self._idempotency.execute(
@@ -321,19 +378,92 @@ class SyncService:
         )
 
         ack_payload = execution.response_payload
+        primary_entity_type = str(ack_payload.get("entity_type", "trip"))
+        ack_trip_id = UUID(str(ack_payload.get("trip_id", ack_payload["entity_id"])))
+        affected_entities: tuple[AffectedEntityAck, ...]
+
         if fresh_trip_holder:
             server_trip = fresh_trip_holder[0]
+            trip_snapshot = (
+                server_trip.to_tombstone_dto()
+                if server_trip.deleted_at is not None
+                else server_trip.to_sync_dto()
+            )
+            affected_entities = (
+                AffectedEntityAck(
+                    entity_type="trip",
+                    entity_id=server_trip.id,
+                    scope_id=server_trip.scope_id,
+                    committed_version=int(ack_payload["version"]),
+                    change_seq=int(ack_payload["change_seq"]),
+                    deleted_at=server_trip.deleted_at,
+                    snapshot=trip_snapshot,
+                ),
+            )
+        elif r1_1_ctx.trip is not None and r1_1_ctx.affected_entities is not None:
+            server_trip = r1_1_ctx.trip
+            affected_entities = tuple(r1_1_ctx.affected_entities)
         else:
-            # On idempotent replay, load the current authoritative Trip under tp_app RLS so
-            # idempotency_records never has to store user notes or trip PII.
+            # On idempotent replay, load authoritative snapshots under tp_app RLS so
+            # idempotency_records never stores user notes or PII while preserving exact
+            # committed_version values for dependent-op rebasing.
             async with self._uow_factory.open_for_principal(auth.principal) as read_uow:
-                loaded_trip = await read_uow.sync.get_trip_by_id(trip_id=command.entity_id)
-            if loaded_trip is None:
-                raise AppError(
-                    code=ErrorCode.NOT_FOUND,
-                    detail="The requested trip was not found.",
-                )
-            server_trip = loaded_trip
+                loaded_trip = await read_uow.sync.get_trip_by_id(trip_id=ack_trip_id)
+                if loaded_trip is None:
+                    raise AppError(
+                        code=ErrorCode.NOT_FOUND,
+                        detail="The requested trip was not found.",
+                    )
+                server_trip = loaded_trip
+                raw_affected = ack_payload.get("affected_entities")
+                if isinstance(raw_affected, list) and raw_affected:
+                    hydrated: list[AffectedEntityAck] = []
+                    for meta in raw_affected:
+                        ent_type = str(meta["entity_type"])
+                        ent_id = UUID(str(meta["entity_id"]))
+                        ch_seq = int(meta["change_seq"])
+                        del_raw = meta.get("deleted_at")
+                        del_dt = (
+                            datetime.fromisoformat(str(del_raw)).astimezone(UTC)
+                            if del_raw is not None
+                            else None
+                        )
+                        snap = await self._hydrate_replayed_snapshot(
+                            read_uow=read_uow,
+                            entity_type=ent_type,
+                            entity_id=ent_id,
+                            change_seq=ch_seq,
+                            fallback_trip=server_trip,
+                        )
+                        hydrated.append(
+                            AffectedEntityAck(
+                                entity_type=ent_type,
+                                entity_id=ent_id,
+                                scope_id=str(meta["scope_id"]),
+                                committed_version=int(meta["committed_version"]),
+                                change_seq=ch_seq,
+                                deleted_at=del_dt,
+                                snapshot=snap,
+                            )
+                        )
+                    affected_entities = tuple(hydrated)
+                else:
+                    trip_snap = (
+                        server_trip.to_tombstone_dto()
+                        if server_trip.deleted_at is not None
+                        else server_trip.to_sync_dto()
+                    )
+                    affected_entities = (
+                        AffectedEntityAck(
+                            entity_type="trip",
+                            entity_id=server_trip.id,
+                            scope_id=server_trip.scope_id,
+                            committed_version=int(ack_payload["version"]),
+                            change_seq=int(ack_payload["change_seq"]),
+                            deleted_at=server_trip.deleted_at,
+                            snapshot=trip_snap,
+                        ),
+                    )
 
         deleted_at_raw = ack_payload.get("deleted_at")
         deleted_at = (
@@ -356,7 +486,84 @@ class SyncService:
             deleted_at=deleted_at,
             server_trip=server_trip,
             applied_at=applied_at,
+            entity_type=primary_entity_type,
+            affected_entities=affected_entities,
         )
+
+    async def _resolve_command_trip_id(
+        self,
+        *,
+        pre_uow: SyncUnitOfWork,
+        command: ExecuteSyncCommandInput,
+        r1_1_canonical: dict[str, Any] | None,
+    ) -> UUID:
+        if command.command_type in {
+            SyncCommandType.TRIP_CREATE,
+            SyncCommandType.TRIP_UPDATE,
+            SyncCommandType.TRIP_DELETE,
+            SyncCommandType.TRIP_FINALIZE_ROUTE,
+            SyncCommandType.TRIP_START_KNOWN_ROUTE,
+            SyncCommandType.TRIP_RETURN_TO_EXPLORING,
+        }:
+            return command.entity_id
+        if command.command_type == SyncCommandType.ROUTE_CREATE:
+            if r1_1_canonical is None:
+                raise RuntimeError("Missing canonical payload for route.create command.")
+            return UUID(str(r1_1_canonical["trip_id"]))
+        if command.command_type in {
+            SyncCommandType.BUDGET_CONFIRM_INITIAL_BASELINE,
+            SyncCommandType.BUDGET_ESTIMATE_UPSERT,
+        }:
+            budget = await pre_uow.finance.get_budget_state_by_id(budget_id=command.entity_id)
+            if budget is None:
+                raise AppError(
+                    code=ErrorCode.NOT_FOUND,
+                    detail="The requested trip budget state was not found.",
+                )
+            return budget.trip_id
+        route = await pre_uow.exploration.get_route_by_id(route_id=command.entity_id)
+        if route is None:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND,
+                detail="The requested candidate route was not found.",
+            )
+        return route.trip_id
+
+    async def _hydrate_replayed_snapshot(
+        self,
+        *,
+        read_uow: SyncUnitOfWork,
+        entity_type: str,
+        entity_id: UUID,
+        change_seq: int,
+        fallback_trip: Trip,
+    ) -> dict[str, Any]:
+        change = await read_uow.sync.get_sync_change_by_seq(change_seq=change_seq)
+        if change is not None:
+            return dict(change.payload_json)
+        if entity_type == "trip":
+            return (
+                fallback_trip.to_tombstone_dto()
+                if fallback_trip.deleted_at is not None
+                else fallback_trip.to_sync_dto()
+            )
+        if entity_type == "candidate_route":
+            route = await read_uow.exploration.get_route_by_id(route_id=entity_id)
+            if route is not None:
+                return (
+                    route.to_tombstone_dto()
+                    if route.deleted_at is not None
+                    else route.to_sync_dto()
+                )
+        if entity_type == "trip_plan":
+            plan = await read_uow.itinerary.get_plan_by_id(plan_id=entity_id)
+            if plan is not None:
+                return plan.to_sync_dto()
+        if entity_type == "trip_budget":
+            budget = await read_uow.finance.get_budget_state_by_id(budget_id=entity_id)
+            if budget is not None:
+                return budget.to_sync_dto()
+        return {}
 
     async def pull_sync_changes(
         self,
@@ -374,8 +581,13 @@ class SyncService:
                 "value_error",
                 "Limit must be between 1 and 200.",
             )
-        req_cursor = SyncCursor.parse(cursor, field_name="cursor")
+        req_cursor, is_bare_v1_on_v2 = SyncCursor.parse_for_protocol(
+            cursor,
+            protocol_version=protocol_version,
+            field_name="cursor",
+        )
         req_control_cursor = SyncCursor.parse(control_cursor, field_name="control_cursor")
+        entity_types = _V1_SYNC_ENTITY_TYPES if protocol_version == 1 else _V2_SYNC_ENTITY_TYPES
 
         async with self._uow_factory.open_repeatable_read_for_principal(principal) as uow:
             auth = await resolve_authenticated_account_session(uow, principal)
@@ -400,15 +612,23 @@ class SyncService:
             )
 
             min_retained_cursor = await uow.sync.get_min_retained_cursor()
-            if req_cursor < min_retained_cursor:
-                raise AppError(
-                    code=ErrorCode.SYNC_CURSOR_EXPIRED,
-                    detail=(
+            if is_bare_v1_on_v2 or req_cursor < min_retained_cursor:
+                detail = (
+                    "Bare v1 cursor cannot be reused on sync protocol v2; "
+                    "process entitlement_events and fetch a consistent v2 snapshot."
+                    if is_bare_v1_on_v2
+                    else (
                         "Requested sync cursor is older than server change retention; "
                         "process entitlement_events and fetch a consistent snapshot."
-                    ),
+                    )
+                )
+                raise AppError(
+                    code=ErrorCode.SYNC_CURSOR_EXPIRED,
+                    detail=detail,
                     extensions={
-                        "min_retained_cursor": min_retained_cursor.format(),
+                        "min_retained_cursor": min_retained_cursor.format_for_protocol(
+                            protocol_version
+                        ),
                         "resync_required": True,
                         "entitlement_events": [ev.to_wire_dict() for ev in control_rows],
                         "next_control_cursor": next_control_cursor,
@@ -419,11 +639,16 @@ class SyncService:
                 safe_xmin=safe_xmin,
                 after_cursor=req_cursor,
                 limit=limit + 1,
+                entity_types=entity_types,
             )
 
         has_more = len(change_rows) > limit
         page = change_rows[:limit]
-        next_cursor = page[-1].cursor if page else req_cursor.format()
+        next_cursor = (
+            page[-1].cursor_for_protocol(protocol_version)
+            if page
+            else req_cursor.format_for_protocol(protocol_version)
+        )
         return SyncChangesResult(
             protocol_version=protocol_version,
             entitlement_events=control_rows,
@@ -441,6 +666,7 @@ class SyncService:
         protocol_version: int = 1,
     ) -> SyncSnapshotResult:
         ensure_supported_protocol_version(protocol_version)
+        entity_types = _V1_SYNC_ENTITY_TYPES if protocol_version == 1 else _V2_SYNC_ENTITY_TYPES
 
         async with self._uow_factory.open_repeatable_read_for_principal(principal) as uow:
             auth = await resolve_authenticated_account_session(uow, principal)
@@ -457,11 +683,16 @@ class SyncService:
 
             safe_xmin = await uow.sync.get_snapshot_xmin()
             min_retained_cursor = await uow.sync.get_min_retained_cursor()
-            visible_safe_cursor = await uow.sync.get_latest_safe_change_cursor(safe_xmin=safe_xmin)
+            visible_safe_cursor = await uow.sync.get_latest_safe_change_cursor(
+                safe_xmin=safe_xmin,
+                entity_types=entity_types,
+            )
             effective_min_cursor = (
                 min_retained_cursor if min_retained_cursor.xid < safe_xmin else ZERO_CURSOR
             )
-            snapshot_cursor = max(visible_safe_cursor, effective_min_cursor).format()
+            snapshot_cursor = max(visible_safe_cursor, effective_min_cursor).format_for_protocol(
+                protocol_version
+            )
 
             latest_control_cursor = (
                 await uow.sync.get_latest_safe_control_cursor(safe_xmin=safe_xmin)
@@ -481,12 +712,44 @@ class SyncService:
             items = [trip for trip in all_trips if trip.deleted_at is None]
             tombstones = [trip for trip in all_trips if trip.deleted_at is not None]
 
-        checksum = compute_snapshot_checksum(
-            snapshot_cursor=snapshot_cursor,
-            authorized_scopes=[scope.to_wire_dict() for scope in authorized_scopes],
-            items=[trip.to_sync_dto() for trip in items],
-            tombstones=[trip.to_tombstone_dto() for trip in tombstones],
-        )
+            if protocol_version >= 2:
+                all_routes = await uow.exploration.list_visible_routes()
+                active_routes = [r for r in all_routes if r.deleted_at is None]
+                route_tombstones = [r for r in all_routes if r.deleted_at is not None]
+                trip_plans = await uow.itinerary.list_visible_plans()
+                trip_budgets = await uow.finance.list_visible_budget_states()
+            else:
+                active_routes = None
+                route_tombstones = None
+                trip_plans = None
+                trip_budgets = None
+
+        if protocol_version == 1:
+            checksum = compute_snapshot_checksum(
+                snapshot_cursor=snapshot_cursor,
+                authorized_scopes=[scope.to_wire_dict() for scope in authorized_scopes],
+                items=[trip.to_sync_dto() for trip in items],
+                tombstones=[trip.to_tombstone_dto() for trip in tombstones],
+            )
+        else:
+            if (
+                active_routes is None
+                or route_tombstones is None
+                or trip_plans is None
+                or trip_budgets is None
+            ):
+                raise RuntimeError("Missing v2 entity collections for snapshot checksum.")
+            checksum = compute_snapshot_checksum_v2(
+                snapshot_cursor=snapshot_cursor,
+                authorized_scopes=[scope.to_wire_dict() for scope in authorized_scopes],
+                items=[trip.to_sync_dto() for trip in items],
+                tombstones=[trip.to_tombstone_dto() for trip in tombstones],
+                candidate_routes=[r.to_sync_dto() for r in active_routes],
+                candidate_route_tombstones=[r.to_tombstone_dto() for r in route_tombstones],
+                trip_plans=[p.to_sync_dto() for p in trip_plans],
+                trip_budgets=[b.to_sync_dto() for b in trip_budgets],
+            )
+
         return SyncSnapshotResult(
             protocol_version=protocol_version,
             snapshot_cursor=snapshot_cursor,
@@ -496,6 +759,10 @@ class SyncService:
             tombstones=tombstones,
             checksum_sha256=checksum,
             generated_at=self._clock.now(),
+            candidate_routes=active_routes,
+            candidate_route_tombstones=route_tombstones,
+            trip_plans=trip_plans,
+            trip_budgets=trip_budgets,
         )
 
     def _validate_and_canonicalize_command(

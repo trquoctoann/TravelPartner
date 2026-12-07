@@ -40,6 +40,18 @@ ALLOWED_PROBLEM_EXTENSION_KEYS: frozenset[str] = frozenset(
         "entitlement_events",
         "next_control_cursor",
         "supported_versions",
+        "rule_set_version",
+        "current_plan_revision",
+        "current_route_revision",
+        "conflict_entity_type",
+        "conflict_entity_id",
+        "server_bundle",
+        "impact_preview",
+        "blocking_reasons",
+        "required_decisions",
+        "duplicate_candidates",
+        "provider_status",
+        "retry_after_seconds",
     }
 )
 

@@ -18,7 +18,13 @@ import jwt
 from cryptography.hazmat.primitives.asymmetric import ec
 from jwt.algorithms import ECAlgorithm
 
-# Reuse the faithful in-memory accounts repositories from test_accounts_api.
+# Reuse the faithful in-memory accounts and R1.1 repositories.
+from tests.api._in_memory_r1_1 import (
+    InMemoryExplorationRepo,
+    InMemoryFinanceRepo,
+    InMemoryItineraryRepo,
+    InMemoryR11State,
+)
 from tests.api.test_accounts_api import (
     _InMemoryAccountRepo,
     _InMemoryAccountsStore,
@@ -163,6 +169,7 @@ class _InMemorySyncStore:
         self.next_change_seq: int = 0
         self.next_control_seq: int = 0
         self.idempotency: dict[tuple[str, str], dict[str, Any]] = {}
+        self.r1_1 = InMemoryR11State()
 
 
 class _InMemoryTripsAndSyncRepo:
@@ -365,6 +372,7 @@ class _InMemoryTripsAndSyncRepo:
         safe_xmin: int,
         after_cursor: SyncCursor,
         limit: int,
+        entity_types: tuple[str, ...] | None = None,
     ) -> list[SyncChange]:
         acct_id = self._account_id_getter()
         rows: list[SyncChange] = []
@@ -375,16 +383,32 @@ class _InMemoryTripsAndSyncRepo:
                 and mem.status == MembershipStatus.ACTIVE
                 and ch.commit_xid < safe_xmin
                 and (ch.commit_xid, ch.change_seq) > (after_cursor.xid, after_cursor.seq)
+                and (entity_types is None or ch.entity_type in entity_types)
             ):
                 rows.append(ch)
         rows.sort(key=lambda ch: (ch.commit_xid, ch.change_seq))
         return rows[:limit]
 
-    async def get_latest_safe_change_cursor(self, *, safe_xmin: int) -> SyncCursor:
+    async def get_sync_change_by_seq(self, *, change_seq: int) -> SyncChange | None:
+        acct_id = self._account_id_getter()
+        for ch in self._sync_changes:
+            if ch.change_seq == change_seq:
+                mem = self._memberships.get((ch.scope_id, acct_id)) if acct_id else None
+                if mem is not None and mem.status == MembershipStatus.ACTIVE:
+                    return ch
+        return None
+
+    async def get_latest_safe_change_cursor(
+        self,
+        *,
+        safe_xmin: int,
+        entity_types: tuple[str, ...] | None = None,
+    ) -> SyncCursor:
         rows = await self.list_sync_changes_since(
             safe_xmin=safe_xmin,
             after_cursor=ZERO_CURSOR,
             limit=10_000,
+            entity_types=entity_types,
         )
         return SyncCursor(rows[-1].commit_xid, rows[-1].change_seq) if rows else ZERO_CURSOR
 
@@ -410,10 +434,19 @@ class _InMemorySyncUoW:
         self._staged_changes: list[SyncChange] = []
         self._staged_events: list[EntitlementEvent] = []
         self._staged_audits: list[dict[str, Any]] = []
+        self._staged_routes: dict[UUID, Any] = {}
+        self._staged_plans: dict[UUID, Any] = {}
+        self._staged_fx: dict[UUID, Any] = {}
+        self._staged_budgets: dict[UUID, Any] = {}
+        self._staged_history: dict[UUID, list[Any]] = {}
+        self._staged_estimates: dict[UUID, list[Any]] = {}
         self._committed = False
         self._accounts_repo: _InMemoryAccountRepo | None = None
         self._sessions_repo: _InMemorySessionRepo | None = None
         self._sync_repo: _InMemoryTripsAndSyncRepo | None = None
+        self._exploration_repo: InMemoryExplorationRepo | None = None
+        self._itinerary_repo: InMemoryItineraryRepo | None = None
+        self._finance_repo: InMemoryFinanceRepo | None = None
 
     @property
     def accounts(self) -> _InMemoryAccountRepo:
@@ -434,6 +467,21 @@ class _InMemorySyncUoW:
     def sync(self) -> _InMemoryTripsAndSyncRepo:
         assert self._sync_repo is not None
         return self._sync_repo
+
+    @property
+    def exploration(self) -> InMemoryExplorationRepo:
+        assert self._exploration_repo is not None
+        return self._exploration_repo
+
+    @property
+    def itinerary(self) -> InMemoryItineraryRepo:
+        assert self._itinerary_repo is not None
+        return self._itinerary_repo
+
+    @property
+    def finance(self) -> InMemoryFinanceRepo:
+        assert self._finance_repo is not None
+        return self._finance_repo
 
     async def elevate_to_account(self, principal: Principal) -> None:
         assert principal.internal_account_id is not None
@@ -475,6 +523,12 @@ class _InMemorySyncUoW:
         self._store.memberships = dict(self._staged_memberships)
         self._store.sync_changes = list(self._staged_changes)
         self._store.entitlement_events = list(self._staged_events)
+        self._store.r1_1.routes = dict(self._staged_routes)
+        self._store.r1_1.plans = dict(self._staged_plans)
+        self._store.r1_1.fx_snapshots = dict(self._staged_fx)
+        self._store.r1_1.budgets = dict(self._staged_budgets)
+        self._store.r1_1.forecast_history = {k: list(v) for k, v in self._staged_history.items()}
+        self._store.r1_1.estimates = {k: list(v) for k, v in self._staged_estimates.items()}
         self._store.accounts_store.audit_events.extend(self._staged_audits)
         self._staged_audits.clear()
         self._committed = True
@@ -491,6 +545,12 @@ class _InMemorySyncUoW:
         self._staged_memberships = dict(self._store.memberships)
         self._staged_changes = list(self._store.sync_changes)
         self._staged_events = list(self._store.entitlement_events)
+        self._staged_routes = dict(self._store.r1_1.routes)
+        self._staged_plans = dict(self._store.r1_1.plans)
+        self._staged_fx = dict(self._store.r1_1.fx_snapshots)
+        self._staged_budgets = dict(self._store.r1_1.budgets)
+        self._staged_history = {k: list(v) for k, v in self._store.r1_1.forecast_history.items()}
+        self._staged_estimates = {k: list(v) for k, v in self._store.r1_1.estimates.items()}
         self._staged_audits = []
         self._committed = False
         self._accounts_repo = _InMemoryAccountRepo(
@@ -509,6 +569,24 @@ class _InMemorySyncUoW:
             entitlement_events=self._staged_events,
             store=self._store,
             tx_xid=tx_xid,
+            account_id_getter=lambda: self._account_id,
+        )
+        self._exploration_repo = InMemoryExplorationRepo(
+            routes=self._staged_routes,
+            memberships=self._staged_memberships,
+            account_id_getter=lambda: self._account_id,
+        )
+        self._itinerary_repo = InMemoryItineraryRepo(
+            plans=self._staged_plans,
+            memberships=self._staged_memberships,
+            account_id_getter=lambda: self._account_id,
+        )
+        self._finance_repo = InMemoryFinanceRepo(
+            fx_snapshots=self._staged_fx,
+            budgets=self._staged_budgets,
+            forecast_history=self._staged_history,
+            estimates=self._staged_estimates,
+            memberships=self._staged_memberships,
             account_id_getter=lambda: self._account_id,
         )
         return self
@@ -839,18 +917,18 @@ async def test_trips_and_sync_full_two_account_matrix_conflicts_idempotency_and_
                 )
                 assert r_426_cmd.status_code == 426
                 assert r_426_cmd.json()["code"] == "SYNC_PROTOCOL_UNSUPPORTED"
-                assert r_426_cmd.json()["supported_versions"] == [1]
+                assert r_426_cmd.json()["supported_versions"] == [1, 2]
 
                 for path_426 in (
-                    "/api/v1/sync/changes?protocol_version=2",
-                    "/api/v1/sync/snapshot?protocol_version=2",
+                    "/api/v1/sync/changes?protocol_version=99",
+                    "/api/v1/sync/snapshot?protocol_version=99",
                 ):
                     r_426 = await client.get(
                         path_426,
                         headers={"Authorization": f"Bearer {alpha_tok}"},
                     )
                     assert r_426.status_code == 426
-                    assert r_426.json()["supported_versions"] == [1]
+                    assert r_426.json()["supported_versions"] == [1, 2]
 
                 # 3. Narrowed trips:read token denied 403 on write command, allowed on GET /trips.
                 r_ro_write = await client.post(

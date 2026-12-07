@@ -9,13 +9,16 @@ from uuid import UUID
 
 from travel_partner.core.canonical_json import canonicalize_jcs, compute_sha256_hex
 from travel_partner.core.errors import AppError, ErrorCode
+from travel_partner.modules.exploration.domain.records import StoredCandidateRoute
+from travel_partner.modules.finance.domain.records import StoredTripBudgetState
+from travel_partner.modules.itinerary.domain.records import StoredTripPlan
 from travel_partner.modules.trips.domain.entities import (
     MembershipStatus,
     Trip,
     format_utc_iso,
 )
 
-SUPPORTED_SYNC_PROTOCOL_VERSIONS: frozenset[int] = frozenset({1})
+SUPPORTED_SYNC_PROTOCOL_VERSIONS: frozenset[int] = frozenset({1, 2})
 MAX_OFFLINE_COMMAND_AGE_DAYS = 120
 IDEMPOTENCY_RETENTION_DAYS = 180
 IDEMPOTENCY_RESPONSE_RETENTION_DAYS = 180
@@ -23,16 +26,40 @@ DEFAULT_SYNC_CHANGES_LIMIT = 50
 MAX_SYNC_CHANGES_LIMIT = 200
 
 _CURSOR_RE = re.compile(r"^(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})$")
+_V2_CURSOR_RE = re.compile(r"^v2:(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})$")
 _MAX_XID8 = (2**64) - 1
 _MAX_INT64 = (2**63) - 1
 
 
 class SyncCommandType(StrEnum):
-    """Supported R1.0 Solo Trip sync write commands."""
+    """Supported R1.0 (v1/v2) and R1.1-B2 (v2) authoritative sync write commands."""
 
     TRIP_CREATE = "trip.create"
     TRIP_UPDATE = "trip.update"
     TRIP_DELETE = "trip.delete"
+    ROUTE_CREATE = "route.create"
+    ROUTE_UPDATE_META = "route.update_meta"
+    ROUTE_SET_ANCHOR = "route.set_anchor"
+    ROUTE_STOP_UPDATE_DETAILS = "route.stop.update_details"
+    ROUTE_TRANSIT_UPSERT = "route.transit.upsert"
+    ROUTE_DAY_TRIP_UPSERT = "route.day_trip.upsert"
+    ROUTE_COST_LINE_UPSERT = "route.cost_line.upsert"
+    ROUTE_COST_LINE_REMOVE = "route.cost_line.remove"
+    ROUTE_DELETE = "route.delete"
+    TRIP_FINALIZE_ROUTE = "trip.finalize_route"
+    TRIP_START_KNOWN_ROUTE = "trip.start_known_route"
+    TRIP_RETURN_TO_EXPLORING = "trip.return_to_exploring"
+    BUDGET_CONFIRM_INITIAL_BASELINE = "budget.confirm_initial_baseline"
+    BUDGET_ESTIMATE_UPSERT = "budget.estimate.upsert"
+
+
+V1_SYNC_COMMAND_TYPES: frozenset[SyncCommandType] = frozenset(
+    {
+        SyncCommandType.TRIP_CREATE,
+        SyncCommandType.TRIP_UPDATE,
+        SyncCommandType.TRIP_DELETE,
+    }
+)
 
 
 class SyncChangeType(StrEnum):
@@ -44,13 +71,18 @@ class SyncChangeType(StrEnum):
 
 @dataclass(frozen=True, order=True, slots=True)
 class SyncCursor:
-    """Commit-safe opaque composite cursor `(xid8, identity_seq)` formatted as `'<xid>:<seq>'`."""
+    """Commit-safe opaque composite cursor `(xid8, identity_seq)` for v1 and v2 sync feeds."""
 
     xid: int
     seq: int
 
     def format(self) -> str:
         return f"{self.xid}:{self.seq}"
+
+    def format_for_protocol(self, protocol_version: int) -> str:
+        if protocol_version >= 2:
+            return f"v2:{self.xid}:{self.seq}"
+        return self.format()
 
     @classmethod
     def parse(cls, raw: str, *, field_name: str = "cursor") -> SyncCursor:
@@ -67,8 +99,59 @@ class SyncCursor:
                     },
                 ),
             )
-        xid = int(match.group(1))
-        seq = int(match.group(2))
+        return cls._from_groups(match.group(1), match.group(2), field_name=field_name)
+
+    @classmethod
+    def parse_for_protocol(
+        cls,
+        raw: str,
+        *,
+        protocol_version: int,
+        field_name: str = "cursor",
+    ) -> tuple[SyncCursor, bool]:
+        """Parse a domain cursor for v1 or v2, returning `(cursor, is_nonzero_bare_v1_on_v2)`.
+
+        - `protocol_version == 1`: accepts strictly `<xid>:<seq>`.
+        - `protocol_version == 2`: accepts `v2:<xid>:<seq>` or initial `0:0`; detects non-zero
+          bare `<xid>:<seq>` so callers fail closed with `410 SYNC_CURSOR_EXPIRED` instead of
+          silently skipping R1.1 entities committed below an upgraded v1 cursor.
+        """
+        cleaned = raw.strip()
+        if protocol_version == 1:
+            return cls.parse(cleaned, field_name=field_name), False
+
+        v2_match = _V2_CURSOR_RE.fullmatch(cleaned)
+        if v2_match is not None:
+            return (
+                cls._from_groups(v2_match.group(1), v2_match.group(2), field_name=field_name),
+                False,
+            )
+
+        bare_match = _CURSOR_RE.fullmatch(cleaned)
+        if bare_match is not None:
+            parsed = cls._from_groups(
+                bare_match.group(1), bare_match.group(2), field_name=field_name
+            )
+            if parsed == ZERO_CURSOR:
+                return ZERO_CURSOR, False
+            return parsed, True
+
+        raise AppError(
+            code=ErrorCode.VALIDATION_ERROR,
+            detail="Request validation failed.",
+            validation_issues=(
+                {
+                    "field": f"query.{field_name}",
+                    "code": "string_pattern_mismatch",
+                    "message": "Cursor must match canonical 'v2:<xid>:<seq>' format.",
+                },
+            ),
+        )
+
+    @classmethod
+    def _from_groups(cls, xid_str: str, seq_str: str, *, field_name: str) -> SyncCursor:
+        xid = int(xid_str)
+        seq = int(seq_str)
         if xid > _MAX_XID8 or seq > _MAX_INT64:
             raise AppError(
                 code=ErrorCode.VALIDATION_ERROR,
@@ -100,6 +183,20 @@ def ensure_supported_protocol_version(protocol_version: int) -> None:
         )
 
 
+def ensure_command_protocol_version(
+    command_type: SyncCommandType,
+    protocol_version: int,
+) -> None:
+    """Reject R1.1-only commands submitted on protocol_version=1 with 426."""
+    ensure_supported_protocol_version(protocol_version)
+    if protocol_version == 1 and command_type not in V1_SYNC_COMMAND_TYPES:
+        raise AppError(
+            code=ErrorCode.SYNC_PROTOCOL_UNSUPPORTED,
+            detail=(f"Command '{command_type.value}' requires sync protocol version 2 or higher."),
+            extensions={"supported_versions": [2]},
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class SyncChange:
     """Single immutable domain change event committed in public.sync_changes."""
@@ -119,10 +216,15 @@ class SyncChange:
     def cursor(self) -> str:
         return SyncCursor(xid=self.commit_xid, seq=self.change_seq).format()
 
-    def to_wire_dict(self) -> dict[str, Any]:
+    def cursor_for_protocol(self, protocol_version: int) -> str:
+        return SyncCursor(xid=self.commit_xid, seq=self.change_seq).format_for_protocol(
+            protocol_version
+        )
+
+    def to_wire_dict(self, *, protocol_version: int = 1) -> dict[str, Any]:
         return {
             "change_seq": self.change_seq,
-            "cursor": self.cursor,
+            "cursor": self.cursor_for_protocol(protocol_version),
             "scope_id": self.scope_id,
             "entity_type": self.entity_type,
             "entity_id": str(self.entity_id),
@@ -180,6 +282,32 @@ class AuthorizedScopeState:
 
 
 @dataclass(frozen=True, slots=True)
+class AffectedEntityAck:
+    """Per-entity committed version and snapshot returned inside multi-entity SyncCommandAck."""
+
+    entity_type: str
+    entity_id: UUID
+    scope_id: str
+    committed_version: int
+    change_seq: int
+    deleted_at: datetime | None
+    snapshot: dict[str, Any]
+
+    def to_idempotency_metadata(self) -> dict[str, Any]:
+        """Minimal non-PII metadata persisted inside idempotency_records."""
+        return {
+            "entity_type": self.entity_type,
+            "entity_id": str(self.entity_id),
+            "scope_id": self.scope_id,
+            "committed_version": self.committed_version,
+            "change_seq": self.change_seq,
+            "deleted_at": (
+                format_utc_iso(self.deleted_at) if self.deleted_at is not None else None
+            ),
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class SyncCommandAck:
     """Authoritative result returned by POST /api/v1/sync/commands."""
 
@@ -193,6 +321,8 @@ class SyncCommandAck:
     deleted_at: datetime | None
     server_trip: Trip
     applied_at: datetime
+    entity_type: str = "trip"
+    affected_entities: tuple[AffectedEntityAck, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +350,10 @@ class SyncSnapshotResult:
     tombstones: list[Trip]
     checksum_sha256: str
     generated_at: datetime
+    candidate_routes: list[StoredCandidateRoute] | None = None
+    candidate_route_tombstones: list[StoredCandidateRoute] | None = None
+    trip_plans: list[StoredTripPlan] | None = None
+    trip_budgets: list[StoredTripBudgetState] | None = None
 
 
 def compute_snapshot_checksum(
@@ -229,13 +363,41 @@ def compute_snapshot_checksum(
     items: list[dict[str, Any]],
     tombstones: list[dict[str, Any]],
 ) -> str:
-    """Compute canonical RFC 8785 (JCS) SHA-256 digest of a consistent snapshot payload."""
+    """Compute canonical RFC 8785 (JCS) SHA-256 digest of a v1 consistent snapshot payload."""
     canonical = canonicalize_jcs(
         {
             "authorized_scopes": authorized_scopes,
             "items": items,
             "snapshot_cursor": snapshot_cursor,
             "tombstones": tombstones,
+        }
+    )
+    return compute_sha256_hex(canonical)
+
+
+def compute_snapshot_checksum_v2(
+    *,
+    snapshot_cursor: str,
+    authorized_scopes: list[dict[str, Any]],
+    items: list[dict[str, Any]],
+    tombstones: list[dict[str, Any]],
+    candidate_routes: list[dict[str, Any]],
+    candidate_route_tombstones: list[dict[str, Any]],
+    trip_plans: list[dict[str, Any]],
+    trip_budgets: list[dict[str, Any]],
+) -> str:
+    """Compute canonical RFC 8785 (JCS) SHA-256 digest of a v2 consistent snapshot payload."""
+    canonical = canonicalize_jcs(
+        {
+            "authorized_scopes": authorized_scopes,
+            "candidate_route_tombstones": candidate_route_tombstones,
+            "candidate_routes": candidate_routes,
+            "items": items,
+            "protocol_version": 2,
+            "snapshot_cursor": snapshot_cursor,
+            "tombstones": tombstones,
+            "trip_budgets": trip_budgets,
+            "trip_plans": trip_plans,
         }
     )
     return compute_sha256_hex(canonical)
