@@ -1584,7 +1584,47 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # 1. Restore R1.0 sync_changes entity_type constraint.
+    # 1. Reconcile populated v2 change-log and R1.1 idempotency metadata before restoring the
+    #    R1.0 trip-only check constraint, preserving all R1.0 trip/account rows verbatim.
+    op.execute(sa.text("DELETE FROM public.sync_changes WHERE entity_type <> 'trip';"))
+    op.execute(
+        sa.text(
+            """
+            DELETE FROM public.idempotency_records
+            WHERE command_type LIKE 'route.%'
+               OR command_type LIKE 'budget.%'
+               OR command_type LIKE 'plan.%'
+               OR command_type LIKE 'place.%'
+               OR command_type LIKE 'wishlist.%'
+               OR command_type IN (
+                    'trip.finalize_route',
+                    'trip.start_known_route',
+                    'trip.return_to_exploring'
+               )
+               OR (
+                    response_payload IS NOT NULL
+                    AND (
+                        (
+                            response_payload ? 'entity_type'
+                            AND response_payload->>'entity_type' <> 'trip'
+                        )
+                        OR (
+                            response_payload ? 'affected_entities'
+                            AND jsonb_typeof(response_payload->'affected_entities') = 'array'
+                            AND EXISTS (
+                                SELECT 1
+                                FROM jsonb_array_elements(response_payload->'affected_entities')
+                                    AS elem
+                                WHERE elem->>'entity_type' <> 'trip'
+                            )
+                        )
+                    )
+               );
+            """
+        )
+    )
+
+    # 2. Restore R1.0 sync_changes entity_type constraint.
     op.drop_constraint(op.f("ck_sync_changes_entity_type"), "sync_changes", type_="check")
     op.create_check_constraint(
         op.f("ck_sync_changes_entity_type"),
@@ -1592,7 +1632,7 @@ def downgrade() -> None:
         "entity_type IN ('trip')",
     )
 
-    # 2. Drop all RLS policies before dropping tables.
+    # 3. Drop all RLS policies before dropping tables.
     for tbl in reversed(_MUTABLE_R1_1_TABLES):
         for suffix in ("owner_update", "owner_insert", "owner_select"):
             op.execute(sa.text(f"DROP POLICY IF EXISTS {tbl}_{suffix} ON public.{tbl};"))

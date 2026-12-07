@@ -1157,6 +1157,14 @@ class SyncService:
         )
         next_start_at, next_end_at = validate_trip_time_boundaries(next_start_at, next_end_at)
 
+        next_base_currency = (
+            payload.base_currency
+            if "base_currency" in payload.provided_fields and payload.base_currency is not None
+            else existing.base_currency
+        )
+        if next_base_currency != existing.base_currency:
+            await self._ensure_base_currency_change_allowed(domain_uow, trip=existing)
+
         updated_candidate = replace(
             existing,
             title=(
@@ -1175,11 +1183,7 @@ class SyncService:
                 if "notes" in payload.provided_fields and payload.notes is not None
                 else existing.notes
             ),
-            base_currency=(
-                payload.base_currency
-                if "base_currency" in payload.provided_fields and payload.base_currency is not None
-                else existing.base_currency
-            ),
+            base_currency=next_base_currency,
             expected_travelers=(
                 payload.expected_travelers
                 if "expected_travelers" in payload.provided_fields
@@ -1243,6 +1247,64 @@ class SyncService:
                 "applied_at": format_utc_iso(now),
             },
         )
+
+    async def _ensure_base_currency_change_allowed(
+        self,
+        domain_uow: SyncUnitOfWork,
+        *,
+        trip: Trip,
+    ) -> None:
+        """Fail closed when changing Trip.base_currency would invalidate priced R1.1 entities."""
+        blocking: list[str] = []
+        if trip.status != TripStatus.EXPLORING:
+            blocking.append("BASE_CURRENCY_CHANGE_BLOCKED_BY_TRIP_STATE")
+        existing_plan = await domain_uow.itinerary.get_plan_by_trip_id(trip_id=trip.id)
+        if existing_plan is not None:
+            blocking.append("BASE_CURRENCY_CHANGE_BLOCKED_BY_EXISTING_PLAN")
+        existing_budget = await domain_uow.finance.get_budget_state_by_trip_id(trip_id=trip.id)
+        if existing_budget is not None:
+            blocking.append("BASE_CURRENCY_CHANGE_BLOCKED_BY_EXISTING_BUDGET")
+        fx_snapshots = await domain_uow.finance.list_fx_snapshots_for_trip(trip_id=trip.id)
+        if fx_snapshots:
+            blocking.append("BASE_CURRENCY_CHANGE_BLOCKED_BY_FX_SNAPSHOTS")
+        routes = await domain_uow.exploration.list_routes_for_trip(
+            trip_id=trip.id, include_deleted=False
+        )
+        has_priced_route = any(
+            bool(route.cost_lines)
+            or any(
+                s.estimated_minor is not None or s.overlap_lodging_minor > 0
+                for s in route.main_stops
+            )
+            or any(
+                tr.estimated_minor is not None
+                or any(opt.estimated_minor is not None for opt in tr.options)
+                for tr in route.transits
+            )
+            or any(dt.estimated_minor is not None for dt in route.day_trips)
+            for route in routes
+        )
+        if has_priced_route:
+            blocking.append("BASE_CURRENCY_CHANGE_BLOCKED_BY_PRICED_ROUTES")
+        if blocking:
+            raise AppError(
+                code=ErrorCode.VALIDATION_ERROR,
+                detail=(
+                    "Trip base_currency cannot be changed while priced routes, FX snapshots, "
+                    "a trip plan, or a trip budget exist."
+                ),
+                validation_issues=(
+                    {
+                        "field": "body.payload.base_currency",
+                        "code": "value_error",
+                        "message": (
+                            "Cannot change base_currency once priced routes, FX snapshots, "
+                            "or a budget exist on this trip."
+                        ),
+                    },
+                ),
+                extensions={"blocking_reasons": blocking},
+            )
 
     async def _apply_trip_delete(
         self,

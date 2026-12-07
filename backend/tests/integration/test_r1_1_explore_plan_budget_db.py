@@ -716,7 +716,8 @@ async def test_r1_1_full_vertical_slice_e2e_on_real_postgres_17(
                 assert r_anchor.status_code == 200
                 assert len(r_anchor.json()["affected_entities"]) == 2
 
-                # Compare routes -> 20000 JPY * 2 nights * 165.50 = 6,620,000 VND.
+                # Explicit cl-tyo-room (20000 JPY * 2 * 165.50 = 6,620,000) overrides s-tyo only,
+                # preserving s-han (2M) + s-dad (250k) + t-1 (1.2M) + t-2 (5M) = 15,070,000 VND.
                 r_cmp = await client.get(
                     f"/api/v1/trips/{trip_id}/routes/comparison",
                     headers={"Authorization": f"Bearer {tok}"},
@@ -725,7 +726,7 @@ async def test_r1_1_full_vertical_slice_e2e_on_real_postgres_17(
                 entry_a = next(
                     e for e in r_cmp.json()["entries"] if e["route_id"] == str(route_a_id)
                 )
-                assert entry_a["group_total_minor"] == "6620000"
+                assert entry_a["group_total_minor"] == "15070000"
 
                 # 4. EC-01.1 trip.start_known_route -> PLANNING + UNSET baseline.
                 r_known = await _post_cmd(
@@ -1005,4 +1006,204 @@ async def test_r1_1_full_vertical_slice_e2e_on_real_postgres_17(
         finally:
             await mig_engine.dispose()
     finally:
+        await _cleanup_all_tables(migrator_db_url)
+
+
+async def test_migration_0005_populated_downgrade_reconciles_v2_and_preserves_r1_0(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    """P2 #5 regression: downgrade 0005 on populated v2 DB succeeds and preserves R1.0 rows."""
+    assert _run_alembic(migrator_db_url, "upgrade", "head").returncode == 0
+    await _cleanup_all_tables(migrator_db_url)
+
+    now = datetime(2026, 12, 7, 16, 0, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+
+    try:
+        with _running_ec_jwks() as (jwks_server, ec_priv):
+            settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                auth_enabled=True,
+                auth_issuer=jwks_server.issuer,
+                auth_audience=("authenticated",),
+                auth_jwks_url=jwks_server.jwks_url,
+                auth_algorithms=(AuthAlgorithm.ES256,),
+            )
+            app = create_app(settings, clock=clock)
+            tok = _sign_es256(
+                ec_priv,
+                issuer=jwks_server.issuer,
+                subject="pg-downgrade-user",
+                session_id="sess-pg-downgrade",
+                iat=now,
+                exp=now + timedelta(hours=1),
+            )
+            trip_id = uuid4()
+            route_id = uuid4()
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                await _bootstrap_user(
+                    client,
+                    token=tok,
+                    device_id="dev-pg-down",
+                    display_name="Downgrade User",
+                    preferred_currency="USD",
+                )
+                # Populate R1.0 v1 trip commands.
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="down-v1-trip-create",
+                        command_type="trip.create",
+                        entity_id=trip_id,
+                        now=now,
+                        protocol_version=1,
+                        payload={
+                            "title": "R1.0 Preserved Trip",
+                            "destination_summary": "Kyoto",
+                        },
+                    )
+                ).status_code == 201
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="down-v1-trip-update",
+                        command_type="trip.update",
+                        entity_id=trip_id,
+                        base_version=1,
+                        now=now,
+                        protocol_version=1,
+                        payload={"notes": "Keep me across downgrade"},
+                    )
+                ).status_code == 200
+
+                # Populate R1.1 v2 candidate_route, trip_plan, and trip_budget sync rows.
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="down-v2-route",
+                        command_type="route.create",
+                        entity_id=route_id,
+                        now=now,
+                        payload={
+                            "trip_id": str(trip_id),
+                            "title": "Populated Route",
+                            "total_days": 2,
+                            "expected_travelers": 3,
+                            "start_boundary": {
+                                "location_code": "SFO",
+                                "country_code": "US",
+                                "timezone": "America/Los_Angeles",
+                            },
+                            "end_boundary": {
+                                "location_code": "SFO",
+                                "country_code": "US",
+                                "timezone": "America/Los_Angeles",
+                            },
+                            "main_stops": [
+                                {
+                                    "stop_key": "s1",
+                                    "city_code": "KIX",
+                                    "country_code": "JP",
+                                    "timezone": "Asia/Tokyo",
+                                    "nights": 1,
+                                    "estimated_minor": "10000",
+                                }
+                            ],
+                            "day_budget_contexts": [[1, "s1"], [2, "s1"]],
+                        },
+                    )
+                ).status_code == 201
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="down-v2-fin",
+                        command_type="trip.finalize_route",
+                        entity_id=trip_id,
+                        base_version=2,
+                        now=now,
+                        payload={"candidate_route_id": str(route_id)},
+                    )
+                ).status_code == 200
+
+        # Confirm populated v2 rows actually exist before downgrade.
+        mig_engine = create_async_db_engine(
+            migrator_db_url,
+            pool_size=1,
+            max_overflow=0,
+            connect_timeout_seconds=3.0,
+        )
+        try:
+            async with mig_engine.connect() as conn:
+                v2_sync_count = await conn.scalar(
+                    text("SELECT count(*) FROM public.sync_changes WHERE entity_type <> 'trip'")
+                )
+                assert v2_sync_count is not None and v2_sync_count >= 3
+                trip_sync_count_before = await conn.scalar(
+                    text("SELECT count(*) FROM public.sync_changes WHERE entity_type = 'trip'")
+                )
+                assert trip_sync_count_before == 3
+        finally:
+            await mig_engine.dispose()
+
+        # Execute populated downgrade to 20261204_0004 (MUST succeed without CheckViolation 23514).
+        down = _run_alembic(migrator_db_url, "downgrade", "20261204_0004")
+        assert down.returncode == 0, down.stderr
+
+        mig_engine = create_async_db_engine(
+            migrator_db_url,
+            pool_size=1,
+            max_overflow=0,
+            connect_timeout_seconds=3.0,
+        )
+        try:
+            async with mig_engine.connect() as conn:
+                # All R1.0 trip rows & trip sync_changes preserved verbatim!
+                trips_left = await conn.scalar(
+                    text("SELECT count(*) FROM public.trips WHERE id = :tid"),
+                    {"tid": trip_id},
+                )
+                assert trips_left == 1
+                trip_sync_after = await conn.scalar(
+                    text("SELECT count(*) FROM public.sync_changes WHERE entity_type = 'trip'")
+                )
+                assert trip_sync_after == trip_sync_count_before
+                non_trip_sync_after = await conn.scalar(
+                    text("SELECT count(*) FROM public.sync_changes WHERE entity_type <> 'trip'")
+                )
+                assert non_trip_sync_after == 0
+                # R1.0 trip idempotency preserved; R1.1 idempotency cleaned!
+                idem_cmds = set(
+                    (
+                        await conn.scalars(
+                            text("SELECT command_type FROM public.idempotency_records")
+                        )
+                    ).all()
+                )
+                assert {"trip.create", "trip.update"}.issubset(idem_cmds)
+                assert "route.create" not in idem_cmds
+                assert "trip.finalize_route" not in idem_cmds
+        finally:
+            await mig_engine.dispose()
+
+        # Re-upgrade cleanly back to head with zero alembic check diff.
+        up = _run_alembic(migrator_db_url, "upgrade", "head")
+        assert up.returncode == 0, up.stderr
+        chk = _run_alembic(migrator_db_url, "check")
+        assert chk.returncode == 0, f"Unexpected diff after populated rollback: {chk.stdout}"
+    finally:
+        _run_alembic(migrator_db_url, "upgrade", "head")
         await _cleanup_all_tables(migrator_db_url)

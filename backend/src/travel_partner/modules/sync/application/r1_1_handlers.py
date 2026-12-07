@@ -45,10 +45,12 @@ from travel_partner.modules.exploration.domain.records import (
     transit_options_to_json,
 )
 from travel_partner.modules.finance.domain.budget import (
+    CandidateRouteCostInput,
     CostCategory,
     CostLevel,
     UnitBasis,
     confirm_initial_complete_estimate,
+    rollup_candidate_route_cost,
     update_forecast_estimates,
 )
 from travel_partner.modules.finance.domain.money import (
@@ -67,6 +69,7 @@ from travel_partner.modules.finance.domain.records import (
     StoredFxRateSnapshot,
     StoredTripBudgetState,
 )
+from travel_partner.modules.itinerary.domain.entities import TripPlan
 from travel_partner.modules.itinerary.domain.finalization import (
     RefinalizeDecisions,
     finalize_candidate_route,
@@ -1691,21 +1694,93 @@ async def _require_mutable_route_for_update(
     return route
 
 
+def _budget_projection_signature(
+    estimates: tuple[StoredBudgetEstimateItem, ...] | list[StoredBudgetEstimateItem],
+) -> tuple[tuple[Any, ...], ...]:
+    """Canonical sorted signature of active budget estimates for exact-restore comparison."""
+    return tuple(
+        sorted(
+            (
+                item.estimate_key,
+                item.level,
+                item.source_ref_id,
+                item.category,
+                item.source_amount_minor,
+                item.source_currency,
+                item.converted_trip_minor,
+                str(item.fx_snapshot_id),
+                item.included_in_main_ticket,
+                item.notes,
+            )
+            for item in estimates
+            if item.is_active
+        )
+    )
+
+
 async def _build_estimate_items_for_route(
     domain_uow: SyncUnitOfWork,
     *,
     trip: Trip,
     route: StoredCandidateRoute,
+    domain_plan: TripPlan,
     budget_state_id: UUID,
     now: datetime,
 ) -> list[StoredBudgetEstimateItem]:
-    """Derive Planning BudgetEstimateItems from 4-level cost_lines or route stop/transit totals."""
+    """Derive Planning BudgetEstimateItems combining explicit cost_lines & uncovered aggregates."""
+    ordered_stops = sorted(route.main_stops, key=lambda s: s.position)
+    ordered_transits = sorted(route.transits, key=lambda t: t.position)
+    ordered_dts = sorted(route.day_trips, key=lambda d: d.day_trip_key)
+
+    stop_to_leg_id = {
+        stop.stop_key: leg.leg_id
+        for stop, leg in zip(ordered_stops, domain_plan.legs, strict=False)
+    }
+    transit_to_plan_id = {
+        tr.transit_key: plan_tr.transit_id
+        for tr, plan_tr in zip(ordered_transits, domain_plan.inter_leg_transits, strict=False)
+    }
+    day_trip_to_plan_id = {
+        dt.day_trip_key: plan_dt.day_trip_id
+        for dt, plan_dt in zip(ordered_dts, domain_plan.day_trips, strict=False)
+    }
+
+    def _remap_source_ref(level: CostLevel, raw_ref: str) -> str:
+        if level == "DESTINATION_MAIN_STOP":
+            return stop_to_leg_id.get(raw_ref, raw_ref)
+        if level == "INTERNAL_TRANSIT":
+            return transit_to_plan_id.get(raw_ref, raw_ref)
+        if level == "DESTINATION_DAY_TRIP":
+            return day_trip_to_plan_id.get(raw_ref, raw_ref)
+        return raw_ref
+
     items: list[StoredBudgetEstimateItem] = []
-    if route.cost_lines:
-        rollup = route.rollup_cost(trip_currency=trip.base_currency)
-        line_by_key = {line.line_key: line for line in route.cost_lines}
-        for rolled in rollup.lines:
+    used_keys: set[str] = set()
+
+    def _alloc_key(base: str) -> str:
+        candidate = base
+        suffix = 1
+        while candidate in used_keys:
+            suffix += 1
+            candidate = f"{base}-{suffix}"
+        used_keys.add(candidate)
+        return candidate
+
+    ordered_lines = sorted(route.cost_lines, key=lambda line: line.line_key)
+    if ordered_lines:
+        explicit_rollup = rollup_candidate_route_cost(
+            CandidateRouteCostInput(
+                route_id=str(route.id),
+                trip_currency=trip.base_currency,
+                travelers=route.expected_travelers,
+                total_days=route.total_days,
+                lines=tuple(line.to_domain_input() for line in ordered_lines),
+            )
+        )
+        line_by_key = {line.line_key: line for line in ordered_lines}
+        for rolled in explicit_rollup.lines:
             src_line = line_by_key[rolled.line_id]
+            est_key = _alloc_key(src_line.line_key)
             items.append(
                 StoredBudgetEstimateItem(
                     id=uuid4(),
@@ -1713,9 +1788,9 @@ async def _build_estimate_items_for_route(
                     trip_id=trip.id,
                     scope_id=trip.scope_id,
                     owner_account_id=trip.owner_account_id,
-                    estimate_key=src_line.line_key,
+                    estimate_key=est_key,
                     level=src_line.level,
-                    source_ref_id=src_line.source_ref_id,
+                    source_ref_id=_remap_source_ref(src_line.level, src_line.source_ref_id),
                     category=src_line.category,
                     source_amount_minor=rolled.source_total.amount_minor,
                     source_currency=rolled.source_total.currency,
@@ -1731,11 +1806,33 @@ async def _build_estimate_items_for_route(
                     updated_at=now,
                 )
             )
+
+    covered_stops, covered_overlaps, covered_transits, covered_day_trips = (
+        route.explicit_covered_scopes()
+    )
+    needs_identity_fx = (
+        any(
+            (s.estimated_minor is not None and s.stop_key not in covered_stops)
+            or (s.overlap_lodging_minor > 0 and s.stop_key not in covered_overlaps)
+            for s in ordered_stops
+        )
+        or any(
+            (tr.estimated_minor is not None or tr.included_in_main_ticket)
+            and tr.transit_key not in covered_transits
+            for tr in ordered_transits
+        )
+        or any(
+            dt.estimated_minor is not None and dt.day_trip_key not in covered_day_trips
+            for dt in ordered_dts
+        )
+    )
+    if not needs_identity_fx:
         return items
 
     identity_fx = await _ensure_identity_fx_snapshot(domain_uow, trip=trip, now=now)
-    for stop in sorted(route.main_stops, key=lambda s: s.position):
-        if stop.estimated_minor is not None:
+    for stop in ordered_stops:
+        leg_ref = stop_to_leg_id.get(stop.stop_key, stop.stop_key)
+        if stop.estimated_minor is not None and stop.stop_key not in covered_stops:
             items.append(
                 StoredBudgetEstimateItem(
                     id=uuid4(),
@@ -1743,9 +1840,9 @@ async def _build_estimate_items_for_route(
                     trip_id=trip.id,
                     scope_id=trip.scope_id,
                     owner_account_id=trip.owner_account_id,
-                    estimate_key=f"stop-{stop.stop_key}",
+                    estimate_key=_alloc_key(f"__agg_stop_{leg_ref}"),
                     level="DESTINATION_MAIN_STOP",
-                    source_ref_id=stop.stop_key,
+                    source_ref_id=leg_ref,
                     category="LODGING",
                     source_amount_minor=stop.estimated_minor,
                     source_currency=trip.base_currency,
@@ -1761,7 +1858,7 @@ async def _build_estimate_items_for_route(
                     updated_at=now,
                 )
             )
-        if stop.overlap_lodging_minor > 0:
+        if stop.overlap_lodging_minor > 0 and stop.stop_key not in covered_overlaps:
             items.append(
                 StoredBudgetEstimateItem(
                     id=uuid4(),
@@ -1769,9 +1866,9 @@ async def _build_estimate_items_for_route(
                     trip_id=trip.id,
                     scope_id=trip.scope_id,
                     owner_account_id=trip.owner_account_id,
-                    estimate_key=f"overlap-{stop.stop_key}",
+                    estimate_key=_alloc_key(f"__agg_overlap_{leg_ref}"),
                     level="DESTINATION_MAIN_STOP",
-                    source_ref_id=stop.stop_key,
+                    source_ref_id=leg_ref,
                     category="OVERLAP_LODGING",
                     source_amount_minor=stop.overlap_lodging_minor,
                     source_currency=trip.base_currency,
@@ -1787,8 +1884,11 @@ async def _build_estimate_items_for_route(
                     updated_at=now,
                 )
             )
-    for tr in sorted(route.transits, key=lambda t: t.position):
-        if tr.estimated_minor is not None or tr.included_in_main_ticket:
+    for tr in ordered_transits:
+        if (
+            tr.estimated_minor is not None or tr.included_in_main_ticket
+        ) and tr.transit_key not in covered_transits:
+            tr_ref = transit_to_plan_id.get(tr.transit_key, tr.transit_key)
             amt = 0 if tr.included_in_main_ticket else (tr.estimated_minor or 0)
             items.append(
                 StoredBudgetEstimateItem(
@@ -1797,9 +1897,9 @@ async def _build_estimate_items_for_route(
                     trip_id=trip.id,
                     scope_id=trip.scope_id,
                     owner_account_id=trip.owner_account_id,
-                    estimate_key=f"transit-{tr.transit_key}",
+                    estimate_key=_alloc_key(f"__agg_transit_{tr_ref}"),
                     level="INTERNAL_TRANSIT",
-                    source_ref_id=tr.transit_key,
+                    source_ref_id=tr_ref,
                     category="INTER_LEG_TRANSIT",
                     source_amount_minor=amt,
                     source_currency=trip.base_currency,
@@ -1815,8 +1915,9 @@ async def _build_estimate_items_for_route(
                     updated_at=now,
                 )
             )
-    for dt in sorted(route.day_trips, key=lambda d: d.day_trip_key):
-        if dt.estimated_minor is not None:
+    for dt in ordered_dts:
+        if dt.estimated_minor is not None and dt.day_trip_key not in covered_day_trips:
+            dt_ref = day_trip_to_plan_id.get(dt.day_trip_key, dt.day_trip_key)
             items.append(
                 StoredBudgetEstimateItem(
                     id=uuid4(),
@@ -1824,9 +1925,9 @@ async def _build_estimate_items_for_route(
                     trip_id=trip.id,
                     scope_id=trip.scope_id,
                     owner_account_id=trip.owner_account_id,
-                    estimate_key=f"daytrip-{dt.day_trip_key}",
+                    estimate_key=_alloc_key(f"__agg_daytrip_{dt_ref}"),
                     level="DESTINATION_DAY_TRIP",
-                    source_ref_id=dt.day_trip_key,
+                    source_ref_id=dt_ref,
                     category="SIGHTSEEING",
                     source_amount_minor=dt.estimated_minor,
                     source_currency=trip.base_currency,
@@ -1843,6 +1944,155 @@ async def _build_estimate_items_for_route(
                 )
             )
     return items
+
+
+def _project_budget_cost_lines_for_mirror(
+    *,
+    existing_budget: StoredTripBudgetState | None,
+    existing_plan: StoredTripPlan,
+    mirrored_stops: tuple[StoredCandidateStop, ...],
+    mirrored_transits: tuple[StoredCandidateTransit, ...],
+    mirrored_day_trips: tuple[StoredCandidateDayTrip, ...],
+    new_route_id: UUID,
+) -> tuple[StoredRouteCostLine, ...]:
+    """Preserve 4-level budget estimates on mirrored CandidateRoute without duplicating defaults."""
+    if existing_budget is None:
+        return ()
+    active_estimates = [est for est in existing_budget.estimates if est.is_active]
+    if not active_estimates:
+        return ()
+
+    leg_to_stop = {leg.leg_key: (leg.source_stop_key or leg.leg_key) for leg in existing_plan.legs}
+    plan_tr_to_cand = {
+        tr.transit_key: f"from-{tr.transit_key}" for tr in existing_plan.inter_leg_transits
+    }
+    plan_dt_to_cand = {dt.day_trip_key: f"from-{dt.day_trip_key}" for dt in existing_plan.day_trips}
+    stop_by_key = {s.stop_key: s for s in mirrored_stops}
+    tr_by_key = {t.transit_key: t for t in mirrored_transits}
+    dt_by_key = {d.day_trip_key: d for d in mirrored_day_trips}
+
+    def _map_ref(est: StoredBudgetEstimateItem) -> str:
+        if est.level == "DESTINATION_MAIN_STOP":
+            return leg_to_stop.get(est.source_ref_id, est.source_ref_id)
+        if est.level == "INTERNAL_TRANSIT":
+            return plan_tr_to_cand.get(est.source_ref_id, est.source_ref_id)
+        if est.level == "DESTINATION_DAY_TRIP":
+            return plan_dt_to_cand.get(est.source_ref_id, est.source_ref_id)
+        return est.source_ref_id
+
+    stop_non_overlap_counts: dict[str, int] = {}
+    stop_overlap_counts: dict[str, int] = {}
+    transit_counts: dict[str, int] = {}
+    dt_counts: dict[str, int] = {}
+    for est in active_estimates:
+        ref = _map_ref(est)
+        if est.level == "DESTINATION_MAIN_STOP" and est.category == "OVERLAP_LODGING":
+            stop_overlap_counts[ref] = stop_overlap_counts.get(ref, 0) + 1
+        elif est.level == "DESTINATION_MAIN_STOP":
+            stop_non_overlap_counts[ref] = stop_non_overlap_counts.get(ref, 0) + 1
+        elif est.level == "INTERNAL_TRANSIT":
+            transit_counts[ref] = transit_counts.get(ref, 0) + 1
+        elif est.level == "DESTINATION_DAY_TRIP":
+            dt_counts[ref] = dt_counts.get(ref, 0) + 1
+
+    leg_country_codes = tuple(dict.fromkeys(leg.country_code for leg in existing_plan.legs))
+    seen_visa_countries: set[str] = set()
+    projected_lines: list[StoredRouteCostLine] = []
+    for est in sorted(active_estimates, key=lambda e: e.estimate_key):
+        mapped_ref = _map_ref(est)
+        is_identity_same_ccy = (
+            est.source_currency == existing_budget.trip_currency
+            and est.fx_snapshot.base_currency == existing_budget.trip_currency
+            and est.fx_snapshot.quote_currency == existing_budget.trip_currency
+            and est.fx_snapshot.rate == "1"
+            and est.notes == ""
+        )
+        # Skip only 1-to-1 synthetic aggregates already represented verbatim on mirrored children.
+        if (
+            is_identity_same_ccy
+            and est.estimate_key.startswith("__agg_stop_")
+            and est.level == "DESTINATION_MAIN_STOP"
+            and est.category == "LODGING"
+            and stop_non_overlap_counts.get(mapped_ref) == 1
+            and mapped_ref in stop_by_key
+            and stop_by_key[mapped_ref].estimated_minor == est.converted_trip_minor
+        ):
+            continue
+        if (
+            is_identity_same_ccy
+            and est.estimate_key.startswith("__agg_overlap_")
+            and est.level == "DESTINATION_MAIN_STOP"
+            and est.category == "OVERLAP_LODGING"
+            and stop_overlap_counts.get(mapped_ref) == 1
+            and mapped_ref in stop_by_key
+            and stop_by_key[mapped_ref].overlap_lodging_minor == est.converted_trip_minor
+        ):
+            continue
+        if (
+            is_identity_same_ccy
+            and est.estimate_key.startswith("__agg_transit_")
+            and est.level == "INTERNAL_TRANSIT"
+            and est.category == "INTER_LEG_TRANSIT"
+            and transit_counts.get(mapped_ref) == 1
+            and mapped_ref in tr_by_key
+            and tr_by_key[mapped_ref].included_in_main_ticket == est.included_in_main_ticket
+            and (
+                est.included_in_main_ticket
+                or tr_by_key[mapped_ref].estimated_minor == est.converted_trip_minor
+            )
+        ):
+            continue
+        if (
+            is_identity_same_ccy
+            and est.estimate_key.startswith("__agg_daytrip_")
+            and est.level == "DESTINATION_DAY_TRIP"
+            and est.category == "SIGHTSEEING"
+            and dt_counts.get(mapped_ref) == 1
+            and mapped_ref in dt_by_key
+            and dt_by_key[mapped_ref].estimated_minor == est.converted_trip_minor
+        ):
+            continue
+
+        country_code: str | None = None
+        is_reentry_surcharge = False
+        if est.level == "COUNTRY_VISA":
+            if len(mapped_ref) == 2 and mapped_ref.isalpha():
+                country_code = mapped_ref.upper()
+            else:
+                upper_ref = mapped_ref.upper()
+                country_code = next(
+                    (cc for cc in leg_country_codes if cc in upper_ref),
+                    leg_country_codes[0] if leg_country_codes else "ZZ",
+                )
+            is_reentry_surcharge = country_code in seen_visa_countries
+            seen_visa_countries.add(country_code)
+
+        projected_lines.append(
+            StoredRouteCostLine(
+                id=uuid4(),
+                route_id=new_route_id,
+                line_key=est.estimate_key,
+                level=est.level,
+                source_ref_id=mapped_ref,
+                category=est.category,
+                unit_basis="GROUP_FLAT",
+                unit_amount_minor=est.source_amount_minor,
+                unit_currency=est.source_currency,
+                currency_registry_version=est.currency_registry_version,
+                fx_snapshot_id=est.fx_snapshot_id,
+                fx_snapshot=est.fx_snapshot,
+                days_applied=1,
+                nights_applied=0,
+                room_capacity=2,
+                vehicle_capacity=4,
+                trips_count=1,
+                included_in_main_ticket=est.included_in_main_ticket,
+                country_code=country_code,
+                is_reentry_surcharge=is_reentry_surcharge,
+                notes=est.notes,
+            )
+        )
+    return tuple(projected_lines)
 
 
 def _domain_plan_to_stored(
@@ -3069,14 +3319,43 @@ async def execute_r1_1_sync_command(
                 blocking_reasons=[exc.code],
             ) from exc
 
-        is_exact_restore = (
-            existing_plan is not None
-            and finalized_domain_plan.plan_revision == existing_plan.plan_revision
+        plan_changed = (
+            existing_plan is None
+            or finalized_domain_plan.plan_revision != existing_plan.plan_revision
         )
+        estimate_items = await _build_estimate_items_for_route(
+            domain_uow,
+            trip=trip,
+            route=route,
+            domain_plan=finalized_domain_plan,
+            budget_state_id=budget_uuid,
+            now=now,
+        )
+        budget_changed = (
+            existing_budget is None
+            or _budget_projection_signature(estimate_items)
+            != _budget_projection_signature(existing_budget.estimates)
+            or (plan_changed and existing_budget.initial_target_budget_status == "UNSET")
+        )
+        is_exact_restore = (not plan_changed) and (not budget_changed)
 
+        # If costs changed while structure matched an existing plan (e.g. an UNSET known-route
+        # mirror with a newly added cost line), enforce standard completeness before finalizing.
+        if budget_changed and not plan_changed:
+            route_val = route.validate(trip_currency=trip.base_currency)
+            if not route_val.is_complete_for_standard_finalize:
+                raise _val_err(
+                    "body.payload.candidate_route_id",
+                    "value_error",
+                    "Candidate route estimate is incomplete for standard finalization.",
+                    blocking_reasons=list(route_val.completeness_issues),
+                )
+
+        # AC-01.24: Adopt the finalized route's traveler assumption without changing memberships.
         updated_trip = replace(
             trip,
             status=TripStatus.PLANNING,
+            expected_travelers=route.expected_travelers,
             version=trip.version + 1,
             updated_at=now,
         )
@@ -3104,7 +3383,7 @@ async def execute_r1_1_sync_command(
             )
         ]
 
-        if not is_exact_restore:
+        if plan_changed:
             stored_plan = _domain_plan_to_stored(
                 domain_plan=finalized_domain_plan,
                 plan_uuid=plan_uuid,
@@ -3139,13 +3418,7 @@ async def execute_r1_1_sync_command(
                 )
             )
 
-            estimate_items = await _build_estimate_items_for_route(
-                domain_uow,
-                trip=saved_trip,
-                route=route,
-                budget_state_id=budget_uuid,
-                now=now,
-            )
+        if budget_changed:
             forecast_total_minor = sum(
                 item.converted_trip_minor
                 for item in estimate_items
@@ -3360,9 +3633,11 @@ async def execute_r1_1_sync_command(
                 blocking_reasons=[exc.code],
             ) from exc
 
+        # AC-01.24: Adopt the finalized route's traveler assumption without changing memberships.
         updated_trip = replace(
             trip,
             status=TripStatus.PLANNING,
+            expected_travelers=route.expected_travelers,
             version=trip.version + 1,
             updated_at=now,
         )
@@ -3381,6 +3656,7 @@ async def execute_r1_1_sync_command(
             domain_uow,
             trip=saved_trip,
             route=route,
+            domain_plan=known_domain_plan,
             budget_state_id=budget_uuid,
             now=now,
         )
@@ -3586,6 +3862,63 @@ async def execute_r1_1_sync_command(
             if canonical_payload["title"] is not None
             else f"{trip.title} (Plan rev {existing_plan.plan_revision})"[:160]
         )
+        mirrored_stops = tuple(
+            StoredCandidateStop(
+                id=uuid4(),
+                route_id=new_route_id,
+                stop_key=s.stop_id,
+                position=idx,
+                city_code=s.city_code,
+                country_code=s.country_code,
+                timezone=s.timezone,
+                nights=s.nights,
+                estimated_minor=s.estimated_minor,
+                overlap_lodging_minor=s.overlap_lodging_minor,
+                spend_tier=None,
+                notes="",
+            )
+            for idx, s in enumerate(projected.main_stops)
+        )
+        mirrored_transits = tuple(
+            StoredCandidateTransit(
+                id=uuid4(),
+                route_id=new_route_id,
+                transit_key=t.transit_id,
+                position=idx,
+                from_stop_key=t.from_stop_id,
+                to_stop_key=t.to_stop_id,
+                status=t.status,
+                options=t.options,
+                selected_option_id=t.selected_option_id,
+                estimated_minor=t.estimated_minor,
+                estimated_duration_minutes=t.estimated_duration_minutes,
+                overnight_kind=t.overnight_kind,
+                overnight_nights=t.overnight_nights,
+                included_in_main_ticket=t.included_in_main_ticket,
+            )
+            for idx, t in enumerate(projected.transits)
+        )
+        mirrored_day_trips = tuple(
+            StoredCandidateDayTrip(
+                id=uuid4(),
+                route_id=new_route_id,
+                day_trip_key=d.day_trip_id,
+                base_stop_key=d.base_stop_id,
+                city_code=d.city_code,
+                country_code=d.country_code,
+                estimated_minor=d.estimated_minor,
+                notes=d.notes,
+            )
+            for d in projected.day_trips
+        )
+        mirrored_cost_lines = _project_budget_cost_lines_for_mirror(
+            existing_budget=existing_budget,
+            existing_plan=existing_plan,
+            mirrored_stops=mirrored_stops,
+            mirrored_transits=mirrored_transits,
+            mirrored_day_trips=mirrored_day_trips,
+            new_route_id=new_route_id,
+        )
         mirrored_route = StoredCandidateRoute(
             id=new_route_id,
             trip_id=trip.id,
@@ -3605,56 +3938,10 @@ async def execute_r1_1_sync_command(
             deleted_at=None,
             created_at=now,
             updated_at=now,
-            main_stops=tuple(
-                StoredCandidateStop(
-                    id=uuid4(),
-                    route_id=new_route_id,
-                    stop_key=s.stop_id,
-                    position=idx,
-                    city_code=s.city_code,
-                    country_code=s.country_code,
-                    timezone=s.timezone,
-                    nights=s.nights,
-                    estimated_minor=s.estimated_minor,
-                    overlap_lodging_minor=s.overlap_lodging_minor,
-                    spend_tier=None,
-                    notes="",
-                )
-                for idx, s in enumerate(projected.main_stops)
-            ),
-            transits=tuple(
-                StoredCandidateTransit(
-                    id=uuid4(),
-                    route_id=new_route_id,
-                    transit_key=t.transit_id,
-                    position=idx,
-                    from_stop_key=t.from_stop_id,
-                    to_stop_key=t.to_stop_id,
-                    status=t.status,
-                    options=t.options,
-                    selected_option_id=t.selected_option_id,
-                    estimated_minor=t.estimated_minor,
-                    estimated_duration_minutes=t.estimated_duration_minutes,
-                    overnight_kind=t.overnight_kind,
-                    overnight_nights=t.overnight_nights,
-                    included_in_main_ticket=t.included_in_main_ticket,
-                )
-                for idx, t in enumerate(projected.transits)
-            ),
-            day_trips=tuple(
-                StoredCandidateDayTrip(
-                    id=uuid4(),
-                    route_id=new_route_id,
-                    day_trip_key=d.day_trip_id,
-                    base_stop_key=d.base_stop_id,
-                    city_code=d.city_code,
-                    country_code=d.country_code,
-                    estimated_minor=d.estimated_minor,
-                    notes=d.notes,
-                )
-                for d in projected.day_trips
-            ),
-            cost_lines=(),
+            main_stops=mirrored_stops,
+            transits=mirrored_transits,
+            day_trips=mirrored_day_trips,
+            cost_lines=mirrored_cost_lines,
         )
         try:
             saved_route = await domain_uow.exploration.create_route(mirrored_route)
@@ -3780,50 +4067,18 @@ async def execute_r1_1_sync_command(
                     "Initial target budget baseline is immutable once SET (BR-01.9).",
                     blocking_reasons=["BASELINE_ALREADY_SET"],
                 )
-            identity_fx = await _ensure_identity_fx_snapshot(domain_uow, trip=trip, now=now)
             override_minor = int(target_override)
-            override_item = StoredBudgetEstimateItem(
-                id=uuid4(),
-                budget_state_id=budget.id,
-                trip_id=trip.id,
-                scope_id=trip.scope_id,
-                owner_account_id=trip.owner_account_id,
-                estimate_key="baseline-initial-target",
-                level="TRIP_LEVEL",
-                source_ref_id=str(trip.id),
-                category="OTHER",
-                source_amount_minor=override_minor,
-                source_currency=trip.base_currency,
-                converted_trip_minor=override_minor,
-                trip_currency=trip.base_currency,
+            Money(
+                amount_minor=override_minor,
+                currency=trip.base_currency,
                 currency_registry_version=trip.currency_registry_version,
-                fx_snapshot_id=identity_fx.id,
-                fx_snapshot=identity_fx,
-                included_in_main_ticket=False,
-                is_active=True,
-                notes="Confirmed initial target baseline",
-                created_at=now,
-                updated_at=now,
             )
-            confirm_items = list(budget.estimates) if budget.estimates else [override_item]
-            if not budget.estimates:
-                await domain_uow.finance.upsert_budget_estimate(override_item)
-            try:
-                confirmed_domain = confirm_initial_complete_estimate(
-                    domain_budget,
-                    estimates=tuple(item.to_domain() for item in confirm_items),
-                    confirmed_at_utc=format_utc_iso(now),
-                )
-            except MoneyDomainError as exc:
-                raise _val_err(
-                    "body.payload",
-                    "value_error",
-                    exc.message,
-                    blocking_reasons=[exc.code],
-                ) from exc
+            current_report = budget.to_three_view_report()
             baseline_minor = override_minor
-            next_rev = confirmed_domain.forecast_revision
-            forecast_total = confirmed_domain.forecast_history[-1].forecast_total_minor
+            next_rev = budget.forecast_revision + 1
+            forecast_total = current_report.current_forecast_minor
+            unbooked_minor = current_report.unbooked_estimates_minor
+            confirmed_minor = current_report.confirmed_bookings_minor
         else:
             try:
                 confirmed_domain = confirm_initial_complete_estimate(
@@ -3842,7 +4097,10 @@ async def execute_r1_1_sync_command(
                 raise RuntimeError("Confirmed baseline missing initial_target_budget_minor.")
             baseline_minor = confirmed_domain.initial_target_budget_minor
             next_rev = confirmed_domain.forecast_revision
-            forecast_total = confirmed_domain.forecast_history[-1].forecast_total_minor
+            last_snap = confirmed_domain.forecast_history[-1]
+            forecast_total = last_snap.forecast_total_minor
+            unbooked_minor = last_snap.unbooked_estimates_minor
+            confirmed_minor = last_snap.confirmed_bookings_minor
 
         await domain_uow.finance.append_forecast_revision(
             StoredForecastRevisionSnapshot(
@@ -3855,8 +4113,8 @@ async def execute_r1_1_sync_command(
                 recorded_at_utc=now,
                 reason="INITIAL_BASELINE_CONFIRMED",
                 forecast_total_minor=forecast_total,
-                unbooked_estimates_minor=forecast_total,
-                confirmed_bookings_minor=0,
+                unbooked_estimates_minor=unbooked_minor,
+                confirmed_bookings_minor=confirmed_minor,
                 created_at=now,
             )
         )

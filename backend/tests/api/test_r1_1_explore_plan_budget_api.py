@@ -722,8 +722,10 @@ async def test_r1_1_explore_compare_finalize_budget_and_sync_v2_end_to_end() -> 
             assert cmp_body["anchor_route_id"] == str(route_b_id)
             assert len(cmp_body["entries"]) == 2
             entry_a = next(e for e in cmp_body["entries"] if e["route_id"] == str(route_a_id))
-            # 15000 JPY * 3 nights * 165.50 = 7,447,500 VND.
-            assert entry_a["group_total_minor"] == "7447500"
+            # Explicit cl-tyo-hotel (15000 JPY * 3 nights * 165.50 = 7,447,500 VND) overrides
+            # stop-tyo only, while uncovered stops/overlap/transits/day-trips remain preserved:
+            # 2,200,000 + 250,000 + 300,000 + 7,447,500 + 1,500,000 + 6,000,000 + 1,200,000.
+            assert entry_a["group_total_minor"] == "18897500"
             assert entry_a["fx_observed_dates_utc"] == ["2026-12-07T10:00:00Z"]
 
             # 7. Known-route shortcut (EC-01.1) on incomplete Route B -> PLANNING + UNSET baseline.
@@ -1415,3 +1417,630 @@ async def test_r1_1_refinalize_hard_booking_protection_requires_explicit_decisio
             assert r_plan_after.status_code == 200
             nr_ids = [entry["source_id"] for entry in r_plan_after.json()["needs_review"]]
             assert "bk-han-hotel-1" in nr_ids
+
+
+async def test_r1_1_cost_lines_preserve_uncovered_estimates_and_cost_only_refinalize() -> None:
+    """Regressions for B2 review P2 #1 & #2: preserve estimates, mirror costs, detect cost edits."""
+    now = datetime(2026, 12, 7, 14, 0, 0, tzinfo=UTC)
+    clock = FixedClock(now)
+    (
+        _store,
+        accounts_service,
+        trips_service,
+        sync_service,
+        exploration_service,
+        itinerary_service,
+        finance_service,
+    ) = _build_services(clock)
+
+    with _running_ec_jwks() as (jwks_server, ec_priv):
+        settings = load_app_settings(
+            env_file=None,
+            auth_enabled=True,
+            auth_issuer=jwks_server.issuer,
+            auth_audience=("authenticated",),
+            auth_jwks_url=jwks_server.jwks_url,
+            auth_algorithms=(AuthAlgorithm.ES256,),
+        )
+        app = create_app(
+            settings,
+            clock=clock,
+            accounts_service=accounts_service,
+            trips_service=trips_service,
+            sync_service=sync_service,
+            exploration_service=exploration_service,
+            itinerary_service=itinerary_service,
+            finance_service=finance_service,
+        )
+        tok = _make_token(
+            ec_priv,
+            issuer=jwks_server.issuer,
+            sub="sub-cost-regress",
+            now=now,
+            session_id="sess-cost-regress",
+        )
+        trip_id = uuid4()
+        route_id = uuid4()
+        plan_id = uuid4()
+        budget_id = uuid4()
+        mirror_1_id = uuid4()
+        mirror_2_id = uuid4()
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            assert (
+                await client.post(
+                    "/api/v1/account/bootstrap",
+                    json={"display_name": "Cost Tester", "preferred_currency": "USD"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="cr-trip",
+                    command_type="trip.create",
+                    entity_id=trip_id,
+                    now=now,
+                    payload={"title": "Cost Preservation", "destination_summary": "Tokyo"},
+                )
+            ).status_code == 201
+
+            # Complete route totaling 100 (USD cents).
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="cr-route",
+                    command_type="route.create",
+                    entity_id=route_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "title": "Base 100",
+                        "total_days": 2,
+                        "start_boundary": {
+                            "location_code": "SFO",
+                            "country_code": "US",
+                            "timezone": "America/Los_Angeles",
+                        },
+                        "end_boundary": {
+                            "location_code": "SFO",
+                            "country_code": "US",
+                            "timezone": "America/Los_Angeles",
+                        },
+                        "main_stops": [
+                            {
+                                "stop_key": "s1",
+                                "city_code": "TYO",
+                                "country_code": "JP",
+                                "timezone": "Asia/Tokyo",
+                                "nights": 1,
+                                "estimated_minor": "100",
+                            }
+                        ],
+                        "day_budget_contexts": [[1, "s1"], [2, "s1"]],
+                    },
+                )
+            ).status_code == 201
+
+            # P2 #1 repro: adding TRIP_LEVEL insurance of 50 MUST make total 150 (never 50!).
+            usd_identity_fx = {
+                "snapshot_key": "fx-usd-id",
+                "base_currency": "USD",
+                "quote_currency": "USD",
+                "rate": "1",
+                "source_type": "PROVIDER_REFERENCE",
+                "source_ref": "identity",
+                "observed_at_utc": now.isoformat(),
+            }
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="cr-ins-1",
+                    command_type="route.cost_line.upsert",
+                    entity_id=route_id,
+                    base_version=1,
+                    now=now,
+                    payload={
+                        "line_key": "cl-ins-1",
+                        "level": "TRIP_LEVEL",
+                        "source_ref_id": str(trip_id),
+                        "category": "INSURANCE",
+                        "unit_basis": "GROUP_FLAT",
+                        "unit_amount_minor": "50",
+                        "unit_currency": "USD",
+                        "fx_snapshot": usd_identity_fx,
+                    },
+                )
+            ).status_code == 200
+
+            r_cmp_1 = await client.get(
+                f"/api/v1/trips/{trip_id}/routes/comparison",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_cmp_1.status_code == 200
+            assert r_cmp_1.json()["entries"][0]["group_total_minor"] == "150"
+
+            # Finalize freezes 150 as immutable baseline.
+            r_fin_1 = await _post_cmd(
+                client,
+                tok,
+                op_id="cr-fin-1",
+                command_type="trip.finalize_route",
+                entity_id=trip_id,
+                base_version=1,
+                now=now,
+                payload={
+                    "candidate_route_id": str(route_id),
+                    "plan_id": str(plan_id),
+                    "budget_id": str(budget_id),
+                },
+            )
+            assert r_fin_1.status_code == 200
+            r_b1 = await client.get(
+                f"/api/v1/trips/{trip_id}/budget",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_b1.json()["initial_target_baseline"]["amount_minor"] == "150"
+            assert r_b1.json()["current_forecast"]["total_minor"] == "150"
+
+            # P2 #2 repro: Return to Exploring MUST preserve existing cost_lines (cl-ins-1).
+            r_ret_1 = await _post_cmd(
+                client,
+                tok,
+                op_id="cr-ret-1",
+                command_type="trip.return_to_exploring",
+                entity_id=trip_id,
+                base_version=2,
+                now=now,
+                payload={"new_route_id": str(mirror_1_id)},
+            )
+            assert r_ret_1.status_code == 200
+            mirror_1_snap = r_ret_1.json()["affected_entities"][1]["snapshot"]
+            assert [c["line_key"] for c in mirror_1_snap["cost_lines"]] == ["cl-ins-1"]
+
+            # Add a second TRIP_LEVEL insurance line (+25) -> cost-only edit (structure unchanged!).
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="cr-ins-2",
+                    command_type="route.cost_line.upsert",
+                    entity_id=mirror_1_id,
+                    base_version=1,
+                    now=now,
+                    payload={
+                        "line_key": "cl-ins-2",
+                        "level": "TRIP_LEVEL",
+                        "source_ref_id": str(trip_id),
+                        "category": "INSURANCE",
+                        "unit_basis": "GROUP_FLAT",
+                        "unit_amount_minor": "25",
+                        "unit_currency": "USD",
+                        "fx_snapshot": usd_identity_fx,
+                    },
+                )
+            ).status_code == 200
+
+            # Re-finalizing cost-only edit MUST update TripBudgetState (forecast=175, rev=2)
+            # while keeping baseline immutable at 150 and plan_revision at 1!
+            r_fin_2 = await _post_cmd(
+                client,
+                tok,
+                op_id="cr-fin-2",
+                command_type="trip.finalize_route",
+                entity_id=trip_id,
+                base_version=3,
+                now=now,
+                payload={"candidate_route_id": str(mirror_1_id)},
+            )
+            assert r_fin_2.status_code == 200
+            assert [e["entity_type"] for e in r_fin_2.json()["affected_entities"]] == [
+                "trip",
+                "trip_budget",
+            ]
+            r_b2 = await client.get(
+                f"/api/v1/trips/{trip_id}/budget",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_b2.json()["initial_target_baseline"]["amount_minor"] == "150"
+            assert r_b2.json()["current_forecast"]["forecast_revision"] == 2
+            assert r_b2.json()["current_forecast"]["total_minor"] == "175"
+
+            # Return a second time and re-finalize UNCHANGED -> true exact restore (no budget bump).
+            r_ret_2 = await _post_cmd(
+                client,
+                tok,
+                op_id="cr-ret-2",
+                command_type="trip.return_to_exploring",
+                entity_id=trip_id,
+                base_version=4,
+                now=now,
+                payload={"new_route_id": str(mirror_2_id)},
+            )
+            assert r_ret_2.status_code == 200
+            mirror_2_snap = r_ret_2.json()["affected_entities"][1]["snapshot"]
+            assert [c["line_key"] for c in mirror_2_snap["cost_lines"]] == [
+                "cl-ins-1",
+                "cl-ins-2",
+            ]
+
+            r_fin_3 = await _post_cmd(
+                client,
+                tok,
+                op_id="cr-fin-3",
+                command_type="trip.finalize_route",
+                entity_id=trip_id,
+                base_version=5,
+                now=now,
+                payload={"candidate_route_id": str(mirror_2_id)},
+            )
+            assert r_fin_3.status_code == 200
+            assert [e["entity_type"] for e in r_fin_3.json()["affected_entities"]] == ["trip"]
+            r_b3 = await client.get(
+                f"/api/v1/trips/{trip_id}/budget",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_b3.json()["current_forecast"]["forecast_revision"] == 2
+            assert r_b3.json()["current_forecast"]["total_minor"] == "175"
+
+
+async def test_r1_1_base_currency_guard_and_traveler_adoption_on_finalize() -> None:
+    """Regressions for B2 review P2 #3 (base_currency guard v1/v2) & P2 #4 (AC-01.24 travelers)."""
+    now = datetime(2026, 12, 7, 15, 0, 0, tzinfo=UTC)
+    clock = FixedClock(now)
+    (
+        store,
+        accounts_service,
+        trips_service,
+        sync_service,
+        exploration_service,
+        itinerary_service,
+        finance_service,
+    ) = _build_services(clock)
+
+    with _running_ec_jwks() as (jwks_server, ec_priv):
+        settings = load_app_settings(
+            env_file=None,
+            auth_enabled=True,
+            auth_issuer=jwks_server.issuer,
+            auth_audience=("authenticated",),
+            auth_jwks_url=jwks_server.jwks_url,
+            auth_algorithms=(AuthAlgorithm.ES256,),
+        )
+        app = create_app(
+            settings,
+            clock=clock,
+            accounts_service=accounts_service,
+            trips_service=trips_service,
+            sync_service=sync_service,
+            exploration_service=exploration_service,
+            itinerary_service=itinerary_service,
+            finance_service=finance_service,
+        )
+        tok = _make_token(
+            ec_priv,
+            issuer=jwks_server.issuer,
+            sub="sub-ccy-trav",
+            now=now,
+            session_id="sess-ccy-trav",
+        )
+        trip_std_id = uuid4()
+        route_std_id = uuid4()
+        trip_known_id = uuid4()
+        route_known_id = uuid4()
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            assert (
+                await client.post(
+                    "/api/v1/account/bootstrap",
+                    json={"display_name": "Currency Guard", "preferred_currency": "USD"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).status_code == 201
+
+            # 1. Brand-new unpriced EXPLORING trip allows base_currency change on v1 & v2.
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="ct-trip-1",
+                    command_type="trip.create",
+                    entity_id=trip_std_id,
+                    now=now,
+                    protocol_version=1,
+                    payload={
+                        "title": "Currency & Travelers",
+                        "destination_summary": "Paris",
+                        "expected_travelers": 2,
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="ct-ccy-ok-v1",
+                    command_type="trip.update",
+                    entity_id=trip_std_id,
+                    base_version=1,
+                    now=now,
+                    protocol_version=1,
+                    payload={"base_currency": "EUR"},
+                )
+            ).status_code == 200
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="ct-ccy-ok-v2",
+                    command_type="trip.update",
+                    entity_id=trip_std_id,
+                    base_version=2,
+                    now=now,
+                    protocol_version=2,
+                    payload={"base_currency": "USD"},
+                )
+            ).status_code == 200
+
+            # 2. Add priced CandidateRoute with 4 travelers (vs Trip's 2 travelers) & FX cost line.
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="ct-route-std",
+                    command_type="route.create",
+                    entity_id=route_std_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_std_id),
+                        "title": "Group of 4",
+                        "total_days": 3,
+                        "expected_travelers": 4,
+                        "start_boundary": {
+                            "location_code": "JFK",
+                            "country_code": "US",
+                            "timezone": "America/New_York",
+                        },
+                        "end_boundary": {
+                            "location_code": "JFK",
+                            "country_code": "US",
+                            "timezone": "America/New_York",
+                        },
+                        "main_stops": [
+                            {
+                                "stop_key": "s-par",
+                                "city_code": "PAR",
+                                "country_code": "FR",
+                                "timezone": "Europe/Paris",
+                                "nights": 2,
+                                "estimated_minor": "50000",
+                            }
+                        ],
+                        "day_budget_contexts": [[1, "s-par"], [2, "s-par"], [3, "s-par"]],
+                        "cost_lines": [
+                            {
+                                "line_key": "cl-ins",
+                                "level": "TRIP_LEVEL",
+                                "source_ref_id": str(trip_std_id),
+                                "category": "INSURANCE",
+                                "unit_basis": "GROUP_FLAT",
+                                "unit_amount_minor": "10000",
+                                "unit_currency": "USD",
+                                "fx_snapshot": {
+                                    "snapshot_key": "fx-usd-id-ct",
+                                    "base_currency": "USD",
+                                    "quote_currency": "USD",
+                                    "rate": "1",
+                                    "source_type": "PROVIDER_REFERENCE",
+                                    "source_ref": "identity",
+                                    "observed_at_utc": now.isoformat(),
+                                },
+                            }
+                        ],
+                    },
+                )
+            ).status_code == 201
+
+            # P2 #3 repro: base_currency USD -> EUR MUST fail 422 on BOTH v1 AND v2!
+            for proto in (1, 2):
+                r_bad_ccy = await _post_cmd(
+                    client,
+                    tok,
+                    op_id=f"ct-ccy-blocked-route-v{proto}",
+                    command_type="trip.update",
+                    entity_id=trip_std_id,
+                    base_version=3,
+                    now=now,
+                    protocol_version=proto,
+                    payload={"base_currency": "EUR"},
+                )
+                assert r_bad_ccy.status_code == 422
+                assert (
+                    "BASE_CURRENCY_CHANGE_BLOCKED_BY_PRICED_ROUTES"
+                    in r_bad_ccy.json()["blocking_reasons"]
+                )
+
+            # P2 #4 repro (standard finalize): Trip MUST adopt route's expected_travelers=4!
+            r_fin = await _post_cmd(
+                client,
+                tok,
+                op_id="ct-fin-std",
+                command_type="trip.finalize_route",
+                entity_id=trip_std_id,
+                base_version=3,
+                now=now,
+                payload={"candidate_route_id": str(route_std_id)},
+            )
+            assert r_fin.status_code == 200
+            assert r_fin.json()["server_trip"]["expected_travelers"] == 4
+            assert len([m for m in store.memberships.values() if m.trip_id == trip_std_id]) == 1
+            r_plan = await client.get(
+                f"/api/v1/trips/{trip_std_id}/plan",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_plan.json()["expected_travelers"] == 4
+
+            # Return to Exploring -> retained plan/budget still blocks base_currency on v1 & v2!
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="ct-ret-std",
+                    command_type="trip.return_to_exploring",
+                    entity_id=trip_std_id,
+                    base_version=4,
+                    now=now,
+                    payload={"new_route_id": str(uuid4())},
+                )
+            ).status_code == 200
+            for proto in (1, 2):
+                r_bad_ret = await _post_cmd(
+                    client,
+                    tok,
+                    op_id=f"ct-ccy-blocked-ret-v{proto}",
+                    command_type="trip.update",
+                    entity_id=trip_std_id,
+                    base_version=5,
+                    now=now,
+                    protocol_version=proto,
+                    payload={"base_currency": "EUR"},
+                )
+                assert r_bad_ret.status_code == 422
+                assert (
+                    "BASE_CURRENCY_CHANGE_BLOCKED_BY_EXISTING_BUDGET"
+                    in r_bad_ret.json()["blocking_reasons"]
+                )
+            # Subsequent route reads continue succeeding cleanly with zero FX_QUOTE_MISMATCH!
+            assert (
+                await client.get(
+                    f"/api/v1/trips/{trip_std_id}/routes",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).status_code == 200
+
+            # P2 #4 repro (known-route shortcut EC-01.1): Trip adopts expected_travelers=5!
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="ct-trip-known",
+                    command_type="trip.create",
+                    entity_id=trip_known_id,
+                    now=now,
+                    payload={
+                        "title": "Known Shortcut 5",
+                        "destination_summary": "Seoul",
+                        "expected_travelers": 2,
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="ct-route-known",
+                    command_type="route.create",
+                    entity_id=route_known_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_known_id),
+                        "title": "Seoul 5 Travelers",
+                        "total_days": 3,
+                        "expected_travelers": 5,
+                        "main_stops": [
+                            {
+                                "stop_key": "s-sel",
+                                "city_code": "SEL",
+                                "country_code": "KR",
+                                "timezone": "Asia/Seoul",
+                                "nights": 2,
+                            }
+                        ],
+                    },
+                )
+            ).status_code == 201
+            r_known = await _post_cmd(
+                client,
+                tok,
+                op_id="ct-start-known",
+                command_type="trip.start_known_route",
+                entity_id=trip_known_id,
+                base_version=1,
+                now=now,
+                payload={"candidate_route_id": str(route_known_id)},
+            )
+            assert r_known.status_code == 200
+            assert r_known.json()["server_trip"]["expected_travelers"] == 5
+            assert len([m for m in store.memberships.values() if m.trip_id == trip_known_id]) == 1
+
+            # Returning an incomplete known-route trip to Exploring and adding only a TRIP_LEVEL
+            # cost line MUST still enforce standard completeness (cannot bypass 422 via cost edit).
+            known_mirror_id = uuid4()
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="ct-known-ret",
+                    command_type="trip.return_to_exploring",
+                    entity_id=trip_known_id,
+                    base_version=2,
+                    now=now,
+                    payload={"new_route_id": str(known_mirror_id)},
+                )
+            ).status_code == 200
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="ct-known-ins",
+                    command_type="route.cost_line.upsert",
+                    entity_id=known_mirror_id,
+                    base_version=1,
+                    now=now,
+                    payload={
+                        "line_key": "cl-known-ins",
+                        "level": "TRIP_LEVEL",
+                        "source_ref_id": str(trip_known_id),
+                        "category": "INSURANCE",
+                        "unit_basis": "GROUP_FLAT",
+                        "unit_amount_minor": "500",
+                        "unit_currency": "USD",
+                        "fx_snapshot": {
+                            "snapshot_key": "fx-usd-id-known",
+                            "base_currency": "USD",
+                            "quote_currency": "USD",
+                            "rate": "1",
+                            "source_type": "PROVIDER_REFERENCE",
+                            "source_ref": "identity",
+                            "observed_at_utc": now.isoformat(),
+                        },
+                    },
+                )
+            ).status_code == 200
+            r_known_incomp = await _post_cmd(
+                client,
+                tok,
+                op_id="ct-known-fin-incomp",
+                command_type="trip.finalize_route",
+                entity_id=trip_known_id,
+                base_version=3,
+                now=now,
+                payload={"candidate_route_id": str(known_mirror_id)},
+            )
+            assert r_known_incomp.status_code == 422
+            assert "MISSING_START_BOUNDARY" in r_known_incomp.json()["blocking_reasons"]

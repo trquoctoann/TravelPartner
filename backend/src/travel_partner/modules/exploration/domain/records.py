@@ -425,28 +425,52 @@ class StoredCandidateRoute:
     day_trips: tuple[StoredCandidateDayTrip, ...] = ()
     cost_lines: tuple[StoredRouteCostLine, ...] = ()
 
+    def explicit_covered_scopes(self) -> tuple[set[str], set[str], set[str], set[str]]:
+        """Return (stops, overlaps, transits, day_trips) explicitly covered by cost_lines."""
+        covered_stops: set[str] = set()
+        covered_overlaps: set[str] = set()
+        covered_transits: set[str] = set()
+        covered_day_trips: set[str] = set()
+        for line in self.cost_lines:
+            if line.level == "DESTINATION_MAIN_STOP":
+                if line.category == "OVERLAP_LODGING":
+                    covered_overlaps.add(line.source_ref_id)
+                else:
+                    covered_stops.add(line.source_ref_id)
+            elif line.level == "INTERNAL_TRANSIT":
+                covered_transits.add(line.source_ref_id)
+            elif line.level == "DESTINATION_DAY_TRIP":
+                covered_day_trips.add(line.source_ref_id)
+        return covered_stops, covered_overlaps, covered_transits, covered_day_trips
+
     def to_cost_input(self, *, trip_currency: str) -> CandidateRouteCostInput:
-        """Build 4-level CandidateRouteCostInput from cost lines or stop/transit totals."""
+        """Build 4-level CandidateRouteCostInput preserving uncovered aggregate estimates."""
         ordered_lines = sorted(self.cost_lines, key=lambda line: line.line_key)
-        if ordered_lines:
-            return CandidateRouteCostInput(
-                route_id=str(self.id),
-                trip_currency=trip_currency,
-                travelers=self.expected_travelers,
-                total_days=self.total_days,
-                lines=tuple(line.to_domain_input() for line in ordered_lines),
-            )
+        lines: list[RouteCostLineInput] = [line.to_domain_input() for line in ordered_lines]
+        used_ids: set[str] = {line.line_key for line in ordered_lines}
+
+        def _alloc_synth_id(base: str) -> str:
+            candidate = base
+            suffix = 1
+            while candidate in used_ids:
+                suffix += 1
+                candidate = f"{base}-{suffix}"
+            used_ids.add(candidate)
+            return candidate
+
+        covered_stops, covered_overlaps, covered_transits, covered_day_trips = (
+            self.explicit_covered_scopes()
+        )
         identity_fx = FxRateSnapshot.identity(
             trip_currency,
             observed_at_utc=format_utc_iso(self.updated_at),
             snapshot_id=f"fx-identity-{trip_currency.lower()}",
         )
-        synth_lines: list[RouteCostLineInput] = []
         for stop in sorted(self.main_stops, key=lambda s: s.position):
-            if stop.estimated_minor is not None:
-                synth_lines.append(
+            if stop.estimated_minor is not None and stop.stop_key not in covered_stops:
+                lines.append(
                     RouteCostLineInput(
-                        line_id=f"synth-stop-{stop.stop_key}",
+                        line_id=_alloc_synth_id(f"__agg_stop_{stop.stop_key}"),
                         level="DESTINATION_MAIN_STOP",
                         source_ref_id=stop.stop_key,
                         category="LODGING",
@@ -459,10 +483,10 @@ class StoredCandidateRoute:
                         fx_snapshot=identity_fx,
                     )
                 )
-            if stop.overlap_lodging_minor > 0:
-                synth_lines.append(
+            if stop.overlap_lodging_minor > 0 and stop.stop_key not in covered_overlaps:
+                lines.append(
                     RouteCostLineInput(
-                        line_id=f"synth-overlap-{stop.stop_key}",
+                        line_id=_alloc_synth_id(f"__agg_overlap_{stop.stop_key}"),
                         level="DESTINATION_MAIN_STOP",
                         source_ref_id=stop.stop_key,
                         category="OVERLAP_LODGING",
@@ -476,16 +500,20 @@ class StoredCandidateRoute:
                     )
                 )
         for tr in sorted(self.transits, key=lambda t: t.position):
-            if tr.estimated_minor is not None or tr.included_in_main_ticket:
-                synth_lines.append(
+            if (
+                tr.estimated_minor is not None or tr.included_in_main_ticket
+            ) and tr.transit_key not in covered_transits:
+                lines.append(
                     RouteCostLineInput(
-                        line_id=f"synth-transit-{tr.transit_key}",
+                        line_id=_alloc_synth_id(f"__agg_transit_{tr.transit_key}"),
                         level="INTERNAL_TRANSIT",
                         source_ref_id=tr.transit_key,
                         category="INTER_LEG_TRANSIT",
                         unit_basis="GROUP_FLAT",
                         unit_amount=Money(
-                            amount_minor=tr.estimated_minor or 0,
+                            amount_minor=0
+                            if tr.included_in_main_ticket
+                            else (tr.estimated_minor or 0),
                             currency=trip_currency,
                             currency_registry_version=CURRENCY_REGISTRY_VERSION,
                         ),
@@ -494,10 +522,10 @@ class StoredCandidateRoute:
                     )
                 )
         for dt in sorted(self.day_trips, key=lambda d: d.day_trip_key):
-            if dt.estimated_minor is not None:
-                synth_lines.append(
+            if dt.estimated_minor is not None and dt.day_trip_key not in covered_day_trips:
+                lines.append(
                     RouteCostLineInput(
-                        line_id=f"synth-daytrip-{dt.day_trip_key}",
+                        line_id=_alloc_synth_id(f"__agg_daytrip_{dt.day_trip_key}"),
                         level="DESTINATION_DAY_TRIP",
                         source_ref_id=dt.day_trip_key,
                         category="SIGHTSEEING",
@@ -515,23 +543,32 @@ class StoredCandidateRoute:
             trip_currency=trip_currency,
             travelers=self.expected_travelers,
             total_days=self.total_days,
-            lines=tuple(synth_lines),
+            lines=tuple(lines),
         )
 
     def rollup_cost(self, *, trip_currency: str) -> RouteCostRollupResult:
         return rollup_candidate_route_cost(self.to_cost_input(trip_currency=trip_currency))
 
     def to_domain(self, *, trip_currency: str | None = None) -> CandidateRoute:
-        """Convert to CandidateRoute domain aggregate, hydrating missing estimates."""
+        """Convert to CandidateRoute domain aggregate, honoring explicit cost-line overrides."""
         stop_line_totals: dict[str, int] = {}
         transit_line_totals: dict[str, int] = {}
         transit_line_included: set[str] = set()
         day_trip_line_totals: dict[str, int] = {}
 
         if self.cost_lines and trip_currency is not None:
-            rollup = self.rollup_cost(trip_currency=trip_currency)
-            for rolled in rollup.lines:
-                if rolled.level == "DESTINATION_MAIN_STOP":
+            ordered_lines = sorted(self.cost_lines, key=lambda line: line.line_key)
+            explicit_rollup = rollup_candidate_route_cost(
+                CandidateRouteCostInput(
+                    route_id=str(self.id),
+                    trip_currency=trip_currency,
+                    travelers=self.expected_travelers,
+                    total_days=self.total_days,
+                    lines=tuple(line.to_domain_input() for line in ordered_lines),
+                )
+            )
+            for rolled in explicit_rollup.lines:
+                if rolled.level == "DESTINATION_MAIN_STOP" and rolled.category != "OVERLAP_LODGING":
                     stop_line_totals[rolled.source_ref_id] = (
                         stop_line_totals.get(rolled.source_ref_id, 0)
                         + rolled.converted_trip_total.amount_minor
@@ -566,11 +603,7 @@ class StoredCandidateRoute:
                     country_code=s.country_code,
                     timezone=s.timezone,
                     nights=s.nights,
-                    estimated_minor=(
-                        s.estimated_minor
-                        if s.estimated_minor is not None
-                        else stop_line_totals.get(s.stop_key)
-                    ),
+                    estimated_minor=stop_line_totals.get(s.stop_key, s.estimated_minor),
                     overlap_lodging_minor=s.overlap_lodging_minor,
                 )
                 for s in ordered_stops
@@ -584,15 +617,20 @@ class StoredCandidateRoute:
                     options=t.options,
                     selected_option_id=t.selected_option_id,
                     estimated_minor=(
-                        t.estimated_minor
-                        if t.estimated_minor is not None
-                        else transit_line_totals.get(t.transit_key)
+                        0
+                        if t.transit_key in transit_line_included
+                        else transit_line_totals.get(t.transit_key, t.estimated_minor)
                     ),
                     estimated_duration_minutes=t.estimated_duration_minutes,
                     overnight_kind=t.overnight_kind,
                     overnight_nights=t.overnight_nights,
                     included_in_main_ticket=(
-                        t.included_in_main_ticket or t.transit_key in transit_line_included
+                        t.transit_key in transit_line_included
+                        if (
+                            t.transit_key in transit_line_included
+                            or t.transit_key in transit_line_totals
+                        )
+                        else t.included_in_main_ticket
                     ),
                 )
                 for t in ordered_transits
@@ -603,11 +641,7 @@ class StoredCandidateRoute:
                     base_stop_id=d.base_stop_key,
                     city_code=d.city_code,
                     country_code=d.country_code,
-                    estimated_minor=(
-                        d.estimated_minor
-                        if d.estimated_minor is not None
-                        else day_trip_line_totals.get(d.day_trip_key)
-                    ),
+                    estimated_minor=day_trip_line_totals.get(d.day_trip_key, d.estimated_minor),
                     notes=d.notes,
                 )
                 for d in ordered_dts
