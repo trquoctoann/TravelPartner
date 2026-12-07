@@ -1417,6 +1417,43 @@ def upgrade() -> None:
         sa.Column("level", sa.String(length=32), nullable=False),
         sa.Column("source_ref_id", sa.String(length=64), nullable=False),
         sa.Column("category", sa.String(length=32), nullable=False),
+        sa.Column(
+            "unit_basis",
+            sa.String(length=32),
+            server_default=sa.text("'GROUP_FLAT'"),
+            nullable=False,
+        ),
+        sa.Column("unit_amount_minor", sa.BigInteger(), nullable=False),
+        sa.Column(
+            "days_applied",
+            sa.SmallInteger(),
+            server_default=sa.text("1"),
+            nullable=False,
+        ),
+        sa.Column(
+            "nights_applied",
+            sa.SmallInteger(),
+            server_default=sa.text("0"),
+            nullable=False,
+        ),
+        sa.Column(
+            "room_capacity",
+            sa.SmallInteger(),
+            server_default=sa.text("2"),
+            nullable=False,
+        ),
+        sa.Column(
+            "vehicle_capacity",
+            sa.SmallInteger(),
+            server_default=sa.text("4"),
+            nullable=False,
+        ),
+        sa.Column(
+            "trips_count",
+            sa.SmallInteger(),
+            server_default=sa.text("1"),
+            nullable=False,
+        ),
         sa.Column("source_amount_minor", sa.BigInteger(), nullable=False),
         sa.Column("source_currency", sa.CHAR(length=3), nullable=False),
         sa.Column("converted_trip_minor", sa.BigInteger(), nullable=False),
@@ -1430,6 +1467,13 @@ def upgrade() -> None:
         sa.Column("fx_snapshot_id", sa.Uuid(), nullable=False),
         sa.Column(
             "included_in_main_ticket",
+            sa.Boolean(),
+            server_default=sa.text("false"),
+            nullable=False,
+        ),
+        sa.Column("country_code", sa.CHAR(length=2), nullable=True),
+        sa.Column(
+            "is_reentry_surcharge",
             sa.Boolean(),
             server_default=sa.text("false"),
             nullable=False,
@@ -1475,6 +1519,34 @@ def upgrade() -> None:
             name=op.f("ck_budget_estimate_items_category_valid"),
         ),
         sa.CheckConstraint(
+            f"unit_basis IN ({_UNIT_BASES_SQL})",
+            name=op.f("ck_budget_estimate_items_unit_basis_valid"),
+        ),
+        sa.CheckConstraint(
+            "unit_amount_minor >= 0",
+            name=op.f("ck_budget_estimate_items_unit_amount_non_negative"),
+        ),
+        sa.CheckConstraint(
+            "days_applied >= 1",
+            name=op.f("ck_budget_estimate_items_days_applied_positive"),
+        ),
+        sa.CheckConstraint(
+            "nights_applied >= 0",
+            name=op.f("ck_budget_estimate_items_nights_applied_non_negative"),
+        ),
+        sa.CheckConstraint(
+            "room_capacity >= 1",
+            name=op.f("ck_budget_estimate_items_room_capacity_positive"),
+        ),
+        sa.CheckConstraint(
+            "vehicle_capacity >= 1",
+            name=op.f("ck_budget_estimate_items_vehicle_capacity_positive"),
+        ),
+        sa.CheckConstraint(
+            "trips_count >= 1",
+            name=op.f("ck_budget_estimate_items_trips_count_positive"),
+        ),
+        sa.CheckConstraint(
             "source_amount_minor >= 0",
             name=op.f("ck_budget_estimate_items_source_amount_non_negative"),
         ),
@@ -1489,6 +1561,14 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "trip_currency ~ '^[A-Z]{3}$'",
             name=op.f("ck_budget_estimate_items_trip_currency_upper"),
+        ),
+        sa.CheckConstraint(
+            "country_code IS NULL OR country_code ~ '^[A-Z]{2}$'",
+            name=op.f("ck_budget_estimate_items_country_code_upper"),
+        ),
+        sa.CheckConstraint(
+            "level <> 'COUNTRY_VISA' OR country_code IS NOT NULL",
+            name=op.f("ck_budget_estimate_items_visa_country_required"),
         ),
         sa.ForeignKeyConstraint(
             ["budget_state_id"],

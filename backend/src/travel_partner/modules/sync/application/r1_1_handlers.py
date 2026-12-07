@@ -1399,6 +1399,8 @@ def validate_and_canonicalize_r1_1_command(
                 "fx_snapshot_id",
                 "fx_snapshot",
                 "included_in_main_ticket",
+                "country_code",
+                "is_reentry_surcharge",
                 "is_active",
                 "reason",
                 "notes",
@@ -1438,6 +1440,15 @@ def validate_and_canonicalize_r1_1_command(
     incl = raw_payload.get("included_in_main_ticket", False)
     if not isinstance(incl, bool):
         raise _val_err("body.payload.included_in_main_ticket", "bool_type", "Expected boolean.")
+    country_raw = raw_payload.get("country_code")
+    country_code = (
+        _parse_country_code(country_raw, "body.payload.country_code")
+        if country_raw is not None
+        else None
+    )
+    reentry_raw = raw_payload.get("is_reentry_surcharge")
+    if reentry_raw is not None and not isinstance(reentry_raw, bool):
+        raise _val_err("body.payload.is_reentry_surcharge", "bool_type", "Expected boolean.")
     is_active = raw_payload.get("is_active", True)
     if not isinstance(is_active, bool):
         raise _val_err("body.payload.is_active", "bool_type", "Expected boolean.")
@@ -1469,6 +1480,8 @@ def validate_and_canonicalize_r1_1_command(
             else None
         ),
         "included_in_main_ticket": incl,
+        "country_code": country_code,
+        "is_reentry_surcharge": reentry_raw,
         "is_active": is_active,
         "reason": reason,
         "notes": _parse_notes_str(raw_payload.get("notes"), "body.payload.notes", max_len=1000),
@@ -1705,11 +1718,20 @@ def _budget_projection_signature(
                 item.level,
                 item.source_ref_id,
                 item.category,
+                item.unit_basis,
+                item.unit_amount_minor,
+                item.days_applied,
+                item.nights_applied,
+                item.room_capacity,
+                item.vehicle_capacity,
+                item.trips_count,
                 item.source_amount_minor,
                 item.source_currency,
                 item.converted_trip_minor,
                 str(item.fx_snapshot_id),
                 item.included_in_main_ticket,
+                item.country_code,
+                item.is_reentry_surcharge,
                 item.notes,
             )
             for item in estimates
@@ -1792,6 +1814,13 @@ async def _build_estimate_items_for_route(
                     level=src_line.level,
                     source_ref_id=_remap_source_ref(src_line.level, src_line.source_ref_id),
                     category=src_line.category,
+                    unit_basis=src_line.unit_basis,
+                    unit_amount_minor=src_line.unit_amount_minor,
+                    days_applied=src_line.days_applied,
+                    nights_applied=src_line.nights_applied,
+                    room_capacity=src_line.room_capacity,
+                    vehicle_capacity=src_line.vehicle_capacity,
+                    trips_count=src_line.trips_count,
                     source_amount_minor=rolled.source_total.amount_minor,
                     source_currency=rolled.source_total.currency,
                     converted_trip_minor=rolled.converted_trip_total.amount_minor,
@@ -1800,6 +1829,8 @@ async def _build_estimate_items_for_route(
                     fx_snapshot_id=src_line.fx_snapshot_id,
                     fx_snapshot=src_line.fx_snapshot,
                     included_in_main_ticket=src_line.included_in_main_ticket,
+                    country_code=src_line.country_code,
+                    is_reentry_surcharge=src_line.is_reentry_surcharge,
                     is_active=True,
                     notes=src_line.notes,
                     created_at=now,
@@ -1844,6 +1875,13 @@ async def _build_estimate_items_for_route(
                     level="DESTINATION_MAIN_STOP",
                     source_ref_id=leg_ref,
                     category="LODGING",
+                    unit_basis="GROUP_FLAT",
+                    unit_amount_minor=stop.estimated_minor,
+                    days_applied=1,
+                    nights_applied=0,
+                    room_capacity=2,
+                    vehicle_capacity=4,
+                    trips_count=1,
                     source_amount_minor=stop.estimated_minor,
                     source_currency=trip.base_currency,
                     converted_trip_minor=stop.estimated_minor,
@@ -1852,6 +1890,8 @@ async def _build_estimate_items_for_route(
                     fx_snapshot_id=identity_fx.id,
                     fx_snapshot=identity_fx,
                     included_in_main_ticket=False,
+                    country_code=None,
+                    is_reentry_surcharge=False,
                     is_active=True,
                     notes="",
                     created_at=now,
@@ -1870,6 +1910,13 @@ async def _build_estimate_items_for_route(
                     level="DESTINATION_MAIN_STOP",
                     source_ref_id=leg_ref,
                     category="OVERLAP_LODGING",
+                    unit_basis="GROUP_FLAT",
+                    unit_amount_minor=stop.overlap_lodging_minor,
+                    days_applied=1,
+                    nights_applied=0,
+                    room_capacity=2,
+                    vehicle_capacity=4,
+                    trips_count=1,
                     source_amount_minor=stop.overlap_lodging_minor,
                     source_currency=trip.base_currency,
                     converted_trip_minor=stop.overlap_lodging_minor,
@@ -1878,6 +1925,8 @@ async def _build_estimate_items_for_route(
                     fx_snapshot_id=identity_fx.id,
                     fx_snapshot=identity_fx,
                     included_in_main_ticket=False,
+                    country_code=None,
+                    is_reentry_surcharge=False,
                     is_active=True,
                     notes="",
                     created_at=now,
@@ -1901,6 +1950,13 @@ async def _build_estimate_items_for_route(
                     level="INTERNAL_TRANSIT",
                     source_ref_id=tr_ref,
                     category="INTER_LEG_TRANSIT",
+                    unit_basis="GROUP_FLAT",
+                    unit_amount_minor=amt,
+                    days_applied=1,
+                    nights_applied=0,
+                    room_capacity=2,
+                    vehicle_capacity=4,
+                    trips_count=1,
                     source_amount_minor=amt,
                     source_currency=trip.base_currency,
                     converted_trip_minor=amt,
@@ -1909,6 +1965,8 @@ async def _build_estimate_items_for_route(
                     fx_snapshot_id=identity_fx.id,
                     fx_snapshot=identity_fx,
                     included_in_main_ticket=tr.included_in_main_ticket,
+                    country_code=None,
+                    is_reentry_surcharge=False,
                     is_active=True,
                     notes="",
                     created_at=now,
@@ -1929,6 +1987,13 @@ async def _build_estimate_items_for_route(
                     level="DESTINATION_DAY_TRIP",
                     source_ref_id=dt_ref,
                     category="SIGHTSEEING",
+                    unit_basis="GROUP_FLAT",
+                    unit_amount_minor=dt.estimated_minor,
+                    days_applied=1,
+                    nights_applied=0,
+                    room_capacity=2,
+                    vehicle_capacity=4,
+                    trips_count=1,
                     source_amount_minor=dt.estimated_minor,
                     source_currency=trip.base_currency,
                     converted_trip_minor=dt.estimated_minor,
@@ -1937,6 +2002,8 @@ async def _build_estimate_items_for_route(
                     fx_snapshot_id=identity_fx.id,
                     fx_snapshot=identity_fx,
                     included_in_main_ticket=False,
+                    country_code=None,
+                    is_reentry_surcharge=False,
                     is_active=True,
                     notes="",
                     created_at=now,
@@ -1995,13 +2062,13 @@ def _project_budget_cost_lines_for_mirror(
         elif est.level == "DESTINATION_DAY_TRIP":
             dt_counts[ref] = dt_counts.get(ref, 0) + 1
 
-    leg_country_codes = tuple(dict.fromkeys(leg.country_code for leg in existing_plan.legs))
-    seen_visa_countries: set[str] = set()
     projected_lines: list[StoredRouteCostLine] = []
     for est in sorted(active_estimates, key=lambda e: e.estimate_key):
         mapped_ref = _map_ref(est)
         is_identity_same_ccy = (
-            est.source_currency == existing_budget.trip_currency
+            est.unit_basis == "GROUP_FLAT"
+            and est.unit_amount_minor == est.source_amount_minor
+            and est.source_currency == existing_budget.trip_currency
             and est.fx_snapshot.base_currency == existing_budget.trip_currency
             and est.fx_snapshot.quote_currency == existing_budget.trip_currency
             and est.fx_snapshot.rate == "1"
@@ -2053,20 +2120,6 @@ def _project_budget_cost_lines_for_mirror(
         ):
             continue
 
-        country_code: str | None = None
-        is_reentry_surcharge = False
-        if est.level == "COUNTRY_VISA":
-            if len(mapped_ref) == 2 and mapped_ref.isalpha():
-                country_code = mapped_ref.upper()
-            else:
-                upper_ref = mapped_ref.upper()
-                country_code = next(
-                    (cc for cc in leg_country_codes if cc in upper_ref),
-                    leg_country_codes[0] if leg_country_codes else "ZZ",
-                )
-            is_reentry_surcharge = country_code in seen_visa_countries
-            seen_visa_countries.add(country_code)
-
         projected_lines.append(
             StoredRouteCostLine(
                 id=uuid4(),
@@ -2075,20 +2128,20 @@ def _project_budget_cost_lines_for_mirror(
                 level=est.level,
                 source_ref_id=mapped_ref,
                 category=est.category,
-                unit_basis="GROUP_FLAT",
-                unit_amount_minor=est.source_amount_minor,
+                unit_basis=est.unit_basis,
+                unit_amount_minor=est.unit_amount_minor,
                 unit_currency=est.source_currency,
                 currency_registry_version=est.currency_registry_version,
                 fx_snapshot_id=est.fx_snapshot_id,
                 fx_snapshot=est.fx_snapshot,
-                days_applied=1,
-                nights_applied=0,
-                room_capacity=2,
-                vehicle_capacity=4,
-                trips_count=1,
+                days_applied=est.days_applied,
+                nights_applied=est.nights_applied,
+                room_capacity=est.room_capacity,
+                vehicle_capacity=est.vehicle_capacity,
+                trips_count=est.trips_count,
                 included_in_main_ticket=est.included_in_main_ticket,
-                country_code=country_code,
-                is_reentry_surcharge=is_reentry_surcharge,
+                country_code=est.country_code,
+                is_reentry_surcharge=est.is_reentry_surcharge,
                 notes=est.notes,
             )
         )
@@ -3331,13 +3384,13 @@ async def execute_r1_1_sync_command(
             budget_state_id=budget_uuid,
             now=now,
         )
-        budget_changed = (
-            existing_budget is None
-            or _budget_projection_signature(estimate_items)
-            != _budget_projection_signature(existing_budget.estimates)
-            or (plan_changed and existing_budget.initial_target_budget_status == "UNSET")
-        )
-        is_exact_restore = (not plan_changed) and (not budget_changed)
+        estimates_changed = existing_budget is None or _budget_projection_signature(
+            estimate_items
+        ) != _budget_projection_signature(existing_budget.estimates)
+        # BR-01.9: Any plan/assumption change (travelers, dates/duration, structure) OR estimate
+        # change creates a new forecast revision while keeping an already-SET baseline immutable.
+        budget_changed = existing_budget is None or plan_changed or estimates_changed
+        is_exact_restore = (not plan_changed) and (not estimates_changed)
 
         # If costs changed while structure matched an existing plan (e.g. an UNSET known-route
         # mirror with a newly added cost line), enforce standard completeness before finalizing.
@@ -4232,7 +4285,40 @@ async def execute_r1_1_sync_command(
         ) from exc
 
     est_key = str(canonical_payload["estimate_key"])
+    est_level = cast(CostLevel, canonical_payload["level"])
+    est_source_ref = str(canonical_payload["source_ref_id"])
     existing_est = next((e for e in budget.estimates if e.estimate_key == est_key), None)
+    est_country_code: str | None = canonical_payload["country_code"]
+    reentry_override: bool | None = canonical_payload["is_reentry_surcharge"]
+    if est_level == "COUNTRY_VISA":
+        if est_country_code is None:
+            if (
+                existing_est is not None
+                and existing_est.level == "COUNTRY_VISA"
+                and existing_est.country_code is not None
+            ):
+                est_country_code = existing_est.country_code
+            elif len(est_source_ref) == 2 and est_source_ref.isalpha():
+                est_country_code = est_source_ref.upper()
+            else:
+                raise _val_err(
+                    "body.payload.country_code",
+                    "value_error",
+                    "COUNTRY_VISA estimate requires an explicit ISO-2 country_code.",
+                    blocking_reasons=["MISSING_VISA_COUNTRY_CODE"],
+                )
+        est_is_reentry = (
+            reentry_override
+            if reentry_override is not None
+            else (
+                existing_est.is_reentry_surcharge
+                if existing_est is not None and existing_est.level == "COUNTRY_VISA"
+                else False
+            )
+        )
+    else:
+        est_is_reentry = bool(reentry_override) if reentry_override is not None else False
+
     new_estimate_item = StoredBudgetEstimateItem(
         id=existing_est.id if existing_est is not None else uuid4(),
         budget_state_id=budget.id,
@@ -4240,9 +4326,16 @@ async def execute_r1_1_sync_command(
         scope_id=trip.scope_id,
         owner_account_id=trip.owner_account_id,
         estimate_key=est_key,
-        level=cast(CostLevel, canonical_payload["level"]),
-        source_ref_id=str(canonical_payload["source_ref_id"]),
+        level=est_level,
+        source_ref_id=est_source_ref,
         category=cast(CostCategory, canonical_payload["category"]),
+        unit_basis="GROUP_FLAT",
+        unit_amount_minor=src_money.amount_minor,
+        days_applied=1,
+        nights_applied=0,
+        room_capacity=2,
+        vehicle_capacity=4,
+        trips_count=1,
         source_amount_minor=src_money.amount_minor,
         source_currency=src_money.currency,
         converted_trip_minor=converted.converted.amount_minor,
@@ -4251,6 +4344,8 @@ async def execute_r1_1_sync_command(
         fx_snapshot_id=fx_snap.id,
         fx_snapshot=fx_snap,
         included_in_main_ticket=bool(canonical_payload["included_in_main_ticket"]),
+        country_code=est_country_code,
+        is_reentry_surcharge=est_is_reentry,
         is_active=bool(canonical_payload["is_active"]),
         notes=str(canonical_payload["notes"]),
         created_at=existing_est.created_at if existing_est is not None else now,

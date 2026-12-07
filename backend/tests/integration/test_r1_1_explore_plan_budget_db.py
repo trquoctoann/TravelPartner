@@ -1207,3 +1207,347 @@ async def test_migration_0005_populated_downgrade_reconciles_v2_and_preserves_r1
     finally:
         _run_alembic(migrator_db_url, "upgrade", "head")
         await _cleanup_all_tables(migrator_db_url)
+
+
+async def test_r1_1_postgres_mirror_pricing_rules_visa_metadata_and_assumption_revision(
+    migrator_db_url: str,
+    app_db_url: str,
+) -> None:
+    """Real Postgres 17 check: budget_estimate_items pricing/visa columns + BR-01.9 revision."""
+    up = _run_alembic(migrator_db_url, "upgrade", "head")
+    assert up.returncode == 0, up.stderr
+    await _cleanup_all_tables(migrator_db_url)
+
+    now = datetime(2026, 12, 7, 19, 30, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+
+    try:
+        with _running_ec_jwks() as (jwks_server, ec_priv):
+            settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                auth_enabled=True,
+                auth_issuer=jwks_server.issuer,
+                auth_audience=("authenticated",),
+                auth_jwks_url=jwks_server.jwks_url,
+                auth_algorithms=(AuthAlgorithm.ES256,),
+            )
+            app = create_app(settings, clock=clock)
+            tok = _sign_es256(
+                ec_priv,
+                issuer=jwks_server.issuer,
+                subject="pg-mirror-meta",
+                session_id="sess-pg-mirror-meta",
+                iat=now,
+                exp=now + timedelta(hours=1),
+            )
+            trip_id = uuid4()
+            route_id = uuid4()
+            mirror_1_id = uuid4()
+            mirror_2_id = uuid4()
+            usd_fx = {
+                "snapshot_key": "fx-usd-pg-mirror",
+                "base_currency": "USD",
+                "quote_currency": "USD",
+                "rate": "1",
+                "source_type": "PROVIDER_REFERENCE",
+                "source_ref": "identity",
+                "observed_at_utc": now.isoformat(),
+            }
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                await _bootstrap_user(
+                    client,
+                    token=tok,
+                    device_id="dev-pg-mirror",
+                    display_name="PG Mirror",
+                    preferred_currency="USD",
+                )
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-mm-trip",
+                        command_type="trip.create",
+                        entity_id=trip_id,
+                        now=now,
+                        payload={
+                            "title": "PG Mirror Fidelity",
+                            "destination_summary": "Hanoi & Tokyo",
+                            "expected_travelers": 2,
+                        },
+                    )
+                ).status_code == 201
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-mm-route",
+                        command_type="route.create",
+                        entity_id=route_id,
+                        now=now,
+                        payload={
+                            "trip_id": str(trip_id),
+                            "title": "HAN(VN)->TYO(JP) Dynamic",
+                            "total_days": 4,
+                            "expected_travelers": 2,
+                            "start_boundary": {
+                                "location_code": "SGN",
+                                "country_code": "VN",
+                                "timezone": "Asia/Ho_Chi_Minh",
+                            },
+                            "end_boundary": {
+                                "location_code": "SGN",
+                                "country_code": "VN",
+                                "timezone": "Asia/Ho_Chi_Minh",
+                            },
+                            "main_stops": [
+                                {
+                                    "stop_key": "s-han",
+                                    "city_code": "HAN",
+                                    "country_code": "VN",
+                                    "timezone": "Asia/Ho_Chi_Minh",
+                                    "nights": 1,
+                                    "estimated_minor": "100",
+                                },
+                                {
+                                    "stop_key": "s-tyo",
+                                    "city_code": "TYO",
+                                    "country_code": "JP",
+                                    "timezone": "Asia/Tokyo",
+                                    "nights": 2,
+                                    "estimated_minor": "300",
+                                },
+                            ],
+                            "transits": [
+                                {
+                                    "transit_key": "t-han-tyo",
+                                    "from_stop_key": "s-han",
+                                    "to_stop_key": "s-tyo",
+                                    "status": "SPECIFIED",
+                                    "estimated_minor": "100",
+                                    "estimated_duration_minutes": 300,
+                                }
+                            ],
+                            "day_budget_contexts": [
+                                [1, "s-han"],
+                                [2, "s-tyo"],
+                                [3, "s-tyo"],
+                                [4, "s-tyo"],
+                            ],
+                            "cost_lines": [
+                                {
+                                    "line_key": "cl-ins-pp",
+                                    "level": "TRIP_LEVEL",
+                                    "source_ref_id": str(trip_id),
+                                    "category": "INSURANCE",
+                                    "unit_basis": "PER_PERSON",
+                                    "unit_amount_minor": "50",
+                                    "unit_currency": "USD",
+                                    "fx_snapshot": usd_fx,
+                                },
+                                {
+                                    "line_key": "cl-visa-jp",
+                                    "level": "COUNTRY_VISA",
+                                    "source_ref_id": "visa-item-1",
+                                    "category": "VISA_DOCS",
+                                    "unit_basis": "PER_PERSON",
+                                    "unit_amount_minor": "25",
+                                    "unit_currency": "USD",
+                                    "fx_snapshot": usd_fx,
+                                    "country_code": "JP",
+                                    "is_reentry_surcharge": False,
+                                },
+                            ],
+                        },
+                    )
+                ).status_code == 201
+
+                # 2 travelers: 100 + 300 + 100 + (50*2) + (25*2) = 650.
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-mm-fin-1",
+                        command_type="trip.finalize_route",
+                        entity_id=trip_id,
+                        base_version=1,
+                        now=now,
+                        payload={"candidate_route_id": str(route_id)},
+                    )
+                ).status_code == 200
+
+                # Return to Exploring -> persisted pricing & visa metadata survive verbatim!
+                r_ret1 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-mm-ret-1",
+                    command_type="trip.return_to_exploring",
+                    entity_id=trip_id,
+                    base_version=2,
+                    now=now,
+                    payload={"new_route_id": str(mirror_1_id)},
+                )
+                assert r_ret1.status_code == 200
+                m1_lines = {
+                    cl["line_key"]: cl
+                    for cl in r_ret1.json()["affected_entities"][1]["snapshot"]["cost_lines"]
+                }
+                assert m1_lines["cl-ins-pp"]["unit_basis"] == "PER_PERSON"
+                assert m1_lines["cl-ins-pp"]["unit_amount_minor"] == "50"
+                assert m1_lines["cl-visa-jp"]["country_code"] == "JP"
+                assert m1_lines["cl-visa-jp"]["is_reentry_surcharge"] is False
+
+                # Increase travelers 2 -> 4: 100 + 300 + 100 + (50*4) + (25*4) = 800.
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-mm-trav-4",
+                        command_type="route.update_meta",
+                        entity_id=mirror_1_id,
+                        base_version=1,
+                        now=now,
+                        payload={"expected_travelers": 4},
+                    )
+                ).status_code == 200
+                r_fin2 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-mm-fin-2",
+                    command_type="trip.finalize_route",
+                    entity_id=trip_id,
+                    base_version=3,
+                    now=now,
+                    payload={"candidate_route_id": str(mirror_1_id)},
+                )
+                assert r_fin2.status_code == 200
+                r_b2 = await client.get(
+                    f"/api/v1/trips/{trip_id}/budget",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert r_b2.json()["initial_target_baseline"]["amount_minor"] == "650"
+                assert r_b2.json()["current_forecast"]["total_minor"] == "800"
+                assert r_b2.json()["current_forecast"]["forecast_revision"] == 2
+
+                # Return again, change ONLY end_boundary (flat cost stays 800!) -> MUST create rev 3
+                # and include trip_budget in ACK while keeping baseline at 650!
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-mm-ret-2",
+                        command_type="trip.return_to_exploring",
+                        entity_id=trip_id,
+                        base_version=4,
+                        now=now,
+                        payload={"new_route_id": str(mirror_2_id)},
+                    )
+                ).status_code == 200
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-mm-boundary",
+                        command_type="route.update_meta",
+                        entity_id=mirror_2_id,
+                        base_version=1,
+                        now=now,
+                        payload={
+                            "end_boundary": {
+                                "location_code": "DAD",
+                                "country_code": "VN",
+                                "timezone": "Asia/Ho_Chi_Minh",
+                            }
+                        },
+                    )
+                ).status_code == 200
+                r_fin3 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-mm-fin-3",
+                    command_type="trip.finalize_route",
+                    entity_id=trip_id,
+                    base_version=5,
+                    now=now,
+                    payload={"candidate_route_id": str(mirror_2_id)},
+                )
+                assert r_fin3.status_code == 200
+                fin3_types = {e["entity_type"]: e for e in r_fin3.json()["affected_entities"]}
+                assert set(fin3_types) == {"trip", "trip_plan", "trip_budget"}
+                assert fin3_types["trip_plan"]["committed_version"] == 3
+                assert fin3_types["trip_budget"]["committed_version"] == 3
+
+                r_b3 = await client.get(
+                    f"/api/v1/trips/{trip_id}/budget",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert r_b3.json()["initial_target_baseline"]["amount_minor"] == "650"
+                assert r_b3.json()["current_forecast"]["total_minor"] == "800"
+                assert r_b3.json()["current_forecast"]["forecast_revision"] == 3
+                assert len(r_b3.json()["current_forecast"]["revision_history"]) == 3
+
+        # Verify Postgres DB CHECK constraint blocks COUNTRY_VISA estimate without country_code.
+        mig_engine = create_async_db_engine(
+            migrator_db_url,
+            pool_size=1,
+            max_overflow=0,
+            connect_timeout_seconds=3.0,
+        )
+        try:
+            async with mig_engine.begin() as conn:
+                budget_row = (
+                    await conn.execute(
+                        text(
+                            "SELECT id, scope_id, owner_account_id "
+                            "FROM public.trip_budget_states WHERE trip_id = :tid"
+                        ),
+                        {"tid": trip_id},
+                    )
+                ).one()
+                fx_row = (
+                    await conn.execute(
+                        text(
+                            "SELECT id FROM public.fx_rate_snapshots WHERE trip_id = :tid LIMIT 1"
+                        ),
+                        {"tid": trip_id},
+                    )
+                ).one()
+                with pytest.raises(IntegrityError):
+                    await conn.execute(
+                        text(
+                            """
+                            INSERT INTO public.budget_estimate_items (
+                                id, budget_state_id, trip_id, scope_id, owner_account_id,
+                                estimate_key, level, source_ref_id, category,
+                                unit_basis, unit_amount_minor,
+                                source_amount_minor, source_currency,
+                                converted_trip_minor, trip_currency,
+                                fx_snapshot_id, country_code
+                            ) VALUES (
+                                :id, :bid, :tid, :sid, :oid,
+                                'bad-visa', 'COUNTRY_VISA', 'visa-bad', 'VISA_DOCS',
+                                'GROUP_FLAT', 100, 100, 'USD', 100, 'USD', :fxid, NULL
+                            )
+                            """
+                        ),
+                        {
+                            "id": uuid4(),
+                            "bid": budget_row[0],
+                            "tid": trip_id,
+                            "sid": budget_row[1],
+                            "oid": budget_row[2],
+                            "fxid": fx_row[0],
+                        },
+                    )
+        finally:
+            await mig_engine.dispose()
+    finally:
+        await _cleanup_all_tables(migrator_db_url)

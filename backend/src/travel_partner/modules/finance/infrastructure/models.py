@@ -16,6 +16,7 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
+    SmallInteger,
     String,
     UniqueConstraint,
     Uuid,
@@ -31,6 +32,9 @@ _COST_LEVELS_SQL = (
 _COST_CATEGORIES_SQL = (
     "'MAIN_TICKET', 'LODGING', 'FOOD', 'LOCAL_TRANSIT', 'INTER_LEG_TRANSIT', "
     "'SIGHTSEEING', 'VISA_DOCS', 'INSURANCE', 'CONTINGENCY', 'OVERLAP_LODGING', 'OTHER'"
+)
+_UNIT_BASES_SQL = (
+    "'PER_PERSON', 'PER_PERSON_PER_DAY', 'PER_ROOM_PER_NIGHT', 'PER_VEHICLE_OR_TRIP', 'GROUP_FLAT'"
 )
 
 
@@ -223,10 +227,25 @@ class BudgetEstimateItemModel(Base):
         CheckConstraint(f"level IN ({_COST_LEVELS_SQL})", name="level_valid"),
         CheckConstraint("btrim(source_ref_id) <> ''", name="source_ref_non_blank"),
         CheckConstraint(f"category IN ({_COST_CATEGORIES_SQL})", name="category_valid"),
+        CheckConstraint(f"unit_basis IN ({_UNIT_BASES_SQL})", name="unit_basis_valid"),
+        CheckConstraint("unit_amount_minor >= 0", name="unit_amount_non_negative"),
+        CheckConstraint("days_applied >= 1", name="days_applied_positive"),
+        CheckConstraint("nights_applied >= 0", name="nights_applied_non_negative"),
+        CheckConstraint("room_capacity >= 1", name="room_capacity_positive"),
+        CheckConstraint("vehicle_capacity >= 1", name="vehicle_capacity_positive"),
+        CheckConstraint("trips_count >= 1", name="trips_count_positive"),
         CheckConstraint("source_amount_minor >= 0", name="source_amount_non_negative"),
         CheckConstraint("source_currency ~ '^[A-Z]{3}$'", name="source_currency_upper"),
         CheckConstraint("converted_trip_minor >= 0", name="converted_amount_non_negative"),
         CheckConstraint("trip_currency ~ '^[A-Z]{3}$'", name="trip_currency_upper"),
+        CheckConstraint(
+            "country_code IS NULL OR country_code ~ '^[A-Z]{2}$'",
+            name="country_code_upper",
+        ),
+        CheckConstraint(
+            "level <> 'COUNTRY_VISA' OR country_code IS NOT NULL",
+            name="visa_country_required",
+        ),
         Index(
             "uq_budget_estimate_items_active_key",
             "budget_state_id",
@@ -250,6 +269,37 @@ class BudgetEstimateItemModel(Base):
     level: Mapped[str] = mapped_column(String(32), nullable=False)
     source_ref_id: Mapped[str] = mapped_column(String(64), nullable=False)
     category: Mapped[str] = mapped_column(String(32), nullable=False)
+    unit_basis: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default=sa.text("'GROUP_FLAT'"),
+    )
+    unit_amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    days_applied: Mapped[int] = mapped_column(
+        SmallInteger,
+        nullable=False,
+        server_default=sa.text("1"),
+    )
+    nights_applied: Mapped[int] = mapped_column(
+        SmallInteger,
+        nullable=False,
+        server_default=sa.text("0"),
+    )
+    room_capacity: Mapped[int] = mapped_column(
+        SmallInteger,
+        nullable=False,
+        server_default=sa.text("2"),
+    )
+    vehicle_capacity: Mapped[int] = mapped_column(
+        SmallInteger,
+        nullable=False,
+        server_default=sa.text("4"),
+    )
+    trips_count: Mapped[int] = mapped_column(
+        SmallInteger,
+        nullable=False,
+        server_default=sa.text("1"),
+    )
     source_amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
     source_currency: Mapped[str] = mapped_column(CHAR(3), nullable=False)
     converted_trip_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
@@ -265,6 +315,12 @@ class BudgetEstimateItemModel(Base):
         nullable=False,
     )
     included_in_main_ticket: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=sa.text("false"),
+    )
+    country_code: Mapped[str | None] = mapped_column(CHAR(2), nullable=True)
+    is_reentry_surcharge: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
         server_default=sa.text("false"),

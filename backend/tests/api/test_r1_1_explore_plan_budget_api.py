@@ -2044,3 +2044,498 @@ async def test_r1_1_base_currency_guard_and_traveler_adoption_on_finalize() -> N
             )
             assert r_known_incomp.status_code == 422
             assert "MISSING_START_BOUNDARY" in r_known_incomp.json()["blocking_reasons"]
+
+
+async def test_r1_1_mirror_pricing_rules_visa_metadata_and_plan_change_forecast_rev() -> None:
+    """Regressions for B2 review P2s: pricing rules on mirror, visa country, & BR-01.9 revisions."""
+    now = datetime(2026, 12, 7, 19, 30, 0, tzinfo=UTC)
+    clock = FixedClock(now)
+    (
+        _store,
+        accounts_service,
+        trips_service,
+        sync_service,
+        exploration_service,
+        itinerary_service,
+        finance_service,
+    ) = _build_services(clock)
+
+    with _running_ec_jwks() as (jwks_server, ec_priv):
+        settings = load_app_settings(
+            env_file=None,
+            auth_enabled=True,
+            auth_issuer=jwks_server.issuer,
+            auth_audience=("authenticated",),
+            auth_jwks_url=jwks_server.jwks_url,
+            auth_algorithms=(AuthAlgorithm.ES256,),
+        )
+        app = create_app(
+            settings,
+            clock=clock,
+            accounts_service=accounts_service,
+            trips_service=trips_service,
+            sync_service=sync_service,
+            exploration_service=exploration_service,
+            itinerary_service=itinerary_service,
+            finance_service=finance_service,
+        )
+        tok = _make_token(
+            ec_priv,
+            issuer=jwks_server.issuer,
+            sub="sub-mirror-meta",
+            now=now,
+            session_id="sess-mirror-meta",
+        )
+        usd_fx = {
+            "snapshot_key": "fx-usd-id-mirror",
+            "base_currency": "USD",
+            "quote_currency": "USD",
+            "rate": "1",
+            "source_type": "PROVIDER_REFERENCE",
+            "source_ref": "identity",
+            "observed_at_utc": now.isoformat(),
+        }
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            assert (
+                await client.post(
+                    "/api/v1/account/bootstrap",
+                    json={"display_name": "Mirror Tester", "preferred_currency": "USD"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).status_code == 201
+
+            # --- Case 1 (P2 #1): Preserve pricing rules (PER_PERSON + quantity/capacity) ---
+            trip_p1_id = uuid4()
+            route_p1_id = uuid4()
+            mirror_p1_id = uuid4()
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mm-p1-trip",
+                    command_type="trip.create",
+                    entity_id=trip_p1_id,
+                    now=now,
+                    payload={
+                        "title": "Per-Person Pricing",
+                        "destination_summary": "Hanoi",
+                        "expected_travelers": 2,
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mm-p1-route",
+                    command_type="route.create",
+                    entity_id=route_p1_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_p1_id),
+                        "title": "Dynamic Pricing Route",
+                        "total_days": 3,
+                        "expected_travelers": 2,
+                        "start_boundary": {
+                            "location_code": "SGN",
+                            "country_code": "VN",
+                            "timezone": "Asia/Ho_Chi_Minh",
+                        },
+                        "end_boundary": {
+                            "location_code": "SGN",
+                            "country_code": "VN",
+                            "timezone": "Asia/Ho_Chi_Minh",
+                        },
+                        "main_stops": [
+                            {
+                                "stop_key": "s-han",
+                                "city_code": "HAN",
+                                "country_code": "VN",
+                                "timezone": "Asia/Ho_Chi_Minh",
+                                "nights": 2,
+                                "estimated_minor": "100",
+                            }
+                        ],
+                        "day_budget_contexts": [[1, "s-han"], [2, "s-han"], [3, "s-han"]],
+                        "cost_lines": [
+                            {
+                                "line_key": "cl-ins-pp",
+                                "level": "TRIP_LEVEL",
+                                "source_ref_id": str(trip_p1_id),
+                                "category": "INSURANCE",
+                                "unit_basis": "PER_PERSON",
+                                "unit_amount_minor": "50",
+                                "unit_currency": "USD",
+                                "fx_snapshot": usd_fx,
+                            },
+                            {
+                                "line_key": "cl-van",
+                                "level": "TRIP_LEVEL",
+                                "source_ref_id": str(trip_p1_id),
+                                "category": "LOCAL_TRANSIT",
+                                "unit_basis": "PER_VEHICLE_OR_TRIP",
+                                "unit_amount_minor": "40",
+                                "unit_currency": "USD",
+                                "fx_snapshot": usd_fx,
+                                "vehicle_capacity": 3,
+                                "trips_count": 2,
+                            },
+                        ],
+                    },
+                )
+            ).status_code == 201
+
+            # 2 travelers: stop(100) + ins(50*2=100) + van(ceil(2/3)*2*40=80) = 280.
+            r_cmp_p1 = await client.get(
+                f"/api/v1/trips/{trip_p1_id}/routes/comparison",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_cmp_p1.status_code == 200
+            assert r_cmp_p1.json()["entries"][0]["group_total_minor"] == "280"
+
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mm-p1-fin-1",
+                    command_type="trip.finalize_route",
+                    entity_id=trip_p1_id,
+                    base_version=1,
+                    now=now,
+                    payload={"candidate_route_id": str(route_p1_id)},
+                )
+            ).status_code == 200
+
+            r_ret_p1 = await _post_cmd(
+                client,
+                tok,
+                op_id="mm-p1-ret-1",
+                command_type="trip.return_to_exploring",
+                entity_id=trip_p1_id,
+                base_version=2,
+                now=now,
+                payload={"new_route_id": str(mirror_p1_id)},
+            )
+            assert r_ret_p1.status_code == 200
+            mirrored_lines_p1 = {
+                cl["line_key"]: cl
+                for cl in r_ret_p1.json()["affected_entities"][1]["snapshot"]["cost_lines"]
+            }
+            assert mirrored_lines_p1["cl-ins-pp"]["unit_basis"] == "PER_PERSON"
+            assert mirrored_lines_p1["cl-ins-pp"]["unit_amount_minor"] == "50"
+            assert mirrored_lines_p1["cl-van"]["unit_basis"] == "PER_VEHICLE_OR_TRIP"
+            assert mirrored_lines_p1["cl-van"]["unit_amount_minor"] == "40"
+            assert mirrored_lines_p1["cl-van"]["vehicle_capacity"] == 3
+            assert mirrored_lines_p1["cl-van"]["trips_count"] == 2
+
+            # Change travelers 2 -> 4 on mirror: stop(100) + ins(50*4=200) + van(ceil(4/3)*2*40=160)
+            # = 460 (previously stayed flat at 280!).
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mm-p1-trav-4",
+                    command_type="route.update_meta",
+                    entity_id=mirror_p1_id,
+                    base_version=1,
+                    now=now,
+                    payload={"expected_travelers": 4},
+                )
+            ).status_code == 200
+            r_cmp_p1_after = await client.get(
+                f"/api/v1/trips/{trip_p1_id}/routes/comparison",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_cmp_p1_after.status_code == 200
+            mirror_p1_entry = next(
+                e for e in r_cmp_p1_after.json()["entries"] if e["route_id"] == str(mirror_p1_id)
+            )
+            assert mirror_p1_entry["group_total_minor"] == "460"
+
+            r_fin_p1_2 = await _post_cmd(
+                client,
+                tok,
+                op_id="mm-p1-fin-2",
+                command_type="trip.finalize_route",
+                entity_id=trip_p1_id,
+                base_version=3,
+                now=now,
+                payload={"candidate_route_id": str(mirror_p1_id)},
+            )
+            assert r_fin_p1_2.status_code == 200
+            r_b_p1 = await client.get(
+                f"/api/v1/trips/{trip_p1_id}/budget",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_b_p1.json()["initial_target_baseline"]["amount_minor"] == "280"
+            assert r_b_p1.json()["current_forecast"]["total_minor"] == "460"
+            assert r_b_p1.json()["current_forecast"]["forecast_revision"] == 2
+
+            # --- Case 2 (P2 #2): Preserve explicit visa country_code & is_reentry_surcharge ---
+            trip_p2_id = uuid4()
+            route_p2_id = uuid4()
+            mirror_p2_id = uuid4()
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mm-p2-trip",
+                    command_type="trip.create",
+                    entity_id=trip_p2_id,
+                    now=now,
+                    payload={
+                        "title": "HAN to TYO Visa",
+                        "destination_summary": "Hanoi & Tokyo",
+                        "expected_travelers": 2,
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mm-p2-route",
+                    command_type="route.create",
+                    entity_id=route_p2_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_p2_id),
+                        "title": "HAN(VN)->TYO(JP)",
+                        "total_days": 5,
+                        "expected_travelers": 2,
+                        "start_boundary": {
+                            "location_code": "SGN",
+                            "country_code": "VN",
+                            "timezone": "Asia/Ho_Chi_Minh",
+                        },
+                        "end_boundary": {
+                            "location_code": "SGN",
+                            "country_code": "VN",
+                            "timezone": "Asia/Ho_Chi_Minh",
+                        },
+                        "main_stops": [
+                            {
+                                "stop_key": "s-han",
+                                "city_code": "HAN",
+                                "country_code": "VN",
+                                "timezone": "Asia/Ho_Chi_Minh",
+                                "nights": 2,
+                                "estimated_minor": "200",
+                            },
+                            {
+                                "stop_key": "s-tyo",
+                                "city_code": "TYO",
+                                "country_code": "JP",
+                                "timezone": "Asia/Tokyo",
+                                "nights": 2,
+                                "estimated_minor": "400",
+                            },
+                        ],
+                        "transits": [
+                            {
+                                "transit_key": "t-han-tyo",
+                                "from_stop_key": "s-han",
+                                "to_stop_key": "s-tyo",
+                                "status": "SPECIFIED",
+                                "estimated_minor": "150",
+                                "estimated_duration_minutes": 300,
+                            }
+                        ],
+                        "day_budget_contexts": [
+                            [1, "s-han"],
+                            [2, "s-han"],
+                            [3, "s-tyo"],
+                            [4, "s-tyo"],
+                            [5, "s-tyo"],
+                        ],
+                        "cost_lines": [
+                            {
+                                "line_key": "cl-visa-jp-base",
+                                "level": "COUNTRY_VISA",
+                                "source_ref_id": "visa-item-1",
+                                "category": "VISA_DOCS",
+                                "unit_basis": "PER_PERSON",
+                                "unit_amount_minor": "30",
+                                "unit_currency": "USD",
+                                "fx_snapshot": usd_fx,
+                                "country_code": "JP",
+                                "is_reentry_surcharge": False,
+                            },
+                            {
+                                "line_key": "cl-visa-jp-reentry",
+                                "level": "COUNTRY_VISA",
+                                "source_ref_id": "visa-item-2",
+                                "category": "VISA_DOCS",
+                                "unit_basis": "PER_PERSON",
+                                "unit_amount_minor": "15",
+                                "unit_currency": "USD",
+                                "fx_snapshot": usd_fx,
+                                "country_code": "JP",
+                                "is_reentry_surcharge": True,
+                            },
+                        ],
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mm-p2-fin",
+                    command_type="trip.finalize_route",
+                    entity_id=trip_p2_id,
+                    base_version=1,
+                    now=now,
+                    payload={"candidate_route_id": str(route_p2_id)},
+                )
+            ).status_code == 200
+            r_ret_p2 = await _post_cmd(
+                client,
+                tok,
+                op_id="mm-p2-ret",
+                command_type="trip.return_to_exploring",
+                entity_id=trip_p2_id,
+                base_version=2,
+                now=now,
+                payload={"new_route_id": str(mirror_p2_id)},
+            )
+            assert r_ret_p2.status_code == 200
+            mirrored_visa = {
+                cl["line_key"]: cl
+                for cl in r_ret_p2.json()["affected_entities"][1]["snapshot"]["cost_lines"]
+            }
+            assert mirrored_visa["cl-visa-jp-base"]["source_ref_id"] == "visa-item-1"
+            assert mirrored_visa["cl-visa-jp-base"]["country_code"] == "JP"
+            assert mirrored_visa["cl-visa-jp-base"]["is_reentry_surcharge"] is False
+            assert mirrored_visa["cl-visa-jp-reentry"]["source_ref_id"] == "visa-item-2"
+            assert mirrored_visa["cl-visa-jp-reentry"]["country_code"] == "JP"
+            assert mirrored_visa["cl-visa-jp-reentry"]["is_reentry_surcharge"] is True
+
+            # --- Case 3 (P2 #3): BR-01.9 forecast revision on assumption change w/ flat costs ---
+            trip_p3_id = uuid4()
+            route_p3_id = uuid4()
+            mirror_p3_id = uuid4()
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mm-p3-trip",
+                    command_type="trip.create",
+                    entity_id=trip_p3_id,
+                    now=now,
+                    payload={
+                        "title": "Flat Cost Traveler Assumption",
+                        "destination_summary": "Da Nang",
+                        "expected_travelers": 4,
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mm-p3-route",
+                    command_type="route.create",
+                    entity_id=route_p3_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_p3_id),
+                        "title": "Flat Villa Route",
+                        "total_days": 3,
+                        "expected_travelers": 4,
+                        "start_boundary": {
+                            "location_code": "SGN",
+                            "country_code": "VN",
+                            "timezone": "Asia/Ho_Chi_Minh",
+                        },
+                        "end_boundary": {
+                            "location_code": "SGN",
+                            "country_code": "VN",
+                            "timezone": "Asia/Ho_Chi_Minh",
+                        },
+                        "main_stops": [
+                            {
+                                "stop_key": "s-dad",
+                                "city_code": "DAD",
+                                "country_code": "VN",
+                                "timezone": "Asia/Ho_Chi_Minh",
+                                "nights": 2,
+                                "estimated_minor": "500",
+                            }
+                        ],
+                        "day_budget_contexts": [[1, "s-dad"], [2, "s-dad"], [3, "s-dad"]],
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mm-p3-fin-1",
+                    command_type="trip.finalize_route",
+                    entity_id=trip_p3_id,
+                    base_version=1,
+                    now=now,
+                    payload={"candidate_route_id": str(route_p3_id)},
+                )
+            ).status_code == 200
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mm-p3-ret",
+                    command_type="trip.return_to_exploring",
+                    entity_id=trip_p3_id,
+                    base_version=2,
+                    now=now,
+                    payload={"new_route_id": str(mirror_p3_id)},
+                )
+            ).status_code == 200
+            # Change travelers 4 -> 6 while total cost stays flat at 500!
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mm-p3-trav-6",
+                    command_type="route.update_meta",
+                    entity_id=mirror_p3_id,
+                    base_version=1,
+                    now=now,
+                    payload={"expected_travelers": 6},
+                )
+            ).status_code == 200
+            r_fin_p3_2 = await _post_cmd(
+                client,
+                tok,
+                op_id="mm-p3-fin-2",
+                command_type="trip.finalize_route",
+                entity_id=trip_p3_id,
+                base_version=3,
+                now=now,
+                payload={"candidate_route_id": str(mirror_p3_id)},
+            )
+            assert r_fin_p3_2.status_code == 200
+            p3_ack_by_type = {e["entity_type"]: e for e in r_fin_p3_2.json()["affected_entities"]}
+            assert set(p3_ack_by_type) == {"trip", "trip_plan", "trip_budget"}
+            assert p3_ack_by_type["trip_plan"]["committed_version"] == 2
+            assert p3_ack_by_type["trip_budget"]["committed_version"] == 2
+            assert r_fin_p3_2.json()["server_trip"]["expected_travelers"] == 6
+
+            r_b_p3 = await client.get(
+                f"/api/v1/trips/{trip_p3_id}/budget",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            b_p3 = r_b_p3.json()
+            assert b_p3["initial_target_baseline"]["status"] == "SET"
+            assert b_p3["initial_target_baseline"]["amount_minor"] == "500"
+            assert b_p3["initial_target_baseline"]["source_revision"] == 1
+            assert b_p3["current_forecast"]["forecast_revision"] == 2
+            assert b_p3["current_forecast"]["total_minor"] == "500"
+            assert len(b_p3["current_forecast"]["revision_history"]) == 2

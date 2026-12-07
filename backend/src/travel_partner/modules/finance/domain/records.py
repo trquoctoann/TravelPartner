@@ -15,6 +15,7 @@ from travel_partner.modules.finance.domain.budget import (
     ForecastRevisionSnapshot,
     ThreeViewBudgetReport,
     TripBudgetState,
+    UnitBasis,
     evaluate_three_view_budget,
 )
 from travel_partner.modules.finance.domain.money import (
@@ -126,6 +127,13 @@ class StoredBudgetEstimateItem:
     level: CostLevel
     source_ref_id: str
     category: CostCategory
+    unit_basis: UnitBasis
+    unit_amount_minor: int
+    days_applied: int
+    nights_applied: int
+    room_capacity: int
+    vehicle_capacity: int
+    trips_count: int
     source_amount_minor: int
     source_currency: str
     converted_trip_minor: int
@@ -134,6 +142,8 @@ class StoredBudgetEstimateItem:
     fx_snapshot_id: UUID
     fx_snapshot: StoredFxRateSnapshot
     included_in_main_ticket: bool
+    country_code: str | None
+    is_reentry_surcharge: bool
     is_active: bool
     notes: str
     created_at: datetime
@@ -171,6 +181,13 @@ class StoredBudgetEstimateItem:
             "level": self.level,
             "source_ref_id": self.source_ref_id,
             "category": self.category,
+            "unit_basis": self.unit_basis,
+            "unit_amount_minor": str(self.unit_amount_minor),
+            "days_applied": self.days_applied,
+            "nights_applied": self.nights_applied,
+            "room_capacity": self.room_capacity,
+            "vehicle_capacity": self.vehicle_capacity,
+            "trips_count": self.trips_count,
             "source_amount_minor": str(self.source_amount_minor),
             "source_currency": self.source_currency,
             "converted_trip_minor": str(self.converted_trip_minor),
@@ -179,6 +196,8 @@ class StoredBudgetEstimateItem:
             "fx_snapshot_id": str(self.fx_snapshot_id),
             "fx_snapshot": self.fx_snapshot.to_sync_dto(),
             "included_in_main_ticket": self.included_in_main_ticket,
+            "country_code": self.country_code,
+            "is_reentry_surcharge": self.is_reentry_surcharge,
             "is_active": self.is_active,
             "notes": self.notes,
         }
