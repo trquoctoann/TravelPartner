@@ -15,7 +15,10 @@ from travel_partner.modules.itinerary.domain.entities import (
     is_boundary_day_within_window,
 )
 from travel_partner.modules.itinerary.domain.finalization import (
+    RefinalizeDecisions,
+    RefinalizeImpactPreview,
     finalize_candidate_route,
+    preview_refinalize_candidate_route,
     return_plan_to_exploring,
     start_planning_from_known_route,
 )
@@ -113,6 +116,8 @@ __all__ = [
     "PromoteDayTripToTripLegCommand",
     "RecurringLocalRule",
     "RecurringOccurrence",
+    "RefinalizeDecisions",
+    "RefinalizeImpactPreview",
     "RelativeDayItem",
     "RemoveDayTripCommand",
     "RemoveTripLegCommand",
@@ -146,6 +151,7 @@ __all__ = [
     "is_boundary_booking_day_valid",
     "is_boundary_day_within_window",
     "preview_materialize_trip_dates",
+    "preview_refinalize_candidate_route",
     "preview_structure_change",
     "probe_local_time",
     "resolve_local_time",

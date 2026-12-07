@@ -34,7 +34,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 2,
-            "estimated_minor": 80000
+            "estimated_minor": "80000"
           },
           {
             "stop_id": "kam",
@@ -42,7 +42,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 0,
-            "estimated_minor": 5000
+            "estimated_minor": "5000"
           },
           {
             "stop_id": "kyo",
@@ -50,7 +50,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 2,
-            "estimated_minor": 70000
+            "estimated_minor": "70000"
           }
         ],
         "transits": [
@@ -59,7 +59,7 @@
             "from_stop_id": "tyo",
             "to_stop_id": "kam",
             "status": "SPECIFIED",
-            "estimated_minor": 1000,
+            "estimated_minor": "1000",
             "estimated_duration_minutes": 60,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -70,7 +70,7 @@
             "from_stop_id": "kam",
             "to_stop_id": "kyo",
             "status": "SPECIFIED",
-            "estimated_minor": 13000,
+            "estimated_minor": "13000",
             "estimated_duration_minutes": 150,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -83,7 +83,7 @@
             "base_stop_id": "tyo",
             "city_code": "NIKKO",
             "country_code": "JP",
-            "estimated_minor": 6000
+            "estimated_minor": "6000"
           }
         ],
         "day_budget_contexts": [
@@ -145,7 +145,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 2,
-            "estimated_minor": 50000
+            "estimated_minor": "50000"
           },
           {
             "stop_id": "t2",
@@ -153,7 +153,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 1,
-            "estimated_minor": 50000
+            "estimated_minor": "50000"
           }
         ],
         "transits": [
@@ -162,7 +162,7 @@
             "from_stop_id": "t1",
             "to_stop_id": "t2",
             "status": "SPECIFIED",
-            "estimated_minor": 0,
+            "estimated_minor": "0",
             "estimated_duration_minutes": 20,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -307,7 +307,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 2,
-            "estimated_minor": 60000
+            "estimated_minor": "60000"
           },
           {
             "stop_id": "kyo",
@@ -315,7 +315,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 2,
-            "estimated_minor": 50000
+            "estimated_minor": "50000"
           }
         ],
         "transits": [
@@ -326,7 +326,7 @@
             "status": "SPECIFIED",
             "options": [],
             "selected_option_id": "opt-missing",
-            "estimated_minor": 14000,
+            "estimated_minor": "14000",
             "estimated_duration_minutes": 135,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -390,7 +390,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 2,
-            "estimated_minor": 60000
+            "estimated_minor": "60000"
           },
           {
             "stop_id": "kyo",
@@ -398,7 +398,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 2,
-            "estimated_minor": 50000
+            "estimated_minor": "50000"
           }
         ],
         "transits": [
@@ -427,7 +427,7 @@
               }
             ],
             "selected_option_id": "opt-bad",
-            "estimated_minor": 14000,
+            "estimated_minor": "14000",
             "estimated_duration_minutes": 135,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -609,7 +609,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 2,
-            "estimated_minor": 60000
+            "estimated_minor": "60000"
           },
           {
             "stop_id": "s-kyo",
@@ -617,7 +617,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 1,
-            "estimated_minor": 35000
+            "estimated_minor": "35000"
           },
           {
             "stop_id": "s-tyo2",
@@ -625,7 +625,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 1,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           },
           {
             "stop_id": "s-osa",
@@ -633,7 +633,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 1,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           }
         ],
         "transits": [
@@ -644,7 +644,7 @@
             "status": "SPECIFIED",
             "options": [],
             "selected_option_id": null,
-            "estimated_minor": 14000,
+            "estimated_minor": "14000",
             "estimated_duration_minutes": 135,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -686,11 +686,11 @@
                 "overnight_kind": "NONE",
                 "overnight_nights": 0,
                 "included_in_main_ticket": false,
-                "estimated_minor": 14500
+                "estimated_minor": "14500"
               }
             ],
             "selected_option_id": "opt-shinkansen",
-            "estimated_minor": 14500,
+            "estimated_minor": "14500",
             "estimated_duration_minutes": 150,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -703,14 +703,14 @@
             "base_stop_id": "s-kyo",
             "city_code": "NARA",
             "country_code": "JP",
-            "estimated_minor": 5000
+            "estimated_minor": "5000"
           },
           {
             "day_trip_id": "dt-nikko",
             "base_stop_id": "s-tyo2",
             "city_code": "NIKKO",
             "country_code": "JP",
-            "estimated_minor": 6000
+            "estimated_minor": "6000"
           }
         ],
         "day_budget_contexts": [
@@ -748,7 +748,8 @@
           "location_code": "SGN",
           "country_code": "VN",
           "timezone": "Asia/Ho_Chi_Minh"
-        }
+        },
+        "displaced_transits_needs_review": []
       },
       "command": {
         "type": "CandidateRemoveStop",
@@ -759,8 +760,8 @@
         "route_id": "cr-japan-1",
         "base_route_revision": 2,
         "rule_set_version": "route-rules/v1",
-        "preview_input_hash": "a945f7bd6739a55ecfdf713dd8aa2ed928827bde003e9b13e5cb285ad84c3f37",
-        "preview_token": "cprev_0b6609956940bceb11dd3a5d",
+        "preview_input_hash": "59ee5b7f8597f9bb07be5b8203d6254ca735debcda4ca268c8cd49919a3c5588",
+        "preview_token": "cprev_c695a93acd72a72a1f64a982",
         "expires_at_utc": "2026-12-07T12:15:00Z",
         "resulting_stop_count": 2,
         "resulting_total_days": 6,
@@ -801,7 +802,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 2,
-            "estimated_minor": 60000
+            "estimated_minor": "60000"
           },
           {
             "stop_id": "s-kyo",
@@ -809,7 +810,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 1,
-            "estimated_minor": 35000
+            "estimated_minor": "35000"
           },
           {
             "stop_id": "s-tyo2",
@@ -817,7 +818,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 1,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           },
           {
             "stop_id": "s-osa",
@@ -825,7 +826,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 1,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           }
         ],
         "transits": [
@@ -836,7 +837,7 @@
             "status": "SPECIFIED",
             "options": [],
             "selected_option_id": null,
-            "estimated_minor": 14000,
+            "estimated_minor": "14000",
             "estimated_duration_minutes": 135,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -878,11 +879,11 @@
                 "overnight_kind": "NONE",
                 "overnight_nights": 0,
                 "included_in_main_ticket": false,
-                "estimated_minor": 14500
+                "estimated_minor": "14500"
               }
             ],
             "selected_option_id": "opt-shinkansen",
-            "estimated_minor": 14500,
+            "estimated_minor": "14500",
             "estimated_duration_minutes": 150,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -895,14 +896,14 @@
             "base_stop_id": "s-kyo",
             "city_code": "NARA",
             "country_code": "JP",
-            "estimated_minor": 5000
+            "estimated_minor": "5000"
           },
           {
             "day_trip_id": "dt-nikko",
             "base_stop_id": "s-tyo2",
             "city_code": "NIKKO",
             "country_code": "JP",
-            "estimated_minor": 6000
+            "estimated_minor": "6000"
           }
         ],
         "day_budget_contexts": [
@@ -940,7 +941,8 @@
           "location_code": "SGN",
           "country_code": "VN",
           "timezone": "Asia/Ho_Chi_Minh"
-        }
+        },
+        "displaced_transits_needs_review": []
       },
       "command": {
         "type": "CandidateInsertStop",
@@ -951,7 +953,7 @@
           "country_code": "JP",
           "timezone": "Asia/Tokyo",
           "nights": 0,
-          "estimated_minor": 5000
+          "estimated_minor": "5000"
         }
       },
       "expected": {
@@ -959,8 +961,8 @@
         "route_id": "cr-japan-1",
         "base_route_revision": 2,
         "rule_set_version": "route-rules/v1",
-        "preview_input_hash": "c89b20201ae8e6433d5cf82b855e1f1c57beab65b9a7be3057215636d316e17b",
-        "preview_token": "cprev_43a7c4fce21aea927a307fd8",
+        "preview_input_hash": "d95d504ce7420eb3d1420de75b966d46b7955e10b8447e12621a60149e35013a",
+        "preview_token": "cprev_0198c857a2d5f63513fe26dd",
         "expires_at_utc": "2026-12-07T12:15:00Z",
         "resulting_stop_count": 5,
         "resulting_total_days": 6,
@@ -991,7 +993,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 2,
-            "estimated_minor": 50000
+            "estimated_minor": "50000"
           },
           {
             "stop_id": "s-osa",
@@ -999,7 +1001,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 1,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           },
           {
             "stop_id": "s-sel",
@@ -1007,7 +1009,7 @@
             "country_code": "KR",
             "timezone": "Asia/Seoul",
             "nights": 1,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           }
         ],
         "transits": [
@@ -1018,7 +1020,7 @@
             "status": "SPECIFIED",
             "options": [],
             "selected_option_id": null,
-            "estimated_minor": 14000,
+            "estimated_minor": "14000",
             "estimated_duration_minutes": 150,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -1031,7 +1033,7 @@
             "status": "SPECIFIED",
             "options": [],
             "selected_option_id": null,
-            "estimated_minor": 25000,
+            "estimated_minor": "25000",
             "estimated_duration_minutes": 110,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -1049,7 +1051,8 @@
           "location_code": "SGN",
           "country_code": "VN",
           "timezone": "Asia/Ho_Chi_Minh"
-        }
+        },
+        "displaced_transits_needs_review": []
       },
       "command": {
         "type": "CandidateReorderStops",
@@ -1064,8 +1067,8 @@
         "route_id": "cr-jp-kr",
         "base_route_revision": 1,
         "rule_set_version": "route-rules/v1",
-        "preview_input_hash": "5f98de4ac92a980123a951abf44414c53a70ef2a22fdfa9930284ab9899ef10d",
-        "preview_token": "cprev_3ace3450008f79b1ec3869b3",
+        "preview_input_hash": "dc7b2ebb4504b21ae39f9f6491520ebb5fba9caef6c23a789c2a2c33bf595eb1",
+        "preview_token": "cprev_dce2a85a1bc67bc4173b4898",
         "expires_at_utc": "2026-12-07T12:15:00Z",
         "resulting_stop_count": 3,
         "resulting_total_days": 5,
@@ -1099,7 +1102,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 2,
-            "estimated_minor": 60000
+            "estimated_minor": "60000"
           },
           {
             "stop_id": "s-kyo",
@@ -1107,7 +1110,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 1,
-            "estimated_minor": 35000
+            "estimated_minor": "35000"
           },
           {
             "stop_id": "s-tyo2",
@@ -1115,7 +1118,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 1,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           },
           {
             "stop_id": "s-osa",
@@ -1123,7 +1126,7 @@
             "country_code": "JP",
             "timezone": "Asia/Tokyo",
             "nights": 1,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           }
         ],
         "transits": [
@@ -1134,7 +1137,7 @@
             "status": "SPECIFIED",
             "options": [],
             "selected_option_id": null,
-            "estimated_minor": 14000,
+            "estimated_minor": "14000",
             "estimated_duration_minutes": 135,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -1176,11 +1179,11 @@
                 "overnight_kind": "NONE",
                 "overnight_nights": 0,
                 "included_in_main_ticket": false,
-                "estimated_minor": 14500
+                "estimated_minor": "14500"
               }
             ],
             "selected_option_id": "opt-shinkansen",
-            "estimated_minor": 14500,
+            "estimated_minor": "14500",
             "estimated_duration_minutes": 150,
             "overnight_kind": "NONE",
             "overnight_nights": 0,
@@ -1193,14 +1196,14 @@
             "base_stop_id": "s-kyo",
             "city_code": "NARA",
             "country_code": "JP",
-            "estimated_minor": 5000
+            "estimated_minor": "5000"
           },
           {
             "day_trip_id": "dt-nikko",
             "base_stop_id": "s-tyo2",
             "city_code": "NIKKO",
             "country_code": "JP",
-            "estimated_minor": 6000
+            "estimated_minor": "6000"
           }
         ],
         "day_budget_contexts": [
@@ -1238,7 +1241,8 @@
           "location_code": "SGN",
           "country_code": "VN",
           "timezone": "Asia/Ho_Chi_Minh"
-        }
+        },
+        "displaced_transits_needs_review": []
       },
       "command": {
         "type": "CandidateRemoveDayTrip",
@@ -1249,13 +1253,127 @@
         "route_id": "cr-japan-1",
         "base_route_revision": 2,
         "rule_set_version": "route-rules/v1",
-        "preview_input_hash": "2a1b6bcbeeda6a2594197ab2897d789ac3983287339695419fa67101a7301f50",
-        "preview_token": "cprev_e755f148daab8ca222e20547",
+        "preview_input_hash": "e170ea1be6f43e2ca072af9dcc69f84798c09a9201f386e16e6850724054861a",
+        "preview_token": "cprev_7427509e999e67086c2aeeb4",
         "expires_at_utc": "2026-12-07T12:15:00Z",
         "resulting_stop_count": 4,
         "resulting_total_days": 6,
         "blocking_reasons": [],
         "broken_transits_with_data_ids": [],
+        "reusable_broken_transit_ids": [],
+        "orphaned_day_trip_ids": [],
+        "adjacent_merge_pairs": [],
+        "country_reentry_warnings": [],
+        "resulting_estimate_status": "INCOMPLETE_ESTIMATE",
+        "can_proceed_with_decisions": true
+      }
+    },
+    {
+      "name": "insert-stop-above-2p53-bigint-money-hash-parity",
+      "now_utc": "2026-12-07T12:00:00Z",
+      "route": {
+        "route_id": "cr-bigint-vnd",
+        "route_revision": 1,
+        "total_days": 4,
+        "expected_travelers": 2,
+        "main_stops": [
+          {
+            "stop_id": "s-han",
+            "city_code": "HAN",
+            "country_code": "VN",
+            "timezone": "Asia/Ho_Chi_Minh",
+            "nights": 2,
+            "estimated_minor": "9007199254740993"
+          },
+          {
+            "stop_id": "s-dad",
+            "city_code": "DAD",
+            "country_code": "VN",
+            "timezone": "Asia/Ho_Chi_Minh",
+            "nights": 1,
+            "estimated_minor": "9007199254740995"
+          }
+        ],
+        "transits": [
+          {
+            "transit_id": "ct-hd",
+            "from_stop_id": "s-han",
+            "to_stop_id": "s-dad",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "estimated_minor": "9007199254740997",
+            "estimated_duration_minutes": 80,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "included_in_main_ticket": false
+          }
+        ],
+        "day_trips": [
+          {
+            "day_trip_id": "dt-hl",
+            "base_stop_id": "s-han",
+            "city_code": "HALONG",
+            "country_code": "VN",
+            "estimated_minor": "9007199254740999"
+          }
+        ],
+        "day_budget_contexts": [
+          [
+            1,
+            "s-han"
+          ],
+          [
+            2,
+            "s-han"
+          ],
+          [
+            3,
+            "s-han"
+          ],
+          [
+            4,
+            "s-dad"
+          ]
+        ],
+        "start_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "end_boundary": {
+          "location_code": "SGN",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh"
+        },
+        "displaced_transits_needs_review": []
+      },
+      "command": {
+        "type": "CandidateInsertStop",
+        "insert_index": 1,
+        "stop": {
+          "stop_id": "s-hui",
+          "city_code": "HUI",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh",
+          "nights": 0,
+          "estimated_minor": "9007199254741001"
+        }
+      },
+      "expected": {
+        "command_type": "CandidateInsertStop",
+        "route_id": "cr-bigint-vnd",
+        "base_route_revision": 1,
+        "rule_set_version": "route-rules/v1",
+        "preview_input_hash": "2c75a562df8cf06da93d4eaf59e86c146041b06b9f57d00340d0433fc3de3eea",
+        "preview_token": "cprev_fd6e3d1cfbb8484487bc2ce9",
+        "expires_at_utc": "2026-12-07T12:15:00Z",
+        "resulting_stop_count": 3,
+        "resulting_total_days": 4,
+        "blocking_reasons": [],
+        "broken_transits_with_data_ids": [
+          "ct-hd"
+        ],
         "reusable_broken_transit_ids": [],
         "orphaned_day_trip_ids": [],
         "adjacent_merge_pairs": [],
@@ -1285,7 +1403,7 @@
             "end_day": 3,
             "nights": 2,
             "started": false,
-            "estimated_minor": 60000
+            "estimated_minor": "60000"
           },
           {
             "leg_id": "leg-kyo",
@@ -1296,7 +1414,7 @@
             "end_day": 4,
             "nights": 1,
             "started": false,
-            "estimated_minor": 35000
+            "estimated_minor": "35000"
           },
           {
             "leg_id": "leg-tyo2",
@@ -1307,7 +1425,7 @@
             "end_day": 5,
             "nights": 1,
             "started": false,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           },
           {
             "leg_id": "leg-osa",
@@ -1318,7 +1436,7 @@
             "end_day": 7,
             "nights": 2,
             "started": false,
-            "estimated_minor": 50000
+            "estimated_minor": "50000"
           }
         ],
         "inter_leg_transits": [
@@ -1334,7 +1452,7 @@
             "departure_day": 3,
             "departure_minute_of_day": null,
             "started": false,
-            "estimated_minor": 14000,
+            "estimated_minor": "14000",
             "estimated_duration_minutes": 135,
             "included_in_main_ticket": false
           },
@@ -1377,7 +1495,7 @@
                 "overnight_kind": "NONE",
                 "overnight_nights": 0,
                 "included_in_main_ticket": false,
-                "estimated_minor": 14500
+                "estimated_minor": "14500"
               }
             ],
             "selected_option_id": "opt-nozomi",
@@ -1386,7 +1504,7 @@
             "departure_day": 5,
             "departure_minute_of_day": null,
             "started": false,
-            "estimated_minor": 14500,
+            "estimated_minor": "14500",
             "estimated_duration_minutes": 150,
             "included_in_main_ticket": false
           }
@@ -1419,7 +1537,7 @@
             "country_code": "JP",
             "scheduled_day": 3,
             "return_minute_of_day": null,
-            "estimated_minor": 5000
+            "estimated_minor": "5000"
           },
           {
             "day_trip_id": "dt-nikko",
@@ -1428,7 +1546,7 @@
             "country_code": "JP",
             "scheduled_day": 2,
             "return_minute_of_day": null,
-            "estimated_minor": 6000
+            "estimated_minor": "6000"
           }
         ],
         "bookings": [
@@ -1517,8 +1635,8 @@
         "command_type": "RemoveTripLeg",
         "base_plan_revision": 3,
         "rule_set_version": "route-rules/v1",
-        "preview_input_hash": "e690f017dc66f30798af074dad979cc205e226afd328e3a5cbef47b08ccf5427",
-        "preview_token": "prev_6102bb0d4e15a3702e14d4e2",
+        "preview_input_hash": "98b9d0883ac56cae0c35c790eb70df09f71567e4c9f55f7106510b6b3428f5f4",
+        "preview_token": "prev_85e76b81cde628e3cc2f12aa",
         "expires_at_utc": "2026-12-07T12:15:00Z",
         "resulting_leg_count": 2,
         "resulting_total_days": 7,
@@ -1575,7 +1693,7 @@
             "end_day": 3,
             "nights": 2,
             "started": false,
-            "estimated_minor": 60000
+            "estimated_minor": "60000"
           },
           {
             "leg_id": "leg-kyo",
@@ -1586,7 +1704,7 @@
             "end_day": 4,
             "nights": 1,
             "started": false,
-            "estimated_minor": 35000
+            "estimated_minor": "35000"
           },
           {
             "leg_id": "leg-tyo2",
@@ -1597,7 +1715,7 @@
             "end_day": 5,
             "nights": 1,
             "started": false,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           },
           {
             "leg_id": "leg-osa",
@@ -1608,7 +1726,7 @@
             "end_day": 7,
             "nights": 2,
             "started": false,
-            "estimated_minor": 50000
+            "estimated_minor": "50000"
           }
         ],
         "inter_leg_transits": [
@@ -1624,7 +1742,7 @@
             "departure_day": 3,
             "departure_minute_of_day": null,
             "started": false,
-            "estimated_minor": 14000,
+            "estimated_minor": "14000",
             "estimated_duration_minutes": 135,
             "included_in_main_ticket": false
           },
@@ -1667,7 +1785,7 @@
                 "overnight_kind": "NONE",
                 "overnight_nights": 0,
                 "included_in_main_ticket": false,
-                "estimated_minor": 14500
+                "estimated_minor": "14500"
               }
             ],
             "selected_option_id": "opt-nozomi",
@@ -1676,7 +1794,7 @@
             "departure_day": 5,
             "departure_minute_of_day": null,
             "started": false,
-            "estimated_minor": 14500,
+            "estimated_minor": "14500",
             "estimated_duration_minutes": 150,
             "included_in_main_ticket": false
           }
@@ -1709,7 +1827,7 @@
             "country_code": "JP",
             "scheduled_day": 3,
             "return_minute_of_day": null,
-            "estimated_minor": 5000
+            "estimated_minor": "5000"
           },
           {
             "day_trip_id": "dt-nikko",
@@ -1718,7 +1836,7 @@
             "country_code": "JP",
             "scheduled_day": 2,
             "return_minute_of_day": null,
-            "estimated_minor": 6000
+            "estimated_minor": "6000"
           }
         ],
         "bookings": [
@@ -1812,15 +1930,15 @@
           "start_day": 3,
           "end_day": 3,
           "nights": 0,
-          "estimated_minor": 5000
+          "estimated_minor": "5000"
         }
       },
       "expected": {
         "command_type": "InsertTripLeg",
         "base_plan_revision": 3,
         "rule_set_version": "route-rules/v1",
-        "preview_input_hash": "9503ca877ce52ad8053801188a80f863bdd95963ef3830811a1045f7b4638790",
-        "preview_token": "prev_c4f564f2f98dbb9182e64e6d",
+        "preview_input_hash": "84babd11c76f7114f58815f95c63337af542600ee70e923aec0608b2c121b76c",
+        "preview_token": "prev_c4f448346d542515c23224b6",
         "expires_at_utc": "2026-12-07T12:15:00Z",
         "resulting_leg_count": 5,
         "resulting_total_days": 7,
@@ -1831,6 +1949,108 @@
         "affected_soft_booking_ids": [],
         "broken_transits_with_data_ids": [
           "tr-1"
+        ],
+        "reusable_broken_transit_ids": [],
+        "orphaned_day_trip_ids": [],
+        "unscheduled_item_ids": [],
+        "preserved_hard_booking_ids_on_original_slot": [],
+        "red_conflict_item_ids": [],
+        "adjacent_merge_pairs": [],
+        "boundaries_changed": [],
+        "visa_reentry_warnings": [],
+        "budget_forecast_revision_needed": true,
+        "affected_hard_booking_item_ids": [],
+        "can_proceed_with_decisions": true
+      }
+    },
+    {
+      "name": "insert-leg-above-2p53-bigint-money-hash-parity",
+      "now_utc": "2026-12-07T12:00:00Z",
+      "plan": {
+        "plan_id": "plan-bigint-vnd",
+        "plan_revision": 1,
+        "trip_state": "PLANNING",
+        "total_days": 5,
+        "expected_travelers": 2,
+        "legs": [
+          {
+            "leg_id": "leg-han",
+            "city_code": "HAN",
+            "country_code": "VN",
+            "timezone": "Asia/Ho_Chi_Minh",
+            "start_day": 1,
+            "end_day": 3,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": "9007199254740993"
+          },
+          {
+            "leg_id": "leg-dad",
+            "city_code": "DAD",
+            "country_code": "VN",
+            "timezone": "Asia/Ho_Chi_Minh",
+            "start_day": 3,
+            "end_day": 5,
+            "nights": 2,
+            "started": false,
+            "estimated_minor": "9007199254740995"
+          }
+        ],
+        "inter_leg_transits": [
+          {
+            "transit_id": "tr-hd",
+            "from_leg_id": "leg-han",
+            "to_leg_id": "leg-dad",
+            "status": "SPECIFIED",
+            "options": [],
+            "selected_option_id": null,
+            "overnight_kind": "NONE",
+            "overnight_nights": 0,
+            "departure_day": 3,
+            "departure_minute_of_day": null,
+            "started": false,
+            "estimated_minor": "9007199254740997",
+            "estimated_duration_minutes": 80,
+            "included_in_main_ticket": false
+          }
+        ],
+        "boundary_transits": [],
+        "day_trips": [],
+        "bookings": [],
+        "schedule_items": [],
+        "start_boundary": null,
+        "end_boundary": null
+      },
+      "command": {
+        "type": "InsertTripLeg",
+        "insert_index": 1,
+        "duration_strategy": "EXTEND_TRIP",
+        "added_days": 0,
+        "new_leg": {
+          "leg_id": "leg-hui",
+          "city_code": "HUI",
+          "country_code": "VN",
+          "timezone": "Asia/Ho_Chi_Minh",
+          "start_day": 3,
+          "end_day": 3,
+          "nights": 0,
+          "estimated_minor": "9007199254741001"
+        }
+      },
+      "expected": {
+        "command_type": "InsertTripLeg",
+        "base_plan_revision": 1,
+        "rule_set_version": "route-rules/v1",
+        "preview_input_hash": "496aea536bc7b64606528f72345f562af6f4007917c430c86af9ae6430bd6bd9",
+        "preview_token": "prev_fd3005fa0143ec2ce7153751",
+        "expires_at_utc": "2026-12-07T12:15:00Z",
+        "resulting_leg_count": 3,
+        "resulting_total_days": 5,
+        "blocking_reasons": [],
+        "affected_hard_booking_ids": [],
+        "affected_soft_booking_ids": [],
+        "broken_transits_with_data_ids": [
+          "tr-hd"
         ],
         "reusable_broken_transit_ids": [],
         "orphaned_day_trip_ids": [],
@@ -1864,7 +2084,7 @@
             "end_day": 3,
             "nights": 2,
             "started": false,
-            "estimated_minor": 60000
+            "estimated_minor": "60000"
           },
           {
             "leg_id": "leg-kyo",
@@ -1875,7 +2095,7 @@
             "end_day": 4,
             "nights": 1,
             "started": false,
-            "estimated_minor": 35000
+            "estimated_minor": "35000"
           },
           {
             "leg_id": "leg-tyo2",
@@ -1886,7 +2106,7 @@
             "end_day": 5,
             "nights": 1,
             "started": false,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           },
           {
             "leg_id": "leg-osa",
@@ -1897,7 +2117,7 @@
             "end_day": 7,
             "nights": 2,
             "started": false,
-            "estimated_minor": 50000
+            "estimated_minor": "50000"
           }
         ],
         "inter_leg_transits": [
@@ -1913,7 +2133,7 @@
             "departure_day": 3,
             "departure_minute_of_day": null,
             "started": false,
-            "estimated_minor": 14000,
+            "estimated_minor": "14000",
             "estimated_duration_minutes": 135,
             "included_in_main_ticket": false
           },
@@ -1956,7 +2176,7 @@
                 "overnight_kind": "NONE",
                 "overnight_nights": 0,
                 "included_in_main_ticket": false,
-                "estimated_minor": 14500
+                "estimated_minor": "14500"
               }
             ],
             "selected_option_id": "opt-nozomi",
@@ -1965,7 +2185,7 @@
             "departure_day": 5,
             "departure_minute_of_day": null,
             "started": false,
-            "estimated_minor": 14500,
+            "estimated_minor": "14500",
             "estimated_duration_minutes": 150,
             "included_in_main_ticket": false
           }
@@ -1998,7 +2218,7 @@
             "country_code": "JP",
             "scheduled_day": 3,
             "return_minute_of_day": null,
-            "estimated_minor": 5000
+            "estimated_minor": "5000"
           },
           {
             "day_trip_id": "dt-nikko",
@@ -2007,7 +2227,7 @@
             "country_code": "JP",
             "scheduled_day": 2,
             "return_minute_of_day": null,
-            "estimated_minor": 6000
+            "estimated_minor": "6000"
           }
         ],
         "bookings": [
@@ -2103,8 +2323,8 @@
         "command_type": "PromoteDayTripToTripLeg",
         "base_plan_revision": 3,
         "rule_set_version": "route-rules/v1",
-        "preview_input_hash": "54f6d2145e2cc5daed120875475632fa6430f6ba6611aa7bcdabb00cfcf969d5",
-        "preview_token": "prev_c109a9b4dddeb5644372317b",
+        "preview_input_hash": "9a1c179b7f08cd65ee1e097f521cd3297ac26a45a284943821e72bd88b8ccc85",
+        "preview_token": "prev_78bd19eadc15ac8221cb491e",
         "expires_at_utc": "2026-12-07T12:15:00Z",
         "resulting_leg_count": 6,
         "resulting_total_days": 8,
@@ -2151,7 +2371,7 @@
             "end_day": 3,
             "nights": 2,
             "started": false,
-            "estimated_minor": 60000
+            "estimated_minor": "60000"
           },
           {
             "leg_id": "leg-kyo",
@@ -2162,7 +2382,7 @@
             "end_day": 4,
             "nights": 1,
             "started": false,
-            "estimated_minor": 35000
+            "estimated_minor": "35000"
           },
           {
             "leg_id": "leg-tyo2",
@@ -2173,7 +2393,7 @@
             "end_day": 5,
             "nights": 1,
             "started": false,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           },
           {
             "leg_id": "leg-osa",
@@ -2184,7 +2404,7 @@
             "end_day": 7,
             "nights": 2,
             "started": false,
-            "estimated_minor": 50000
+            "estimated_minor": "50000"
           }
         ],
         "inter_leg_transits": [
@@ -2200,7 +2420,7 @@
             "departure_day": 3,
             "departure_minute_of_day": null,
             "started": false,
-            "estimated_minor": 14000,
+            "estimated_minor": "14000",
             "estimated_duration_minutes": 135,
             "included_in_main_ticket": false
           },
@@ -2243,7 +2463,7 @@
                 "overnight_kind": "NONE",
                 "overnight_nights": 0,
                 "included_in_main_ticket": false,
-                "estimated_minor": 14500
+                "estimated_minor": "14500"
               }
             ],
             "selected_option_id": "opt-nozomi",
@@ -2252,7 +2472,7 @@
             "departure_day": 5,
             "departure_minute_of_day": null,
             "started": false,
-            "estimated_minor": 14500,
+            "estimated_minor": "14500",
             "estimated_duration_minutes": 150,
             "included_in_main_ticket": false
           }
@@ -2285,7 +2505,7 @@
             "country_code": "JP",
             "scheduled_day": 3,
             "return_minute_of_day": null,
-            "estimated_minor": 5000
+            "estimated_minor": "5000"
           },
           {
             "day_trip_id": "dt-nikko",
@@ -2294,7 +2514,7 @@
             "country_code": "JP",
             "scheduled_day": 2,
             "return_minute_of_day": null,
-            "estimated_minor": 6000
+            "estimated_minor": "6000"
           }
         ],
         "bookings": [
@@ -2385,8 +2605,8 @@
         "command_type": "FullDaySwap",
         "base_plan_revision": 3,
         "rule_set_version": "route-rules/v1",
-        "preview_input_hash": "53d6c26d4d381d49735726aad60669b2aea6cd540fe5ac878fad7a782577b760",
-        "preview_token": "prev_db93a148ecf98023fa9adbbe",
+        "preview_input_hash": "e00aebc62cc35ca8af4ff8d88294cd3072b5fbedd47777a379e2545d7d407a37",
+        "preview_token": "prev_e11211855e4485448d95e04f",
         "expires_at_utc": "2026-12-07T12:15:00Z",
         "resulting_leg_count": 4,
         "resulting_total_days": 7,
@@ -2457,7 +2677,7 @@
             "departure_day": 3,
             "departure_minute_of_day": null,
             "started": false,
-            "estimated_minor": 14000,
+            "estimated_minor": "14000",
             "estimated_duration_minutes": 135,
             "included_in_main_ticket": false
           }
@@ -2477,8 +2697,8 @@
         "command_type": "RemoveTripLeg",
         "base_plan_revision": 4,
         "rule_set_version": "route-rules/v1",
-        "preview_input_hash": "4dfe7e744d5c4b5abdc0515d5d22d71c59101b4eb22b6347794e64258ed712f1",
-        "preview_token": "prev_ad5b2d86d6b9576c131cdd02",
+        "preview_input_hash": "3f66555093dc719c417a6eecbccdfa6f76b23b5904e6a8c00b0f8e5dc78b9722",
+        "preview_token": "prev_1b65e42cdc00746e4f46a234",
         "expires_at_utc": "2026-12-07T12:15:00Z",
         "resulting_leg_count": 1,
         "resulting_total_days": 5,
@@ -2522,7 +2742,7 @@
             "end_day": 3,
             "nights": 2,
             "started": false,
-            "estimated_minor": 60000
+            "estimated_minor": "60000"
           },
           {
             "leg_id": "leg-kyo",
@@ -2533,7 +2753,7 @@
             "end_day": 4,
             "nights": 1,
             "started": false,
-            "estimated_minor": 35000
+            "estimated_minor": "35000"
           },
           {
             "leg_id": "leg-tyo2",
@@ -2544,7 +2764,7 @@
             "end_day": 5,
             "nights": 1,
             "started": false,
-            "estimated_minor": 30000
+            "estimated_minor": "30000"
           },
           {
             "leg_id": "leg-osa",
@@ -2555,7 +2775,7 @@
             "end_day": 7,
             "nights": 2,
             "started": false,
-            "estimated_minor": 50000
+            "estimated_minor": "50000"
           }
         ],
         "inter_leg_transits": [
@@ -2571,7 +2791,7 @@
             "departure_day": 3,
             "departure_minute_of_day": null,
             "started": false,
-            "estimated_minor": 14000,
+            "estimated_minor": "14000",
             "estimated_duration_minutes": 135,
             "included_in_main_ticket": false
           },
@@ -2614,7 +2834,7 @@
                 "overnight_kind": "NONE",
                 "overnight_nights": 0,
                 "included_in_main_ticket": false,
-                "estimated_minor": 14500
+                "estimated_minor": "14500"
               }
             ],
             "selected_option_id": "opt-nozomi",
@@ -2623,7 +2843,7 @@
             "departure_day": 5,
             "departure_minute_of_day": null,
             "started": false,
-            "estimated_minor": 14500,
+            "estimated_minor": "14500",
             "estimated_duration_minutes": 150,
             "included_in_main_ticket": false
           }
@@ -2656,7 +2876,7 @@
             "country_code": "JP",
             "scheduled_day": 3,
             "return_minute_of_day": null,
-            "estimated_minor": 5000
+            "estimated_minor": "5000"
           },
           {
             "day_trip_id": "dt-nikko",
@@ -2665,7 +2885,7 @@
             "country_code": "JP",
             "scheduled_day": 2,
             "return_minute_of_day": null,
-            "estimated_minor": 6000
+            "estimated_minor": "6000"
           }
         ],
         "bookings": [
@@ -2759,8 +2979,8 @@
         "command_type": "MoveTripLeg",
         "base_plan_revision": 3,
         "rule_set_version": "route-rules/v1",
-        "preview_input_hash": "36ac4293af42521db5099a45d55c88328a5dbc0d17e6c8c4f075d722848cfad0",
-        "preview_token": "prev_5cec730c76e444af9ad1b183",
+        "preview_input_hash": "67dc6134a6209d456b39fb826d59903145d8253b3ff10dfc3eef8ceb682411ea",
+        "preview_token": "prev_b44ed4fc2bc5754fd434d451",
         "expires_at_utc": "2026-12-07T12:15:00Z",
         "resulting_leg_count": 3,
         "resulting_total_days": 7,

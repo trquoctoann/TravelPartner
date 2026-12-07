@@ -187,6 +187,14 @@ class StructureImpactPreview:
         return len(self.blocking_reasons) == 0
 
 
+def _minor_to_canonical_str(value: int | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise RouteInvariantError("INVALID_MINOR_UNIT_TYPE", "Monetary minor units must be int.")
+    return str(value)
+
+
 def _serialize_command_for_hash(command: StructureCommand) -> dict[str, Any]:
     if isinstance(command, InsertTripLegCommand):
         return {
@@ -205,6 +213,7 @@ def _serialize_command_for_hash(command: StructureCommand) -> dict[str, Any]:
                 "start_day": command.new_leg.start_day,
                 "end_day": command.new_leg.end_day,
                 "nights": command.new_leg.nights,
+                "estimated_minor": _minor_to_canonical_str(command.new_leg.estimated_minor),
             },
         }
     if isinstance(command, RemoveTripLegCommand):
@@ -284,6 +293,7 @@ def _plan_snapshot_for_hash(plan: TripPlan) -> dict[str, Any]:
                 "end_day": leg.end_day,
                 "nights": leg.nights,
                 "started": leg.started,
+                "estimated_minor": _minor_to_canonical_str(leg.estimated_minor),
             }
             for leg in plan.legs
         ],
@@ -297,6 +307,7 @@ def _plan_snapshot_for_hash(plan: TripPlan) -> dict[str, Any]:
                 "overnight_nights": t.overnight_nights,
                 "departure_day": t.departure_day,
                 "started": t.started,
+                "estimated_minor": _minor_to_canonical_str(t.estimated_minor),
             }
             for t in plan.inter_leg_transits
         ],

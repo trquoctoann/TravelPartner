@@ -200,6 +200,17 @@ class CandidateTransit:
 
 
 @dataclass(frozen=True)
+class DisplacedCandidateTransit:
+    """Preserved CandidateTransit parked for reuse or Needs Review (BR-01.15, AC-01.15)."""
+
+    entry_id: str
+    original_transit: CandidateTransit
+    original_from_city_code: str
+    original_to_city_code: str
+    reason: str = "BROKEN_BY_CANDIDATE_STRUCTURE_CHANGE"
+
+
+@dataclass(frozen=True)
 class CandidateRoute:
     route_id: str
     route_revision: int
@@ -212,6 +223,7 @@ class CandidateRoute:
     start_boundary: BoundaryPoint | None = None
     end_boundary: BoundaryPoint | None = None
     source_plan_revision_id: str | None = None
+    displaced_transits_needs_review: tuple[DisplacedCandidateTransit, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -389,6 +401,7 @@ __all__ = [
     "CandidateTransit",
     "DayTripAction",
     "DecisionRequiredError",
+    "DisplacedCandidateTransit",
     "DurationStrategy",
     "HardBookingAction",
     "HardBookingProtectionError",

@@ -20,6 +20,7 @@ from travel_partner.modules.exploration.domain.entities import (
     CandidateRoute,
     CandidateTransit,
     DecisionRequiredError,
+    DisplacedCandidateTransit,
     RepreviewRequiredError,
     RouteInvariantError,
     compute_jcs_sha256,
@@ -29,7 +30,7 @@ from travel_partner.modules.exploration.domain.entities import (
     validate_candidate_route,
 )
 
-CandidateTransitDataAction = Literal["REUSE", "DISCARD_WITH_CONFIRMATION"]
+CandidateTransitDataAction = Literal["REUSE", "KEEP_IN_NEEDS_REVIEW", "DISCARD_WITH_CONFIRMATION"]
 CandidateDayTripAction = Literal["REASSIGN_STOP", "REMOVE"]
 
 
@@ -112,6 +113,14 @@ class CandidateRouteImpactPreview:
         return len(self.blocking_reasons) == 0
 
 
+def _minor_to_canonical_str(value: int | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise RouteInvariantError("INVALID_MINOR_UNIT_TYPE", "Monetary minor units must be int.")
+    return str(value)
+
+
 def _serialize_candidate_command_for_hash(command: CandidateStructureCommand) -> dict[str, Any]:
     if isinstance(command, CandidateInsertStopCommand):
         return {
@@ -123,7 +132,7 @@ def _serialize_candidate_command_for_hash(command: CandidateStructureCommand) ->
                 "country_code": normalize_country(command.stop.country_code),
                 "timezone": command.stop.timezone,
                 "nights": command.stop.nights,
-                "estimated_minor": command.stop.estimated_minor,
+                "estimated_minor": _minor_to_canonical_str(command.stop.estimated_minor),
             },
         }
     if isinstance(command, CandidateRemoveStopCommand):
@@ -155,7 +164,7 @@ def _candidate_route_snapshot_for_hash(route: CandidateRoute) -> dict[str, Any]:
                 "country_code": normalize_country(s.country_code),
                 "timezone": s.timezone,
                 "nights": s.nights,
-                "estimated_minor": s.estimated_minor,
+                "estimated_minor": _minor_to_canonical_str(s.estimated_minor),
             }
             for s in route.main_stops
         ],
@@ -169,7 +178,7 @@ def _candidate_route_snapshot_for_hash(route: CandidateRoute) -> dict[str, Any]:
                 "overnight_kind": t.overnight_kind,
                 "overnight_nights": t.overnight_nights,
                 "included_in_main_ticket": t.included_in_main_ticket,
-                "estimated_minor": t.estimated_minor,
+                "estimated_minor": _minor_to_canonical_str(t.estimated_minor),
                 "estimated_duration_minutes": t.estimated_duration_minutes,
             }
             for t in route.transits
@@ -180,9 +189,13 @@ def _candidate_route_snapshot_for_hash(route: CandidateRoute) -> dict[str, Any]:
                 "base_stop_id": dt.base_stop_id,
                 "city_code": normalize_city(dt.city_code),
                 "country_code": normalize_country(dt.country_code),
+                "estimated_minor": _minor_to_canonical_str(dt.estimated_minor),
             }
             for dt in route.day_trips
         ],
+        "displaced_transit_entry_ids": sorted(
+            entry.entry_id for entry in route.displaced_transits_needs_review
+        ),
         "day_budget_contexts": [[day_idx, sid] for day_idx, sid in route.day_budget_contexts],
         "start_boundary": (
             route.start_boundary.location_code if route.start_boundary is not None else None
@@ -626,8 +639,13 @@ def apply_candidate_route_structure_change(
         resulting_stops,
     )
     old_transit_by_id = {t.transit_id: t for t in route.transits}
+    old_stop_city_by_id = {s.stop_id: normalize_city(s.city_code) for s in route.main_stops}
     reusable_set = set(reusable_ids)
     reused_by_slot: dict[tuple[str, str], CandidateTransit] = {}
+    retained_displaced: list[DisplacedCandidateTransit] = list(
+        route.displaced_transits_needs_review
+    )
+    retained_entry_ids = {entry.entry_id for entry in retained_displaced}
 
     for tid in broken_ids:
         action = decisions.transit_action(tid)
@@ -636,7 +654,8 @@ def apply_candidate_route_structure_change(
                 "BROKEN_TRANSIT_DECISION_REQUIRED",
                 (
                     f"Broken CandidateTransit {tid} carries user options/estimates and requires "
-                    "an explicit REUSE or DISCARD_WITH_CONFIRMATION decision."
+                    "an explicit REUSE, KEEP_IN_NEEDS_REVIEW, or DISCARD_WITH_CONFIRMATION "
+                    "decision."
                 ),
             )
         if action == "REUSE":
@@ -646,6 +665,24 @@ def apply_candidate_route_structure_change(
                     f"CandidateTransit {tid} has no compatible 1-to-1 destination slot to reuse.",
                 )
             reused_by_slot[reuse_slot_by_tid[tid]] = old_transit_by_id[tid]
+        elif action == "KEEP_IN_NEEDS_REVIEW":
+            old_tr = old_transit_by_id[tid]
+            base_entry_id = f"cnr-{tid}-rev-{route.route_revision + 1}"
+            entry_id = base_entry_id
+            suffix = 1
+            while entry_id in retained_entry_ids:
+                suffix += 1
+                entry_id = f"{base_entry_id}-{suffix}"
+            retained_entry_ids.add(entry_id)
+            retained_displaced.append(
+                DisplacedCandidateTransit(
+                    entry_id=entry_id,
+                    original_transit=old_tr,
+                    original_from_city_code=old_stop_city_by_id.get(old_tr.from_stop_id, ""),
+                    original_to_city_code=old_stop_city_by_id.get(old_tr.to_stop_id, ""),
+                    reason="BROKEN_BY_CANDIDATE_STRUCTURE_CHANGE",
+                )
+            )
 
     surviving_stop_ids = {s.stop_id for s in resulting_stops}
     orphaned_set = set(orphaned_day_trips)
@@ -699,6 +736,7 @@ def apply_candidate_route_structure_change(
         transits=rebuilt_transits,
         day_trips=tuple(new_day_trips),
         day_budget_contexts=rebuilt_contexts,
+        displaced_transits_needs_review=tuple(retained_displaced),
     )
     post_validation = validate_candidate_route(updated)
     if not post_validation.is_structurally_valid:

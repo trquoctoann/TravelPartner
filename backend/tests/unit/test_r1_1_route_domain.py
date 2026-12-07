@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -53,7 +54,9 @@ from travel_partner.modules.itinerary.domain import (
     InsertTripLegCommand,
     InterLegTransit,
     MoveTripLegCommand,
+    NeedsReviewEntry,
     PromoteDayTripToTripLegCommand,
+    RefinalizeDecisions,
     RemoveDayTripCommand,
     RemoveTripLegCommand,
     ScheduleDayTripCommand,
@@ -67,6 +70,7 @@ from travel_partner.modules.itinerary.domain import (
     apply_structure_change,
     assert_plan_invariants,
     finalize_candidate_route,
+    preview_refinalize_candidate_route,
     preview_structure_change,
     return_plan_to_exploring,
     start_planning_from_known_route,
@@ -79,6 +83,16 @@ NOW = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
 
 def _load_conformance() -> dict[str, Any]:
     return json.loads(CONFORMANCE_PATH.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+
+
+def _parse_minor(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return int(raw)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    raise TypeError(f"Expected canonical integer string or int, got {raw!r}")
 
 
 def _make_option(opt_id: str, origin: str, dest: str, price: int = 14000) -> TransitOption:
@@ -159,7 +173,7 @@ def _hydrate_candidate_route(raw: dict[str, Any]) -> CandidateRoute:
                 country_code=s["country_code"],
                 timezone=s["timezone"],
                 nights=s["nights"],
-                estimated_minor=s["estimated_minor"],
+                estimated_minor=_parse_minor(s["estimated_minor"]),
             )
             for s in raw["main_stops"]
         ),
@@ -197,12 +211,12 @@ def _hydrate_candidate_route(raw: dict[str, Any]) -> CandidateRoute:
                         overnight_kind=o["overnight_kind"],
                         overnight_nights=o["overnight_nights"],
                         included_in_main_ticket=o.get("included_in_main_ticket", False),
-                        estimated_minor=o.get("estimated_minor"),
+                        estimated_minor=_parse_minor(o.get("estimated_minor")),
                     )
                     for o in t.get("options", [])
                 ),
                 selected_option_id=t.get("selected_option_id"),
-                estimated_minor=t["estimated_minor"],
+                estimated_minor=_parse_minor(t["estimated_minor"]),
                 estimated_duration_minutes=t["estimated_duration_minutes"],
                 overnight_kind=t["overnight_kind"],
                 overnight_nights=t["overnight_nights"],
@@ -216,7 +230,7 @@ def _hydrate_candidate_route(raw: dict[str, Any]) -> CandidateRoute:
                 base_stop_id=dt["base_stop_id"],
                 city_code=dt["city_code"],
                 country_code=dt["country_code"],
-                estimated_minor=dt["estimated_minor"],
+                estimated_minor=_parse_minor(dt["estimated_minor"]),
             )
             for dt in raw["day_trips"]
         ),
@@ -241,7 +255,7 @@ def _hydrate_candidate_command(raw: dict[str, Any]) -> CandidateStructureCommand
                 country_code=s["country_code"],
                 timezone=s["timezone"],
                 nights=s["nights"],
-                estimated_minor=s["estimated_minor"],
+                estimated_minor=_parse_minor(s["estimated_minor"]),
             ),
             insert_index=raw["insert_index"],
         )
@@ -275,7 +289,7 @@ def _hydrate_trip_plan(raw: dict[str, Any]) -> TripPlan:
                 end_day=leg["end_day"],
                 nights=leg["nights"],
                 started=leg.get("started", False),
-                estimated_minor=leg.get("estimated_minor"),
+                estimated_minor=_parse_minor(leg.get("estimated_minor")),
             )
             for leg in raw["legs"]
         ),
@@ -303,7 +317,7 @@ def _hydrate_trip_plan(raw: dict[str, Any]) -> TripPlan:
                         overnight_kind=o["overnight_kind"],
                         overnight_nights=o["overnight_nights"],
                         included_in_main_ticket=o.get("included_in_main_ticket", False),
-                        estimated_minor=o.get("estimated_minor"),
+                        estimated_minor=_parse_minor(o.get("estimated_minor")),
                     )
                     for o in t.get("options", [])
                 ),
@@ -313,7 +327,7 @@ def _hydrate_trip_plan(raw: dict[str, Any]) -> TripPlan:
                 departure_day=t.get("departure_day"),
                 departure_minute_of_day=t.get("departure_minute_of_day"),
                 started=t.get("started", False),
-                estimated_minor=t.get("estimated_minor"),
+                estimated_minor=_parse_minor(t.get("estimated_minor")),
                 estimated_duration_minutes=t.get("estimated_duration_minutes"),
                 included_in_main_ticket=t.get("included_in_main_ticket", False),
             )
@@ -339,7 +353,7 @@ def _hydrate_trip_plan(raw: dict[str, Any]) -> TripPlan:
                 country_code=dt["country_code"],
                 scheduled_day=dt.get("scheduled_day"),
                 return_minute_of_day=dt.get("return_minute_of_day"),
-                estimated_minor=dt.get("estimated_minor"),
+                estimated_minor=_parse_minor(dt.get("estimated_minor")),
             )
             for dt in raw.get("day_trips", [])
         ),
@@ -391,7 +405,7 @@ def _hydrate_plan_command(raw: dict[str, Any]) -> StructureCommand:
                 start_day=nl["start_day"],
                 end_day=nl["end_day"],
                 nights=nl["nights"],
-                estimated_minor=nl.get("estimated_minor"),
+                estimated_minor=_parse_minor(nl.get("estimated_minor")),
             ),
             insert_index=raw["insert_index"],
             duration_strategy=raw.get("duration_strategy", "EXTEND_TRIP"),
@@ -413,7 +427,7 @@ def _hydrate_plan_command(raw: dict[str, Any]) -> StructureCommand:
                 city_code=dt["city_code"],
                 country_code=dt["country_code"],
                 scheduled_day=dt.get("scheduled_day"),
-                estimated_minor=dt.get("estimated_minor"),
+                estimated_minor=_parse_minor(dt.get("estimated_minor")),
             )
         )
     if ctype == "ScheduleDayTrip":
@@ -469,41 +483,45 @@ def test_shared_route_conformance_vectors_match_promoted_domain() -> None:
 
     for vec in doc["candidate_route_structure_preview_vectors"]:
         route = _hydrate_candidate_route(vec["route"])
-        cmd = _hydrate_candidate_command(vec["command"])
+        cr_cmd = _hydrate_candidate_command(vec["command"])
         now_dt = datetime.fromisoformat(vec["now_utc"].replace("Z", "+00:00"))
-        preview = preview_candidate_route_structure_change(route, cmd, now_utc=now_dt)
+        cr_preview = preview_candidate_route_structure_change(route, cr_cmd, now_utc=now_dt)
         exp = vec["expected"]
-        assert preview.preview_input_hash == exp["preview_input_hash"]
-        assert preview.preview_token == exp["preview_token"]
-        assert list(preview.blocking_reasons) == exp["blocking_reasons"]
-        assert list(preview.broken_transits_with_data_ids) == exp["broken_transits_with_data_ids"]
-        assert list(preview.reusable_broken_transit_ids) == exp["reusable_broken_transit_ids"]
-        assert list(preview.orphaned_day_trip_ids) == exp["orphaned_day_trip_ids"]
-        assert [[a, b] for a, b in preview.adjacent_merge_pairs] == exp["adjacent_merge_pairs"]
-        assert list(preview.country_reentry_warnings) == exp["country_reentry_warnings"]
-        assert preview.resulting_estimate_status == exp["resulting_estimate_status"]
+        assert cr_preview.preview_input_hash == exp["preview_input_hash"]
+        assert cr_preview.preview_token == exp["preview_token"]
+        assert list(cr_preview.blocking_reasons) == exp["blocking_reasons"]
+        assert (
+            list(cr_preview.broken_transits_with_data_ids) == exp["broken_transits_with_data_ids"]
+        )
+        assert list(cr_preview.reusable_broken_transit_ids) == exp["reusable_broken_transit_ids"]
+        assert list(cr_preview.orphaned_day_trip_ids) == exp["orphaned_day_trip_ids"]
+        assert [[a, b] for a, b in cr_preview.adjacent_merge_pairs] == exp["adjacent_merge_pairs"]
+        assert list(cr_preview.country_reentry_warnings) == exp["country_reentry_warnings"]
+        assert cr_preview.resulting_estimate_status == exp["resulting_estimate_status"]
 
     for vec in doc["trip_plan_structure_preview_vectors"]:
         plan = _hydrate_trip_plan(vec["plan"])
-        cmd = _hydrate_plan_command(vec["command"])
+        plan_cmd = _hydrate_plan_command(vec["command"])
         now_dt = datetime.fromisoformat(vec["now_utc"].replace("Z", "+00:00"))
-        preview = preview_structure_change(plan, cmd, now_utc=now_dt)
+        plan_preview = preview_structure_change(plan, plan_cmd, now_utc=now_dt)
         exp = vec["expected"]
-        assert preview.preview_input_hash == exp["preview_input_hash"]
-        assert preview.preview_token == exp["preview_token"]
-        assert list(preview.blocking_reasons) == exp["blocking_reasons"]
-        assert list(preview.affected_hard_booking_ids) == exp["affected_hard_booking_ids"]
-        assert list(preview.broken_transits_with_data_ids) == exp["broken_transits_with_data_ids"]
-        assert list(preview.reusable_broken_transit_ids) == exp["reusable_broken_transit_ids"]
-        assert list(preview.orphaned_day_trip_ids) == exp["orphaned_day_trip_ids"]
-        assert [[a, b] for a, b in preview.adjacent_merge_pairs] == exp["adjacent_merge_pairs"]
-        assert list(preview.boundaries_changed) == exp["boundaries_changed"]
-        assert list(preview.visa_reentry_warnings) == exp["visa_reentry_warnings"]
-        assert preview.resulting_leg_count == exp["resulting_leg_count"]
-        assert preview.resulting_total_days == exp["resulting_total_days"]
+        assert plan_preview.preview_input_hash == exp["preview_input_hash"]
+        assert plan_preview.preview_token == exp["preview_token"]
+        assert list(plan_preview.blocking_reasons) == exp["blocking_reasons"]
+        assert list(plan_preview.affected_hard_booking_ids) == exp["affected_hard_booking_ids"]
+        assert (
+            list(plan_preview.broken_transits_with_data_ids) == exp["broken_transits_with_data_ids"]
+        )
+        assert list(plan_preview.reusable_broken_transit_ids) == exp["reusable_broken_transit_ids"]
+        assert list(plan_preview.orphaned_day_trip_ids) == exp["orphaned_day_trip_ids"]
+        assert [[a, b] for a, b in plan_preview.adjacent_merge_pairs] == exp["adjacent_merge_pairs"]
+        assert list(plan_preview.boundaries_changed) == exp["boundaries_changed"]
+        assert list(plan_preview.visa_reentry_warnings) == exp["visa_reentry_warnings"]
+        assert plan_preview.resulting_leg_count == exp["resulting_leg_count"]
+        assert plan_preview.resulting_total_days == exp["resulting_total_days"]
 
 
-def test_candidate_route_two_phase_protects_transit_data_merges_and_day_trips() -> None:
+def test_candidate_route_two_phase_protects_and_retains_displaced_transit_data() -> None:
     route = _make_japan_candidate_route()
     cmd = CandidateRemoveStopCommand(stop_id="s-kyo")
     preview = preview_candidate_route_structure_change(route, cmd, now_utc=NOW)
@@ -555,7 +573,7 @@ def test_candidate_route_two_phase_protects_transit_data_merges_and_day_trips() 
             decisions=CandidateStructureDecisions(
                 confirm_adjacent_city_merge=True,
                 transit_data_actions=(
-                    ("ct-1", "DISCARD_WITH_CONFIRMATION"),
+                    ("ct-1", "KEEP_IN_NEEDS_REVIEW"),
                     ("ct-3", "REUSE"),
                 ),
             ),
@@ -563,8 +581,8 @@ def test_candidate_route_two_phase_protects_transit_data_merges_and_day_trips() 
         )
     assert dt_err.value.code == "ORPHAN_DAY_TRIP_DECISION_REQUIRED"
 
-    # Full explicit decisions apply atomically: merges TYO stops, reuses ct-3, reassigns dt-nara,
-    # and automatically preserves dt-nikko re-anchored from absorbed s-tyo2 -> keeper s-tyo1.
+    # Explicit KEEP_IN_NEEDS_REVIEW retains ct-1's full options/estimates without forcing discard,
+    # while REUSE migrates ct-3 onto the merged (s-tyo1 -> s-osa) slot (BR-01.15, AC-01.15).
     updated = apply_candidate_route_structure_change(
         route,
         cmd,
@@ -572,7 +590,7 @@ def test_candidate_route_two_phase_protects_transit_data_merges_and_day_trips() 
         decisions=CandidateStructureDecisions(
             confirm_adjacent_city_merge=True,
             transit_data_actions=(
-                ("ct-1", "DISCARD_WITH_CONFIRMATION"),
+                ("ct-1", "KEEP_IN_NEEDS_REVIEW"),
                 ("ct-3", "REUSE"),
             ),
             day_trip_actions=(("dt-nara", CandidateDayTripDecision("REASSIGN_STOP", "s-osa")),),
@@ -590,10 +608,44 @@ def test_candidate_route_two_phase_protects_transit_data_merges_and_day_trips() 
     assert reused.to_stop_id == "s-osa"
     assert reused.selected_option_id == "opt-nozomi"
     assert reused.estimated_minor == 14500
-    dt_by_id = {dt.day_trip_id: dt for dt in updated.day_trips}
-    assert dt_by_id["dt-nara"].base_stop_id == "s-osa"
-    assert dt_by_id["dt-nikko"].base_stop_id == "s-tyo1"
-    assert validate_candidate_route(updated).is_structurally_valid is True
+
+    # Verify ct-1 was preserved in displaced_transits_needs_review (zero silent loss).
+    assert len(updated.displaced_transits_needs_review) == 1
+    parked = updated.displaced_transits_needs_review[0]
+    assert parked.original_transit.transit_id == "ct-1"
+    assert parked.original_transit.estimated_minor == 14000
+    assert parked.original_from_city_code == "TYO"
+    assert parked.original_to_city_code == "KYO"
+
+    # Regression (P2): Inserting stop X into populated A->B has no compatible reuse slot,
+    # yet KEEP_IN_NEEDS_REVIEW preserves the full A->B transit options/estimates cleanly.
+    insert_cmd = CandidateInsertStopCommand(
+        stop=CandidateMainStop("s-nag", "NAGOYA", "JP", "Asia/Tokyo", 0, 5000),
+        insert_index=1,
+    )
+    insert_prev = preview_candidate_route_structure_change(updated, insert_cmd, now_utc=NOW)
+    assert insert_prev.broken_transits_with_data_ids == ("ct-3",)
+    assert insert_prev.reusable_broken_transit_ids == ()
+    inserted = apply_candidate_route_structure_change(
+        updated,
+        insert_cmd,
+        insert_prev,
+        decisions=CandidateStructureDecisions(
+            transit_data_actions=(("ct-3", "KEEP_IN_NEEDS_REVIEW"),),
+        ),
+        now_utc=NOW,
+    )
+    assert len(inserted.displaced_transits_needs_review) == 2
+    retained_ids = {e.original_transit.transit_id for e in inserted.displaced_transits_needs_review}
+    assert retained_ids == {"ct-1", "ct-3"}
+    ct3_retained = next(
+        e
+        for e in inserted.displaced_transits_needs_review
+        if e.original_transit.transit_id == "ct-3"
+    )
+    assert ct3_retained.original_transit.selected_option_id == "opt-nozomi"
+    assert ct3_retained.original_transit.estimated_minor == 14500
+    assert validate_candidate_route(inserted).is_structurally_valid is True
 
 
 def test_candidate_route_repreview_required_guards_and_explicit_merge() -> None:
@@ -602,7 +654,7 @@ def test_candidate_route_repreview_required_guards_and_explicit_merge() -> None:
     preview = preview_candidate_route_structure_change(route, cmd, now_utc=NOW)
 
     # 1. Stale revision
-    drifted_rev = CandidateRoute(**{**route.__dict__, "route_revision": route.route_revision + 1})
+    drifted_rev = replace(route, route_revision=route.route_revision + 1)
     with pytest.raises(RepreviewRequiredError) as err1:
         apply_candidate_route_structure_change(drifted_rev, cmd, preview, now_utc=NOW)
     assert err1.value.code == "REPREVIEW_REQUIRED_STALE_REVISION"
@@ -628,15 +680,13 @@ def test_candidate_route_repreview_required_guards_and_explicit_merge() -> None:
         )
     assert err3.value.code == "REPREVIEW_REQUIRED_TOKEN_EXPIRED"
 
-    # 4. Impact drift (same revision, silently mutated route estimate)
-    drifted_state = CandidateRoute(
-        **{
-            **route.__dict__,
-            "main_stops": (
-                CandidateMainStop("s-tyo1", "TYO", "JP", "Asia/Tokyo", 2, 99999),
-                *route.main_stops[1:],
-            ),
-        }
+    # 4. Impact drift (same revision, mutated route estimate including > 2^53 value)
+    drifted_state = replace(
+        route,
+        main_stops=(
+            CandidateMainStop("s-tyo1", "TYO", "JP", "Asia/Tokyo", 2, 9007199254740993),
+            *route.main_stops[1:],
+        ),
     )
     with pytest.raises(RepreviewRequiredError) as err4:
         apply_candidate_route_structure_change(drifted_state, cmd, preview, now_utc=NOW)
@@ -669,7 +719,9 @@ def test_candidate_route_repreview_required_guards_and_explicit_merge() -> None:
     assert len(merged.transits) == 0
 
 
-def test_finalization_ec01_1_and_return_to_exploring_invariants() -> None:
+def test_finalization_preserves_plan_data_and_restores_unchanged_known_route() -> None:
+    # Regression (P2 / AC-ST10): Known-route shortcut with UNSET baseline and missing estimates
+    # MUST restore cleanly when returned to Exploring and re-selected unmodified.
     incomplete = CandidateRoute(
         route_id="cr-known",
         route_revision=1,
@@ -686,22 +738,61 @@ def test_finalization_ec01_1_and_return_to_exploring_invariants() -> None:
     with pytest.raises(IncompleteCandidateRouteError):
         finalize_candidate_route(incomplete, plan_id="plan-1")
 
-    # EC-01.1 Known-Route Shortcut initializes UNSET baseline (None, never 0)
     known_plan = start_planning_from_known_route(incomplete, plan_id="plan-known")
     assert known_plan.initial_target_budget_status == "UNSET"
     assert known_plan.initial_target_budget_minor is None
-    assert len(known_plan.inter_leg_transits) == 1
-    assert_plan_invariants(known_plan)
+    known_with_details = replace(
+        known_plan,
+        wishlist_place_ids=("place-hoan-kiem",),
+        schedule_items=(
+            ScheduleItemRecord(
+                "it-known-1",
+                "leg-s1",
+                None,
+                "Old Quarter Dinner",
+                1,
+                1080,
+                1200,
+                "HARD_BOOKING",
+                status="SCHEDULED",
+            ),
+        ),
+    )
+    mirrored_known = return_plan_to_exploring(known_with_details, new_route_id="cr-known-mirror")
+    restored_known = finalize_candidate_route(
+        mirrored_known,
+        plan_id="plan-known",
+        existing_plan=known_with_details,
+    )
+    assert restored_known == known_with_details
+    assert restored_known.initial_target_budget_status == "UNSET"
 
-    # Complete route standard finalization locks SET baseline and supports ReturnTripToExploring.
+    # Modifying an incomplete mirrored known-route STILL triggers the completeness gate.
+    edited_incomplete = replace(
+        mirrored_known,
+        main_stops=(
+            replace(mirrored_known.main_stops[0], nights=1),
+            replace(mirrored_known.main_stops[1], nights=2),
+        ),
+    )
+    with pytest.raises(IncompleteCandidateRouteError):
+        finalize_candidate_route(
+            edited_incomplete,
+            plan_id="plan-known",
+            existing_plan=known_with_details,
+        )
+
+    # Regression (P1 / BR-ST04): Returning to Exploring, changing one estimate from 100 -> 101,
+    # and re-finalizing MUST preserve schedule_items (incl. HARD_BOOKING), wishlist_place_ids,
+    # bookings, and prior needs_review entries with zero data loss!
     complete = CandidateRoute(
         route_id="cr-complete",
         route_revision=1,
         total_days=4,
         expected_travelers=2,
         main_stops=(
-            CandidateMainStop("s1", "HAN", "VN", "Asia/Ho_Chi_Minh", 2, 5000000),
-            CandidateMainStop("s2", "DAD", "VN", "Asia/Ho_Chi_Minh", 1, 3000000),
+            CandidateMainStop("s1", "HAN", "VN", "Asia/Ho_Chi_Minh", 2, 100),
+            CandidateMainStop("s2", "DAD", "VN", "Asia/Ho_Chi_Minh", 1, 200),
         ),
         transits=(
             CandidateTransit(
@@ -709,24 +800,152 @@ def test_finalization_ec01_1_and_return_to_exploring_invariants() -> None:
                 "s1",
                 "s2",
                 "SPECIFIED",
-                estimated_minor=2000000,
+                estimated_minor=50,
                 estimated_duration_minutes=80,
             ),
         ),
+        day_trips=(CandidateDayTrip("dt1", "s1", "NINHBINH", "VN", 30),),
         day_budget_contexts=((1, "s1"), (2, "s1"), (3, "s1"), (4, "s2")),
         start_boundary=BoundaryPoint("SGN", "VN", "Asia/Ho_Chi_Minh"),
         end_boundary=BoundaryPoint("SGN", "VN", "Asia/Ho_Chi_Minh"),
     )
-    plan = finalize_candidate_route(complete, plan_id="plan-std")
-    assert plan.initial_target_budget_status == "SET"
-    assert plan.initial_target_budget_minor == 10000000
+    base_plan = finalize_candidate_route(complete, plan_id="plan-std")
+    enriched_plan = replace(
+        base_plan,
+        bookings=(
+            BookingRecord("bk-han", "Hanoi Hotel", True, "LEG", "leg-s1", scheduled_day=1),
+            BookingRecord("bk-dad", "Da Nang Resort", True, "LEG", "leg-s2", scheduled_day=4),
+        ),
+        schedule_items=(
+            ScheduleItemRecord(
+                "it-hb-han",
+                "leg-s1",
+                None,
+                "Water Puppet Show",
+                2,
+                1140,
+                1230,
+                "HARD_BOOKING",
+                booking_id="bk-han",
+                status="SCHEDULED",
+            ),
+            ScheduleItemRecord(
+                "it-flex-dad",
+                "leg-s2",
+                None,
+                "My Khe Beach",
+                4,
+                540,
+                660,
+                "FLEXIBLE",
+                place_id="place-my-khe",
+                status="SCHEDULED",
+            ),
+        ),
+        wishlist_place_ids=("place-hoan-kiem", "place-ba-na"),
+        needs_review=(
+            NeedsReviewEntry(
+                entry_id="nr-prior-1",
+                source_kind="BOOKING",
+                source_id="bk-old",
+                reason="PRIOR_EDIT",
+                original_target_id="leg-old",
+            ),
+        ),
+    )
 
-    mirrored = return_plan_to_exploring(plan, new_route_id="cr-mirrored")
-    assert mirrored.source_plan_revision_id == plan.plan_revision_id
-    # Re-finalizing unmodified mirrored route is idempotent (preserves plan revision & baseline).
-    restored = finalize_candidate_route(mirrored, plan_id="plan-std", existing_plan=plan)
-    assert restored.plan_revision == plan.plan_revision
-    assert restored.initial_target_budget_minor == 10000000
+    mirrored = return_plan_to_exploring(enriched_plan, new_route_id="cr-mirrored")
+    # Change ONLY stop s1 estimate from 100 -> 101 and re-finalize.
+    tweaked_estimate_route = replace(
+        mirrored,
+        main_stops=(replace(mirrored.main_stops[0], estimated_minor=101), mirrored.main_stops[1]),
+    )
+    refinalized = finalize_candidate_route(
+        tweaked_estimate_route,
+        plan_id="plan-std",
+        existing_plan=enriched_plan,
+    )
+    assert refinalized.plan_revision == enriched_plan.plan_revision + 1
+    assert refinalized.initial_target_budget_minor == 380  # immutable original baseline!
+    assert refinalized.forecast_revision == enriched_plan.forecast_revision + 1
+    assert {it.item_id: it.status for it in refinalized.schedule_items} == {
+        "it-hb-han": "SCHEDULED",
+        "it-flex-dad": "SCHEDULED",
+    }
+    assert refinalized.wishlist_place_ids == ("place-hoan-kiem", "place-ba-na")
+    assert any(nr.entry_id == "nr-prior-1" for nr in refinalized.needs_review)
+    assert {bk.booking_id: bk.status for bk in refinalized.bookings} == {
+        "bk-han": "ACTIVE",
+        "bk-dad": "ACTIVE",
+    }
+
+    # Structurally different re-finalization (dropping s2 / Da Nang) previews & preserves
+    # displaced HardBookings, schedule items, wishlist, and prior Needs Review entries safely.
+    single_stop_route = CandidateRoute(
+        route_id="cr-hanoi-only",
+        route_revision=2,
+        total_days=4,
+        expected_travelers=2,
+        main_stops=(CandidateMainStop("s1", "HAN", "VN", "Asia/Ho_Chi_Minh", 3, 250),),
+        transits=(),
+        day_trips=(CandidateDayTrip("dt1", "s1", "NINHBINH", "VN", 30),),
+        day_budget_contexts=((1, "s1"), (2, "s1"), (3, "s1"), (4, "s1")),
+        start_boundary=BoundaryPoint("SGN", "VN", "Asia/Ho_Chi_Minh"),
+        end_boundary=BoundaryPoint("SGN", "VN", "Asia/Ho_Chi_Minh"),
+    )
+    refin_prev = preview_refinalize_candidate_route(single_stop_route, enriched_plan)
+    assert refin_prev.is_exact_restore is False
+    assert refin_prev.displaced_hard_booking_ids == ("bk-dad",)
+    assert refin_prev.unscheduled_item_ids == ("it-flex-dad",)
+    assert refin_prev.displaced_transit_ids == ("ilt-ct1",)
+
+    # Explicit CANCEL_OPERATION on displaced HardBooking aborts safely.
+    with pytest.raises(HardBookingProtectionError):
+        finalize_candidate_route(
+            single_stop_route,
+            plan_id="plan-std",
+            existing_plan=enriched_plan,
+            decisions=RefinalizeDecisions(hard_booking_actions=(("bk-dad", "CANCEL_OPERATION"),)),
+        )
+
+    # Missing decision when require_explicit_hard_booking_decisions=True fails closed.
+    with pytest.raises(DecisionRequiredError):
+        finalize_candidate_route(
+            single_stop_route,
+            plan_id="plan-std",
+            existing_plan=enriched_plan,
+            decisions=RefinalizeDecisions(require_explicit_hard_booking_decisions=True),
+        )
+
+    # Re-finalizing with KEEP_IN_NEEDS_REVIEW preserves ALL items, wishlist, and prior reviews.
+    replaced_plan = finalize_candidate_route(
+        single_stop_route,
+        plan_id="plan-std",
+        existing_plan=enriched_plan,
+        decisions=RefinalizeDecisions(
+            hard_booking_actions=(("bk-dad", "KEEP_IN_NEEDS_REVIEW"),),
+            require_explicit_hard_booking_decisions=True,
+        ),
+    )
+    assert replaced_plan.initial_target_budget_minor == 380
+    assert {bk.booking_id: bk.status for bk in replaced_plan.bookings} == {
+        "bk-han": "ACTIVE",
+        "bk-dad": "NEEDS_REVIEW",
+    }
+    assert {it.item_id: it.status for it in replaced_plan.schedule_items} == {
+        "it-hb-han": "SCHEDULED",
+        "it-flex-dad": "UNSCHEDULED",
+    }
+    assert set(replaced_plan.wishlist_place_ids) >= {
+        "place-hoan-kiem",
+        "place-ba-na",
+        "place-my-khe",
+    }
+    nr_ids = {nr.entry_id for nr in replaced_plan.needs_review}
+    assert "nr-prior-1" in nr_ids
+    assert "nr-refinalize-bk-dad" in nr_ids
+    assert "nr-refinalize-transit-ilt-ct1" in nr_ids
+    assert_plan_invariants(replaced_plan)
 
 
 def test_trip_plan_structure_hard_booking_promotion_and_unsupported_demotion() -> None:
@@ -819,7 +1038,6 @@ def test_trip_plan_structure_hard_booking_promotion_and_unsupported_demotion() -
     assert promoted.day_trips == ()
     assert_plan_invariants(promoted)
 
-    # Removing leg-kyo with HardBooking decision KEEP_IN_NEEDS_REVIEW preserves booking safely.
     rem_cmd = RemoveTripLegCommand(leg_id="leg-kyo")
     rem_prev = preview_structure_change(promoted, rem_cmd, now_utc=NOW)
     assert rem_prev.can_proceed_with_decisions is True
@@ -902,7 +1120,6 @@ def test_500_sequence_property_invariants_for_candidate_route_and_trip_plan() ->
 
     next_id = 10
     for step in range(500):
-        # Alternate CandidateRoute & TripPlan structural operations under strict two-phase apply.
         if step % 2 == 0:
             action = rng.choice(["insert", "remove", "reorder"])
             if action == "insert" and len(route.main_stops) < 12:
@@ -934,7 +1151,7 @@ def test_500_sequence_property_invariants_for_candidate_route_and_trip_plan() ->
                 decisions = CandidateStructureDecisions(
                     confirm_adjacent_city_merge=bool(prev.adjacent_merge_pairs),
                     transit_data_actions=tuple(
-                        (tid, "REUSE" if tid in reusable_set else "DISCARD_WITH_CONFIRMATION")
+                        (tid, "REUSE" if tid in reusable_set else "KEEP_IN_NEEDS_REVIEW")
                         for tid in prev.broken_transits_with_data_ids
                     ),
                     day_trip_actions=tuple(

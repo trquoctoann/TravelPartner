@@ -272,7 +272,9 @@
         "u-b": "0.00"
       },
       "expected_remainder_minor_str": "1",
-      "expected_remainder_recipients": ["u-a"],
+      "expected_remainder_recipients": [
+        "u-a"
+      ],
       "expected_remainder_by_participant": {
         "u-a": "1",
         "u-b": "0"
@@ -284,14 +286,20 @@
       "total": "100.00",
       "currency": "USD",
       "payer_id": "u-b",
-      "participants": ["u-a", "u-b", "u-c"],
+      "participants": [
+        "u-a",
+        "u-b",
+        "u-c"
+      ],
       "expected_shares": {
         "u-a": "33.33",
         "u-b": "33.34",
         "u-c": "33.33"
       },
       "expected_remainder_minor_str": "1",
-      "expected_remainder_recipients": ["u-b"],
+      "expected_remainder_recipients": [
+        "u-b"
+      ],
       "expected_remainder_by_participant": {
         "u-a": "0",
         "u-b": "1",
@@ -304,14 +312,20 @@
       "total": "-100.00",
       "currency": "USD",
       "payer_id": "u-b",
-      "participants": ["u-a", "u-b", "u-c"],
+      "participants": [
+        "u-a",
+        "u-b",
+        "u-c"
+      ],
       "expected_shares": {
         "u-a": "-33.33",
         "u-b": "-33.34",
         "u-c": "-33.33"
       },
       "expected_remainder_minor_str": "-1",
-      "expected_remainder_recipients": ["u-b"],
+      "expected_remainder_recipients": [
+        "u-b"
+      ],
       "expected_remainder_by_participant": {
         "u-a": "0",
         "u-b": "-1",
@@ -324,14 +338,20 @@
       "total": "200.00",
       "currency": "USD",
       "payer_id": "u-c",
-      "participants": ["u-a", "u-b", "u-c"],
+      "participants": [
+        "u-a",
+        "u-b",
+        "u-c"
+      ],
       "expected_shares": {
         "u-a": "66.66",
         "u-b": "66.66",
         "u-c": "66.68"
       },
       "expected_remainder_minor_str": "2",
-      "expected_remainder_recipients": ["u-c"],
+      "expected_remainder_recipients": [
+        "u-c"
+      ],
       "expected_remainder_by_participant": {
         "u-a": "0",
         "u-b": "0",
@@ -344,14 +364,20 @@
       "total": "9007199254740995",
       "currency": "VND",
       "payer_id": "u-a",
-      "participants": ["u-a", "u-b", "u-c"],
+      "participants": [
+        "u-a",
+        "u-b",
+        "u-c"
+      ],
       "expected_shares": {
         "u-a": "3002399751580333",
         "u-b": "3002399751580331",
         "u-c": "3002399751580331"
       },
       "expected_remainder_minor_str": "2",
-      "expected_remainder_recipients": ["u-a"],
+      "expected_remainder_recipients": [
+        "u-a"
+      ],
       "expected_remainder_by_participant": {
         "u-a": "2",
         "u-b": "0",
@@ -375,7 +401,9 @@
         "u-c": "57"
       },
       "expected_remainder_minor_str": "1",
-      "expected_remainder_recipients": ["u-a"],
+      "expected_remainder_recipients": [
+        "u-a"
+      ],
       "expected_remainder_by_participant": {
         "u-a": "1",
         "u-b": "0",
@@ -399,7 +427,9 @@
         "u-c": "3.334"
       },
       "expected_remainder_minor_str": "1",
-      "expected_remainder_recipients": ["u-c"],
+      "expected_remainder_recipients": [
+        "u-c"
+      ],
       "expected_remainder_by_participant": {
         "u-a": "0",
         "u-b": "0",
@@ -425,7 +455,9 @@
         "u-d": "33.33"
       },
       "expected_remainder_minor_str": "1",
-      "expected_remainder_recipients": ["u-b"],
+      "expected_remainder_recipients": [
+        "u-b"
+      ],
       "expected_remainder_by_participant": {
         "u-a": "0",
         "u-b": "1",
@@ -450,7 +482,9 @@
         "u-d": "14"
       },
       "expected_remainder_minor_str": "1",
-      "expected_remainder_recipients": ["u-b"],
+      "expected_remainder_recipients": [
+        "u-b"
+      ],
       "expected_remainder_by_participant": {
         "u-b": "1",
         "u-c": "0",
@@ -476,8 +510,14 @@
       "currency": "USD",
       "payer_id": "u-a",
       "exact_shares": {
-        "u-a": { "amount": "60.00", "currency": "USD" },
-        "u-b": { "amount": "40.00", "currency": "USD" }
+        "u-a": {
+          "amount": "60.00",
+          "currency": "USD"
+        },
+        "u-b": {
+          "amount": "40.00",
+          "currency": "USD"
+        }
       },
       "expected_shares": {
         "u-a": "60.00",
@@ -497,8 +537,14 @@
       "currency": "KWD",
       "payer_id": "u-a",
       "exact_shares": {
-        "u-a": { "amount": "-6.250", "currency": "KWD" },
-        "u-b": { "amount": "-3.750", "currency": "KWD" }
+        "u-a": {
+          "amount": "-6.250",
+          "currency": "KWD"
+        },
+        "u-b": {
+          "amount": "-3.750",
+          "currency": "KWD"
+        }
       },
       "expected_shares": {
         "u-a": "-6.250",
@@ -518,8 +564,14 @@
       "currency": "VND",
       "payer_id": "u-a",
       "exact_shares": {
-        "u-a": { "amount": "5000000000000000", "currency": "VND" },
-        "u-b": { "amount": "4007199254740995", "currency": "VND" }
+        "u-a": {
+          "amount": "5000000000000000",
+          "currency": "VND"
+        },
+        "u-b": {
+          "amount": "4007199254740995",
+          "currency": "VND"
+        }
       },
       "expected_shares": {
         "u-a": "5000000000000000",
@@ -539,8 +591,14 @@
       "currency": "USD",
       "payer_id": "u-a",
       "exact_shares": {
-        "u-a": { "amount": "60.00", "currency": "USD" },
-        "u-b": { "amount": "39.99", "currency": "USD" }
+        "u-a": {
+          "amount": "60.00",
+          "currency": "USD"
+        },
+        "u-b": {
+          "amount": "39.99",
+          "currency": "USD"
+        }
       },
       "expected_error_code": "EXACT_SPLIT_SUM_MISMATCH"
     },
@@ -551,8 +609,14 @@
       "currency": "USD",
       "payer_id": "u-a",
       "exact_shares": {
-        "u-a": { "amount": "110.00", "currency": "USD" },
-        "u-b": { "amount": "-10.00", "currency": "USD" }
+        "u-a": {
+          "amount": "110.00",
+          "currency": "USD"
+        },
+        "u-b": {
+          "amount": "-10.00",
+          "currency": "USD"
+        }
       },
       "expected_error_code": "INVALID_EXACT_SHARE_SIGN"
     },
@@ -563,8 +627,14 @@
       "currency": "USD",
       "payer_id": "u-a",
       "exact_shares": {
-        "u-a": { "amount": "-110.00", "currency": "USD" },
-        "u-b": { "amount": "10.00", "currency": "USD" }
+        "u-a": {
+          "amount": "-110.00",
+          "currency": "USD"
+        },
+        "u-b": {
+          "amount": "10.00",
+          "currency": "USD"
+        }
       },
       "expected_error_code": "INVALID_EXACT_SHARE_SIGN"
     },
@@ -575,8 +645,14 @@
       "currency": "USD",
       "payer_id": "u-a",
       "exact_shares": {
-        "u-a": { "amount": "60.00", "currency": "USD" },
-        "u-b": { "amount": "40.00", "currency": "EUR" }
+        "u-a": {
+          "amount": "60.00",
+          "currency": "USD"
+        },
+        "u-b": {
+          "amount": "40.00",
+          "currency": "EUR"
+        }
       },
       "expected_error_code": "CURRENCY_MISMATCH"
     }
@@ -668,7 +744,10 @@
         "group_total_minor_str": "38250000",
         "per_person_minor_str": "12750000",
         "per_person_per_day_minor_str": "2550000",
-        "included_in_main_ticket_line_ids": ["line-boundary-out", "line-internal-flight"]
+        "included_in_main_ticket_line_ids": [
+          "line-boundary-out",
+          "line-internal-flight"
+        ]
       }
     },
     {
@@ -1047,6 +1126,86 @@
       ],
       "expenses": [],
       "expected_error_code": "BOOKING_LINKED_ESTIMATE_MISSING"
+    },
+    {
+      "name": "fx_conversion_rounds_to_zero_valid_expense_and_refund",
+      "trip_currency": "USD",
+      "baseline_status": "SET",
+      "initial_target_budget_minor_str": "10000",
+      "estimates": [
+        {
+          "estimate_id": "est-trip",
+          "amount_minor_str": "10000",
+          "included_in_main_ticket": false,
+          "is_active": true
+        }
+      ],
+      "bookings": [],
+      "expenses": [
+        {
+          "expense_id": "exp-main",
+          "entry_kind": "EXPENSE",
+          "original_amount_minor_str": "5000",
+          "original_currency": "USD",
+          "fx_rate": "1",
+          "trip_amount_minor_str": "5000",
+          "linked_booking_id": null,
+          "deleted": false
+        },
+        {
+          "expense_id": "exp-1-vnd-rounds-to-zero-usd",
+          "entry_kind": "EXPENSE",
+          "original_amount_minor_str": "1",
+          "original_currency": "VND",
+          "fx_rate": "0.00004",
+          "trip_amount_minor_str": "0",
+          "linked_booking_id": null,
+          "deleted": false
+        },
+        {
+          "expense_id": "ref-1-vnd-rounds-to-zero-usd",
+          "entry_kind": "REFUND",
+          "linked_original_expense_id": "exp-1-vnd-rounds-to-zero-usd",
+          "original_amount_minor_str": "-1",
+          "original_currency": "VND",
+          "fx_rate": "0.00004",
+          "trip_amount_minor_str": "0",
+          "linked_booking_id": null,
+          "deleted": false
+        }
+      ],
+      "expected": {
+        "baseline_status": "SET",
+        "initial_target_budget_decimal": "100.00",
+        "current_forecast_decimal": "100.00",
+        "actual_net_decimal": "50.00",
+        "variance_forecast_vs_baseline_minor_str": "0",
+        "variance_actual_vs_baseline_minor_str": "-5000",
+        "variance_actual_vs_baseline_bps": -5000,
+        "progress_vs_forecast_bps": 5000,
+        "progress_alert_status": "OK"
+      }
+    },
+    {
+      "name": "zero_original_expense_rejected",
+      "trip_currency": "USD",
+      "baseline_status": "SET",
+      "initial_target_budget_minor_str": "10000",
+      "estimates": [],
+      "bookings": [],
+      "expenses": [
+        {
+          "expense_id": "exp-zero-orig",
+          "entry_kind": "EXPENSE",
+          "original_amount_minor_str": "0",
+          "original_currency": "USD",
+          "fx_rate": "1",
+          "trip_amount_minor_str": "0",
+          "linked_booking_id": null,
+          "deleted": false
+        }
+      ],
+      "expected_error_code": "INVALID_EXPENSE_AMOUNT"
     }
   ]
 }

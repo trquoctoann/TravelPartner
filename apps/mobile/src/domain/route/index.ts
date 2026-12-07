@@ -35,6 +35,32 @@ export type BookingTargetKind = "LEG" | "TRANSIT" | "BOUNDARY_TRANSIT" | "DAY_TR
 export type BookingStatus = "ACTIVE" | "NEEDS_REVIEW";
 export type ScheduleItemStatus = "SCHEDULED" | "UNSCHEDULED" | "NEEDS_REVIEW";
 export type DurationStrategy = "EXTEND_TRIP" | "REDISTRIBUTE_FUTURE_DAYS";
+export type ExactMinorUnits = bigint | string;
+
+const EXACT_MINOR_RE = /^-?(0|[1-9][0-9]*)$/;
+
+export function parseExactMinorUnits(value: unknown, fieldName = "estimated_minor"): bigint {
+  if (typeof value === "bigint") {
+    return value;
+  }
+  if (typeof value === "string" && EXACT_MINOR_RE.test(value) && value !== "-0") {
+    return BigInt(value);
+  }
+  throw new RouteDomainErrorTs(
+    "INVALID_MINOR_UNIT_TYPE",
+    `${fieldName} must be a BigInt or canonical integer string (got ${typeof value}).`
+  );
+}
+
+function minorToCanonicalStr(
+  value: ExactMinorUnits | null | undefined,
+  fieldName = "estimated_minor"
+): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  return parseExactMinorUnits(value, fieldName).toString();
+}
 
 export class RouteDomainErrorTs extends Error {
   public readonly code: string;
@@ -78,7 +104,7 @@ export interface TransitOptionDto {
   readonly overnight_kind: OvernightKind;
   readonly overnight_nights: number;
   readonly included_in_main_ticket?: boolean;
-  readonly estimated_minor?: number | null;
+  readonly estimated_minor?: ExactMinorUnits | null;
 }
 
 export interface CandidateMainStopDto {
@@ -87,9 +113,9 @@ export interface CandidateMainStopDto {
   readonly country_code: string;
   readonly timezone: string;
   readonly nights: number;
-  readonly estimated_minor: number | null;
+  readonly estimated_minor: ExactMinorUnits | null;
   readonly purpose_note?: string;
-  readonly overlap_lodging_minor?: number;
+  readonly overlap_lodging_minor?: ExactMinorUnits;
 }
 
 export interface CandidateDayTripDto {
@@ -97,7 +123,7 @@ export interface CandidateDayTripDto {
   readonly base_stop_id: string;
   readonly city_code: string;
   readonly country_code: string;
-  readonly estimated_minor: number | null;
+  readonly estimated_minor: ExactMinorUnits | null;
   readonly notes?: string;
 }
 
@@ -108,11 +134,19 @@ export interface CandidateTransitDto {
   readonly status: TransitStatus;
   readonly options?: readonly TransitOptionDto[];
   readonly selected_option_id?: string | null;
-  readonly estimated_minor: number | null;
+  readonly estimated_minor: ExactMinorUnits | null;
   readonly estimated_duration_minutes: number | null;
   readonly overnight_kind: OvernightKind;
   readonly overnight_nights: number;
   readonly included_in_main_ticket: boolean;
+}
+
+export interface DisplacedCandidateTransitDto {
+  readonly entry_id: string;
+  readonly original_transit: CandidateTransitDto;
+  readonly original_from_city_code: string;
+  readonly original_to_city_code: string;
+  readonly reason: string;
 }
 
 export interface CandidateRouteDto {
@@ -126,6 +160,7 @@ export interface CandidateRouteDto {
   readonly day_budget_contexts: readonly (readonly [number, string])[];
   readonly start_boundary: BoundaryPointDto | null;
   readonly end_boundary: BoundaryPointDto | null;
+  readonly displaced_transits_needs_review?: readonly DisplacedCandidateTransitDto[];
 }
 
 export interface CandidateRouteValidationResult {
@@ -193,7 +228,7 @@ export interface TripLegDto {
   readonly end_day: number;
   readonly nights: number;
   readonly started?: boolean;
-  readonly estimated_minor?: number | null;
+  readonly estimated_minor?: ExactMinorUnits | null;
 }
 
 export interface InterLegTransitDto {
@@ -208,7 +243,7 @@ export interface InterLegTransitDto {
   readonly departure_day?: number | null;
   readonly departure_minute_of_day?: number | null;
   readonly started?: boolean;
-  readonly estimated_minor?: number | null;
+  readonly estimated_minor?: ExactMinorUnits | null;
   readonly estimated_duration_minutes?: number | null;
   readonly included_in_main_ticket?: boolean;
 }
@@ -230,7 +265,7 @@ export interface DayTripDestinationDto {
   readonly country_code: string;
   readonly scheduled_day?: number | null;
   readonly return_minute_of_day?: number | null;
-  readonly estimated_minor?: number | null;
+  readonly estimated_minor?: ExactMinorUnits | null;
 }
 
 export interface BookingRecordDto {
@@ -392,7 +427,7 @@ function addSecondsUtcIso(nowUtcIso: string, seconds: number): string {
 function transitHasUserData(tr: {
   readonly status: TransitStatus;
   readonly options?: readonly TransitOptionDto[];
-  readonly estimated_minor?: number | null;
+  readonly estimated_minor?: ExactMinorUnits | null;
   readonly estimated_duration_minutes?: number | null;
   readonly included_in_main_ticket?: boolean;
 }): boolean {
@@ -489,8 +524,20 @@ export function validateCandidateRouteTs(route: CandidateRouteDto): CandidateRou
     if (stop.nights < 0) {
       structuralErrors.push(`NEGATIVE_STOP_NIGHTS:${stop.stop_id}`);
     }
+    if (stop.estimated_minor !== null) {
+      parseExactMinorUnits(stop.estimated_minor, `main_stops[${stop.stop_id}].estimated_minor`);
+    }
+    if (stop.overlap_lodging_minor !== undefined) {
+      parseExactMinorUnits(
+        stop.overlap_lodging_minor,
+        `main_stops[${stop.stop_id}].overlap_lodging_minor`
+      );
+    }
   }
   for (const tr of route.transits) {
+    if (tr.estimated_minor !== null) {
+      parseExactMinorUnits(tr.estimated_minor, `transits[${tr.transit_id}].estimated_minor`);
+    }
     if (tr.overnight_nights < 0) {
       structuralErrors.push(`NEGATIVE_TRANSIT_NIGHTS:${tr.transit_id}`);
     }
@@ -522,6 +569,9 @@ export function validateCandidateRouteTs(route: CandidateRouteDto): CandidateRou
   }
 
   for (const dt of route.day_trips) {
+    if (dt.estimated_minor !== null) {
+      parseExactMinorUnits(dt.estimated_minor, `day_trips[${dt.day_trip_id}].estimated_minor`);
+    }
     if (!stopIdSet.has(dt.base_stop_id)) {
       structuralErrors.push(`ORPHAN_DAY_TRIP:${dt.day_trip_id}`);
     }
@@ -610,7 +660,7 @@ function serializeCandidateCommandForHash(
         country_code: normCode(command.stop.country_code),
         timezone: command.stop.timezone,
         nights: command.stop.nights,
-        estimated_minor: command.stop.estimated_minor,
+        estimated_minor: minorToCanonicalStr(command.stop.estimated_minor, "command.stop.estimated_minor"),
       },
     };
   }
@@ -645,7 +695,7 @@ function candidateRouteSnapshotForHash(route: CandidateRouteDto): Record<string,
       country_code: normCode(s.country_code),
       timezone: s.timezone,
       nights: s.nights,
-      estimated_minor: s.estimated_minor,
+      estimated_minor: minorToCanonicalStr(s.estimated_minor, `main_stops[${s.stop_id}].estimated_minor`),
     })),
     transits: route.transits.map((t) => ({
       transit_id: t.transit_id,
@@ -656,7 +706,7 @@ function candidateRouteSnapshotForHash(route: CandidateRouteDto): Record<string,
       overnight_kind: t.overnight_kind,
       overnight_nights: t.overnight_nights,
       included_in_main_ticket: t.included_in_main_ticket,
-      estimated_minor: t.estimated_minor,
+      estimated_minor: minorToCanonicalStr(t.estimated_minor, `transits[${t.transit_id}].estimated_minor`),
       estimated_duration_minutes: t.estimated_duration_minutes,
     })),
     day_trips: route.day_trips.map((dt) => ({
@@ -664,7 +714,11 @@ function candidateRouteSnapshotForHash(route: CandidateRouteDto): Record<string,
       base_stop_id: dt.base_stop_id,
       city_code: normCode(dt.city_code),
       country_code: normCode(dt.country_code),
+      estimated_minor: minorToCanonicalStr(dt.estimated_minor, `day_trips[${dt.day_trip_id}].estimated_minor`),
     })),
+    displaced_transit_entry_ids: (route.displaced_transits_needs_review ?? [])
+      .map((entry) => entry.entry_id)
+      .sort(),
     day_budget_contexts: route.day_budget_contexts.map(([dayIdx, sid]) => [dayIdx, sid]),
     start_boundary: route.start_boundary ? route.start_boundary.location_code : null,
     end_boundary: route.end_boundary ? route.end_boundary.location_code : null,
@@ -805,8 +859,19 @@ export function previewCandidateRouteStructureChangeTs(
     if (prev && normCode(prev.city_code) === normCode(stop.city_code)) {
       const combinedEst =
         prev.estimated_minor !== null && stop.estimated_minor !== null
-          ? prev.estimated_minor + stop.estimated_minor
+          ? (
+              parseExactMinorUnits(prev.estimated_minor) +
+              parseExactMinorUnits(stop.estimated_minor)
+            ).toString()
           : null;
+      const combinedOverlap = (
+        (prev.overlap_lodging_minor !== undefined
+          ? parseExactMinorUnits(prev.overlap_lodging_minor, "overlap_lodging_minor")
+          : 0n) +
+        (stop.overlap_lodging_minor !== undefined
+          ? parseExactMinorUnits(stop.overlap_lodging_minor, "overlap_lodging_minor")
+          : 0n)
+      ).toString();
       const combinedNote = [prev.purpose_note ?? "", stop.purpose_note ?? ""]
         .filter((p) => p.length > 0)
         .join(" | ");
@@ -815,7 +880,7 @@ export function previewCandidateRouteStructureChangeTs(
         nights: prev.nights + stop.nights,
         estimated_minor: combinedEst,
         purpose_note: combinedNote,
-        overlap_lodging_minor: (prev.overlap_lodging_minor ?? 0) + (stop.overlap_lodging_minor ?? 0),
+        overlap_lodging_minor: combinedOverlap,
       };
       mergePairs.push([prev.stop_id, stop.stop_id]);
       mergedFromTo.set(stop.stop_id, prev.stop_id);
@@ -998,6 +1063,10 @@ function serializePlanCommandForHash(command: StructureCommandDto): Record<strin
         start_day: command.new_leg.start_day,
         end_day: command.new_leg.end_day,
         nights: command.new_leg.nights,
+        estimated_minor: minorToCanonicalStr(
+          command.new_leg.estimated_minor,
+          "command.new_leg.estimated_minor"
+        ),
       },
     };
   }
@@ -1118,6 +1187,7 @@ function planSnapshotForHash(plan: TripPlanDto): Record<string, unknown> {
       end_day: leg.end_day,
       nights: leg.nights,
       started: Boolean(leg.started),
+      estimated_minor: minorToCanonicalStr(leg.estimated_minor, `legs[${leg.leg_id}].estimated_minor`),
     })),
     transits: plan.inter_leg_transits.map((t) => ({
       transit_id: t.transit_id,
@@ -1128,6 +1198,10 @@ function planSnapshotForHash(plan: TripPlanDto): Record<string, unknown> {
       overnight_nights: t.overnight_nights,
       departure_day: t.departure_day ?? null,
       started: Boolean(t.started),
+      estimated_minor: minorToCanonicalStr(
+        t.estimated_minor,
+        `transits[${t.transit_id}].estimated_minor`
+      ),
     })),
     boundary_transits: (plan.boundary_transits ?? []).map((bt) => ({
       boundary_transit_id: bt.boundary_transit_id,
@@ -1166,7 +1240,10 @@ function computeAdjacentLegMergePlan(orderedLegs: readonly TripLegDto[]): {
         prev.estimated_minor !== null &&
         leg.estimated_minor !== undefined &&
         leg.estimated_minor !== null
-          ? prev.estimated_minor + leg.estimated_minor
+          ? (
+              parseExactMinorUnits(prev.estimated_minor) +
+              parseExactMinorUnits(leg.estimated_minor)
+            ).toString()
           : null;
       merged[merged.length - 1] = {
         ...prev,

@@ -813,6 +813,7 @@ export interface ThreeViewBudgetInputTs {
   readonly expenses: ReadonlyArray<{
     readonly expense_id: string;
     readonly entry_kind: "EXPENSE" | "REFUND";
+    readonly original_amount_minor_str?: string;
     readonly trip_amount_minor_str: string;
     readonly linked_booking_id: string | null;
     readonly deleted: boolean;
@@ -900,11 +901,28 @@ export function evaluateThreeViewBudgetTs(input: ThreeViewBudgetInputTs): ThreeV
   let actualNetMinor = ZERO;
   for (const exp of input.expenses) {
     const amt = BigInt(exp.trip_amount_minor_str);
-    if (exp.entry_kind === "EXPENSE" && amt <= ZERO) {
-      throw new MoneyDomainErrorTs("INVALID_EXPENSE_AMOUNT", "EXPENSE amount must be > 0");
+    if (exp.original_amount_minor_str !== undefined) {
+      const origAmt = BigInt(exp.original_amount_minor_str);
+      if (exp.entry_kind === "EXPENSE" && origAmt <= ZERO) {
+        throw new MoneyDomainErrorTs(
+          "INVALID_EXPENSE_AMOUNT",
+          "EXPENSE original amount must be > 0"
+        );
+      }
+      if (exp.entry_kind === "REFUND" && origAmt >= ZERO) {
+        throw new MoneyDomainErrorTs(
+          "INVALID_REFUND_AMOUNT",
+          "REFUND original amount must be < 0"
+        );
+      }
     }
-    if (exp.entry_kind === "REFUND" && amt >= ZERO) {
-      throw new MoneyDomainErrorTs("INVALID_REFUND_AMOUNT", "REFUND amount must be < 0");
+    // Valid positive expenses or negative refunds may round to 0 under FX conversion
+    // (e.g., 1 VND at 0.00004 USD -> 0.00 USD), so converted sign allows 0 while forbidding sign flips.
+    if (exp.entry_kind === "EXPENSE" && amt < ZERO) {
+      throw new MoneyDomainErrorTs("INVALID_EXPENSE_AMOUNT", "EXPENSE converted amount must be >= 0");
+    }
+    if (exp.entry_kind === "REFUND" && amt > ZERO) {
+      throw new MoneyDomainErrorTs("INVALID_REFUND_AMOUNT", "REFUND converted amount must be <= 0");
     }
     if (!exp.deleted) {
       actualNetMinor += amt;

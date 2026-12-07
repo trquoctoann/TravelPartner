@@ -223,8 +223,8 @@ describe("R1.1-B1 Promoted Domain — Route & Time Python <-> TypeScript Conform
     }
   });
 
-  it("matches Python CandidateRoute two-phase structural preview hashes, tokens, and impacts", () => {
-    expect(routeTimeDoc.candidate_route_structure_preview_vectors.length).toBeGreaterThanOrEqual(4);
+  it("matches Python CandidateRoute two-phase structural preview hashes, tokens, and impacts (incl. > 2^53 BigInt)", () => {
+    expect(routeTimeDoc.candidate_route_structure_preview_vectors.length).toBeGreaterThanOrEqual(5);
     for (const vec of routeTimeDoc.candidate_route_structure_preview_vectors) {
       const actual = previewCandidateRouteStructureChangeTs(vec.route, vec.command, {
         now_utc: vec.now_utc,
@@ -232,6 +232,51 @@ describe("R1.1-B1 Promoted Domain — Route & Time Python <-> TypeScript Conform
       });
       expect(actual).toEqual(vec.expected);
     }
+
+    // Regression (P2): exact BigInt 9007199254740993n matches "9007199254740993" and differs
+    // from IEEE-754-rounded "9007199254740992"; JS numbers are rejected fail-closed.
+    const bigVec = routeTimeDoc.candidate_route_structure_preview_vectors.find(
+      (v) => v.name === "insert-stop-above-2p53-bigint-money-hash-parity"
+    )!;
+    const withBigInt = previewCandidateRouteStructureChangeTs(
+      {
+        ...bigVec.route,
+        main_stops: bigVec.route.main_stops.map((s) => ({
+          ...s,
+          estimated_minor: s.estimated_minor !== null ? BigInt(s.estimated_minor) : null,
+        })),
+      },
+      bigVec.command,
+      { now_utc: bigVec.now_utc }
+    );
+    expect(withBigInt.preview_input_hash).toBe(bigVec.expected.preview_input_hash);
+    expect(withBigInt.preview_token).toBe(bigVec.expected.preview_token);
+
+    const roundedLoss = previewCandidateRouteStructureChangeTs(
+      {
+        ...bigVec.route,
+        main_stops: [
+          { ...bigVec.route.main_stops[0]!, estimated_minor: "9007199254740992" },
+          ...bigVec.route.main_stops.slice(1),
+        ],
+      },
+      bigVec.command,
+      { now_utc: bigVec.now_utc }
+    );
+    expect(roundedLoss.preview_input_hash).not.toBe(bigVec.expected.preview_input_hash);
+
+    expect(() =>
+      validateCandidateRouteTs({
+        ...bigVec.route,
+        main_stops: [
+          {
+            ...bigVec.route.main_stops[0]!,
+            estimated_minor: 9007199254740993 as unknown as string,
+          },
+          ...bigVec.route.main_stops.slice(1),
+        ],
+      })
+    ).toThrow(RouteDomainErrorTs);
   });
 
   it("detects CandidateRoute revision and rule-set drift for offline RepreviewRequired checks", () => {
@@ -254,8 +299,8 @@ describe("R1.1-B1 Promoted Domain — Route & Time Python <-> TypeScript Conform
     expect(bumpedRules.preview_token).not.toBe(baseline.preview_token);
   });
 
-  it("matches Python TripPlan two-phase structural preview hashes, tokens, and impacts", () => {
-    expect(routeTimeDoc.trip_plan_structure_preview_vectors.length).toBeGreaterThanOrEqual(6);
+  it("matches Python TripPlan two-phase structural preview hashes, tokens, and impacts (incl. > 2^53 BigInt)", () => {
+    expect(routeTimeDoc.trip_plan_structure_preview_vectors.length).toBeGreaterThanOrEqual(7);
     for (const vec of routeTimeDoc.trip_plan_structure_preview_vectors) {
       const actual = previewStructureChangeTs(vec.plan, vec.command, {
         now_utc: vec.now_utc,
