@@ -772,6 +772,17 @@ const CONFLICT_SELECT_COLUMNS =
   "server_snapshot_json, server_bundle_json, impact_preview_json, rule_set_version, " +
   "blocking_reasons_json, server_version, resolution_status, created_at";
 
+const SNAPSHOT_AWAITING_REPLAY_XID = "SNAPSHOT_AWAITING_REPLAY";
+
+function isTargetReconciledForOp(
+  reconciledTargetsByOpId: ReadonlyMap<string, ReadonlySet<string>>,
+  operationId: string,
+  targetKey: string
+): boolean {
+  const targets = reconciledTargetsByOpId.get(operationId);
+  return Boolean(targets && (targets.has(targetKey) || targets.has("*")));
+}
+
 function parseJsonRecord(raw: string | null): Record<string, unknown> | null {
   if (!raw) {
     return null;
@@ -1631,16 +1642,16 @@ export class SyncStore {
         (op) =>
           op.entityType === "trip_plan" &&
           op.entityId === planId &&
-          !reconciledTargetsByOpId.get(op.operationId)?.has(planTargetKey)
+          !isTargetReconciledForOp(reconciledTargetsByOpId, op.operationId, planTargetKey)
       );
 
-      // If a partial pull already cached the committed `trip_plan` for any lifecycle step while
-      // retaining its pending row for pagination / 410 recovery, never project that lifecycle
-      // step a second time over the committed server snapshot.
+      // If a partial pull or subsequent 410 snapshot recovery already cached the committed
+      // `trip_plan` for any lifecycle step while retaining its pending row for pagination /
+      // idempotent replay, never project that lifecycle step a second time over the server row.
       let lastReconciledPlanStepSeq = 0;
       if (existingServerPlanRow !== null) {
         for (const stepOp of tripLifecycleOps) {
-          if (reconciledTargetsByOpId.get(stepOp.operationId)?.has(planTargetKey)) {
+          if (isTargetReconciledForOp(reconciledTargetsByOpId, stepOp.operationId, planTargetKey)) {
             lastReconciledPlanStepSeq = Math.max(lastReconciledPlanStepSeq, stepOp.seq);
           }
         }
@@ -1855,7 +1866,11 @@ export class SyncStore {
         (op) =>
           op.entityType === "trip_plan" &&
           op.entityId === planId &&
-          !offlineOrigin.reconciledTargetsByOpId.get(op.operationId)?.has(planTargetKey)
+          !isTargetReconciledForOp(
+            offlineOrigin.reconciledTargetsByOpId,
+            op.operationId,
+            planTargetKey
+          )
       );
       const latestPostOriginPreimage = await tx.getFirstAsync<{
         optimistic_image_json: string;
@@ -1895,7 +1910,7 @@ export class SyncStore {
       (op) =>
         op.entityType === "trip_plan" &&
         op.entityId === planId &&
-        !reconciledTargetsByOpId.get(op.operationId)?.has(planTargetKey)
+        !isTargetReconciledForOp(reconciledTargetsByOpId, op.operationId, planTargetKey)
     );
     const latestPreimage = await tx.getFirstAsync<{ optimistic_image_json: string; seq: number }>(
       "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
@@ -2030,8 +2045,16 @@ export class SyncStore {
         effective.tripId
       );
       let tripState: TripState = tripRow?.status ?? "PLANNING";
-      const scopeOps = (await this.listPendingOperationsInTx(tx)).filter(
-        (op) => op.scopeId === effective.scopeId && op.status === "PENDING"
+      const [allScopePendingOps, reconciledTargetsByOpId] = await Promise.all([
+        this.listPendingOperationsInTx(tx),
+        this.loadReconciledTargetsByOpIdInTx(tx, effective.scopeId),
+      ]);
+      const tripTargetKey = `trip:${effective.tripId}`;
+      const scopeOps = allScopePendingOps.filter(
+        (op) =>
+          op.scopeId === effective.scopeId &&
+          op.status === "PENDING" &&
+          !isTargetReconciledForOp(reconciledTargetsByOpId, op.operationId, tripTargetKey)
       );
       for (const op of scopeOps) {
         if (
@@ -3385,6 +3408,9 @@ export class SyncStore {
       `SELECT ${RECONCILED_ORIGIN_SELECT_COLUMNS} FROM reconciled_pull_origins ORDER BY seq ASC`
     );
     for (const row of rows) {
+      if (row.commit_xid === SNAPSHOT_AWAITING_REPLAY_XID) {
+        continue;
+      }
       let rowXid = 0n;
       try {
         rowXid = BigInt(row.commit_xid);
@@ -3408,6 +3434,7 @@ export class SyncStore {
         "SELECT operation_id FROM pending_operations WHERE operation_id = ?",
         origin.operation_id
       );
+      let retainedForReplay = Boolean(stillPending);
       if (!stillPending) {
         const reconciledTargets = parseJsonRecord(origin.reconciled_targets_json) ?? {};
         const downstream = await tx.getAllAsync<{
@@ -3429,6 +3456,7 @@ export class SyncStore {
             )
         );
         if (needsReplayForDependent) {
+          retainedForReplay = true;
           await tx.runAsync(
             "INSERT OR IGNORE INTO pending_operations " +
               "(seq, operation_id, entity_type, entity_id, scope_id, command_type, " +
@@ -3448,8 +3476,30 @@ export class SyncStore {
           );
         }
       }
+
+      if (retainedForReplay) {
+        // Because this origin already committed before the snapshot cursor, every affected entity
+        // is now present in the snapshot's authoritative `server_*` tables. Retain its marker
+        // with `SNAPSHOT_AWAITING_REPLAY` so reads/writes never project it a second time while
+        // deferred replay awaits connectivity, yet future pulls never drop it before ACK replay.
+        const mergedTargets = {
+          ...(parseJsonRecord(origin.reconciled_targets_json) ?? {}),
+          "*": 1,
+        };
+        await tx.runAsync(
+          "UPDATE reconciled_pull_origins SET commit_xid = ?, reconciled_targets_json = ? " +
+            "WHERE operation_id = ?",
+          SNAPSHOT_AWAITING_REPLAY_XID,
+          JSON.stringify(mergedTargets),
+          origin.operation_id
+        );
+      } else {
+        await tx.runAsync(
+          "DELETE FROM reconciled_pull_origins WHERE operation_id = ?",
+          origin.operation_id
+        );
+      }
     }
-    await tx.runAsync("DELETE FROM reconciled_pull_origins");
   }
 
   private async purgeRevokedScopeInTx(
@@ -3859,16 +3909,18 @@ export class SyncStore {
 
       if (params.hasMore === false) {
         const completedOrigins = await tx.getAllAsync<RawReconciledPullOriginRow>(
-          `SELECT ${RECONCILED_ORIGIN_SELECT_COLUMNS} FROM reconciled_pull_origins ORDER BY seq ASC`
+          `SELECT ${RECONCILED_ORIGIN_SELECT_COLUMNS} FROM reconciled_pull_origins WHERE commit_xid != ? ORDER BY seq ASC`,
+          SNAPSHOT_AWAITING_REPLAY_XID
         );
         for (const row of completedOrigins) {
           await this.finalizeReconciledPullOriginInTx(tx, row);
         }
       } else if (params.hasMore === undefined && touchedOrigins) {
         await tx.runAsync(
-          "DELETE FROM reconciled_pull_origins WHERE rowid NOT IN (" +
+          "DELETE FROM reconciled_pull_origins WHERE commit_xid != ? AND rowid NOT IN (" +
             "SELECT rowid FROM reconciled_pull_origins ORDER BY rowid DESC LIMIT 512" +
-            ")"
+            ")",
+          SNAPSHOT_AWAITING_REPLAY_XID
         );
       }
 
@@ -5122,7 +5174,8 @@ export class SyncStore {
         op.operationId === offlineOrigin.originOp.operationId
     );
     const unreconciledPlanOps = planOps.filter(
-      (op) => !offlineOrigin.reconciledTargetsByOpId.get(op.operationId)?.has(planTargetKey)
+      (op) =>
+        !isTargetReconciledForOp(offlineOrigin.reconciledTargetsByOpId, op.operationId, planTargetKey)
     );
     const baseData = latestPostOriginPreimage
       ? (parseJsonRecord(latestPostOriginPreimage.optimistic_image_json) ?? offlineOrigin.baseWire)
@@ -5214,7 +5267,7 @@ export class SyncStore {
       (op) => op.entityType === "trip_plan" && op.entityId === planId
     );
     const unreconciledEntityOps = entityOps.filter(
-      (op) => !reconciledTargetsByOpId.get(op.operationId)?.has(planTargetKey)
+      (op) => !isTargetReconciledForOp(reconciledTargetsByOpId, op.operationId, planTargetKey)
     );
     const baseData =
       parseJsonRecord(latestPreimage?.optimistic_image_json ?? row.payload_json) ?? {};
@@ -5277,7 +5330,11 @@ export class SyncStore {
         (op) =>
           op.entityType === "trip_budget" &&
           (op.entityId === budgetId || op.scopeId === scopeId) &&
-          !offlinePlan.reconciledTargetsByOpId.get(op.operationId)?.has(budgetTargetKey)
+          !isTargetReconciledForOp(
+            offlinePlan.reconciledTargetsByOpId,
+            op.operationId,
+            budgetTargetKey
+          )
       );
       const badgeOps = pendingOps.filter(
         (op) =>
@@ -5288,7 +5345,13 @@ export class SyncStore {
       let lastReconciledBudgetStepSeq = 0;
       if (row !== null) {
         for (const step of offlinePlan.lifecycleSteps) {
-          if (offlinePlan.reconciledTargetsByOpId.get(step.op.operationId)?.has(budgetTargetKey)) {
+          if (
+            isTargetReconciledForOp(
+              offlinePlan.reconciledTargetsByOpId,
+              step.op.operationId,
+              budgetTargetKey
+            )
+          ) {
             lastReconciledBudgetStepSeq = Math.max(lastReconciledBudgetStepSeq, step.op.seq);
           }
         }
@@ -5426,7 +5489,7 @@ export class SyncStore {
       (op) => op.entityType === "trip_budget" && op.entityId === row.id
     );
     const unreconciledEntityOps = entityOps.filter(
-      (op) => !reconciledTargetsByOpId.get(op.operationId)?.has(budgetTargetKey)
+      (op) => !isTargetReconciledForOp(reconciledTargetsByOpId, op.operationId, budgetTargetKey)
     );
     const baseData = parseJsonRecord(row.payload_json) ?? {};
     const data = this.applyPendingBudgetOverlay(baseData, unreconciledEntityOps);

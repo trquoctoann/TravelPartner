@@ -4903,6 +4903,490 @@ describe("R1.1-B5 Sync v2 protocol, JCS parity, offline structural preview, and 
     }
   });
 
+  it("preserves committed lifecycle state through partial pull -> 410 snapshot -> deferred replay -> offline edit", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tp-b6-partial-410-deferred-"));
+    const dbPath = path.join(tmpDir, "account.db");
+    let db = await RealSqliteBridgeAdapter.open(dbPath);
+    let store = new SyncStore(db);
+    await store.initialize();
+
+    try {
+      const tripId = "bbbb1111-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
+      const planId = "bbbb1111-bbbb-4bbb-8bbb-bbbbbbbbbbb2";
+      const budgetId = "bbbb1111-bbbb-4bbb-8bbb-bbbbbbbbbbb3";
+      const routeId = "bbbb1111-bbbb-4bbb-8bbb-bbbbbbbbbbb4";
+      const scopeId = tripScopeId(tripId);
+
+      const routeDto: Record<string, unknown> = {
+        id: routeId,
+        trip_id: tripId,
+        scope_id: scopeId,
+        title: "Tokyo + Kyoto 410 Recovery",
+        notes: "",
+        is_anchor: true,
+        total_days: 6,
+        expected_travelers: 2,
+        version: 1,
+        route_revision: 1,
+        start_boundary: { location_code: "SGN", country_code: "VN", timezone: "Asia/Ho_Chi_Minh" },
+        end_boundary: { location_code: "SGN", country_code: "VN", timezone: "Asia/Ho_Chi_Minh" },
+        day_budget_contexts: [
+          [1, "s1"],
+          [2, "s1"],
+          [3, "s1"],
+          [4, "s2"],
+          [5, "s2"],
+          [6, "s2"],
+        ],
+        main_stops: [
+          {
+            stop_key: "s1",
+            position: 0,
+            city_code: "TYO",
+            country_code: "JP",
+            timezone: "Asia/Tokyo",
+            nights: 3,
+            estimated_minor: "20000",
+            overlap_lodging_minor: "0",
+          },
+          {
+            stop_key: "s2",
+            position: 1,
+            city_code: "KYO",
+            country_code: "JP",
+            timezone: "Asia/Tokyo",
+            nights: 2,
+            estimated_minor: "30000",
+            overlap_lodging_minor: "0",
+          },
+        ],
+        transits: [
+          {
+            transit_key: "tr-1",
+            position: 0,
+            from_stop_key: "s1",
+            to_stop_key: "s2",
+            status: "SPECIFIED",
+            options: [],
+            selected_option_id: null,
+            estimated_minor: "5000",
+            estimated_duration_minutes: 135,
+            overnight_kind: "NONE",
+            overnight_nights: 0,
+            included_in_main_ticket: false,
+          },
+        ],
+        day_trips: [],
+        cost_lines: [],
+      };
+
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:700:2",
+        changes: [
+          {
+            change_seq: 1,
+            cursor: "v2:700:1",
+            scope_id: scopeId,
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: 1,
+            origin_operation_id: "seed-410-1",
+            payload: makeTripDto({
+              id: tripId,
+              version: 1,
+              status: "EXPLORING",
+              base_currency: "JPY",
+              expected_travelers: 2,
+            }),
+            occurred_at: "2026-12-08T12:00:00Z",
+          },
+          {
+            change_seq: 2,
+            cursor: "v2:700:2",
+            scope_id: scopeId,
+            entity_type: "candidate_route",
+            entity_id: routeId,
+            change_type: "UPSERT",
+            entity_version: 1,
+            origin_operation_id: "seed-410-2",
+            payload: routeDto,
+            occurred_at: "2026-12-08T12:00:00Z",
+          },
+        ],
+      });
+
+      // 1. Queue fresh offline finalization -> projects rev 1 plan & v1 budget
+      await store.queueCommand({
+        operationId: "op-fin-410-rec",
+        commandType: "trip.finalize_route",
+        entityType: "trip",
+        entityId: tripId,
+        scopeId,
+        baseVersion: 1,
+        payload: { candidate_route_id: routeId, plan_id: planId, budget_id: budgetId },
+        clientCreatedAtIso: "2026-12-08T12:01:00Z",
+      });
+      const projectedPlan = (await store.getTripPlanForTrip(tripId))!.data;
+      const projectedBudget = (await store.getTripBudgetForTrip(tripId))!.data;
+      expect(projectedPlan.plan_revision).toBe(1);
+      expect(projectedBudget).toMatchObject({
+        version: 1,
+        forecast_revision: 1,
+        initial_target_budget_status: "SET",
+        initial_target_budget_minor: "55000",
+        current_forecast_total_minor: "55000",
+      });
+
+      // 2. Partial pull Page 1 (hasMore: true): delivers committed trip v2 + trip_plan rev 1,
+      //    retaining op-fin-410-rec in pending_operations while Page 2 hits 410 GONE!
+      const committedTripV2 = makeTripDto({
+        id: tripId,
+        version: 2,
+        status: "PLANNING",
+        base_currency: "JPY",
+        expected_travelers: 2,
+      });
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:701:4",
+        hasMore: true,
+        changes: [
+          {
+            change_seq: 3,
+            cursor: "v2:701:3",
+            scope_id: scopeId,
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: 2,
+            origin_operation_id: "op-fin-410-rec",
+            payload: committedTripV2,
+            occurred_at: "2026-12-08T12:02:00Z",
+          },
+          {
+            change_seq: 4,
+            cursor: "v2:701:4",
+            scope_id: scopeId,
+            entity_type: "trip_plan",
+            entity_id: planId,
+            change_type: "UPSERT",
+            entity_version: 1,
+            origin_operation_id: "op-fin-410-rec",
+            payload: projectedPlan,
+            occurred_at: "2026-12-08T12:02:00Z",
+          },
+        ],
+      });
+      expect((await store.getTripPlanForTrip(tripId))?.version).toBe(1);
+
+      // 3. Page 2 hits 410 GONE -> valid v2 snapshot resync delivers committed plan rev 1 & budget v1!
+      const snapBody: Omit<SyncSnapshotResponseDto, "checksum_sha256"> = {
+        protocol_version: 2,
+        snapshot_cursor: "v2:702:10",
+        latest_control_cursor: ZERO_CURSOR,
+        authorized_scopes: [{ scope_id: scopeId, scope_version: 1, key_epoch: 1 }],
+        items: [committedTripV2],
+        tombstones: [],
+        candidate_routes: [routeDto],
+        candidate_route_tombstones: [],
+        trip_plans: [projectedPlan],
+        trip_budgets: [projectedBudget],
+        places: [],
+        wishlist_items: [],
+        wishlist_item_tombstones: [],
+        generated_at: "2026-12-08T12:02:05Z",
+      };
+      await store.applySnapshotResync({
+        ...snapBody,
+        checksum_sha256: computeSnapshotChecksumV2(snapBody),
+      });
+
+      // 4. Deferred replay: connectivity drops after snapshot, app restarts, and even an empty pull
+      //    arrives before replay -> op-fin-410-rec stays retained for replay, YET committed plan
+      //    stays at revision 1 and budget stays at version 1 / forecast_revision 1 (NO double apply!)
+      await db.closeAsync();
+      db = await RealSqliteBridgeAdapter.open(dbPath);
+      store = new SyncStore(db);
+      await store.initialize();
+
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:702:10",
+        hasMore: false,
+        changes: [],
+      });
+
+      expect((await store.listAllPendingOperations()).map((o) => o.operationId)).toEqual([
+        "op-fin-410-rec",
+      ]);
+      const postSnapPlanByTrip = await store.getTripPlanForTrip(tripId);
+      const postSnapPlanById = await store.getTripPlan(planId);
+      const postSnapBudget = await store.getTripBudgetForTrip(tripId);
+      expect(postSnapPlanByTrip?.version).toBe(1);
+      expect(postSnapPlanById?.version).toBe(1);
+      expect(postSnapPlanByTrip?.data.plan_revision).toBe(1);
+      expect(postSnapBudget?.version).toBe(1);
+      expect(postSnapBudget?.data).toMatchObject({
+        version: 1,
+        forecast_revision: 1,
+        initial_target_budget_minor: "55000",
+        current_forecast_total_minor: "55000",
+      });
+
+      // 5. Offline structural edit queued while replay is deferred MUST bind to baseVersion 1
+      //    (NOT nonexistent revision 2!) and converge byte-for-byte on the real Python backend!
+      const deferredEdit = await store.queueOfflineTripPlanStructureChange({
+        operationId: "op-struct-after-410",
+        planId,
+        command: {
+          type: "AddDayTrip",
+          day_trip: {
+            base_leg_key: "leg-s2",
+            day_trip_key: "dt-nara-410",
+            city_code: "NAR",
+            country_code: "JP",
+          },
+        },
+        clientCreatedAtIso: "2026-12-08T12:03:00Z",
+      });
+      expect(deferredEdit.operation.baseVersion).toBe(1);
+      expect(deferredEdit.evaluation.preview.base_plan_revision).toBe(1);
+      expect((await store.getTripPlanForTrip(tripId))?.version).toBe(2);
+
+      assertOfflineFinalizationAndQueuedEditConvergeOnBackend({
+        routeDto,
+        tripCurrency: "JPY",
+        offlinePlanWire: postSnapPlanByTrip!.data,
+        offlineBudgetWire: postSnapBudget!.data,
+        queuedStructureOp: deferredEdit.operation,
+      });
+
+      // 6. Connectivity returns: FIFO replays op-fin-410-rec -> ACK clears replay marker ->
+      //    op-struct-after-410 is immediately uploadable at exact baseVersion 1!
+      expect((await store.getNextUploadableOperation())?.operationId).toBe("op-fin-410-rec");
+      await store.applyCommandAck({
+        operationId: "op-fin-410-rec",
+        entityType: "trip",
+        entityId: tripId,
+        committedVersion: 2,
+        serverTrip: committedTripV2,
+        affectedEntities: [
+          {
+            entity_type: "trip",
+            entity_id: tripId,
+            scope_id: scopeId,
+            committed_version: 2,
+            change_seq: 3,
+            deleted_at: null,
+            snapshot: committedTripV2,
+          },
+          {
+            entity_type: "trip_plan",
+            entity_id: planId,
+            scope_id: scopeId,
+            committed_version: 1,
+            change_seq: 4,
+            deleted_at: null,
+            snapshot: projectedPlan,
+          },
+          {
+            entity_type: "trip_budget",
+            entity_id: budgetId,
+            scope_id: scopeId,
+            committed_version: 1,
+            change_seq: 5,
+            deleted_at: null,
+            snapshot: projectedBudget,
+          },
+        ],
+      });
+
+      const remainingMarkers = await db.getAllAsync<{ operation_id: string }>(
+        "SELECT operation_id FROM reconciled_pull_origins"
+      );
+      expect(remainingMarkers).toEqual([]);
+      const nextUpload = await store.getNextUploadableOperation();
+      expect(nextUpload?.operationId).toBe("op-struct-after-410");
+      expect(nextUpload?.baseVersion).toBe(1);
+
+      // 7. Also verify trip-only Page 1 (before trip_plan OR trip_budget arrived) -> 410 snapshot
+      //    on an existing-plan re-finalization (rev 1 -> rev 2): neither plan nor budget double-increments!
+      await db.runAsync("DELETE FROM local_structure_preimages");
+      await db.runAsync("DELETE FROM pending_operations");
+      const altRouteId = "bbbb1111-bbbb-4bbb-8bbb-bbbbbbbbbbb5";
+      const altRouteDto: Record<string, unknown> = {
+        ...routeDto,
+        id: altRouteId,
+        main_stops: [
+          (routeDto.main_stops as Array<Record<string, unknown>>)[0],
+          {
+            stop_key: "s-osaka",
+            position: 1,
+            city_code: "OSA",
+            country_code: "JP",
+            timezone: "Asia/Tokyo",
+            nights: 2,
+            estimated_minor: "35000",
+            overlap_lodging_minor: "0",
+          },
+        ],
+        transits: [
+          {
+            transit_key: "tr-osa",
+            position: 0,
+            from_stop_key: "s1",
+            to_stop_key: "s-osaka",
+            status: "SPECIFIED",
+            options: [],
+            selected_option_id: null,
+            estimated_minor: "5000",
+            estimated_duration_minutes: 150,
+            overnight_kind: "NONE",
+            overnight_nights: 0,
+            included_in_main_ticket: false,
+          },
+        ],
+        day_budget_contexts: [
+          [1, "s1"],
+          [2, "s1"],
+          [3, "s1"],
+          [4, "s-osaka"],
+          [5, "s-osaka"],
+          [6, "s-osaka"],
+        ],
+      };
+      const exploringTripV3 = makeTripDto({
+        id: tripId,
+        version: 3,
+        status: "EXPLORING",
+        base_currency: "JPY",
+        expected_travelers: 2,
+      });
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:703:12",
+        changes: [
+          {
+            change_seq: 11,
+            cursor: "v2:703:11",
+            scope_id: scopeId,
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: 3,
+            origin_operation_id: "seed-410-ret",
+            payload: exploringTripV3,
+            occurred_at: "2026-12-08T12:04:00Z",
+          },
+          {
+            change_seq: 12,
+            cursor: "v2:703:12",
+            scope_id: scopeId,
+            entity_type: "candidate_route",
+            entity_id: altRouteId,
+            change_type: "UPSERT",
+            entity_version: 1,
+            origin_operation_id: "seed-410-alt",
+            payload: altRouteDto,
+            occurred_at: "2026-12-08T12:04:00Z",
+          },
+        ],
+      });
+      await store.queueCommand({
+        operationId: "op-refin-410-trip-only",
+        commandType: "trip.finalize_route",
+        entityType: "trip",
+        entityId: tripId,
+        scopeId,
+        baseVersion: 3,
+        payload: { candidate_route_id: altRouteId },
+        clientCreatedAtIso: "2026-12-08T12:05:00Z",
+      });
+      const expectedRefinPlanV2 = (await store.getTripPlanForTrip(tripId))!.data;
+      const expectedRefinBudgetV2 = (await store.getTripBudgetForTrip(tripId))!.data;
+      expect(expectedRefinPlanV2.plan_revision).toBe(2);
+      expect(expectedRefinBudgetV2.version).toBe(2);
+
+      // Page 1 delivers ONLY trip v4 (neither trip_plan nor trip_budget yet!) before 410 snapshot
+      const planningTripV4 = makeTripDto({
+        id: tripId,
+        version: 4,
+        status: "PLANNING",
+        base_currency: "JPY",
+        expected_travelers: 2,
+      });
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:704:13",
+        hasMore: true,
+        changes: [
+          {
+            change_seq: 13,
+            cursor: "v2:704:13",
+            scope_id: scopeId,
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: 4,
+            origin_operation_id: "op-refin-410-trip-only",
+            payload: planningTripV4,
+            occurred_at: "2026-12-08T12:06:00Z",
+          },
+        ],
+      });
+      const snapBody2: Omit<SyncSnapshotResponseDto, "checksum_sha256"> = {
+        protocol_version: 2,
+        snapshot_cursor: "v2:705:20",
+        latest_control_cursor: ZERO_CURSOR,
+        authorized_scopes: [{ scope_id: scopeId, scope_version: 1, key_epoch: 1 }],
+        items: [planningTripV4],
+        tombstones: [],
+        candidate_routes: [routeDto, altRouteDto],
+        candidate_route_tombstones: [],
+        trip_plans: [expectedRefinPlanV2],
+        trip_budgets: [expectedRefinBudgetV2],
+        places: [],
+        wishlist_items: [],
+        wishlist_item_tombstones: [],
+        generated_at: "2026-12-08T12:06:05Z",
+      };
+      await store.applySnapshotResync({
+        ...snapBody2,
+        checksum_sha256: computeSnapshotChecksumV2(snapBody2),
+      });
+
+      // Committed rev 2 plan & v2 budget MUST stay at rev 2 / v2 (never double-projected to rev 3 / v3!)
+      expect((await store.getTripPlanForTrip(tripId))?.version).toBe(2);
+      expect((await store.getTripBudgetForTrip(tripId))?.version).toBe(2);
+      expect((await store.getTripBudgetForTrip(tripId))?.data.forecast_revision).toBe(2);
+      const editAfterRefinSnap = await store.queueOfflineTripPlanStructureChange({
+        operationId: "op-struct-after-refin-410",
+        planId,
+        command: {
+          type: "AddDayTrip",
+          day_trip: {
+            base_leg_key: "leg-s-osaka",
+            day_trip_key: "dt-kobe-410",
+            city_code: "UKB",
+            country_code: "JP",
+          },
+        },
+        clientCreatedAtIso: "2026-12-08T12:07:00Z",
+      });
+      expect(editAfterRefinSnap.operation.baseVersion).toBe(2);
+    } finally {
+      await db.closeAsync();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("enforces zero node:* built-in imports and zero Buffer usages across apps/mobile/src (Hermes-safe)", () => {
     const srcRoot = path.resolve(__dirname, "../src");
     const violations: string[] = [];
