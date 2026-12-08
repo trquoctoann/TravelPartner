@@ -40,6 +40,10 @@ SyncCommandTypeLiteral = Literal[
     "plan.boundary_transit.set",
     "budget.confirm_initial_baseline",
     "budget.estimate.upsert",
+    "place.create_manual",
+    "wishlist.upsert",
+    "wishlist.remove",
+    "wishlist.override_hours",
 ]
 
 SyncEntityTypeLiteral = Literal[
@@ -379,6 +383,18 @@ class SyncSnapshotResponse(BaseModel):
     trip_budgets: list[dict[str, Any]] | None = Field(
         default=None,
         description="Active TripBudgetStates ordered by id (populated when protocol_version >= 2).",
+    )
+    places: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Caller's active owned Places ordered by id (protocol_version >= 2).",
+    )
+    wishlist_items: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Active TripWishlistItems ordered by id (protocol_version >= 2).",
+    )
+    wishlist_item_tombstones: list[TripTombstoneResponse] | None = Field(
+        default=None,
+        description="Minimal TripWishlistItem tombstones (populated when protocol_version >= 2).",
     )
     checksum_sha256: str = Field(
         description="Lowercase hex RFC 8785 JCS SHA-256 digest of snapshot contents."

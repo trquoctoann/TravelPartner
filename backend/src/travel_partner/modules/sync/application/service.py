@@ -564,6 +564,37 @@ class SyncService:
                     detail="The requested trip plan was not found.",
                 )
             return plan.trip_id
+        if command.command_type == SyncCommandType.PLACE_CREATE_MANUAL:
+            if r1_1_canonical is None:
+                raise RuntimeError("Missing canonical payload for place.create_manual command.")
+            return UUID(str(r1_1_canonical["trip_id"]))
+        if command.command_type == SyncCommandType.WISHLIST_UPSERT:
+            if command.base_version is None or command.base_version == 0:
+                if r1_1_canonical is None:
+                    raise RuntimeError("Missing canonical payload for wishlist.upsert create.")
+                return UUID(str(r1_1_canonical["trip_id"]))
+            wl_item = await pre_uow.places.get_wishlist_item_by_id(
+                wishlist_item_id=command.entity_id
+            )
+            if wl_item is None:
+                raise AppError(
+                    code=ErrorCode.NOT_FOUND,
+                    detail="The requested wishlist item was not found.",
+                )
+            return wl_item.trip_id
+        if command.command_type in {
+            SyncCommandType.WISHLIST_REMOVE,
+            SyncCommandType.WISHLIST_OVERRIDE_HOURS,
+        }:
+            wl_item = await pre_uow.places.get_wishlist_item_by_id(
+                wishlist_item_id=command.entity_id
+            )
+            if wl_item is None:
+                raise AppError(
+                    code=ErrorCode.NOT_FOUND,
+                    detail="The requested wishlist item was not found.",
+                )
+            return wl_item.trip_id
         route = await pre_uow.exploration.get_route_by_id(route_id=command.entity_id)
         if route is None:
             raise AppError(
@@ -606,6 +637,18 @@ class SyncService:
             budget = await read_uow.finance.get_budget_state_by_id(budget_id=entity_id)
             if budget is not None:
                 return budget.to_sync_dto()
+        if entity_type == "place":
+            place = await read_uow.places.get_place_by_id(place_id=entity_id)
+            if place is not None:
+                return (
+                    place.to_tombstone_dto()
+                    if place.deleted_at is not None
+                    else place.to_sync_dto()
+                )
+        if entity_type == "wishlist_item":
+            wl = await read_uow.places.get_wishlist_item_by_id(wishlist_item_id=entity_id)
+            if wl is not None:
+                return wl.to_tombstone_dto() if wl.deleted_at is not None else wl.to_sync_dto()
         return {}
 
     async def pull_sync_changes(
@@ -761,11 +804,19 @@ class SyncService:
                 route_tombstones = [r for r in all_routes if r.deleted_at is not None]
                 trip_plans = await uow.itinerary.list_visible_plans()
                 trip_budgets = await uow.finance.list_visible_budget_states()
+                all_places = await uow.places.list_visible_places()
+                active_places = [p for p in all_places if p.deleted_at is None]
+                all_wishlist = await uow.places.list_visible_wishlist_items()
+                active_wishlist = [w for w in all_wishlist if w.deleted_at is None]
+                wishlist_tombstones = [w for w in all_wishlist if w.deleted_at is not None]
             else:
                 active_routes = None
                 route_tombstones = None
                 trip_plans = None
                 trip_budgets = None
+                active_places = None
+                active_wishlist = None
+                wishlist_tombstones = None
 
         if protocol_version == 1:
             checksum = compute_snapshot_checksum(
@@ -780,6 +831,9 @@ class SyncService:
                 or route_tombstones is None
                 or trip_plans is None
                 or trip_budgets is None
+                or active_places is None
+                or active_wishlist is None
+                or wishlist_tombstones is None
             ):
                 raise RuntimeError("Missing v2 entity collections for snapshot checksum.")
             checksum = compute_snapshot_checksum_v2(
@@ -791,6 +845,9 @@ class SyncService:
                 candidate_route_tombstones=[r.to_tombstone_dto() for r in route_tombstones],
                 trip_plans=[p.to_sync_dto() for p in trip_plans],
                 trip_budgets=[b.to_sync_dto() for b in trip_budgets],
+                places=[p.to_sync_dto() for p in active_places],
+                wishlist_items=[w.to_sync_dto() for w in active_wishlist],
+                wishlist_item_tombstones=[w.to_tombstone_dto() for w in wishlist_tombstones],
             )
 
         return SyncSnapshotResult(
@@ -806,6 +863,9 @@ class SyncService:
             candidate_route_tombstones=route_tombstones,
             trip_plans=trip_plans,
             trip_budgets=trip_budgets,
+            places=active_places,
+            wishlist_items=active_wishlist,
+            wishlist_item_tombstones=wishlist_tombstones,
         )
 
     def _validate_and_canonicalize_command(

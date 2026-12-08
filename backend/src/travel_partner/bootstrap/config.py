@@ -33,7 +33,13 @@ _PROXY_WILDCARD_NETWORKS: frozenset[ipaddress.IPv4Network | ipaddress.IPv6Networ
     }
 )
 _SECRET_FIELD_NAMES: frozenset[str] = frozenset(
-    {"database_url", "db_migrator_url", "supabase_storage_key"}
+    {
+        "database_url",
+        "db_migrator_url",
+        "supabase_storage_key",
+        "geoapify_api_key",
+        "ors_api_key",
+    }
 )
 
 
@@ -70,6 +76,19 @@ class S3AddressingStyle(StrEnum):
 class S3ServerSideEncryption(StrEnum):
     AES256 = "AES256"
     AWS_KMS = "aws:kms"
+
+
+class MapProvider(StrEnum):
+    NONE = "none"
+    GEOAPIFY = "geoapify"
+    PHOTON = "photon"
+    NOMINATIM = "nominatim"
+
+
+class RoutingProvider(StrEnum):
+    NONE = "none"
+    GEOAPIFY = "geoapify"
+    ORS = "ors"
 
 
 type ProxyNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -434,6 +453,20 @@ class AppSettings(_RuntimeSharedSettings):
     auth_jwks_refresh_cooldown_seconds: int = Field(default=30, ge=1)
     auth_clock_skew_seconds: int = Field(default=30, ge=0, le=60)
 
+    map_provider: MapProvider = MapProvider.NONE
+    routing_provider: RoutingProvider = RoutingProvider.NONE
+    geoapify_api_key: SecretStr | None = None
+    ors_api_key: SecretStr | None = None
+    map_provider_timeout_seconds: float = Field(default=4.0, gt=0, le=30.0)
+    map_provider_daily_quota_limit: int = Field(default=3000, ge=1)
+    map_provider_rate_limit_max_requests: int = Field(default=30, ge=1)
+    map_provider_rate_limit_window_seconds: int = Field(default=60, ge=1)
+    map_nominatim_user_agent: str = Field(
+        default="TravelPartner/0.1 (local-dev; contact@travelpartner.invalid)",
+        min_length=1,
+        max_length=200,
+    )
+
     @classmethod
     def for_openapi_export(cls) -> AppSettings:
         """Build local AppSettings completely isolated from process environment and dotenv."""
@@ -455,6 +488,20 @@ class AppSettings(_RuntimeSharedSettings):
         if isinstance(value, str):
             cleaned = value.strip()
             return cleaned or None
+        return value
+
+    @field_validator("geoapify_api_key", "ors_api_key", mode="before")
+    @classmethod
+    def _blank_map_secret_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("map_nominatim_user_agent", mode="before")
+    @classmethod
+    def _strip_nominatim_ua(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
         return value
 
     @field_validator(
@@ -553,6 +600,26 @@ class AppSettings(_RuntimeSharedSettings):
                 allow_local_http=not is_deployed,
             )
 
+        if is_deployed and self.map_provider in {MapProvider.PHOTON, MapProvider.NOMINATIM}:
+            raise ValueError(
+                "TP_MAP_PROVIDER cannot be 'photon' or 'nominatim' in staging or production; "
+                "select 'geoapify' or 'none'."
+            )
+        if (
+            self.map_provider == MapProvider.GEOAPIFY
+            or self.routing_provider == RoutingProvider.GEOAPIFY
+        ) and (
+            self.geoapify_api_key is None or not self.geoapify_api_key.get_secret_value().strip()
+        ):
+            raise ValueError(
+                "TP_GEOAPIFY_API_KEY is required when TP_MAP_PROVIDER=geoapify "
+                "or TP_ROUTING_PROVIDER=geoapify."
+            )
+        if self.routing_provider == RoutingProvider.ORS and (
+            self.ors_api_key is None or not self.ors_api_key.get_secret_value().strip()
+        ):
+            raise ValueError("TP_ORS_API_KEY is required when TP_ROUTING_PROVIDER=ors.")
+
         return self
 
     def redacted_summary(self) -> dict[str, Any]:
@@ -573,6 +640,10 @@ class AppSettings(_RuntimeSharedSettings):
             "storage_provider": self.storage_provider.value,
             "supabase_storage_key_configured": self.supabase_storage_key is not None,
             "s3_sse": self.s3_sse.value if self.storage_provider == StorageProvider.S3 else None,
+            "map_provider": self.map_provider.value,
+            "routing_provider": self.routing_provider.value,
+            "geoapify_api_key_configured": self.geoapify_api_key is not None,
+            "ors_api_key_configured": self.ors_api_key is not None,
         }
 
 

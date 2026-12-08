@@ -23,6 +23,8 @@ from tests.api._in_memory_r1_1 import (
     InMemoryExplorationRepo,
     InMemoryFinanceRepo,
     InMemoryItineraryRepo,
+    InMemoryMapProviderCacheRepo,
+    InMemoryPlacesRepo,
     InMemoryR11State,
 )
 from tests.api.test_accounts_api import (
@@ -440,6 +442,9 @@ class _InMemorySyncUoW:
         self._staged_budgets: dict[UUID, Any] = {}
         self._staged_history: dict[UUID, list[Any]] = {}
         self._staged_estimates: dict[UUID, list[Any]] = {}
+        self._staged_places: dict[UUID, Any] = {}
+        self._staged_wishlist: dict[UUID, Any] = {}
+        self._staged_map_cache: dict[str, tuple[dict[str, Any], datetime]] = {}
         self._committed = False
         self._accounts_repo: _InMemoryAccountRepo | None = None
         self._sessions_repo: _InMemorySessionRepo | None = None
@@ -447,6 +452,8 @@ class _InMemorySyncUoW:
         self._exploration_repo: InMemoryExplorationRepo | None = None
         self._itinerary_repo: InMemoryItineraryRepo | None = None
         self._finance_repo: InMemoryFinanceRepo | None = None
+        self._places_repo: InMemoryPlacesRepo | None = None
+        self._cache_repo: InMemoryMapProviderCacheRepo | None = None
 
     @property
     def accounts(self) -> _InMemoryAccountRepo:
@@ -482,6 +489,16 @@ class _InMemorySyncUoW:
     def finance(self) -> InMemoryFinanceRepo:
         assert self._finance_repo is not None
         return self._finance_repo
+
+    @property
+    def places(self) -> InMemoryPlacesRepo:
+        assert self._places_repo is not None
+        return self._places_repo
+
+    @property
+    def cache(self) -> InMemoryMapProviderCacheRepo:
+        assert self._cache_repo is not None
+        return self._cache_repo
 
     async def elevate_to_account(self, principal: Principal) -> None:
         assert principal.internal_account_id is not None
@@ -529,6 +546,9 @@ class _InMemorySyncUoW:
         self._store.r1_1.budgets = dict(self._staged_budgets)
         self._store.r1_1.forecast_history = {k: list(v) for k, v in self._staged_history.items()}
         self._store.r1_1.estimates = {k: list(v) for k, v in self._staged_estimates.items()}
+        self._store.r1_1.places = dict(self._staged_places)
+        self._store.r1_1.wishlist_items = dict(self._staged_wishlist)
+        self._store.r1_1.map_cache = dict(self._staged_map_cache)
         self._store.accounts_store.audit_events.extend(self._staged_audits)
         self._staged_audits.clear()
         self._committed = True
@@ -551,6 +571,9 @@ class _InMemorySyncUoW:
         self._staged_budgets = dict(self._store.r1_1.budgets)
         self._staged_history = {k: list(v) for k, v in self._store.r1_1.forecast_history.items()}
         self._staged_estimates = {k: list(v) for k, v in self._store.r1_1.estimates.items()}
+        self._staged_places = dict(self._store.r1_1.places)
+        self._staged_wishlist = dict(self._store.r1_1.wishlist_items)
+        self._staged_map_cache = dict(self._store.r1_1.map_cache)
         self._staged_audits = []
         self._committed = False
         self._accounts_repo = _InMemoryAccountRepo(
@@ -589,6 +612,13 @@ class _InMemorySyncUoW:
             memberships=self._staged_memberships,
             account_id_getter=lambda: self._account_id,
         )
+        self._places_repo = InMemoryPlacesRepo(
+            places=self._staged_places,
+            wishlist_items=self._staged_wishlist,
+            memberships=self._staged_memberships,
+            account_id_getter=lambda: self._account_id,
+        )
+        self._cache_repo = InMemoryMapProviderCacheRepo(self._staged_map_cache)
         return self
 
     async def __aexit__(

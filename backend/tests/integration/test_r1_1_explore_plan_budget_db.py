@@ -60,6 +60,10 @@ async def _cleanup_all_tables(migrator_db_url: str) -> None:
     )
     try:
         async with mig_engine.begin() as conn:
+            for b4_tbl in ("trip_wishlist_items", "places", "map_provider_cache"):
+                exists = await conn.scalar(text(f"SELECT to_regclass('public.{b4_tbl}')"))
+                if exists is not None:
+                    await conn.execute(text(f"DELETE FROM public.{b4_tbl}"))  # noqa: S608
             for tbl in _ALL_15_R1_1_TABLES:
                 await conn.execute(text(f"DELETE FROM public.{tbl}"))  # noqa: S608
             await conn.execute(text("DELETE FROM public.sync_changes"))

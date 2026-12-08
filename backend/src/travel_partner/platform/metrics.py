@@ -98,6 +98,27 @@ _ALLOWED_WORKER_STAGES: frozenset[str] = frozenset({"dispatcher", "runner"})
 _ALLOWED_WORKER_OUTCOMES: frozenset[str] = frozenset(
     {"success", "retry", "dead_letter", "lease_lost", "other"}
 )
+_ALLOWED_MAP_PROVIDERS: frozenset[str] = frozenset(
+    {"geoapify", "photon", "nominatim", "ors", "haversine", "none", "other"}
+)
+_ALLOWED_MAP_OPERATIONS: frozenset[str] = frozenset({"search", "reverse", "route", "other"})
+_ALLOWED_MAP_OUTCOMES: frozenset[str] = frozenset(
+    {"success", "cache_hit", "fallback", "disabled", "error", "other"}
+)
+_ALLOWED_MAP_ERROR_REASONS: frozenset[str] = frozenset(
+    {
+        "timeout",
+        "rate_limited",
+        "upstream_5xx",
+        "network_error",
+        "invalid_response",
+        "circuit_open",
+        "quota_exhausted",
+        "quota_warning",
+        "account_rate_limited",
+        "other",
+    }
+)
 _SAFE_TYPE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _MAX_WORKER_METRICS_REQUEST_BYTES = 8192
 _WORKER_METRICS_READ_TIMEOUT_SECONDS = 2.0
@@ -203,6 +224,24 @@ class ApiMetrics:
             buckets=PROVIDER_LATENCY_BUCKETS,
             registry=self._registry,
         )
+        self.tp_map_provider_requests_total = Counter(
+            "tp_map_provider_requests_total",
+            "Total map, geocoding, and routing provider requests by provider, operation, outcome.",
+            labelnames=("provider", "operation", "outcome"),
+            registry=self._registry,
+        )
+        self.tp_map_provider_errors_total = Counter(
+            "tp_map_provider_errors_total",
+            "Total map, geocoding, and routing provider errors and guard events by reason.",
+            labelnames=("provider", "operation", "reason"),
+            registry=self._registry,
+        )
+        self.tp_map_provider_cache_hits_total = Counter(
+            "tp_map_provider_cache_hits_total",
+            "Total non-PII server-side cache hits for map, geocoding, and routing operations.",
+            labelnames=("provider", "operation"),
+            registry=self._registry,
+        )
 
         # Initialize finite DB pool states to 0 so dashboards do not treat idle pools as missing.
         for state in ("checked_in", "checked_out", "overflow"):
@@ -285,6 +324,51 @@ class ApiMetrics:
             provider=provider_label,
             operation=op_label,
         ).observe(_clamp_non_negative(duration_seconds))
+
+    def observe_map_provider_request(
+        self,
+        *,
+        provider: str,
+        operation: str,
+        outcome: str,
+    ) -> None:
+        prov_label = provider if provider in _ALLOWED_MAP_PROVIDERS else "other"
+        op_label = operation if operation in _ALLOWED_MAP_OPERATIONS else "other"
+        out_label = outcome if outcome in _ALLOWED_MAP_OUTCOMES else "other"
+        self.tp_map_provider_requests_total.labels(
+            provider=prov_label,
+            operation=op_label,
+            outcome=out_label,
+        ).inc()
+
+    def observe_map_provider_error(
+        self,
+        *,
+        provider: str,
+        operation: str,
+        reason: str,
+    ) -> None:
+        prov_label = provider if provider in _ALLOWED_MAP_PROVIDERS else "other"
+        op_label = operation if operation in _ALLOWED_MAP_OPERATIONS else "other"
+        reason_label = reason if reason in _ALLOWED_MAP_ERROR_REASONS else "other"
+        self.tp_map_provider_errors_total.labels(
+            provider=prov_label,
+            operation=op_label,
+            reason=reason_label,
+        ).inc()
+
+    def observe_map_provider_cache_hit(
+        self,
+        *,
+        provider: str,
+        operation: str,
+    ) -> None:
+        prov_label = provider if provider in _ALLOWED_MAP_PROVIDERS else "other"
+        op_label = operation if operation in _ALLOWED_MAP_OPERATIONS else "other"
+        self.tp_map_provider_cache_hits_total.labels(
+            provider=prov_label,
+            operation=op_label,
+        ).inc()
 
     def render_prometheus(self) -> tuple[bytes, str]:
         return generate_latest(self._registry), CONTENT_TYPE_LATEST

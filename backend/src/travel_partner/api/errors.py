@@ -40,8 +40,10 @@ _STATUS_BY_CODE: dict[ErrorCode, int] = {
     ErrorCode.PAYLOAD_TOO_LARGE: 413,
     ErrorCode.VALIDATION_ERROR: 422,
     ErrorCode.SYNC_PROTOCOL_UNSUPPORTED: 426,
+    ErrorCode.RATE_LIMITED: 429,
     ErrorCode.INTERNAL_ERROR: 500,
     ErrorCode.DEPENDENCY_UNAVAILABLE: 503,
+    ErrorCode.PROVIDER_UNAVAILABLE: 503,
     ErrorCode.READINESS_UNWIRED: 503,
     ErrorCode.AUTH_NOT_CONFIGURED: 503,
 }
@@ -63,8 +65,10 @@ _TITLE_BY_CODE: dict[ErrorCode, str] = {
     ErrorCode.PAYLOAD_TOO_LARGE: "Payload Too Large",
     ErrorCode.VALIDATION_ERROR: "Validation Failed",
     ErrorCode.SYNC_PROTOCOL_UNSUPPORTED: "Sync Protocol Unsupported",
+    ErrorCode.RATE_LIMITED: "Too Many Requests",
     ErrorCode.INTERNAL_ERROR: "Internal Server Error",
     ErrorCode.DEPENDENCY_UNAVAILABLE: "Service Unavailable",
+    ErrorCode.PROVIDER_UNAVAILABLE: "Upstream Provider Unavailable",
     ErrorCode.READINESS_UNWIRED: "Readiness Checks Not Wired",
     ErrorCode.AUTH_NOT_CONFIGURED: "Authentication Not Configured",
 }
@@ -78,6 +82,7 @@ _SAFE_DETAIL_BY_STATUS: dict[int, tuple[ErrorCode, str]] = {
     409: (ErrorCode.VERSION_CONFLICT, "The request conflicts with the current resource state."),
     413: (ErrorCode.PAYLOAD_TOO_LARGE, "The request payload exceeds the allowed size limit."),
     422: (ErrorCode.VALIDATION_ERROR, "Request validation failed."),
+    429: (ErrorCode.RATE_LIMITED, "Rate limit exceeded; retry after the indicated delay."),
     503: (ErrorCode.DEPENDENCY_UNAVAILABLE, "A required service dependency is unavailable."),
 }
 

@@ -294,6 +294,19 @@ def create_sync_router() -> APIRouter:
                 for r in snap.candidate_route_tombstones
                 if r.deleted_at is not None
             ]
+        wishlist_tombstones: list[TripTombstoneResponse] | None = None
+        if snap.wishlist_item_tombstones is not None:
+            wishlist_tombstones = [
+                TripTombstoneResponse(
+                    id=w.id,
+                    scope_id=w.scope_id,
+                    version=w.version,
+                    deleted_at=w.deleted_at,
+                    updated_at=w.updated_at,
+                )
+                for w in snap.wishlist_item_tombstones
+                if w.deleted_at is not None
+            ]
         return SyncSnapshotResponse(
             protocol_version=snap.protocol_version,
             snapshot_cursor=snap.snapshot_cursor,
@@ -317,6 +330,13 @@ def create_sync_router() -> APIRouter:
                 if snap.trip_budgets is not None
                 else None
             ),
+            places=([p.to_sync_dto() for p in snap.places] if snap.places is not None else None),
+            wishlist_items=(
+                [w.to_sync_dto() for w in snap.wishlist_items]
+                if snap.wishlist_items is not None
+                else None
+            ),
+            wishlist_item_tombstones=wishlist_tombstones,
             checksum_sha256=snap.checksum_sha256,
             generated_at=snap.generated_at,
         )

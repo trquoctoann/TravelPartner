@@ -27,6 +27,9 @@ from travel_partner.modules.finance.infrastructure.repositories import (
 from travel_partner.modules.itinerary.infrastructure.repositories import (
     SqlAlchemyItineraryRepository,
 )
+from travel_partner.modules.places.infrastructure.repositories import (
+    SqlAlchemyPlacesRepository,
+)
 from travel_partner.modules.sync.application.ports import (
     DuplicateTripIdentifierError,
     SyncIdempotentHandler,
@@ -410,6 +413,7 @@ class _BorrowedSyncUnitOfWork:
         self._exploration = SqlAlchemyExplorationRepository(uow.session)
         self._itinerary = SqlAlchemyItineraryRepository(uow.session)
         self._finance = SqlAlchemyFinanceRepository(uow.session)
+        self._places = SqlAlchemyPlacesRepository(uow.session)
 
     @property
     def accounts(self) -> SqlAlchemyAccountRepository:
@@ -434,6 +438,10 @@ class _BorrowedSyncUnitOfWork:
     @property
     def finance(self) -> SqlAlchemyFinanceRepository:
         return self._finance
+
+    @property
+    def places(self) -> SqlAlchemyPlacesRepository:
+        return self._places
 
     async def elevate_to_account(self, principal: Principal) -> None:
         await self._uow.bind_actor_context(DbActorContext.from_principal(principal))
@@ -508,6 +516,7 @@ class SqlAlchemySyncUnitOfWork:
         self._exploration: SqlAlchemyExplorationRepository | None = None
         self._itinerary: SqlAlchemyItineraryRepository | None = None
         self._finance: SqlAlchemyFinanceRepository | None = None
+        self._places: SqlAlchemyPlacesRepository | None = None
 
     @property
     def accounts(self) -> SqlAlchemyAccountRepository:
@@ -544,6 +553,12 @@ class SqlAlchemySyncUnitOfWork:
         if self._finance is None:
             raise RuntimeError("SqlAlchemySyncUnitOfWork is not active.")
         return self._finance
+
+    @property
+    def places(self) -> SqlAlchemyPlacesRepository:
+        if self._places is None:
+            raise RuntimeError("SqlAlchemySyncUnitOfWork is not active.")
+        return self._places
 
     async def elevate_to_account(self, principal: Principal) -> None:
         await self._uow.bind_actor_context(DbActorContext.from_principal(principal))
@@ -599,6 +614,7 @@ class SqlAlchemySyncUnitOfWork:
             self._exploration = SqlAlchemyExplorationRepository(self._uow.session)
             self._itinerary = SqlAlchemyItineraryRepository(self._uow.session)
             self._finance = SqlAlchemyFinanceRepository(self._uow.session)
+            self._places = SqlAlchemyPlacesRepository(self._uow.session)
         except BaseException:
             await self._uow.__aexit__(None, None, None)
             raise
@@ -619,6 +635,7 @@ class SqlAlchemySyncUnitOfWork:
             self._exploration = None
             self._itinerary = None
             self._finance = None
+            self._places = None
 
 
 class SqlAlchemySyncUnitOfWorkFactory:

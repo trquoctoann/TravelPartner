@@ -166,6 +166,66 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/places/reverse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reverse-geocode WGS-84 pin coordinates with 100m owner-scoped duplicate hints
+         * @description Proxies reverse geocoding through the configured PlaceSearchProvider with non-PII 24h caching, circuit breaking, and owner-scoped 100m duplicate hints.
+         */
+        post: operations["reverseGeocodePlace"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/places/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Search places via ADR-008 provider with 100m owner-scoped duplicate hints
+         * @description Proxies place search through the configured PlaceSearchProvider with non-PII 24h caching, per-account rate limiting, circuit breaking, and owner-scoped 100m Vietnamese diacritic-insensitive duplicate hints. Never exposes vendor API keys.
+         */
+        get: operations["searchPlaces"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/routing/estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Estimate transit distance and duration via ADR-008 provider or Haversine fallback
+         * @description Computes numeric travel distance (km) and duration (minutes) using the configured RoutingEstimatorProvider for road/walk modes with automatic deterministic HAVERSINE_OFFLINE fallback on outage, disabled provider, or non-road modes.
+         */
+        post: operations["estimateTransitDuration"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sync/changes": {
         parameters: {
             query?: never;
@@ -400,6 +460,26 @@ export type paths = {
          * @description Pure, non-mutating Phase-1 impact preview for any TripPlan structural command (InsertTripLeg, RemoveTripLeg, MoveTripLeg, AddDayTrip, ScheduleDayTrip, RemoveDayTrip, PromoteDayTripToTripLeg, ApplyScheduleProposal, FullDaySwap) returning HardBooking/transit/Day-Trip impacts, blocking reasons, and a server-signed preview_token.
          */
         post: operations["previewStructureChange"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/wishlist": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Trip Wishlist items with city, leg, Day-Trip expansion, and priority filters
+         * @description Returns active Trip Wishlist items enriched with owned Place metadata, provenance, shared repeated-city TripLeg matches, and effective opening hours.
+         */
+        get: operations["listTripWishlist"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1036,6 +1116,75 @@ export type components = {
             subject: string;
         };
         /**
+         * DuplicateCandidateResponse
+         * @description Potential nearby/matching saved place from caller-scoped 3-step 100m deduplication.
+         */
+        DuplicateCandidateResponse: {
+            /**
+             * City
+             * @description Saved place city name.
+             */
+            city: string;
+            /**
+             * Country Code
+             * @description ISO-2 uppercase country code.
+             */
+            country_code: string;
+            /**
+             * Display Name
+             * @description Saved place display name.
+             */
+            display_name: string;
+            /**
+             * Distance Meters
+             * @description Geodesic distance in meters (null for coordinate-free matches).
+             */
+            distance_meters?: number | null;
+            /**
+             * Is Verified
+             * @description False for private Unverified manual places.
+             */
+            is_verified: boolean;
+            /**
+             * Latitude
+             * @description Saved WGS-84 latitude if present.
+             */
+            latitude?: number | null;
+            /**
+             * Longitude
+             * @description Saved WGS-84 longitude if present.
+             */
+            longitude?: number | null;
+            /**
+             * Match Reason
+             * @description EXACT_PROVIDER_ID, PROXIMITY_AND_NAME, or SAME_CITY_AND_NAME.
+             * @enum {string}
+             */
+            match_reason: "EXACT_PROVIDER_ID" | "PROXIMITY_AND_NAME" | "SAME_CITY_AND_NAME";
+            /**
+             * Name Similarity
+             * @description Case- and Vietnamese-diacritic-insensitive fuzzy similarity in [0, 1].
+             */
+            name_similarity: number;
+            /**
+             * Native Name
+             * @description Optional saved native-script name.
+             */
+            native_name?: string | null;
+            /**
+             * Place Id
+             * Format: uuid
+             * @description Existing owner-scoped Place UUID.
+             */
+            place_id: string;
+            /**
+             * Source Type
+             * @description Saved place provenance source_type.
+             * @enum {string}
+             */
+            source_type: "PROVIDER_GEOAPIFY" | "PROVIDER_PHOTON" | "PROVIDER_NOMINATIM" | "MANUAL_USER" | "MANUAL_OVERRIDE";
+        };
+        /**
          * EntitlementEventResponse
          * @description Non-sensitive control-stream event describing scope grant or revocation.
          */
@@ -1099,7 +1248,7 @@ export type components = {
              * @description Authoritative Solo Trip, CandidateRoute, Finalization, or Budget command type.
              * @enum {string}
              */
-            command_type: "trip.create" | "trip.update" | "trip.delete" | "route.create" | "route.update_meta" | "route.set_anchor" | "route.stop.update_details" | "route.transit.upsert" | "route.day_trip.upsert" | "route.cost_line.upsert" | "route.cost_line.remove" | "route.structure.apply" | "route.delete" | "trip.finalize_route" | "trip.start_known_route" | "trip.return_to_exploring" | "plan.structure.apply" | "plan.dates.materialize" | "plan.transit.select_option" | "plan.boundary_transit.set" | "budget.confirm_initial_baseline" | "budget.estimate.upsert";
+            command_type: "trip.create" | "trip.update" | "trip.delete" | "route.create" | "route.update_meta" | "route.set_anchor" | "route.stop.update_details" | "route.transit.upsert" | "route.day_trip.upsert" | "route.cost_line.upsert" | "route.cost_line.remove" | "route.structure.apply" | "route.delete" | "trip.finalize_route" | "trip.start_known_route" | "trip.return_to_exploring" | "plan.structure.apply" | "plan.dates.materialize" | "plan.transit.select_option" | "plan.boundary_transit.set" | "budget.confirm_initial_baseline" | "budget.estimate.upsert" | "place.create_manual" | "wishlist.upsert" | "wishlist.remove" | "wishlist.override_hours";
             /**
              * Device Id
              * @description Non-security client installation identifier recorded for audit metadata.
@@ -1192,6 +1341,137 @@ export type components = {
             tzdb_version: string;
             /** Unresolved Dst Item Ids */
             unresolved_dst_item_ids: string[];
+        };
+        /**
+         * PlaceCandidateResponse
+         * @description Standardized provider geocoding/search result (not persisted until user selects it).
+         */
+        PlaceCandidateResponse: {
+            /**
+             * Address
+             * @description Formatted street/locality address.
+             */
+            address: string;
+            /**
+             * Attribution Text
+             * @description Required visible provider/OSM attribution text.
+             */
+            attribution_text: string;
+            /**
+             * Category
+             * @description Place category label.
+             */
+            category: string;
+            /**
+             * City
+             * @description Resolved city or locality label.
+             */
+            city: string;
+            /**
+             * Country Code
+             * @description ISO-2 uppercase country code.
+             */
+            country_code: string;
+            /**
+             * Display Name
+             * @description Canonical Unicode place name.
+             */
+            display_name: string;
+            /**
+             * Expires At Utc
+             * @description Optional upstream freshness expiry timestamp.
+             */
+            expires_at_utc?: string | null;
+            /**
+             * Iana Timezone
+             * @description Optional canonical IANA timezone if supplied by provider.
+             */
+            iana_timezone?: string | null;
+            /**
+             * Latitude
+             * @description WGS-84 latitude.
+             */
+            latitude: number;
+            /**
+             * Longitude
+             * @description WGS-84 longitude.
+             */
+            longitude: number;
+            /**
+             * Native Name
+             * @description Optional native-script place name.
+             */
+            native_name?: string | null;
+            /**
+             * Observed At Utc
+             * Format: date-time
+             * @description UTC timestamp when result was fetched.
+             */
+            observed_at_utc: string;
+            /**
+             * Opening Hours
+             * @description Optional structured opening hours metadata.
+             */
+            opening_hours?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Source Ref
+             * @description Opaque provider/OSM identifier.
+             */
+            source_ref: string;
+            /**
+             * Source Type
+             * @description ADR-008 provenance source_type.
+             * @enum {string}
+             */
+            source_type: "PROVIDER_GEOAPIFY" | "PROVIDER_PHOTON" | "PROVIDER_NOMINATIM" | "MANUAL_USER" | "MANUAL_OVERRIDE";
+        };
+        /**
+         * PlaceSearchItemResponse
+         * @description Single search suggestion paired with caller-scoped 100m duplicate hints.
+         */
+        PlaceSearchItemResponse: {
+            /** @description Standardized provider place candidate. */
+            candidate: components["schemas"]["PlaceCandidateResponse"];
+            /**
+             * Duplicate Matches
+             * @description Caller's own saved places matching by provider ID or <= 100m + fuzzy name.
+             */
+            duplicate_matches: components["schemas"]["DuplicateCandidateResponse"][];
+        };
+        /**
+         * PlaceSearchResponse
+         * @description Response envelope for GET /api/v1/places/search.
+         */
+        PlaceSearchResponse: {
+            /**
+             * Attribution Text
+             * @description Visible provider/OSM attribution string.
+             */
+            attribution_text: string;
+            /**
+             * Cache Hit
+             * @description True when served from server-side non-PII TTL cache.
+             */
+            cache_hit: boolean;
+            /**
+             * Items
+             * @description Top geocoding suggestions enriched with owner-scoped duplicate hints.
+             */
+            items: components["schemas"]["PlaceSearchItemResponse"][];
+            /**
+             * Manual Fallback Available
+             * @description Always true: manual place entry is always available even offline/outage.
+             * @default true
+             */
+            manual_fallback_available: boolean;
+            /**
+             * Provider Status
+             * @description Provider status (OK, CACHED, or DISABLED).
+             * @enum {string}
+             */
+            provider_status: "OK" | "CACHED" | "DISABLED" | "FALLBACK_HAVERSINE" | "CIRCUIT_OPEN" | "QUOTA_EXHAUSTED" | "UPSTREAM_RATE_LIMITED" | "UPSTREAM_UNAVAILABLE";
         };
         /**
          * PreviewCandidateRouteStructureRequest
@@ -1410,6 +1690,62 @@ export type components = {
             status: "ready";
         };
         /**
+         * ReverseGeocodeRequest
+         * @description Strict request payload for POST /api/v1/places/reverse.
+         */
+        ReverseGeocodeRequest: {
+            /**
+             * Language
+             * @description Optional short BCP-47 preferred language tag (e.g., en, vi, ja).
+             */
+            language?: string | null;
+            /**
+             * Latitude
+             * @description WGS-84 latitude in degrees (-90..90).
+             */
+            latitude: number;
+            /**
+             * Longitude
+             * @description WGS-84 longitude in degrees (-180..180).
+             */
+            longitude: number;
+        };
+        /**
+         * ReverseGeocodeResponse
+         * @description Response envelope for POST /api/v1/places/reverse.
+         */
+        ReverseGeocodeResponse: {
+            /**
+             * Attribution Text
+             * @description Visible provider/OSM attribution string.
+             */
+            attribution_text: string;
+            /**
+             * Cache Hit
+             * @description True when served from server-side non-PII TTL cache.
+             */
+            cache_hit: boolean;
+            /** @description Resolved place candidate at pin coordinates, or null if none/disabled. */
+            candidate?: components["schemas"]["PlaceCandidateResponse"] | null;
+            /**
+             * Duplicate Matches
+             * @description Caller's own saved places matching by provider ID or <= 100m + fuzzy name.
+             */
+            duplicate_matches: components["schemas"]["DuplicateCandidateResponse"][];
+            /**
+             * Manual Fallback Available
+             * @description Always true: manual place entry is always available.
+             * @default true
+             */
+            manual_fallback_available: boolean;
+            /**
+             * Provider Status
+             * @description Provider status (OK, CACHED, or DISABLED).
+             * @enum {string}
+             */
+            provider_status: "OK" | "CACHED" | "DISABLED" | "FALLBACK_HAVERSINE" | "CIRCUIT_OPEN" | "QUOTA_EXHAUSTED" | "UPSTREAM_RATE_LIMITED" | "UPSTREAM_UNAVAILABLE";
+        };
+        /**
          * RevokeAllSessionsResponse
          * @description Confirmation of account-wide global session revocation.
          */
@@ -1490,6 +1826,60 @@ export type components = {
             /** Trip Level Total Minor */
             trip_level_total_minor: string;
         };
+        /**
+         * RouteDurationEstimateResponse
+         * @description Numeric distance & travel duration estimate with ADR-008 provenance (zero geometries).
+         */
+        RouteDurationEstimateResponse: {
+            /**
+             * Attribution Text
+             * @description Visible routing attribution or offline label.
+             */
+            attribution_text: string;
+            /**
+             * Distance Km
+             * @description Estimated travel distance in kilometers.
+             */
+            distance_km: number;
+            /**
+             * Duration Minutes
+             * @description Estimated travel duration in minutes.
+             */
+            duration_minutes: number;
+            /**
+             * Expires At Utc
+             * @description Optional expiry timestamp.
+             */
+            expires_at_utc?: string | null;
+            /**
+             * Is Fallback
+             * @description True when degraded from online routing to offline Haversine.
+             */
+            is_fallback: boolean;
+            /**
+             * Mode
+             * @description Evaluated transport mode.
+             * @enum {string}
+             */
+            mode: "CAR" | "BUS" | "TRAIN" | "PLANE" | "FERRY" | "WALK" | "BIKE";
+            /**
+             * Observed At Utc
+             * Format: date-time
+             * @description UTC timestamp when estimate was computed.
+             */
+            observed_at_utc: string;
+            /**
+             * Source Ref
+             * @description Opaque routing profile/estimator reference.
+             */
+            source_ref: string;
+            /**
+             * Source Type
+             * @description ADR-008 routing provenance source_type.
+             * @enum {string}
+             */
+            source_type: "PROVIDER_GEOAPIFY" | "PROVIDER_ORS" | "HAVERSINE_OFFLINE" | "MANUAL_OVERRIDE";
+        };
         /** RouteValidationSummaryResponse */
         RouteValidationSummaryResponse: {
             /** Completeness Issues */
@@ -1511,6 +1901,63 @@ export type components = {
             structural_errors: string[];
         };
         /**
+         * RoutingEstimateRequest
+         * @description Strict request payload for POST /api/v1/routing/estimate.
+         */
+        RoutingEstimateRequest: {
+            /**
+             * Allow Offline Fallback
+             * @description When true (default), degrade gracefully to deterministic HAVERSINE_OFFLINE estimation if the online routing provider is disabled, rate-limited, or unavailable.
+             * @default true
+             */
+            allow_offline_fallback: boolean;
+            /**
+             * Destination Latitude
+             * @description Destination WGS-84 latitude.
+             */
+            destination_latitude: number;
+            /**
+             * Destination Longitude
+             * @description Destination WGS-84 longitude.
+             */
+            destination_longitude: number;
+            /**
+             * Mode
+             * @description Transport mode (CAR, BUS, TRAIN, PLANE, FERRY, WALK, BIKE).
+             * @enum {string}
+             */
+            mode: "CAR" | "BUS" | "TRAIN" | "PLANE" | "FERRY" | "WALK" | "BIKE";
+            /**
+             * Origin Latitude
+             * @description Origin WGS-84 latitude.
+             */
+            origin_latitude: number;
+            /**
+             * Origin Longitude
+             * @description Origin WGS-84 longitude.
+             */
+            origin_longitude: number;
+        };
+        /**
+         * RoutingEstimateResponse
+         * @description Response envelope for POST /api/v1/routing/estimate.
+         */
+        RoutingEstimateResponse: {
+            /**
+             * Cache Hit
+             * @description True when served from server-side non-PII TTL cache.
+             */
+            cache_hit: boolean;
+            /** @description Numeric travel distance/duration estimate. */
+            estimate: components["schemas"]["RouteDurationEstimateResponse"];
+            /**
+             * Provider Status
+             * @description Provider status (OK, CACHED, or FALLBACK_HAVERSINE).
+             * @enum {string}
+             */
+            provider_status: "OK" | "CACHED" | "DISABLED" | "FALLBACK_HAVERSINE" | "CIRCUIT_OPEN" | "QUOTA_EXHAUSTED" | "UPSTREAM_RATE_LIMITED" | "UPSTREAM_UNAVAILABLE";
+        };
+        /**
          * SessionStatusResponse
          * @description Zero-PII response returned strictly when a signed expired JWT is not revoked.
          */
@@ -1521,6 +1968,122 @@ export type components = {
              * @constant
              */
             session_status: "EXPIRED_NOT_REVOKED";
+        };
+        /**
+         * StoredPlaceResponse
+         * @description Persisted account-owned Place snapshot resolved inside Trip Wishlist responses.
+         */
+        StoredPlaceResponse: {
+            /**
+             * Address
+             * @description Formatted address.
+             */
+            address: string;
+            /**
+             * Attribution Text
+             * @description Visible attribution text.
+             */
+            attribution_text: string;
+            /**
+             * Category
+             * @description Place category label.
+             */
+            category: string;
+            /**
+             * City
+             * @description City or locality name.
+             */
+            city: string;
+            /**
+             * City Key
+             * @description Canonical city slug shared across repeated-city legs.
+             */
+            city_key: string;
+            /**
+             * Country Code
+             * @description ISO-2 uppercase country code.
+             */
+            country_code: string;
+            /**
+             * Display Name
+             * @description Canonical Unicode display name.
+             */
+            display_name: string;
+            /**
+             * Expires At Utc
+             * @description Optional expiry timestamp.
+             */
+            expires_at_utc?: string | null;
+            /**
+             * Iana Timezone
+             * @description Canonical IANA timezone identifier.
+             */
+            iana_timezone: string;
+            /**
+             * Id
+             * Format: uuid
+             * @description Place UUID.
+             */
+            id: string;
+            /**
+             * Is Verified
+             * @description False for private Unverified manual places.
+             */
+            is_verified: boolean;
+            /**
+             * Latitude
+             * @description Optional WGS-84 latitude.
+             */
+            latitude?: number | null;
+            /**
+             * Longitude
+             * @description Optional WGS-84 longitude.
+             */
+            longitude?: number | null;
+            /**
+             * Native Name
+             * @description Optional native-script name.
+             */
+            native_name?: string | null;
+            /**
+             * Normalized Name
+             * @description Vietnamese-diacritic-folded search/dedup key.
+             */
+            normalized_name: string;
+            /**
+             * Notes
+             * @description Private owner place notes.
+             */
+            notes: string;
+            /**
+             * Observed At Utc
+             * Format: date-time
+             * @description UTC observation timestamp.
+             */
+            observed_at_utc: string;
+            /**
+             * Opening Hours
+             * @description Default place opening hours metadata.
+             */
+            opening_hours?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Source Ref
+             * @description Opaque provider/OSM ID if verified.
+             */
+            source_ref?: string | null;
+            /**
+             * Source Type
+             * @description ADR-008 provenance source_type.
+             * @enum {string}
+             */
+            source_type: "PROVIDER_GEOAPIFY" | "PROVIDER_PHOTON" | "PROVIDER_NOMINATIM" | "MANUAL_USER" | "MANUAL_OVERRIDE";
+            /**
+             * Version
+             * @description Place record version.
+             */
+            version: number;
         };
         /**
          * StructureImpactPreviewResponse
@@ -1843,6 +2406,13 @@ export type components = {
              */
             latest_control_cursor: string;
             /**
+             * Places
+             * @description Caller's active owned Places ordered by id (protocol_version >= 2).
+             */
+            places?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
              * Protocol Version
              * @description Active sync protocol version (1 or 2).
              */
@@ -1869,6 +2439,18 @@ export type components = {
              * @description Active TripPlans ordered by id (populated when protocol_version >= 2).
              */
             trip_plans?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Wishlist Item Tombstones
+             * @description Minimal TripWishlistItem tombstones (populated when protocol_version >= 2).
+             */
+            wishlist_item_tombstones?: components["schemas"]["TripTombstoneResponse"][] | null;
+            /**
+             * Wishlist Items
+             * @description Active TripWishlistItems ordered by id (protocol_version >= 2).
+             */
+            wishlist_items?: {
                 [key: string]: unknown;
             }[] | null;
         };
@@ -2201,6 +2783,138 @@ export type components = {
              * @description Tombstone entity version.
              */
             version: number;
+        };
+        /**
+         * TripWishlistItemResponse
+         * @description Trip Wishlist entry enriched with resolved Place, shared leg matches, and opening hours.
+         */
+        TripWishlistItemResponse: {
+            /**
+             * City Key
+             * @description Canonical shared city key across repeated-city legs.
+             */
+            city_key: string;
+            /**
+             * Created At
+             * Format: date-time
+             * @description UTC creation timestamp.
+             */
+            created_at: string;
+            /**
+             * Effective Opening Hours
+             * @description Resolved opening hours (override if set, else Place opening_hours).
+             */
+            effective_opening_hours?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Id
+             * Format: uuid
+             * @description Wishlist item UUID.
+             */
+            id: string;
+            /**
+             * Is Day Trip Expansion Match
+             * @description True when included via expand_day_trip_cities=true.
+             */
+            is_day_trip_expansion_match: boolean;
+            /**
+             * Leg Assignments
+             * @description Per-leg status mapping (leg_key -> UNSCHEDULED | SCHEDULED | SKIPPED).
+             */
+            leg_assignments: {
+                [key: string]: "UNSCHEDULED" | "SCHEDULED" | "SKIPPED";
+            };
+            /**
+             * Matching Leg Keys
+             * @description All active TripPlan leg keys sharing this city or explicitly assigned.
+             */
+            matching_leg_keys: string[];
+            /**
+             * Notes
+             * @description Trip-specific wishlist notes.
+             */
+            notes: string;
+            /**
+             * Opening Hours Overridden
+             * @description True when a trip-specific opening hours override is active.
+             */
+            opening_hours_overridden: boolean;
+            /**
+             * Opening Hours Override
+             * @description Optional trip-specific opening hours override (null inherits Place hours).
+             */
+            opening_hours_override?: {
+                [key: string]: unknown;
+            } | null;
+            /** @description Resolved owned Place metadata and provenance. */
+            place: components["schemas"]["StoredPlaceResponse"];
+            /**
+             * Place Id
+             * Format: uuid
+             * @description Linked owned Place UUID.
+             */
+            place_id: string;
+            /**
+             * Priority
+             * @description MUST_GO or BACKUP.
+             * @enum {string}
+             */
+            priority: "MUST_GO" | "BACKUP";
+            /**
+             * Trip Id
+             * Format: uuid
+             * @description Owning Trip UUID.
+             */
+            trip_id: string;
+            /**
+             * Updated At
+             * Format: date-time
+             * @description UTC last update timestamp.
+             */
+            updated_at: string;
+            /**
+             * Version
+             * @description Optimistic concurrency version.
+             */
+            version: number;
+        };
+        /**
+         * TripWishlistListResponse
+         * @description Response envelope for GET /api/v1/trips/{trip_id}/wishlist.
+         */
+        TripWishlistListResponse: {
+            /**
+             * Applied City Key
+             * @description Normalized city_key filter applied, if any.
+             */
+            applied_city_key?: string | null;
+            /**
+             * Applied Leg Key
+             * @description Resolved TripLeg key filter applied, if any.
+             */
+            applied_leg_key?: string | null;
+            /**
+             * Applied Priority
+             * @description Priority filter applied, if any.
+             */
+            applied_priority?: ("MUST_GO" | "BACKUP") | null;
+            /**
+             * Expand Day Trip Cities
+             * @description Whether attached Day-Trip cities were included in filtering.
+             */
+            expand_day_trip_cities: boolean;
+            /**
+             * Items
+             * @description Filtered active Trip Wishlist items ordered by priority and name.
+             */
+            items: components["schemas"]["TripWishlistItemResponse"][];
+            /**
+             * Trip Id
+             * Format: uuid
+             * @description Owning Trip UUID.
+             */
+            trip_id: string;
         };
         /**
          * UpdateAccountRequest
@@ -2719,6 +3433,222 @@ export interface operations {
                 };
             };
             /** @description Authentication is not configured or the identity provider is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    reverseGeocodePlace: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReverseGeocodeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReverseGeocodeResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing places:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid JSON or WGS-84 coordinate bounds. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Per-account reverse geocoding rate limit exceeded. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Upstream map provider unavailable or circuit breaker open. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    searchPlaces: {
+        parameters: {
+            query: {
+                /** @description Optional ISO-2 country filter/bias code (e.g., VN, JP). */
+                country_bias?: string | null;
+                /** @description Optional preferred language tag (e.g., en, vi, ja). */
+                language?: string | null;
+                /** @description Maximum number of suggestions to return (1..10). */
+                limit?: number;
+                /** @description Optional proximity bias WGS-84 latitude (paired with near_lon). */
+                near_lat?: number | null;
+                /** @description Optional proximity bias WGS-84 longitude (paired with near_lat). */
+                near_lon?: number | null;
+                /** @description Unicode place search query (recommended client debounce >= 400ms). */
+                q: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaceSearchResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing places:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid search query or coordinate bias parameters. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Per-account map search rate limit exceeded. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Upstream map provider unavailable or circuit breaker open. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    estimateTransitDuration: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoutingEstimateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoutingEstimateResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing places:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid JSON, coordinate bounds, or transport mode. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Per-account routing estimation rate limit exceeded. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Upstream routing provider unavailable when allow_offline_fallback is false. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3567,6 +4497,82 @@ export interface operations {
                 };
             };
             /** @description Invalid/unsupported command or trip not in PLANNING/ACTIVE. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    listTripWishlist: {
+        parameters: {
+            query?: {
+                /** @description Optional city name or normalized city slug filter. */
+                city_key?: string | null;
+                /** @description When true, also include wishlist places in attached Day-Trip cities. */
+                expand_day_trip_cities?: boolean;
+                /** @description Optional TripLeg UUID or leg_key filter (shared across same-city legs). */
+                leg_id?: string | null;
+                /** @description Optional priority filter: MUST_GO or BACKUP. */
+                priority?: string | null;
+            };
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripWishlistListResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing places:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip does not exist or is not owned by the caller. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid trip_id UUID or query filter. */
             422: {
                 headers: {
                     [name: string]: unknown;

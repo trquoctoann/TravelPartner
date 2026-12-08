@@ -25,7 +25,13 @@ from travel_partner.api.routes import (
     create_identity_router,
     create_metrics_router,
 )
-from travel_partner.bootstrap.config import AppSettings, Environment, load_app_settings
+from travel_partner.bootstrap.config import (
+    AppSettings,
+    Environment,
+    MapProvider,
+    RoutingProvider,
+    load_app_settings,
+)
 from travel_partner.core.auth import (
     Authorizer,
     TokenVerifier,
@@ -62,6 +68,29 @@ from travel_partner.modules.itinerary.infrastructure.repositories import (
     SqlAlchemyItineraryReadUnitOfWorkFactory,
 )
 from travel_partner.modules.itinerary.presentation.router import create_itinerary_router
+from travel_partner.modules.places.application.ports import (
+    PlaceSearchProvider,
+    RoutingEstimatorProvider,
+)
+from travel_partner.modules.places.application.resilience import (
+    AccountRateLimiter,
+    DailyQuotaGuard,
+    MapCircuitBreaker,
+)
+from travel_partner.modules.places.application.service import PlacesService
+from travel_partner.modules.places.infrastructure.providers import (
+    DisabledPlaceSearchAdapter,
+    DisabledRoutingAdapter,
+    GeoapifyPlaceSearchAdapter,
+    GeoapifyRoutingAdapter,
+    NominatimPlaceSearchAdapter,
+    OpenRouteServiceRoutingAdapter,
+    PhotonPlaceSearchAdapter,
+)
+from travel_partner.modules.places.infrastructure.repositories import (
+    SqlAlchemyPlacesReadUnitOfWorkFactory,
+)
+from travel_partner.modules.places.presentation.router import create_places_router
 from travel_partner.modules.sync.application.service import SyncService
 from travel_partner.modules.sync.infrastructure.repositories import (
     SqlAlchemySyncIdempotencyCoordinator,
@@ -112,6 +141,7 @@ class AppResources:
     exploration_service: ExplorationService | None = None
     itinerary_service: ItineraryService | None = None
     finance_service: FinanceService | None = None
+    places_service: PlacesService | None = None
     closed: bool = False
 
 
@@ -155,6 +185,66 @@ def _build_token_verifier(
     )
 
 
+def _build_place_search_provider(
+    settings: AppSettings,
+    *,
+    http_client: httpx.AsyncClient,
+    clock: Clock,
+) -> PlaceSearchProvider:
+    if settings.map_provider == MapProvider.GEOAPIFY:
+        if settings.geoapify_api_key is None:
+            raise RuntimeError("TP_GEOAPIFY_API_KEY is missing despite TP_MAP_PROVIDER=geoapify.")
+        return GeoapifyPlaceSearchAdapter(
+            http_client=http_client,
+            api_key=settings.geoapify_api_key.get_secret_value(),
+            clock=clock,
+            timeout_seconds=settings.map_provider_timeout_seconds,
+        )
+    if settings.map_provider == MapProvider.PHOTON:
+        return PhotonPlaceSearchAdapter(
+            http_client=http_client,
+            clock=clock,
+            timeout_seconds=settings.map_provider_timeout_seconds,
+        )
+    if settings.map_provider == MapProvider.NOMINATIM:
+        return NominatimPlaceSearchAdapter(
+            http_client=http_client,
+            clock=clock,
+            user_agent=settings.map_nominatim_user_agent,
+            timeout_seconds=settings.map_provider_timeout_seconds,
+        )
+    return DisabledPlaceSearchAdapter()
+
+
+def _build_routing_provider(
+    settings: AppSettings,
+    *,
+    http_client: httpx.AsyncClient,
+    clock: Clock,
+) -> RoutingEstimatorProvider:
+    if settings.routing_provider == RoutingProvider.GEOAPIFY:
+        if settings.geoapify_api_key is None:
+            raise RuntimeError(
+                "TP_GEOAPIFY_API_KEY is missing despite TP_ROUTING_PROVIDER=geoapify."
+            )
+        return GeoapifyRoutingAdapter(
+            http_client=http_client,
+            api_key=settings.geoapify_api_key.get_secret_value(),
+            clock=clock,
+            timeout_seconds=settings.map_provider_timeout_seconds,
+        )
+    if settings.routing_provider == RoutingProvider.ORS:
+        if settings.ors_api_key is None:
+            raise RuntimeError("TP_ORS_API_KEY is missing despite TP_ROUTING_PROVIDER=ors.")
+        return OpenRouteServiceRoutingAdapter(
+            http_client=http_client,
+            api_key=settings.ors_api_key.get_secret_value(),
+            clock=clock,
+            timeout_seconds=settings.map_provider_timeout_seconds,
+        )
+    return DisabledRoutingAdapter()
+
+
 def create_app(
     settings: AppSettings | None = None,
     *,
@@ -168,6 +258,12 @@ def create_app(
     exploration_service: ExplorationService | None = None,
     itinerary_service: ItineraryService | None = None,
     finance_service: FinanceService | None = None,
+    places_service: PlacesService | None = None,
+    place_provider: PlaceSearchProvider | None = None,
+    routing_provider: RoutingEstimatorProvider | None = None,
+    map_circuit_breaker: MapCircuitBreaker | None = None,
+    map_quota_guard: DailyQuotaGuard | None = None,
+    map_rate_limiter: AccountRateLimiter | None = None,
     object_storage: ObjectStorage | None = None,
     metrics: ApiMetrics | None = None,
     schema_manifest: SchemaManifest | None = None,
@@ -342,6 +438,56 @@ def create_app(
                 )
             else:
                 active_finance_service = None
+
+            if places_service is not None:
+                active_places_service: PlacesService | None = places_service
+            elif session_factory is not None:
+                active_place_provider = (
+                    place_provider
+                    if place_provider is not None
+                    else _build_place_search_provider(
+                        resolved_settings,
+                        http_client=http_client,
+                        clock=resolved_clock,
+                    )
+                )
+                active_routing_provider = (
+                    routing_provider
+                    if routing_provider is not None
+                    else _build_routing_provider(
+                        resolved_settings,
+                        http_client=http_client,
+                        clock=resolved_clock,
+                    )
+                )
+                active_places_service = PlacesService(
+                    uow_factory=SqlAlchemyPlacesReadUnitOfWorkFactory(
+                        session_factory=session_factory,
+                    ),
+                    authorizer=resolved_authorizer,
+                    clock=resolved_clock,
+                    place_provider=active_place_provider,
+                    routing_provider=active_routing_provider,
+                    circuit_breaker=map_circuit_breaker,
+                    quota_guard=(
+                        map_quota_guard
+                        if map_quota_guard is not None
+                        else DailyQuotaGuard(
+                            daily_limit=resolved_settings.map_provider_daily_quota_limit
+                        )
+                    ),
+                    rate_limiter=(
+                        map_rate_limiter
+                        if map_rate_limiter is not None
+                        else AccountRateLimiter(
+                            max_requests=resolved_settings.map_provider_rate_limit_max_requests,
+                            window_seconds=resolved_settings.map_provider_rate_limit_window_seconds,
+                        )
+                    ),
+                    metrics=resolved_metrics,
+                )
+            else:
+                active_places_service = None
         except Exception:
             if db_engine is not None:
                 await db_engine.dispose()
@@ -365,6 +511,7 @@ def create_app(
             exploration_service=active_exploration_service,
             itinerary_service=active_itinerary_service,
             finance_service=active_finance_service,
+            places_service=active_places_service,
         )
         application.state.resources = resources
         application.state.readiness_checker = active_checker
@@ -378,6 +525,7 @@ def create_app(
         application.state.exploration_service = active_exploration_service
         application.state.itinerary_service = active_itinerary_service
         application.state.finance_service = active_finance_service
+        application.state.places_service = active_places_service
         log_event(
             logger,
             logging.INFO,
@@ -410,6 +558,7 @@ def create_app(
                         application.state.exploration_service = None
                         application.state.itinerary_service = None
                         application.state.finance_service = None
+                        application.state.places_service = None
                         log_event(logger, logging.INFO, "app.stopped")
                         if resolved_settings.log_file_path is not None:
                             close_log_file_handlers(resolved_settings.log_file_path)
@@ -437,6 +586,7 @@ def create_app(
     app.state.exploration_service = None
     app.state.itinerary_service = None
     app.state.finance_service = None
+    app.state.places_service = None
 
     register_exception_handlers(app)
     app.include_router(
@@ -448,6 +598,7 @@ def create_app(
     app.include_router(create_exploration_router())
     app.include_router(create_itinerary_router())
     app.include_router(create_finance_router())
+    app.include_router(create_places_router())
     app.include_router(create_sync_router())
     if resolved_settings.metrics_enabled:
         app.include_router(create_metrics_router())

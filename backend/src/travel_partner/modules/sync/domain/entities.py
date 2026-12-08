@@ -12,6 +12,10 @@ from travel_partner.core.errors import AppError, ErrorCode
 from travel_partner.modules.exploration.domain.records import StoredCandidateRoute
 from travel_partner.modules.finance.domain.records import StoredTripBudgetState
 from travel_partner.modules.itinerary.domain.records import StoredTripPlan
+from travel_partner.modules.places.domain.entities import (
+    StoredPlace,
+    StoredTripWishlistItem,
+)
 from travel_partner.modules.trips.domain.entities import (
     MembershipStatus,
     Trip,
@@ -56,6 +60,10 @@ class SyncCommandType(StrEnum):
     PLAN_BOUNDARY_TRANSIT_SET = "plan.boundary_transit.set"
     BUDGET_CONFIRM_INITIAL_BASELINE = "budget.confirm_initial_baseline"
     BUDGET_ESTIMATE_UPSERT = "budget.estimate.upsert"
+    PLACE_CREATE_MANUAL = "place.create_manual"
+    WISHLIST_UPSERT = "wishlist.upsert"
+    WISHLIST_REMOVE = "wishlist.remove"
+    WISHLIST_OVERRIDE_HOURS = "wishlist.override_hours"
 
 
 V1_SYNC_COMMAND_TYPES: frozenset[SyncCommandType] = frozenset(
@@ -359,6 +367,9 @@ class SyncSnapshotResult:
     candidate_route_tombstones: list[StoredCandidateRoute] | None = None
     trip_plans: list[StoredTripPlan] | None = None
     trip_budgets: list[StoredTripBudgetState] | None = None
+    places: list[StoredPlace] | None = None
+    wishlist_items: list[StoredTripWishlistItem] | None = None
+    wishlist_item_tombstones: list[StoredTripWishlistItem] | None = None
 
 
 def compute_snapshot_checksum(
@@ -390,6 +401,9 @@ def compute_snapshot_checksum_v2(
     candidate_route_tombstones: list[dict[str, Any]],
     trip_plans: list[dict[str, Any]],
     trip_budgets: list[dict[str, Any]],
+    places: list[dict[str, Any]] | None = None,
+    wishlist_items: list[dict[str, Any]] | None = None,
+    wishlist_item_tombstones: list[dict[str, Any]] | None = None,
 ) -> str:
     """Compute canonical RFC 8785 (JCS) SHA-256 digest of a v2 consistent snapshot payload."""
     canonical = canonicalize_jcs(
@@ -398,11 +412,16 @@ def compute_snapshot_checksum_v2(
             "candidate_route_tombstones": candidate_route_tombstones,
             "candidate_routes": candidate_routes,
             "items": items,
+            "places": places if places is not None else [],
             "protocol_version": 2,
             "snapshot_cursor": snapshot_cursor,
             "tombstones": tombstones,
             "trip_budgets": trip_budgets,
             "trip_plans": trip_plans,
+            "wishlist_item_tombstones": (
+                wishlist_item_tombstones if wishlist_item_tombstones is not None else []
+            ),
+            "wishlist_items": wishlist_items if wishlist_items is not None else [],
         }
     )
     return compute_sha256_hex(canonical)

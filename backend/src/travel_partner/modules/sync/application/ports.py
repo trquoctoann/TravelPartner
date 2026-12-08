@@ -16,6 +16,7 @@ from travel_partner.modules.accounts.application.ports import (
 from travel_partner.modules.exploration.application.ports import ExplorationRepository
 from travel_partner.modules.finance.application.ports import FinanceRepository
 from travel_partner.modules.itinerary.application.ports import ItineraryRepository
+from travel_partner.modules.places.application.ports import PlacesRepository
 from travel_partner.modules.sync.domain.entities import (
     EntitlementEvent,
     SyncChange,
@@ -136,6 +137,9 @@ class SyncUnitOfWork(Protocol):
 
     @property
     def finance(self) -> FinanceRepository: ...
+
+    @property
+    def places(self) -> PlacesRepository: ...
 
     async def elevate_to_account(self, principal: Principal) -> None: ...
 

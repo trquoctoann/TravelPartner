@@ -15,6 +15,8 @@ R1_DOMAIN_SCOPES: frozenset[str] = frozenset(
         "account:write",
         "trips:read",
         "trips:write",
+        "places:read",
+        "places:write",
     }
 )
 
@@ -32,6 +34,10 @@ _OWNER_SCOPED_ACTION_REQUIREMENTS: dict[tuple[str, str], str] = {
     ("plan.structure.preview", "trip"): "trips:read",
     ("plan.dates.materialize.preview", "trip"): "trips:read",
     ("budget.read", "trip"): "trips:read",
+    ("places.search", "place"): "places:read",
+    ("places.reverse", "place"): "places:read",
+    ("routing.estimate", "routing"): "places:read",
+    ("wishlist.list", "trip"): "places:read",
     ("sync.command.trip.create", "trip"): "trips:write",
     ("sync.command.trip.update", "trip"): "trips:write",
     ("sync.command.trip.delete", "trip"): "trips:write",
@@ -54,6 +60,10 @@ _OWNER_SCOPED_ACTION_REQUIREMENTS: dict[tuple[str, str], str] = {
     ("sync.command.plan.boundary_transit.set", "trip"): "trips:write",
     ("sync.command.budget.confirm_initial_baseline", "trip"): "trips:write",
     ("sync.command.budget.estimate.upsert", "trip"): "trips:write",
+    ("sync.command.place.create_manual", "trip"): "places:write",
+    ("sync.command.wishlist.upsert", "trip"): "places:write",
+    ("sync.command.wishlist.remove", "trip"): "places:write",
+    ("sync.command.wishlist.override_hours", "trip"): "places:write",
     ("sync.changes.read", "sync_feed"): "trips:read",
     ("sync.snapshot.read", "sync_feed"): "trips:read",
 }

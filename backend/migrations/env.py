@@ -12,9 +12,11 @@ import travel_partner.modules.accounts.infrastructure.models
 import travel_partner.modules.exploration.infrastructure.models
 import travel_partner.modules.finance.infrastructure.models
 import travel_partner.modules.itinerary.infrastructure.models
+import travel_partner.modules.places.infrastructure.models
 import travel_partner.modules.sync.infrastructure.models
 import travel_partner.modules.trips.infrastructure.models  # noqa: F401
 from travel_partner.bootstrap.config import load_migrator_settings
+from travel_partner.modules.places.infrastructure.geo import EwkbPointType
 from travel_partner.modules.sync.infrastructure.models import Xid8Type
 from travel_partner.platform.database import (
     build_alembic_include_filters,
@@ -39,7 +41,7 @@ def _migrator_url_and_timeout() -> tuple[str, int]:
     )
 
 
-def _compare_xid8_type(
+def _compare_custom_types(
     ctx: Any,
     inspected_column: Any,
     metadata_column: Any,
@@ -47,8 +49,10 @@ def _compare_xid8_type(
     metadata_type: Any,
 ) -> bool | None:
     _ = (ctx, inspected_column, metadata_column)
-    # SQLAlchemy reflects PostgreSQL built-in `xid8` columns as NullType.
-    if isinstance(metadata_type, Xid8Type) and isinstance(inspected_type, NullType):
+    # SQLAlchemy reflects PostgreSQL `xid8` and PostGIS `geometry(Point, 4326)` as NullType.
+    if isinstance(metadata_type, (Xid8Type, EwkbPointType)) and isinstance(
+        inspected_type, NullType
+    ):
         return False
     return None
 
@@ -60,7 +64,7 @@ def run_migrations_offline() -> None:
         url=url,
         target_metadata=target_metadata,
         literal_binds=True,
-        compare_type=_compare_xid8_type,
+        compare_type=_compare_custom_types,
         compare_server_default=True,
         include_name=include_name,
         include_object=include_object,
@@ -89,7 +93,7 @@ def run_migrations_online() -> None:
             context.configure(
                 connection=connection,
                 target_metadata=target_metadata,
-                compare_type=_compare_xid8_type,
+                compare_type=_compare_custom_types,
                 compare_server_default=True,
                 include_name=include_name,
                 include_object=include_object,

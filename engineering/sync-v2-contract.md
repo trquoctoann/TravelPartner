@@ -59,16 +59,18 @@ All writes execute inside one `SqlAlchemyUnitOfWork` under `IdempotencyService` 
 | `plan.boundary_transit.set` (`R1.1-B3`) | `trip_plan` | `plan_id` | `plan.plan_revision` (`>= 1`) | None | `trip_plan` (`UPSERT`) |
 | `budget.confirm_initial_baseline` | `trip_budget` | `budget_id` | `budget.version` (`>= 1`) | None | `trip_budget` (`UPSERT`) |
 | `budget.estimate.upsert` | `trip_budget` | `budget_id` | `budget.version` (`>= 1`) | None | `trip_budget` (`UPSERT`) |
-
-*Reserved for `R1.1-B4`*: `place.create_manual` (`entity_type="place"`), `wishlist.upsert` / `wishlist.remove` / `wishlist.override_hours` (`entity_type="wishlist_item"`).
+| `place.create_manual` (`R1.1-B4`) | `place` | `place_id` (new UUID) | `null` or `0` | `trip_id` in payload + optional `confirm_duplicate_override: bool` (3-step `100m` duplicate check) | `place` (`UPSERT`, v1, private `Unverified`) |
+| `wishlist.upsert` (`R1.1-B4`) | `wishlist_item` | `wishlist_item_id` | `null`/`0` (create) or `item.version` (`>= 1`, update) | Optional atomic `place_snapshot` + `confirm_duplicate_override` on create | `[place (UPSERT, if inline snapshot)], wishlist_item (UPSERT)` |
+| `wishlist.override_hours` (`R1.1-B4`) | `wishlist_item` | `wishlist_item_id` | `item.version` (`>= 1`) | None | `wishlist_item` (`UPSERT`) |
+| `wishlist.remove` (`R1.1-B4`) | `wishlist_item` | `wishlist_item_id` | `item.version` (`>= 1`) | None | `wishlist_item` (`TOMBSTONE`) |
 
 ### 3.2. `SyncCommandResponse` (`v1`-Compatible + Multi-Entity `affected_entities`)
 
-`POST /api/v1/sync/commands` returns HTTP `201` on fresh create (`trip.create`, `route.create`) and `200` on updates, deletes, lifecycle transitions, and all idempotent replays (`replayed: true`):
+`POST /api/v1/sync/commands` returns HTTP `201` on fresh create (`trip.create`, `route.create`, `place.create_manual`, `wishlist.upsert` create) and `200` on updates, deletes, lifecycle transitions, and all idempotent replays (`replayed: true`):
 
 - Existing `v1` top-level fields (always populated): `operation_id`, `replayed`, `entity_id`, `scope_id`, `version` (primary entity's committed version), `change_seq` (highest committed `sync_changes.change_seq` emitted by this op), `deleted_at`, `server_trip` (owning `TripResponse`), `applied_at`.
 - Additive `v2` top-level fields:
-  - `entity_type`: `"trip" | "candidate_route" | "trip_plan" | "trip_budget"` (primary target entity type; `"trip"` for all R1.0 commands).
+  - `entity_type`: `"trip" | "candidate_route" | "trip_plan" | "trip_budget" | "place" | "wishlist_item"` (primary target entity type; `"trip"` for all R1.0 commands).
   - `affected_entities`: ordered list of `{entity_type, entity_id, scope_id, committed_version, change_seq, deleted_at, snapshot}` covering every domain aggregate mutated by the command.
 - **Zero-PII Idempotency Storage & Replay Rule**:
   - `idempotency_records.response_payload` persists **only** non-sensitive structural metadata (`operation_id`, `entity_type`, `entity_id`, `trip_id`, `scope_id`, `version`, `change_seq`, `deleted_at`, `applied_at`, and `affected_entities` WITHOUT `snapshot` text/notes).
@@ -99,6 +101,9 @@ Executes in one `REPEATABLE READ, READ ONLY` transaction under `tp_app` + `DbAct
 - `candidate_route_tombstones`: minimal deleted `CandidateRoute` markers (`{id, scope_id, version, deleted_at, updated_at}`) sorted by `id ASC`
 - `trip_plans`: active `TripPlan` sync DTOs sorted by `id ASC`
 - `trip_budgets`: active `TripBudgetState` sync DTOs sorted by `id ASC`
+- `places`: caller's active owned `Place` sync DTOs sorted by `id ASC` (coordinates formatted as canonical decimal strings for deterministic JCS)
+- `wishlist_items`: active `TripWishlistItem` sync DTOs sorted by `id ASC`
+- `wishlist_item_tombstones`: minimal deleted `TripWishlistItem` markers (`{id, scope_id, version, deleted_at, updated_at}`) sorted by `id ASC`
 - `checksum_sha256`: lowercase hex SHA-256 over RFC 8785 (JCS) canonical JSON of:
   ```json
   {
@@ -106,11 +111,14 @@ Executes in one `REPEATABLE READ, READ ONLY` transaction under `tp_app` + `DbAct
     "candidate_route_tombstones": [...],
     "candidate_routes": [...],
     "items": [...],
+    "places": [...],
     "protocol_version": 2,
     "snapshot_cursor": "v2:<xid>:<seq>",
     "tombstones": [...],
     "trip_budgets": [...],
-    "trip_plans": [...]
+    "trip_plans": [...],
+    "wishlist_item_tombstones": [...],
+    "wishlist_items": [...]
   }
   ```
 - **Exact Money Wire Rule**: Every monetary minor-unit amount in `v2` sync DTOs (`estimated_minor`, `overlap_lodging_minor`, `unit_amount_minor`, `source_amount_minor`, `converted_trip_minor`, `initial_target_budget_minor`, `forecast_total_minor`, etc.) is serialized as a **canonical base-10 integer string** (or `null`) and FX rates as **canonical decimal strings** — zero JSON floats and zero `2^53` precision loss in JavaScript/Hermes!

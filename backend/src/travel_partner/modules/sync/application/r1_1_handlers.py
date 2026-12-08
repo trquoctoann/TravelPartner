@@ -97,6 +97,11 @@ from travel_partner.modules.sync.application.r1_1_b3_handlers import (
     execute_r1_1_b3_sync_command,
     validate_and_canonicalize_b3_command,
 )
+from travel_partner.modules.sync.application.r1_1_b4_handlers import (
+    B4_SYNC_COMMAND_TYPES,
+    execute_r1_1_b4_sync_command,
+    validate_and_canonicalize_b4_command,
+)
 from travel_partner.modules.sync.domain.entities import (
     AffectedEntityAck,
     SyncChangeType,
@@ -766,6 +771,13 @@ def validate_and_canonicalize_r1_1_command(
     """Validate and canonicalize any R1.1-B2/B3 command payload (strict extra='forbid')."""
     if command_type in B3_SYNC_COMMAND_TYPES:
         return validate_and_canonicalize_b3_command(
+            command_type=command_type,
+            entity_id=entity_id,
+            base_version=base_version,
+            raw_payload=raw_payload,
+        )
+    if command_type in B4_SYNC_COMMAND_TYPES:
+        return validate_and_canonicalize_b4_command(
             command_type=command_type,
             entity_id=entity_id,
             base_version=base_version,
@@ -2344,6 +2356,23 @@ async def execute_r1_1_sync_command(
             route_rule_set_version=route_rule_set_version,
             time_rule_set_version=time_rule_set_version,
             tz_provider=tz_provider,
+        )
+
+    if command_type in B4_SYNC_COMMAND_TYPES:
+        return await execute_r1_1_b4_sync_command(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            trip=trip,
+            command_type=command_type,
+            entity_id=entity_id,
+            base_version=base_version,
+            operation_id=operation_id,
+            device_id=device_id,
+            canonical_payload=canonical_payload,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
         )
 
     if command_type == SyncCommandType.ROUTE_CREATE:

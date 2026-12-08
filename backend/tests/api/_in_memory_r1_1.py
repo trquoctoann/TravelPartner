@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 from travel_partner.modules.exploration.application.ports import DuplicateRouteIdentifierError
@@ -20,11 +21,20 @@ from travel_partner.modules.finance.domain.records import (
     StoredTripBudgetState,
 )
 from travel_partner.modules.itinerary.domain.records import StoredTripPlan
+from travel_partner.modules.places.application.ports import (
+    DuplicatePlaceIdentifierError,
+    DuplicateWishlistIdentifierError,
+)
+from travel_partner.modules.places.domain.deduplication import haversine_distance_meters
+from travel_partner.modules.places.domain.entities import (
+    StoredPlace,
+    StoredTripWishlistItem,
+)
 from travel_partner.modules.trips.domain.entities import MembershipStatus, TripMembership
 
 
 class InMemoryR11State:
-    """In-memory backing tables for R1.1 Exploration, Itinerary, and Finance API tests."""
+    """In-memory backing tables for R1.1 Exploration, Itinerary, Finance, and Places API tests."""
 
     def __init__(self) -> None:
         self.routes: dict[UUID, StoredCandidateRoute] = {}
@@ -33,6 +43,9 @@ class InMemoryR11State:
         self.budgets: dict[UUID, StoredTripBudgetState] = {}
         self.forecast_history: dict[UUID, list[StoredForecastRevisionSnapshot]] = {}
         self.estimates: dict[UUID, list[StoredBudgetEstimateItem]] = {}
+        self.places: dict[UUID, StoredPlace] = {}
+        self.wishlist_items: dict[UUID, StoredTripWishlistItem] = {}
+        self.map_cache: dict[str, tuple[dict[str, Any], datetime]] = {}
 
 
 class InMemoryExplorationRepo:
@@ -422,3 +435,200 @@ class InMemoryFinanceRepo:
         _ = retired_at
         self._estimates[budget_state_id] = list(items)
         return list(items)
+
+
+class InMemoryPlacesRepo:
+    """RLS-aware in-memory PlacesRepository matching SqlAlchemyPlacesRepository."""
+
+    def __init__(
+        self,
+        *,
+        places: dict[UUID, StoredPlace],
+        wishlist_items: dict[UUID, StoredTripWishlistItem],
+        memberships: dict[tuple[str, UUID], TripMembership],
+        account_id_getter: Callable[[], UUID | None],
+    ) -> None:
+        self._places = places
+        self._wishlist = wishlist_items
+        self._memberships = memberships
+        self._account_id_getter = account_id_getter
+
+    def _is_place_visible(self, place: StoredPlace) -> bool:
+        acct = self._account_id_getter()
+        return acct is not None and place.owner_account_id == acct
+
+    def _is_wishlist_visible(self, item: StoredTripWishlistItem) -> bool:
+        acct = self._account_id_getter()
+        if acct is None or item.owner_account_id != acct:
+            return False
+        mem = self._memberships.get((item.scope_id, acct))
+        return mem is not None and mem.status == MembershipStatus.ACTIVE
+
+    async def get_place_by_id(self, *, place_id: UUID) -> StoredPlace | None:
+        place = self._places.get(place_id)
+        if place is None or not self._is_place_visible(place):
+            return None
+        return place
+
+    async def list_visible_places(self) -> list[StoredPlace]:
+        rows = [p for p in self._places.values() if self._is_place_visible(p)]
+        rows.sort(key=lambda p: str(p.id))
+        return rows
+
+    async def find_places_by_source(
+        self,
+        *,
+        source_type: str,
+        source_ref: str,
+    ) -> list[StoredPlace]:
+        rows = [
+            p
+            for p in self._places.values()
+            if self._is_place_visible(p)
+            and p.deleted_at is None
+            and p.source_type == source_type
+            and p.source_ref == source_ref
+        ]
+        rows.sort(key=lambda p: str(p.id))
+        return rows
+
+    async def find_nearby_places(
+        self,
+        *,
+        latitude: float,
+        longitude: float,
+        radius_meters: float,
+    ) -> list[tuple[StoredPlace, float]]:
+        matches: list[tuple[StoredPlace, float]] = []
+        for p in self._places.values():
+            if (
+                not self._is_place_visible(p)
+                or p.deleted_at is not None
+                or p.latitude is None
+                or p.longitude is None
+            ):
+                continue
+            dist = haversine_distance_meters(latitude, longitude, p.latitude, p.longitude)
+            if dist <= radius_meters + 1e-6:
+                matches.append((p, dist))
+        matches.sort(key=lambda pair: (pair[1], str(pair[0].id)))
+        return matches
+
+    async def find_places_by_city_key(self, *, city_key: str) -> list[StoredPlace]:
+        rows = [
+            p
+            for p in self._places.values()
+            if self._is_place_visible(p) and p.deleted_at is None and p.city_key == city_key
+        ]
+        rows.sort(key=lambda p: str(p.id))
+        return rows
+
+    async def create_place(self, place: StoredPlace) -> StoredPlace:
+        if place.id in self._places:
+            raise DuplicatePlaceIdentifierError(str(place.id))
+        self._places[place.id] = place
+        return place
+
+    async def get_wishlist_item_by_id(
+        self,
+        *,
+        wishlist_item_id: UUID,
+    ) -> StoredTripWishlistItem | None:
+        item = self._wishlist.get(wishlist_item_id)
+        if item is None or not self._is_wishlist_visible(item):
+            return None
+        return item
+
+    async def get_active_wishlist_item_for_trip_place(
+        self,
+        *,
+        trip_id: UUID,
+        place_id: UUID,
+    ) -> StoredTripWishlistItem | None:
+        for item in self._wishlist.values():
+            if (
+                self._is_wishlist_visible(item)
+                and item.trip_id == trip_id
+                and item.place_id == place_id
+                and item.deleted_at is None
+            ):
+                return item
+        return None
+
+    async def list_wishlist_items_for_trip(
+        self,
+        *,
+        trip_id: UUID,
+        include_deleted: bool = False,
+    ) -> list[StoredTripWishlistItem]:
+        rows = [
+            item
+            for item in self._wishlist.values()
+            if self._is_wishlist_visible(item)
+            and item.trip_id == trip_id
+            and (include_deleted or item.deleted_at is None)
+        ]
+        rows.sort(key=lambda i: str(i.id))
+        return rows
+
+    async def list_visible_wishlist_items(self) -> list[StoredTripWishlistItem]:
+        rows = [i for i in self._wishlist.values() if self._is_wishlist_visible(i)]
+        rows.sort(key=lambda i: str(i.id))
+        return rows
+
+    async def create_wishlist_item(
+        self,
+        item: StoredTripWishlistItem,
+    ) -> StoredTripWishlistItem:
+        if item.id in self._wishlist:
+            raise DuplicateWishlistIdentifierError(str(item.id))
+        for existing in self._wishlist.values():
+            if (
+                existing.trip_id == item.trip_id
+                and existing.place_id == item.place_id
+                and existing.deleted_at is None
+            ):
+                raise DuplicateWishlistIdentifierError("Active (trip_id, place_id) duplicate.")
+        self._wishlist[item.id] = item
+        return item
+
+    async def update_wishlist_item(
+        self,
+        item: StoredTripWishlistItem,
+    ) -> StoredTripWishlistItem:
+        self._wishlist[item.id] = item
+        return item
+
+
+class InMemoryMapProviderCacheRepo:
+    """In-memory non-PII map provider TTL cache for fast API tests."""
+
+    def __init__(self, cache: dict[str, tuple[dict[str, Any], datetime]]) -> None:
+        self._cache = cache
+
+    async def get_fresh_entry(
+        self,
+        *,
+        cache_key: str,
+        now: datetime,
+    ) -> dict[str, Any] | None:
+        hit = self._cache.get(cache_key)
+        if hit is None:
+            return None
+        payload, expires_at = hit
+        if expires_at <= now:
+            return None
+        return dict(payload)
+
+    async def put_entry(
+        self,
+        *,
+        cache_key: str,
+        provider: str,
+        operation: str,
+        payload_json: dict[str, Any],
+        cached_at: datetime,
+        expires_at: datetime,
+    ) -> None:
+        _ = (provider, operation, cached_at)
+        self._cache[cache_key] = (dict(payload_json), expires_at)

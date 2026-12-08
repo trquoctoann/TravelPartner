@@ -1144,6 +1144,124 @@
         "title": "CurrentPrincipalResponse",
         "type": "object"
       },
+      "DuplicateCandidateResponse": {
+        "description": "Potential nearby/matching saved place from caller-scoped 3-step 100m deduplication.",
+        "properties": {
+          "city": {
+            "description": "Saved place city name.",
+            "title": "City",
+            "type": "string"
+          },
+          "country_code": {
+            "description": "ISO-2 uppercase country code.",
+            "title": "Country Code",
+            "type": "string"
+          },
+          "display_name": {
+            "description": "Saved place display name.",
+            "title": "Display Name",
+            "type": "string"
+          },
+          "distance_meters": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Geodesic distance in meters (null for coordinate-free matches).",
+            "title": "Distance Meters"
+          },
+          "is_verified": {
+            "description": "False for private Unverified manual places.",
+            "title": "Is Verified",
+            "type": "boolean"
+          },
+          "latitude": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Saved WGS-84 latitude if present.",
+            "title": "Latitude"
+          },
+          "longitude": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Saved WGS-84 longitude if present.",
+            "title": "Longitude"
+          },
+          "match_reason": {
+            "description": "EXACT_PROVIDER_ID, PROXIMITY_AND_NAME, or SAME_CITY_AND_NAME.",
+            "enum": [
+              "EXACT_PROVIDER_ID",
+              "PROXIMITY_AND_NAME",
+              "SAME_CITY_AND_NAME"
+            ],
+            "title": "Match Reason",
+            "type": "string"
+          },
+          "name_similarity": {
+            "description": "Case- and Vietnamese-diacritic-insensitive fuzzy similarity in [0, 1].",
+            "title": "Name Similarity",
+            "type": "number"
+          },
+          "native_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional saved native-script name.",
+            "title": "Native Name"
+          },
+          "place_id": {
+            "description": "Existing owner-scoped Place UUID.",
+            "format": "uuid",
+            "title": "Place Id",
+            "type": "string"
+          },
+          "source_type": {
+            "description": "Saved place provenance source_type.",
+            "enum": [
+              "PROVIDER_GEOAPIFY",
+              "PROVIDER_PHOTON",
+              "PROVIDER_NOMINATIM",
+              "MANUAL_USER",
+              "MANUAL_OVERRIDE"
+            ],
+            "title": "Source Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "place_id",
+          "display_name",
+          "city",
+          "country_code",
+          "source_type",
+          "is_verified",
+          "name_similarity",
+          "match_reason"
+        ],
+        "title": "DuplicateCandidateResponse",
+        "type": "object"
+      },
       "EntitlementEventResponse": {
         "description": "Non-sensitive control-stream event describing scope grant or revocation.",
         "properties": {
@@ -1250,7 +1368,11 @@
               "plan.transit.select_option",
               "plan.boundary_transit.set",
               "budget.confirm_initial_baseline",
-              "budget.estimate.upsert"
+              "budget.estimate.upsert",
+              "place.create_manual",
+              "wishlist.upsert",
+              "wishlist.remove",
+              "wishlist.override_hours"
             ],
             "title": "Command Type",
             "type": "string"
@@ -1471,6 +1593,214 @@
           "hard_booking_conflict_ids"
         ],
         "title": "MaterializationPreviewResponse",
+        "type": "object"
+      },
+      "PlaceCandidateResponse": {
+        "description": "Standardized provider geocoding/search result (not persisted until user selects it).",
+        "properties": {
+          "address": {
+            "description": "Formatted street/locality address.",
+            "title": "Address",
+            "type": "string"
+          },
+          "attribution_text": {
+            "description": "Required visible provider/OSM attribution text.",
+            "title": "Attribution Text",
+            "type": "string"
+          },
+          "category": {
+            "description": "Place category label.",
+            "title": "Category",
+            "type": "string"
+          },
+          "city": {
+            "description": "Resolved city or locality label.",
+            "title": "City",
+            "type": "string"
+          },
+          "country_code": {
+            "description": "ISO-2 uppercase country code.",
+            "title": "Country Code",
+            "type": "string"
+          },
+          "display_name": {
+            "description": "Canonical Unicode place name.",
+            "title": "Display Name",
+            "type": "string"
+          },
+          "expires_at_utc": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional upstream freshness expiry timestamp.",
+            "title": "Expires At Utc"
+          },
+          "iana_timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional canonical IANA timezone if supplied by provider.",
+            "title": "Iana Timezone"
+          },
+          "latitude": {
+            "description": "WGS-84 latitude.",
+            "title": "Latitude",
+            "type": "number"
+          },
+          "longitude": {
+            "description": "WGS-84 longitude.",
+            "title": "Longitude",
+            "type": "number"
+          },
+          "native_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional native-script place name.",
+            "title": "Native Name"
+          },
+          "observed_at_utc": {
+            "description": "UTC timestamp when result was fetched.",
+            "format": "date-time",
+            "title": "Observed At Utc",
+            "type": "string"
+          },
+          "opening_hours": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional structured opening hours metadata.",
+            "title": "Opening Hours"
+          },
+          "source_ref": {
+            "description": "Opaque provider/OSM identifier.",
+            "title": "Source Ref",
+            "type": "string"
+          },
+          "source_type": {
+            "description": "ADR-008 provenance source_type.",
+            "enum": [
+              "PROVIDER_GEOAPIFY",
+              "PROVIDER_PHOTON",
+              "PROVIDER_NOMINATIM",
+              "MANUAL_USER",
+              "MANUAL_OVERRIDE"
+            ],
+            "title": "Source Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "display_name",
+          "city",
+          "country_code",
+          "address",
+          "category",
+          "latitude",
+          "longitude",
+          "source_type",
+          "source_ref",
+          "attribution_text",
+          "observed_at_utc"
+        ],
+        "title": "PlaceCandidateResponse",
+        "type": "object"
+      },
+      "PlaceSearchItemResponse": {
+        "description": "Single search suggestion paired with caller-scoped 100m duplicate hints.",
+        "properties": {
+          "candidate": {
+            "$ref": "#/components/schemas/PlaceCandidateResponse",
+            "description": "Standardized provider place candidate."
+          },
+          "duplicate_matches": {
+            "description": "Caller's own saved places matching by provider ID or <= 100m + fuzzy name.",
+            "items": {
+              "$ref": "#/components/schemas/DuplicateCandidateResponse"
+            },
+            "title": "Duplicate Matches",
+            "type": "array"
+          }
+        },
+        "required": [
+          "candidate",
+          "duplicate_matches"
+        ],
+        "title": "PlaceSearchItemResponse",
+        "type": "object"
+      },
+      "PlaceSearchResponse": {
+        "description": "Response envelope for GET /api/v1/places/search.",
+        "properties": {
+          "attribution_text": {
+            "description": "Visible provider/OSM attribution string.",
+            "title": "Attribution Text",
+            "type": "string"
+          },
+          "cache_hit": {
+            "description": "True when served from server-side non-PII TTL cache.",
+            "title": "Cache Hit",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Top geocoding suggestions enriched with owner-scoped duplicate hints.",
+            "items": {
+              "$ref": "#/components/schemas/PlaceSearchItemResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "manual_fallback_available": {
+            "default": true,
+            "description": "Always true: manual place entry is always available even offline/outage.",
+            "title": "Manual Fallback Available",
+            "type": "boolean"
+          },
+          "provider_status": {
+            "description": "Provider status (OK, CACHED, or DISABLED).",
+            "enum": [
+              "OK",
+              "CACHED",
+              "DISABLED",
+              "FALLBACK_HAVERSINE",
+              "CIRCUIT_OPEN",
+              "QUOTA_EXHAUSTED",
+              "UPSTREAM_RATE_LIMITED",
+              "UPSTREAM_UNAVAILABLE"
+            ],
+            "title": "Provider Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "provider_status",
+          "attribution_text",
+          "cache_hit"
+        ],
+        "title": "PlaceSearchResponse",
         "type": "object"
       },
       "PreviewCandidateRouteStructureRequest": {
@@ -1896,6 +2226,109 @@
         "title": "ReadinessResponse",
         "type": "object"
       },
+      "ReverseGeocodeRequest": {
+        "additionalProperties": false,
+        "description": "Strict request payload for POST /api/v1/places/reverse.",
+        "properties": {
+          "language": {
+            "anyOf": [
+              {
+                "maxLength": 16,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional short BCP-47 preferred language tag (e.g., en, vi, ja).",
+            "title": "Language"
+          },
+          "latitude": {
+            "description": "WGS-84 latitude in degrees (-90..90).",
+            "maximum": 90.0,
+            "minimum": -90.0,
+            "title": "Latitude",
+            "type": "number"
+          },
+          "longitude": {
+            "description": "WGS-84 longitude in degrees (-180..180).",
+            "maximum": 180.0,
+            "minimum": -180.0,
+            "title": "Longitude",
+            "type": "number"
+          }
+        },
+        "required": [
+          "latitude",
+          "longitude"
+        ],
+        "title": "ReverseGeocodeRequest",
+        "type": "object"
+      },
+      "ReverseGeocodeResponse": {
+        "description": "Response envelope for POST /api/v1/places/reverse.",
+        "properties": {
+          "attribution_text": {
+            "description": "Visible provider/OSM attribution string.",
+            "title": "Attribution Text",
+            "type": "string"
+          },
+          "cache_hit": {
+            "description": "True when served from server-side non-PII TTL cache.",
+            "title": "Cache Hit",
+            "type": "boolean"
+          },
+          "candidate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlaceCandidateResponse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Resolved place candidate at pin coordinates, or null if none/disabled."
+          },
+          "duplicate_matches": {
+            "description": "Caller's own saved places matching by provider ID or <= 100m + fuzzy name.",
+            "items": {
+              "$ref": "#/components/schemas/DuplicateCandidateResponse"
+            },
+            "title": "Duplicate Matches",
+            "type": "array"
+          },
+          "manual_fallback_available": {
+            "default": true,
+            "description": "Always true: manual place entry is always available.",
+            "title": "Manual Fallback Available",
+            "type": "boolean"
+          },
+          "provider_status": {
+            "description": "Provider status (OK, CACHED, or DISABLED).",
+            "enum": [
+              "OK",
+              "CACHED",
+              "DISABLED",
+              "FALLBACK_HAVERSINE",
+              "CIRCUIT_OPEN",
+              "QUOTA_EXHAUSTED",
+              "UPSTREAM_RATE_LIMITED",
+              "UPSTREAM_UNAVAILABLE"
+            ],
+            "title": "Provider Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "duplicate_matches",
+          "provider_status",
+          "attribution_text",
+          "cache_hit"
+        ],
+        "title": "ReverseGeocodeResponse",
+        "type": "object"
+      },
       "RevokeAllSessionsResponse": {
         "description": "Confirmation of account-wide global session revocation.",
         "properties": {
@@ -2047,6 +2480,94 @@
         "title": "RouteCostBreakdownResponse",
         "type": "object"
       },
+      "RouteDurationEstimateResponse": {
+        "description": "Numeric distance & travel duration estimate with ADR-008 provenance (zero geometries).",
+        "properties": {
+          "attribution_text": {
+            "description": "Visible routing attribution or offline label.",
+            "title": "Attribution Text",
+            "type": "string"
+          },
+          "distance_km": {
+            "description": "Estimated travel distance in kilometers.",
+            "minimum": 0.0,
+            "title": "Distance Km",
+            "type": "number"
+          },
+          "duration_minutes": {
+            "description": "Estimated travel duration in minutes.",
+            "minimum": 1.0,
+            "title": "Duration Minutes",
+            "type": "integer"
+          },
+          "expires_at_utc": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional expiry timestamp.",
+            "title": "Expires At Utc"
+          },
+          "is_fallback": {
+            "description": "True when degraded from online routing to offline Haversine.",
+            "title": "Is Fallback",
+            "type": "boolean"
+          },
+          "mode": {
+            "description": "Evaluated transport mode.",
+            "enum": [
+              "CAR",
+              "BUS",
+              "TRAIN",
+              "PLANE",
+              "FERRY",
+              "WALK",
+              "BIKE"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "observed_at_utc": {
+            "description": "UTC timestamp when estimate was computed.",
+            "format": "date-time",
+            "title": "Observed At Utc",
+            "type": "string"
+          },
+          "source_ref": {
+            "description": "Opaque routing profile/estimator reference.",
+            "title": "Source Ref",
+            "type": "string"
+          },
+          "source_type": {
+            "description": "ADR-008 routing provenance source_type.",
+            "enum": [
+              "PROVIDER_GEOAPIFY",
+              "PROVIDER_ORS",
+              "HAVERSINE_OFFLINE",
+              "MANUAL_OVERRIDE"
+            ],
+            "title": "Source Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode",
+          "distance_km",
+          "duration_minutes",
+          "source_type",
+          "source_ref",
+          "attribution_text",
+          "observed_at_utc",
+          "is_fallback"
+        ],
+        "title": "RouteDurationEstimateResponse",
+        "type": "object"
+      },
       "RouteValidationSummaryResponse": {
         "properties": {
           "completeness_issues": {
@@ -2106,6 +2627,105 @@
         "title": "RouteValidationSummaryResponse",
         "type": "object"
       },
+      "RoutingEstimateRequest": {
+        "additionalProperties": false,
+        "description": "Strict request payload for POST /api/v1/routing/estimate.",
+        "properties": {
+          "allow_offline_fallback": {
+            "default": true,
+            "description": "When true (default), degrade gracefully to deterministic HAVERSINE_OFFLINE estimation if the online routing provider is disabled, rate-limited, or unavailable.",
+            "title": "Allow Offline Fallback",
+            "type": "boolean"
+          },
+          "destination_latitude": {
+            "description": "Destination WGS-84 latitude.",
+            "maximum": 90.0,
+            "minimum": -90.0,
+            "title": "Destination Latitude",
+            "type": "number"
+          },
+          "destination_longitude": {
+            "description": "Destination WGS-84 longitude.",
+            "maximum": 180.0,
+            "minimum": -180.0,
+            "title": "Destination Longitude",
+            "type": "number"
+          },
+          "mode": {
+            "description": "Transport mode (CAR, BUS, TRAIN, PLANE, FERRY, WALK, BIKE).",
+            "enum": [
+              "CAR",
+              "BUS",
+              "TRAIN",
+              "PLANE",
+              "FERRY",
+              "WALK",
+              "BIKE"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "origin_latitude": {
+            "description": "Origin WGS-84 latitude.",
+            "maximum": 90.0,
+            "minimum": -90.0,
+            "title": "Origin Latitude",
+            "type": "number"
+          },
+          "origin_longitude": {
+            "description": "Origin WGS-84 longitude.",
+            "maximum": 180.0,
+            "minimum": -180.0,
+            "title": "Origin Longitude",
+            "type": "number"
+          }
+        },
+        "required": [
+          "origin_latitude",
+          "origin_longitude",
+          "destination_latitude",
+          "destination_longitude",
+          "mode"
+        ],
+        "title": "RoutingEstimateRequest",
+        "type": "object"
+      },
+      "RoutingEstimateResponse": {
+        "description": "Response envelope for POST /api/v1/routing/estimate.",
+        "properties": {
+          "cache_hit": {
+            "description": "True when served from server-side non-PII TTL cache.",
+            "title": "Cache Hit",
+            "type": "boolean"
+          },
+          "estimate": {
+            "$ref": "#/components/schemas/RouteDurationEstimateResponse",
+            "description": "Numeric travel distance/duration estimate."
+          },
+          "provider_status": {
+            "description": "Provider status (OK, CACHED, or FALLBACK_HAVERSINE).",
+            "enum": [
+              "OK",
+              "CACHED",
+              "DISABLED",
+              "FALLBACK_HAVERSINE",
+              "CIRCUIT_OPEN",
+              "QUOTA_EXHAUSTED",
+              "UPSTREAM_RATE_LIMITED",
+              "UPSTREAM_UNAVAILABLE"
+            ],
+            "title": "Provider Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "estimate",
+          "provider_status",
+          "cache_hit"
+        ],
+        "title": "RoutingEstimateResponse",
+        "type": "object"
+      },
       "SessionStatusResponse": {
         "description": "Zero-PII response returned strictly when a signed expired JWT is not revoked.",
         "properties": {
@@ -2120,6 +2740,189 @@
           "session_status"
         ],
         "title": "SessionStatusResponse",
+        "type": "object"
+      },
+      "StoredPlaceResponse": {
+        "description": "Persisted account-owned Place snapshot resolved inside Trip Wishlist responses.",
+        "properties": {
+          "address": {
+            "description": "Formatted address.",
+            "title": "Address",
+            "type": "string"
+          },
+          "attribution_text": {
+            "description": "Visible attribution text.",
+            "title": "Attribution Text",
+            "type": "string"
+          },
+          "category": {
+            "description": "Place category label.",
+            "title": "Category",
+            "type": "string"
+          },
+          "city": {
+            "description": "City or locality name.",
+            "title": "City",
+            "type": "string"
+          },
+          "city_key": {
+            "description": "Canonical city slug shared across repeated-city legs.",
+            "title": "City Key",
+            "type": "string"
+          },
+          "country_code": {
+            "description": "ISO-2 uppercase country code.",
+            "title": "Country Code",
+            "type": "string"
+          },
+          "display_name": {
+            "description": "Canonical Unicode display name.",
+            "title": "Display Name",
+            "type": "string"
+          },
+          "expires_at_utc": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional expiry timestamp.",
+            "title": "Expires At Utc"
+          },
+          "iana_timezone": {
+            "description": "Canonical IANA timezone identifier.",
+            "title": "Iana Timezone",
+            "type": "string"
+          },
+          "id": {
+            "description": "Place UUID.",
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "is_verified": {
+            "description": "False for private Unverified manual places.",
+            "title": "Is Verified",
+            "type": "boolean"
+          },
+          "latitude": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional WGS-84 latitude.",
+            "title": "Latitude"
+          },
+          "longitude": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional WGS-84 longitude.",
+            "title": "Longitude"
+          },
+          "native_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional native-script name.",
+            "title": "Native Name"
+          },
+          "normalized_name": {
+            "description": "Vietnamese-diacritic-folded search/dedup key.",
+            "title": "Normalized Name",
+            "type": "string"
+          },
+          "notes": {
+            "description": "Private owner place notes.",
+            "title": "Notes",
+            "type": "string"
+          },
+          "observed_at_utc": {
+            "description": "UTC observation timestamp.",
+            "format": "date-time",
+            "title": "Observed At Utc",
+            "type": "string"
+          },
+          "opening_hours": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Default place opening hours metadata.",
+            "title": "Opening Hours"
+          },
+          "source_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Opaque provider/OSM ID if verified.",
+            "title": "Source Ref"
+          },
+          "source_type": {
+            "description": "ADR-008 provenance source_type.",
+            "enum": [
+              "PROVIDER_GEOAPIFY",
+              "PROVIDER_PHOTON",
+              "PROVIDER_NOMINATIM",
+              "MANUAL_USER",
+              "MANUAL_OVERRIDE"
+            ],
+            "title": "Source Type",
+            "type": "string"
+          },
+          "version": {
+            "description": "Place record version.",
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "display_name",
+          "normalized_name",
+          "city",
+          "city_key",
+          "country_code",
+          "iana_timezone",
+          "address",
+          "category",
+          "source_type",
+          "attribution_text",
+          "is_verified",
+          "observed_at_utc",
+          "notes",
+          "version"
+        ],
+        "title": "StoredPlaceResponse",
         "type": "object"
       },
       "StructureImpactPreviewResponse": {
@@ -2745,6 +3548,22 @@
             "title": "Latest Control Cursor",
             "type": "string"
           },
+          "places": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Caller's active owned Places ordered by id (protocol_version >= 2).",
+            "title": "Places"
+          },
           "protocol_version": {
             "description": "Active sync protocol version (1 or 2).",
             "minimum": 1.0,
@@ -2795,6 +3614,37 @@
             ],
             "description": "Active TripPlans ordered by id (populated when protocol_version >= 2).",
             "title": "Trip Plans"
+          },
+          "wishlist_item_tombstones": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TripTombstoneResponse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Minimal TripWishlistItem tombstones (populated when protocol_version >= 2).",
+            "title": "Wishlist Item Tombstones"
+          },
+          "wishlist_items": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Active TripWishlistItems ordered by id (protocol_version >= 2).",
+            "title": "Wishlist Items"
           }
         },
         "required": [
@@ -3440,6 +4290,216 @@
           "updated_at"
         ],
         "title": "TripTombstoneResponse",
+        "type": "object"
+      },
+      "TripWishlistItemResponse": {
+        "description": "Trip Wishlist entry enriched with resolved Place, shared leg matches, and opening hours.",
+        "properties": {
+          "city_key": {
+            "description": "Canonical shared city key across repeated-city legs.",
+            "title": "City Key",
+            "type": "string"
+          },
+          "created_at": {
+            "description": "UTC creation timestamp.",
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "effective_opening_hours": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Resolved opening hours (override if set, else Place opening_hours).",
+            "title": "Effective Opening Hours"
+          },
+          "id": {
+            "description": "Wishlist item UUID.",
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "is_day_trip_expansion_match": {
+            "description": "True when included via expand_day_trip_cities=true.",
+            "title": "Is Day Trip Expansion Match",
+            "type": "boolean"
+          },
+          "leg_assignments": {
+            "additionalProperties": {
+              "enum": [
+                "UNSCHEDULED",
+                "SCHEDULED",
+                "SKIPPED"
+              ],
+              "type": "string"
+            },
+            "description": "Per-leg status mapping (leg_key -> UNSCHEDULED | SCHEDULED | SKIPPED).",
+            "title": "Leg Assignments",
+            "type": "object"
+          },
+          "matching_leg_keys": {
+            "description": "All active TripPlan leg keys sharing this city or explicitly assigned.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Matching Leg Keys",
+            "type": "array"
+          },
+          "notes": {
+            "description": "Trip-specific wishlist notes.",
+            "title": "Notes",
+            "type": "string"
+          },
+          "opening_hours_overridden": {
+            "description": "True when a trip-specific opening hours override is active.",
+            "title": "Opening Hours Overridden",
+            "type": "boolean"
+          },
+          "opening_hours_override": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional trip-specific opening hours override (null inherits Place hours).",
+            "title": "Opening Hours Override"
+          },
+          "place": {
+            "$ref": "#/components/schemas/StoredPlaceResponse",
+            "description": "Resolved owned Place metadata and provenance."
+          },
+          "place_id": {
+            "description": "Linked owned Place UUID.",
+            "format": "uuid",
+            "title": "Place Id",
+            "type": "string"
+          },
+          "priority": {
+            "description": "MUST_GO or BACKUP.",
+            "enum": [
+              "MUST_GO",
+              "BACKUP"
+            ],
+            "title": "Priority",
+            "type": "string"
+          },
+          "trip_id": {
+            "description": "Owning Trip UUID.",
+            "format": "uuid",
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "description": "UTC last update timestamp.",
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "description": "Optimistic concurrency version.",
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "trip_id",
+          "place_id",
+          "city_key",
+          "priority",
+          "leg_assignments",
+          "matching_leg_keys",
+          "opening_hours_overridden",
+          "is_day_trip_expansion_match",
+          "notes",
+          "version",
+          "created_at",
+          "updated_at",
+          "place"
+        ],
+        "title": "TripWishlistItemResponse",
+        "type": "object"
+      },
+      "TripWishlistListResponse": {
+        "description": "Response envelope for GET /api/v1/trips/{trip_id}/wishlist.",
+        "properties": {
+          "applied_city_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Normalized city_key filter applied, if any.",
+            "title": "Applied City Key"
+          },
+          "applied_leg_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Resolved TripLeg key filter applied, if any.",
+            "title": "Applied Leg Key"
+          },
+          "applied_priority": {
+            "anyOf": [
+              {
+                "enum": [
+                  "MUST_GO",
+                  "BACKUP"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Priority filter applied, if any.",
+            "title": "Applied Priority"
+          },
+          "expand_day_trip_cities": {
+            "description": "Whether attached Day-Trip cities were included in filtering.",
+            "title": "Expand Day Trip Cities",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Filtered active Trip Wishlist items ordered by priority and name.",
+            "items": {
+              "$ref": "#/components/schemas/TripWishlistItemResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "trip_id": {
+            "description": "Owning Trip UUID.",
+            "format": "uuid",
+            "title": "Trip Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trip_id",
+          "items",
+          "expand_day_trip_cities"
+        ],
+        "title": "TripWishlistListResponse",
         "type": "object"
       },
       "UpdateAccountRequest": {
@@ -4137,6 +5197,366 @@
         "summary": "Return verified caller identity claims",
         "tags": [
           "Identity"
+        ]
+      }
+    },
+    "/api/v1/places/reverse": {
+      "post": {
+        "description": "Proxies reverse geocoding through the configured PlaceSearchProvider with non-PII 24h caching, circuit breaking, and owner-scoped 100m duplicate hints.",
+        "operationId": "reverseGeocodePlace",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReverseGeocodeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReverseGeocodeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing places:read scope."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid JSON or WGS-84 coordinate bounds."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Per-account reverse geocoding rate limit exceeded."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Upstream map provider unavailable or circuit breaker open."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Reverse-geocode WGS-84 pin coordinates with 100m owner-scoped duplicate hints",
+        "tags": [
+          "Places"
+        ]
+      }
+    },
+    "/api/v1/places/search": {
+      "get": {
+        "description": "Proxies place search through the configured PlaceSearchProvider with non-PII 24h caching, per-account rate limiting, circuit breaking, and owner-scoped 100m Vietnamese diacritic-insensitive duplicate hints. Never exposes vendor API keys.",
+        "operationId": "searchPlaces",
+        "parameters": [
+          {
+            "description": "Unicode place search query (recommended client debounce >= 400ms).",
+            "in": "query",
+            "name": "q",
+            "required": true,
+            "schema": {
+              "description": "Unicode place search query (recommended client debounce >= 400ms).",
+              "maxLength": 200,
+              "minLength": 2,
+              "title": "Q",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional proximity bias WGS-84 latitude (paired with near_lon).",
+            "in": "query",
+            "name": "near_lat",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 90.0,
+                  "minimum": -90.0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional proximity bias WGS-84 latitude (paired with near_lon).",
+              "title": "Near Lat"
+            }
+          },
+          {
+            "description": "Optional proximity bias WGS-84 longitude (paired with near_lat).",
+            "in": "query",
+            "name": "near_lon",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 180.0,
+                  "minimum": -180.0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional proximity bias WGS-84 longitude (paired with near_lat).",
+              "title": "Near Lon"
+            }
+          },
+          {
+            "description": "Optional ISO-2 country filter/bias code (e.g., VN, JP).",
+            "in": "query",
+            "name": "country_bias",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 2,
+                  "minLength": 2,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional ISO-2 country filter/bias code (e.g., VN, JP).",
+              "title": "Country Bias"
+            }
+          },
+          {
+            "description": "Optional preferred language tag (e.g., en, vi, ja).",
+            "in": "query",
+            "name": "language",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 16,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional preferred language tag (e.g., en, vi, ja).",
+              "title": "Language"
+            }
+          },
+          {
+            "description": "Maximum number of suggestions to return (1..10).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 5,
+              "description": "Maximum number of suggestions to return (1..10).",
+              "maximum": 10,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlaceSearchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing places:read scope."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid search query or coordinate bias parameters."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Per-account map search rate limit exceeded."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Upstream map provider unavailable or circuit breaker open."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Search places via ADR-008 provider with 100m owner-scoped duplicate hints",
+        "tags": [
+          "Places"
+        ]
+      }
+    },
+    "/api/v1/routing/estimate": {
+      "post": {
+        "description": "Computes numeric travel distance (km) and duration (minutes) using the configured RoutingEstimatorProvider for road/walk modes with automatic deterministic HAVERSINE_OFFLINE fallback on outage, disabled provider, or non-road modes.",
+        "operationId": "estimateTransitDuration",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RoutingEstimateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoutingEstimateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing places:read scope."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid JSON, coordinate bounds, or transport mode."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Per-account routing estimation rate limit exceeded."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Upstream routing provider unavailable when allow_offline_fallback is false."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Estimate transit distance and duration via ADR-008 provider or Haversine fallback",
+        "tags": [
+          "Places"
         ]
       }
     },
@@ -5339,6 +6759,167 @@
         "summary": "Preview a structural edit on a Planning/Active TripPlan",
         "tags": [
           "Itinerary"
+        ]
+      }
+    },
+    "/api/v1/trips/{trip_id}/wishlist": {
+      "get": {
+        "description": "Returns active Trip Wishlist items enriched with owned Place metadata, provenance, shared repeated-city TripLeg matches, and effective opening hours.",
+        "operationId": "listTripWishlist",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional city name or normalized city slug filter.",
+            "in": "query",
+            "name": "city_key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional city name or normalized city slug filter.",
+              "title": "City Key"
+            }
+          },
+          {
+            "description": "Optional TripLeg UUID or leg_key filter (shared across same-city legs).",
+            "in": "query",
+            "name": "leg_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional TripLeg UUID or leg_key filter (shared across same-city legs).",
+              "title": "Leg Id"
+            }
+          },
+          {
+            "description": "Optional priority filter: MUST_GO or BACKUP.",
+            "in": "query",
+            "name": "priority",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 16,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional priority filter: MUST_GO or BACKUP.",
+              "title": "Priority"
+            }
+          },
+          {
+            "description": "When true, also include wishlist places in attached Day-Trip cities.",
+            "in": "query",
+            "name": "expand_day_trip_cities",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "When true, also include wishlist places in attached Day-Trip cities.",
+              "title": "Expand Day Trip Cities",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripWishlistListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing places:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip does not exist or is not owned by the caller."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid trip_id UUID or query filter."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List Trip Wishlist items with city, leg, Day-Trip expansion, and priority filters",
+        "tags": [
+          "Places"
         ]
       }
     },
