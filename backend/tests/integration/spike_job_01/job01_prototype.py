@@ -1252,14 +1252,22 @@ class SpikeJobRunner:
             )
             return "retry" if applied else "lease_lost"
         finally:
+            if hb_task is not None and not hb_task.done():
+                hb_task.cancel()
+            if not handler_task.done():
+                handler_task.cancel()
             if hb_task is not None:
                 if not hb_task.done():
-                    hb_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await hb_task
                 elif not hb_task.cancelled():
                     # Always observe any completed heartbeat exception so none escape silently.
                     _ = hb_task.exception()
+            if not handler_task.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await handler_task
+            elif not handler_task.cancelled():
+                _ = handler_task.exception()
 
         applied = await self.ack_succeeded(job_id=ctx.job_id, lease_token=ctx.lease_token)
         return "succeeded" if applied else "lease_lost"

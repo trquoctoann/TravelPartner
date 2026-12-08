@@ -276,6 +276,44 @@ async def test_exp_job_01_worker_privileges_maintenance_ops_and_private_table_de
                     start_at_utc=now - timedelta(minutes=1),
                     end_at_utc=now + timedelta(days=2),
                 )
+                # Seed Candidate 2 trip starting +10m in the future (so C1 sweep at `now`
+                # skips it, while C2 executes at `now + 15m`) plus aged sync_changes committed
+                # BEFORE all fresh live rows (old_xid < min_live_xid).
+                t_c2, _ = await _seed_planning_trip_with_boundaries(
+                    migrator_db_url,
+                    owner_account_id=acct_a_id,
+                    title="Alpha C2 Due Trip",
+                    status="PLANNING",
+                    start_at_utc=now + timedelta(minutes=10),
+                    end_at_utc=now + timedelta(days=3),
+                    materialized_events=[
+                        {
+                            "event_id": "ev-c2-tz-old",
+                            "time_basis": "FIXED_LOCAL",
+                            "local_date": "2026-12-11",
+                            "local_time": "10:00:00",
+                            "iana_timezone": "Asia/Tokyo",
+                            "derived_utc_instant": "2026-12-11T01:00:00Z",
+                            "offset_at_confirmation_seconds": 32400,
+                            "fold": 0,
+                            "tzdb_version": "iana-2025a",
+                        }
+                    ],
+                )
+                async with mig_engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO public.sync_changes ("
+                            "  scope_id, entity_type, entity_id, change_type, entity_version, "
+                            "  origin_operation_id, payload_json, occurred_at"
+                            ") VALUES "
+                            "  (:sc, 'trip', :tid, 'UPSERT', 1, 'c2-old-upsert', '{}'::jsonb, "
+                            "   :old), "
+                            "  (:sc, 'trip', :tid, 'TOMBSTONE', 2, 'c2-old-tomb', '{}'::jsonb, "
+                            "   :old)"
+                        ),
+                        {"sc": f"trip:{t_c2}", "tid": t_c2, "old": now - timedelta(days=60)},
+                    )
 
                 # Create a private Unverified place for Account A.
                 r_pl = await _post_cmd(
@@ -366,7 +404,10 @@ async def test_exp_job_01_worker_privileges_maintenance_ops_and_private_table_de
                     )
                     assert r_pull.status_code == 200
                     trip_changes = [
-                        c for c in r_pull.json()["changes"] if c["entity_type"] == "trip"
+                        c
+                        for c in r_pull.json()["changes"]
+                        if c["entity_type"] == "trip"
+                        and c["origin_operation_id"].startswith("sys:trip.lifecycle:")
                     ]
                     assert len(trip_changes) == 1
                     assert trip_changes[0]["entity_id"] == expected_trip
@@ -401,8 +442,8 @@ async def test_exp_job_01_worker_privileges_maintenance_ops_and_private_table_de
                             )
                         )
                     ).all()
-                    assert len(tz_plans) == 1
-                    assert tz_plans[0][1] == t_a
+                    assert len(tz_plans) == 2
+                    assert {p[1] for p in tz_plans} == {t_a, t_c2}
 
                     purged_idem, _purged_out, purged_jobs = (
                         await uow.session.execute(
@@ -435,36 +476,20 @@ async def test_exp_job_01_worker_privileges_maintenance_ops_and_private_table_de
                     assert remaining_jobs == ["aged-dlq"]
 
                 # 3b. Candidate 2 (tp_worker_spike_c2) positive execution across ALL 4 R1.2
-                # scheduled jobs (lifecycle, compaction, tzdb audit, operational purge).
-                t_c2, _ = await _seed_planning_trip_with_boundaries(
-                    migrator_db_url,
-                    owner_account_id=acct_a_id,
-                    title="Alpha C2 Due Trip",
-                    status="PLANNING",
-                    start_at_utc=now - timedelta(minutes=5),
-                    end_at_utc=now + timedelta(days=3),
-                    materialized_events=[
-                        {
-                            "event_id": "ev-c2-tz-old",
-                            "time_basis": "FIXED_LOCAL",
-                            "local_date": "2026-12-11",
-                            "local_time": "10:00:00",
-                            "iana_timezone": "Asia/Tokyo",
-                            "derived_utc_instant": "2026-12-11T01:00:00Z",
-                            "offset_at_confirmation_seconds": 32400,
-                            "fold": 0,
-                            "tzdb_version": "iana-2025a",
-                        }
-                    ],
-                )
+                # scheduled jobs (lifecycle, live-bound compaction, tzdb audit, purge).
+                c2_now = now + timedelta(minutes=15)
+                c2_cutoff = now - timedelta(days=30)
                 async with mig_engine.begin() as conn:
+                    # Seed an out-of-order backdated row AFTER fresh live commits to verify
+                    # C2 compaction enforces min_live_xid and never crosses live history.
                     await conn.execute(
                         text(
                             "INSERT INTO public.sync_changes ("
                             "  scope_id, entity_type, entity_id, change_type, entity_version, "
                             "  origin_operation_id, payload_json, occurred_at"
                             ") VALUES ("
-                            "  :sc, 'trip', :tid, 'UPSERT', 1, 'c2-old-upsert', '{}'::jsonb, :old"
+                            "  :sc, 'trip', :tid, 'UPSERT', 1, 'c2-late-backdated', '{}'::jsonb, "
+                            "  :old"
                             ")"
                         ),
                         {"sc": f"trip:{t_c2}", "tid": t_c2, "old": now - timedelta(days=60)},
@@ -525,7 +550,7 @@ async def test_exp_job_01_worker_privileges_maintenance_ops_and_private_table_de
                                 "WHERE id = :tid AND status = 'PLANNING' "
                                 "  AND start_at_utc <= :now FOR UPDATE"
                             ),
-                            {"tid": t_c2, "now": now},
+                            {"tid": t_c2, "now": c2_now},
                         )
                     ).one()
                     assert c2_due[0] == t_c2
@@ -534,7 +559,7 @@ async def test_exp_job_01_worker_privileges_maintenance_ops_and_private_table_de
                             "UPDATE public.trips SET status = 'ACTIVE', version = 2, "
                             "updated_at = :now WHERE id = :tid AND version = 1"
                         ),
-                        {"now": now, "tid": t_c2},
+                        {"now": c2_now, "tid": t_c2},
                     )
                     await uow.session.execute(
                         text(
@@ -545,7 +570,12 @@ async def test_exp_job_01_worker_privileges_maintenance_ops_and_private_table_de
                             "  :sc, 'trip', :tid, 'UPSERT', 2, :op, '{}'::jsonb, :now"
                             ")"
                         ),
-                        {"sc": str(c2_due[2]), "tid": t_c2, "op": f"sys:c2:{t_c2}", "now": now},
+                        {
+                            "sc": str(c2_due[2]),
+                            "tid": t_c2,
+                            "op": f"sys:c2:{t_c2}",
+                            "now": c2_now,
+                        },
                     )
                     await uow.session.execute(
                         text(
@@ -561,14 +591,15 @@ async def test_exp_job_01_worker_privileges_maintenance_ops_and_private_table_de
                         ),
                         {
                             "aid": uuid4(),
-                            "now": now,
+                            "now": c2_now,
                             "tid_s": str(t_c2),
                             "op": f"sys:c2:{t_c2}",
                         },
                     )
                     await uow.commit()
 
-                # C2 Job 2: sync.changes.compact (watermark advance + aged UPSERT deletion).
+                # C2 Job 2: sync.changes.compact enforcing BOTH safe_xmin AND min_live_xid
+                # bounds (identical retention invariant to Candidate 1).
                 async with SqlAlchemyUnitOfWork(
                     worker_c2_sf, actor_context=DbActorContext.system("c2_compaction")
                 ) as uow:
@@ -577,35 +608,112 @@ async def test_exp_job_01_worker_privileges_maintenance_ops_and_private_table_de
                         (
                             await uow.session.execute(
                                 text(
-                                    "SELECT commit_xid::text, change_seq "
-                                    "FROM public.sync_changes "
-                                    "WHERE origin_operation_id = 'c2-old-upsert' "
-                                    "  AND commit_xid < pg_snapshot_xmin(pg_current_snapshot())"
-                                )
+                                    "WITH bounds AS ("
+                                    "  SELECT pg_snapshot_xmin(pg_current_snapshot()) AS s_xmin, "
+                                    "         (SELECT MIN(commit_xid) FROM public.sync_changes "
+                                    "          WHERE occurred_at >= :cutoff) AS min_live_xid"
+                                    "), upper_bound AS ("
+                                    "  SELECT CASE "
+                                    "    WHEN min_live_xid IS NOT NULL AND min_live_xid < s_xmin "
+                                    "    THEN min_live_xid ELSE s_xmin END AS upper_xid "
+                                    "  FROM bounds"
+                                    ") "
+                                    "SELECT c.commit_xid::text, c.change_seq, u.upper_xid::text "
+                                    "FROM public.sync_changes c, upper_bound u "
+                                    "WHERE c.occurred_at < :cutoff "
+                                    "  AND c.commit_xid < u.upper_xid "
+                                    "ORDER BY c.commit_xid DESC, c.change_seq DESC "
+                                    "LIMIT 1"
+                                ),
+                                {"cutoff": c2_cutoff},
                             )
                         ).one(),
                     )
+                    c2_wm_xid, c2_wm_seq, c2_upper_xid = (
+                        str(c2_target[0]),
+                        int(c2_target[1]),
+                        str(c2_target[2]),
+                    )
+                    assert int(c2_wm_xid) < int(c2_upper_xid)
                     await uow.session.execute(
                         text(
                             "UPDATE public.sync_watermarks "
                             "SET min_retained_xid = CAST(:xid AS xid8), "
                             "    min_retained_seq = :seq, updated_at = NOW() "
-                            "WHERE id = 1"
+                            "WHERE id = 1 "
+                            "  AND (min_retained_xid, min_retained_seq) "
+                            "      < (CAST(:xid AS xid8), :seq)"
                         ),
-                        {"xid": str(c2_target[0]), "seq": int(c2_target[1])},
+                        {"xid": c2_wm_xid, "seq": c2_wm_seq},
                     )
                     c2_del = cast(
                         CursorResult[Any],
                         await uow.session.execute(
                             text(
                                 "DELETE FROM public.sync_changes "
-                                "WHERE origin_operation_id = 'c2-old-upsert' "
-                                "  AND change_type = 'UPSERT'"
-                            )
+                                "WHERE change_type = 'UPSERT' "
+                                "  AND occurred_at < :cutoff "
+                                "  AND commit_xid < CAST(:upper_xid AS xid8) "
+                                "  AND (commit_xid, change_seq) "
+                                "      <= (CAST(:xid AS xid8), :seq)"
+                            ),
+                            {
+                                "cutoff": c2_cutoff,
+                                "upper_xid": c2_upper_xid,
+                                "xid": c2_wm_xid,
+                                "seq": c2_wm_seq,
+                            },
                         ),
                     )
                     assert int(c2_del.rowcount or 0) == 1
                     await uow.commit()
+
+                # Prove C2 compaction preserved the live retention bound:
+                # 1) zero live rows have commit_xid <= min_retained_xid,
+                # 2) aged TOMBSTONE survived,
+                # 3) out-of-order backdated row after live commits did NOT cross min_live_xid,
+                # 4) Alpha's pull from the new watermark cursor returns 200 with fresh changes!
+                async with mig_engine.connect() as conn:
+                    crossed_live = await conn.scalar(
+                        text(
+                            "SELECT COUNT(*) FROM public.sync_changes "
+                            "WHERE occurred_at >= :cutoff "
+                            "  AND commit_xid <= ("
+                            "    SELECT min_retained_xid FROM public.sync_watermarks WHERE id = 1"
+                            "  )"
+                        ),
+                        {"cutoff": c2_cutoff},
+                    )
+                    assert crossed_live == 0
+                    assert (
+                        await conn.scalar(
+                            text(
+                                "SELECT COUNT(*) FROM public.sync_changes "
+                                "WHERE origin_operation_id = 'c2-old-tomb'"
+                            )
+                        )
+                        == 1
+                    )
+                    assert (
+                        await conn.scalar(
+                            text(
+                                "SELECT COUNT(*) FROM public.sync_changes "
+                                "WHERE origin_operation_id = 'c2-old-upsert'"
+                            )
+                        )
+                        == 0
+                    )
+                r_after_c2 = await client.get(
+                    f"/api/v1/sync/changes?protocol_version=2&cursor=v2:{c2_wm_xid}:{c2_wm_seq}&limit=50",
+                    headers={"Authorization": f"Bearer {tok_a}"},
+                )
+                assert r_after_c2.status_code == 200, r_after_c2.text
+                pulled_trip_ids = {
+                    c["entity_id"]
+                    for c in r_after_c2.json()["changes"]
+                    if c["entity_type"] == "trip"
+                }
+                assert {str(t_a), str(t_c2)}.issubset(pulled_trip_ids)
 
                 # C2 Job 3: temporal.tzdb_upgrade_audit (allowlisted column read).
                 async with SqlAlchemyUnitOfWork(
@@ -1703,6 +1811,47 @@ async def test_exp_job_06_multiprocess_sigkill_lease_heartbeat_and_graceful_sigt
         assert hb_timeout_effect_executed is False
         assert to_runner.lease_loss_cancellations == 1
         assert (time.perf_counter() - t_to) < 1.2
+
+        # Part B3: Outer-caller cancellation of execute_claimed MUST cancel and join both
+        # handler_task and hb_task while preserving the caller's CancelledError (zero orphans).
+        outer_started = asyncio.Event()
+        outer_handler_cancelled = False
+        outer_effect_executed = False
+
+        async def _outer_cancel_handler(ctx: JobContext) -> None:
+            nonlocal outer_handler_cancelled, outer_effect_executed
+            _ = ctx
+            outer_started.set()
+            try:
+                await asyncio.sleep(2.5)
+                outer_effect_executed = True
+            except asyncio.CancelledError:
+                outer_handler_cancelled = True
+                raise
+
+        outer_runner = SpikeJobRunner(
+            session_factory=sf,
+            handlers={"exp6.outer_cancel": _outer_cancel_handler},
+            clock=SystemUtcClock(),
+            worker_id="outer-cancel-worker",
+            lease_seconds=2.0,
+            enable_heartbeat=True,
+            heartbeat_interval_seconds=0.3,
+        )
+        await outbox.enqueue(
+            SpikeOutboxInput("exp6.outer_cancel", "exp6-outer-1", "test", "oc-1", {})
+        )
+        await outbox.dispatch_batch()
+        claimed_outer = await outer_runner.claim_one()
+        assert claimed_outer is not None
+        runner_task = asyncio.create_task(outer_runner.execute_claimed(claimed_outer))
+        await asyncio.wait_for(outer_started.wait(), timeout=2.0)
+        runner_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await runner_task
+        assert outer_handler_cancelled is True
+        await asyncio.sleep(0.15)
+        assert outer_effect_executed is False
 
         # Part C: 2 Real OS Worker Subprocesses — SIGKILL Worker 1, Worker 2 reclaims once.
         crash_marker = tmp_path / "crash_ready.json"
