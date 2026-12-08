@@ -293,4 +293,44 @@ describe("withAndroidSecurityHardening production Expo config plugin", () => {
       fs.rmSync(tmpExistingAndroid, { recursive: true, force: true });
     }
   });
+
+  it("resolves --output-dir strictly inside gitignored .local/ with backward-compatible default", () => {
+    const { spawnSync } = require("node:child_process") as typeof import("node:child_process");
+    const builderPath = path.resolve(__dirname, "../scripts/build-r1-android-apk.mjs");
+    const builderUrl = new URL(`file:///${builderPath.replace(/\\/g, "/")}`).href;
+    const fakeRepoRoot = path.resolve(os.tmpdir(), "tp-fake-repo");
+
+    const okRes = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { resolveOutputDir } from ${JSON.stringify(builderUrl)}; ` +
+          `console.log(JSON.stringify({ ` +
+          `def: resolveOutputDir(undefined, ${JSON.stringify(fakeRepoRoot)}), ` +
+          `b7: resolveOutputDir(".local/r1-1-b7-apk", ${JSON.stringify(fakeRepoRoot)}) ` +
+          `}));`,
+      ],
+      { encoding: "utf-8" }
+    );
+    expect(okRes.status).toBe(0);
+    const parsed = JSON.parse(okRes.stdout.trim()) as { def: string; b7: string };
+    expect(parsed.def).toBe(path.join(fakeRepoRoot, ".local", "r1-0-b6-apk"));
+    expect(parsed.b7).toBe(path.join(fakeRepoRoot, ".local", "r1-1-b7-apk"));
+
+    for (const badDir of [".local", "apps/mobile", ".local/../engineering"]) {
+      const badRes = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { resolveOutputDir } from ${JSON.stringify(builderUrl)}; ` +
+            `resolveOutputDir(${JSON.stringify(badDir)}, ${JSON.stringify(fakeRepoRoot)});`,
+        ],
+        { encoding: "utf-8" }
+      );
+      expect(badRes.status).not.toBe(0);
+      expect(badRes.stderr).toMatch(/outside gitignored \.local\//i);
+    }
+  });
 });

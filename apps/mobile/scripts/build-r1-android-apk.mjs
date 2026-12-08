@@ -1,15 +1,15 @@
 /**
- * Production R1.0 Android Development APK Builder (`com.travelpartner.mobile`).
+ * Production R1 Android Development APK Builder (`com.travelpartner.mobile`).
  *
  * Builds the actual production TravelPartner Android APK directly from unmodified
  * `apps/mobile/app.json` (`expo-router/entry`, real production routes/providers, and
  * `plugins/withAndroidSecurityHardening.cjs`), inspects generated native security files
- * and APK metadata via `aapt2` and `jar`, writes the APK + JSON summary under ignored
- * `.local/r1-0-b6-apk/`, and cleans up ephemeral `apps/mobile/android/` unless `--keep-android`
- * is specified.
+ * and APK metadata via `aapt2` and `jar`, writes the APK + JSON summary under a gitignored
+ * `.local/` directory (default `.local/r1-0-b6-apk/`, overrideable via `--output-dir=.local/...`),
+ * and cleans up ephemeral `apps/mobile/android/` unless `--keep-android` is specified.
  *
  * Usage:
- *   node apps/mobile/scripts/build-r1-android-apk.mjs [--abi=arm64-v8a|all] [--standalone-offline] [--keep-android] [--overwrite-existing-android]
+ *   node apps/mobile/scripts/build-r1-android-apk.mjs [--abi=arm64-v8a|all] [--standalone-offline] [--output-dir=.local/r1-1-b7-apk] [--keep-android] [--overwrite-existing-android]
  */
 
 import { spawnSync } from "node:child_process";
@@ -24,7 +24,25 @@ const __dirname = path.dirname(__filename);
 const MOBILE_ROOT = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(MOBILE_ROOT, "../..");
 const ANDROID_DIR = path.join(MOBILE_ROOT, "android");
-const OUTPUT_DIR = path.join(REPO_ROOT, ".local", "r1-0-b6-apk");
+const DEFAULT_OUTPUT_DIR = path.join(REPO_ROOT, ".local", "r1-0-b6-apk");
+
+export function resolveOutputDir(rawArg, repoRoot = REPO_ROOT) {
+  if (!rawArg || !rawArg.trim()) {
+    return path.join(repoRoot, ".local", "r1-0-b6-apk");
+  }
+  const localRoot = path.resolve(repoRoot, ".local");
+  const resolved = path.isAbsolute(rawArg)
+    ? path.resolve(rawArg)
+    : path.resolve(repoRoot, rawArg.trim());
+  const rel = path.relative(localRoot, resolved);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(
+      `Refusing --output-dir outside gitignored .local/: ${rawArg}. ` +
+        "Pass a subdirectory under .local/ (e.g., --output-dir=.local/r1-1-b7-apk)."
+    );
+  }
+  return resolved;
+}
 
 const require = createRequire(import.meta.url);
 const { assertSafePublicAuthEnv } = require("./validate-public-auth-env.cjs");
@@ -280,6 +298,8 @@ export function assertAndroidDirSafeForBuild(androidDir, options = {}) {
 
 function main() {
   const abiArg = process.argv.find((a) => a.startsWith("--abi="))?.split("=")[1] ?? "arm64-v8a";
+  const outputDirArg = process.argv.find((a) => a.startsWith("--output-dir="))?.slice("--output-dir=".length);
+  const outputDir = outputDirArg ? resolveOutputDir(outputDirArg) : DEFAULT_OUTPUT_DIR;
   const standaloneOffline = process.argv.includes("--standalone-offline");
   const keepAndroid = process.argv.includes("--keep-android");
   const overwriteExistingAndroid = process.argv.includes("--overwrite-existing-android");
@@ -360,9 +380,9 @@ function main() {
       throw new Error(`Expected APK missing at ${builtApk}`);
     }
 
-    fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+    fs.mkdirSync(outputDir, { recursive: true });
     const apkFilename = standaloneOffline ? "app-debug-standalone-offline.apk" : "app-debug.apk";
-    const outApk = path.join(OUTPUT_DIR, apkFilename);
+    const outApk = path.join(outputDir, apkFilename);
     fs.copyFileSync(builtApk, outApk);
     const apkSha256 = sha256File(outApk);
     const apkBytes = fs.statSync(outApk).size;
@@ -375,11 +395,11 @@ function main() {
         encoding: "utf-8",
       });
       manifestTree = mRes.stdout ?? "";
-      fs.writeFileSync(path.join(OUTPUT_DIR, "AndroidManifest.xmltree.txt"), manifestTree, "utf-8");
+      fs.writeFileSync(path.join(outputDir, "AndroidManifest.xmltree.txt"), manifestTree, "utf-8");
 
       const badgingRes = spawnSync(aapt2, ["dump", "badging", outApk], { encoding: "utf-8" });
       badging = badgingRes.stdout ?? "";
-      fs.writeFileSync(path.join(OUTPUT_DIR, "apk-badging.txt"), badging, "utf-8");
+      fs.writeFileSync(path.join(outputDir, "apk-badging.txt"), badging, "utf-8");
     }
 
     const jarExe = path.join(javaHome, "bin", process.platform === "win32" ? "jar.exe" : "jar");
@@ -442,11 +462,11 @@ function main() {
       ? "build-summary-standalone-offline.json"
       : "build-summary.json";
     fs.writeFileSync(
-      path.join(OUTPUT_DIR, summaryFilename),
+      path.join(outputDir, summaryFilename),
       JSON.stringify(summary, null, 2),
       "utf-8"
     );
-    console.log("\n=== PRODUCTION R1.0 ANDROID APK BUILD SUMMARY ===");
+    console.log("\n=== PRODUCTION R1 ANDROID APK BUILD SUMMARY ===");
     console.log(JSON.stringify(summary, null, 2));
 
     const requiredApkKeys = [
