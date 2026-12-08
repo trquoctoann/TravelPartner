@@ -2024,6 +2024,10 @@ export type components = {
             legs: {
                 [key: string]: unknown;
             }[];
+            /** Materialized Events */
+            materialized_events?: {
+                [key: string]: unknown;
+            }[];
             /** Needs Review */
             needs_review: {
                 [key: string]: unknown;

@@ -88,6 +88,11 @@ class TripPlanModel(Base):
         nullable=False,
         server_default=sa.text("'[]'::jsonb"),
     )
+    materialized_events_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=sa.text("'[]'::jsonb"),
+    )
     source_candidate_route_id: Mapped[UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("candidate_routes.id", ondelete="RESTRICT"),

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, time, timedelta
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
@@ -35,6 +35,7 @@ from travel_partner.modules.exploration.domain.entities import (
     OvernightKind,
     RepreviewRequiredError,
     RouteInvariantError,
+    TransitOption,
     TransitStatus,
     TripState,
     UnsupportedCommandError,
@@ -53,6 +54,7 @@ from travel_partner.modules.exploration.domain.structure import (
     apply_candidate_route_structure_change,
     preview_candidate_route_structure_change,
 )
+from travel_partner.modules.finance.domain.budget import UnitBasis
 from travel_partner.modules.finance.domain.records import (
     StoredBudgetEstimateItem,
     StoredForecastRevisionSnapshot,
@@ -61,11 +63,14 @@ from travel_partner.modules.finance.domain.records import (
 )
 from travel_partner.modules.itinerary.application.structure_codec import (
     build_relative_items_from_plan,
+    build_stored_materialized_events,
     compute_plan_materialization_input_hash,
+    merge_persisted_materialization_resolutions,
     parse_and_canonicalize_materialize_resolutions,
     parse_and_canonicalize_plan_decisions,
     parse_and_canonicalize_plan_structure_command,
     parse_iso_calendar_date,
+    prune_stale_materialized_events,
     serialize_materialization_preview,
     serialize_plan_preview,
 )
@@ -502,6 +507,7 @@ def validate_and_canonicalize_b3_command(
                 "options",
                 "selected_option_id",
                 "departure_day",
+                "expected_versions",
             }
         ),
         "body.payload",
@@ -544,7 +550,96 @@ def validate_and_canonicalize_b3_command(
             if dd is not None
             else None
         )
+    out_bt["expected_versions"] = _parse_b3_expected_versions(
+        raw_payload.get("expected_versions"), "body.payload.expected_versions"
+    )
     return out_bt
+
+
+@dataclass(frozen=True, slots=True)
+class _TransitPricingResolution:
+    """Resolved group budget total and pricing metadata for a transit or boundary option."""
+
+    group_total_minor: int | None
+    unit_basis: UnitBasis
+    unit_amount_minor: int
+    vehicle_capacity: int
+    included_in_main_ticket: bool
+
+
+def _resolve_transit_option_pricing(
+    *,
+    selected_opt: TransitOption | None,
+    explicit_minor: int | None,
+    explicit_minor_provided: bool,
+    expected_travelers: int,
+    included_in_main_ticket: bool,
+) -> _TransitPricingResolution:
+    """Compute group transit total from pricing_basis, participant_ids, and vehicle_capacity."""
+    if included_in_main_ticket:
+        return _TransitPricingResolution(
+            group_total_minor=0,
+            unit_basis="GROUP_FLAT",
+            unit_amount_minor=0,
+            vehicle_capacity=4,
+            included_in_main_ticket=True,
+        )
+    if explicit_minor_provided:
+        if explicit_minor is None:
+            return _TransitPricingResolution(
+                group_total_minor=None,
+                unit_basis="GROUP_FLAT",
+                unit_amount_minor=0,
+                vehicle_capacity=4,
+                included_in_main_ticket=False,
+            )
+        return _TransitPricingResolution(
+            group_total_minor=explicit_minor,
+            unit_basis="GROUP_FLAT",
+            unit_amount_minor=explicit_minor,
+            vehicle_capacity=4,
+            included_in_main_ticket=False,
+        )
+    if selected_opt is None or selected_opt.estimated_minor is None:
+        return _TransitPricingResolution(
+            group_total_minor=None,
+            unit_basis="GROUP_FLAT",
+            unit_amount_minor=0,
+            vehicle_capacity=4,
+            included_in_main_ticket=False,
+        )
+
+    unit_minor = selected_opt.estimated_minor
+    distinct_participants = (
+        len(set(selected_opt.participant_ids))
+        if selected_opt.participant_ids
+        else max(1, expected_travelers)
+    )
+    has_partial_participants = bool(selected_opt.participant_ids)
+    if selected_opt.pricing_basis == "PER_PERSON":
+        group_total = unit_minor * distinct_participants
+        return _TransitPricingResolution(
+            group_total_minor=group_total,
+            unit_basis="GROUP_FLAT" if has_partial_participants else "PER_PERSON",
+            unit_amount_minor=group_total if has_partial_participants else unit_minor,
+            vehicle_capacity=4,
+            included_in_main_ticket=False,
+        )
+
+    cap = (
+        selected_opt.vehicle_capacity
+        if selected_opt.vehicle_capacity is not None and selected_opt.vehicle_capacity >= 1
+        else distinct_participants
+    )
+    vehicles_needed = (distinct_participants + cap - 1) // cap
+    group_total = unit_minor * vehicles_needed
+    return _TransitPricingResolution(
+        group_total_minor=group_total,
+        unit_basis="GROUP_FLAT" if has_partial_participants else "PER_VEHICLE_OR_TRIP",
+        unit_amount_minor=group_total if has_partial_participants else unit_minor,
+        vehicle_capacity=cap,
+        included_in_main_ticket=False,
+    )
 
 
 def _sign_candidate_preview(
@@ -786,11 +881,12 @@ def _stored_route_from_domain_structure(
                 if keeper is not None and old_s.stop_key != getattr(command, "stop_id", None):
                     merged_stop_redirect[old_s.stop_key] = keeper
 
-    keeper_already_covered = {
+    orig_covered_stops = {
         line.source_ref_id
         for line in original.cost_lines
         if line.level == "DESTINATION_MAIN_STOP" and line.category != "OVERLAP_LODGING"
     }
+    keeper_already_covered = set(orig_covered_stops)
     kept_lines: list[StoredRouteCostLine] = []
     used_line_keys: set[str] = {line.line_key for line in original.cost_lines}
     synthesized_keepers: set[str] = set()
@@ -854,6 +950,54 @@ def _stored_route_from_domain_structure(
                 kept_lines.append(replace(line, id=uuid4()))
         elif line.level == "DESTINATION_DAY_TRIP" and line.source_ref_id in surviving_dts:
             kept_lines.append(replace(line, id=uuid4()))
+
+    # Symmetric merge guard: if keeper has explicit cost_lines while a merged-away stop only had
+    # an aggregate estimated_minor, preserve the merged-away stop's aggregate as a line so it is
+    # not masked by keeper's explicit coverage.
+    for merged_src_key, keeper_ref in sorted(merged_stop_redirect.items()):
+        if (
+            keeper_ref in surviving_stops
+            and keeper_ref in keeper_already_covered
+            and merged_src_key not in orig_covered_stops
+            and identity_fx is not None
+        ):
+            prev_src = old_stops_by_key.get(merged_src_key)
+            if (
+                prev_src is not None
+                and prev_src.estimated_minor is not None
+                and prev_src.estimated_minor > 0
+            ):
+                synth_key = f"__merged_stop_{merged_src_key}"
+                suffix = 1
+                while synth_key in used_line_keys:
+                    suffix += 1
+                    synth_key = f"__merged_stop_{merged_src_key}_{suffix}"
+                used_line_keys.add(synth_key)
+                kept_lines.append(
+                    StoredRouteCostLine(
+                        id=uuid4(),
+                        route_id=original.id,
+                        line_key=synth_key,
+                        level="DESTINATION_MAIN_STOP",
+                        source_ref_id=keeper_ref,
+                        category="LODGING",
+                        unit_basis="GROUP_FLAT",
+                        unit_amount_minor=prev_src.estimated_minor,
+                        unit_currency=trip.base_currency,
+                        currency_registry_version=trip.currency_registry_version,
+                        fx_snapshot_id=identity_fx.id,
+                        fx_snapshot=identity_fx,
+                        days_applied=1,
+                        nights_applied=0,
+                        room_capacity=2,
+                        vehicle_capacity=4,
+                        trips_count=1,
+                        included_in_main_ticket=False,
+                        country_code=None,
+                        is_reentry_surcharge=False,
+                        notes=prev_src.notes,
+                    )
+                )
 
     return replace(
         original,
@@ -924,7 +1068,7 @@ def _stored_plan_from_domain_structure(
             )
         )
 
-    return StoredTripPlan(
+    built = StoredTripPlan(
         id=existing_plan.id,
         trip_id=existing_plan.trip_id,
         scope_id=existing_plan.scope_id,
@@ -1001,14 +1145,16 @@ def _stored_plan_from_domain_structure(
             for dt in updated_domain.day_trips
         ),
         needs_review=tuple(stored_nr),
+        materialized_events=existing_plan.materialized_events,
     )
+    return replace(built, materialized_events=prune_stale_materialized_events(built))
 
 
 async def _reconcile_budget_after_plan_structure_change(
     domain_uow: SyncUnitOfWork,
     *,
     trip: Trip,
-    existing_plan: StoredTripPlan,
+    saved_plan: StoredTripPlan,
     existing_budget: StoredTripBudgetState,
     updated_domain_plan: TripPlan,
     adjacent_merge_pairs: tuple[tuple[str, str], ...],
@@ -1016,14 +1162,21 @@ async def _reconcile_budget_after_plan_structure_change(
     reason: str,
     now: datetime,
 ) -> StoredTripBudgetState:
-    """Create a new forecast revision after a TripPlan structural edit (preserving baseline)."""
+    """Create a new forecast revision after a TripPlan structural edit (preserving baseline).
+
+    Preserves each surviving or merged leg's original cost contribution exactly once (never
+    double-counting synthetic and explicit lines during adjacent same-city merges).
+    """
     from travel_partner.modules.sync.application.r1_1_handlers import _ensure_identity_fx_snapshot
 
-    old_legs_by_key = {leg.leg_key: leg for leg in existing_plan.legs}
-    new_legs_by_key = {leg.leg_id: leg for leg in updated_domain_plan.legs}
-    surviving_legs = set(new_legs_by_key)
+    surviving_legs = {leg.leg_id for leg in updated_domain_plan.legs}
     surviving_transits = {tr.transit_id for tr in updated_domain_plan.inter_leg_transits}
     surviving_dts = {dt.day_trip_id for dt in updated_domain_plan.day_trips}
+    active_selected_boundaries = {
+        f"__agg_boundary_{bt.boundary_kind.lower()}"
+        for bt in saved_plan.boundary_transits
+        if bt.selected_option_id is not None
+    }
 
     merged_leg_redirect: dict[str, str] = {}
     if confirm_adjacent_city_merge:
@@ -1041,30 +1194,15 @@ async def _reconcile_budget_after_plan_structure_change(
         if not item.is_active:
             continue
         if item.level in {"TRIP_LEVEL", "COUNTRY_VISA"}:
+            if (
+                item.estimate_key in {"__agg_boundary_start", "__agg_boundary_end"}
+                and item.estimate_key not in active_selected_boundaries
+            ):
+                continue
             kept.append(replace(item, id=uuid4(), updated_at=now))
             used_keys.add(item.estimate_key)
         elif item.level == "DESTINATION_MAIN_STOP" and item.source_ref_id in surviving_legs:
-            updated_leg = new_legs_by_key[item.source_ref_id]
-            old_leg = old_legs_by_key.get(item.source_ref_id)
-            if (
-                item.estimate_key.startswith("__agg_stop_")
-                and item.category != "OVERLAP_LODGING"
-                and updated_leg.estimated_minor is not None
-                and old_leg is not None
-                and updated_leg.estimated_minor != old_leg.estimated_minor
-            ):
-                kept.append(
-                    replace(
-                        item,
-                        id=uuid4(),
-                        unit_amount_minor=updated_leg.estimated_minor,
-                        source_amount_minor=updated_leg.estimated_minor,
-                        converted_trip_minor=updated_leg.estimated_minor,
-                        updated_at=now,
-                    )
-                )
-            else:
-                kept.append(replace(item, id=uuid4(), updated_at=now))
+            kept.append(replace(item, id=uuid4(), updated_at=now))
             used_keys.add(item.estimate_key)
             if item.category != "OVERLAP_LODGING":
                 covered_legs.add(item.source_ref_id)
@@ -1072,7 +1210,6 @@ async def _reconcile_budget_after_plan_structure_change(
             item.level == "DESTINATION_MAIN_STOP"
             and item.source_ref_id in merged_leg_redirect
             and merged_leg_redirect[item.source_ref_id] in surviving_legs
-            and not item.estimate_key.startswith("__agg_stop_")
         ):
             keeper_leg_id = merged_leg_redirect[item.source_ref_id]
             kept.append(replace(item, id=uuid4(), source_ref_id=keeper_leg_id, updated_at=now))
@@ -1740,7 +1877,7 @@ async def execute_r1_1_b3_sync_command(
             saved_budget = await _reconcile_budget_after_plan_structure_change(
                 domain_uow,
                 trip=trip,
-                existing_plan=existing_plan,
+                saved_plan=saved_plan,
                 existing_budget=existing_budget,
                 updated_domain_plan=updated_plan_domain,
                 adjacent_merge_pairs=fresh_plan_preview.adjacent_merge_pairs,
@@ -1902,12 +2039,19 @@ async def execute_r1_1_b3_sync_command(
         confirm_hb = bool(canonical_payload["confirm_hard_booking_needs_review"])
 
         relative_items = build_relative_items_from_plan(existing_plan)
+        effective_resolutions = merge_persisted_materialization_resolutions(
+            existing_plan,
+            trip_start_date=start_date,
+            relative_items=relative_items,
+            explicit_resolutions=resolutions,
+            tz_provider=tz_provider,
+        )
         try:
             fresh_mat = preview_materialize_trip_dates(
                 trip_start_date=start_date,
                 total_days=existing_plan.total_days,
                 relative_items=relative_items,
-                resolutions=resolutions,
+                resolutions=effective_resolutions,
                 tz_provider=tz_provider,
                 rule_set_version=time_rule_set_version,
             )
@@ -1975,7 +2119,7 @@ async def execute_r1_1_b3_sync_command(
                 total_days=existing_plan.total_days,
                 relative_items=relative_items,
                 preview=fresh_mat,
-                resolutions=resolutions,
+                resolutions=effective_resolutions,
                 confirm_hard_booking_needs_review=confirm_hb,
                 tz_provider=tz_provider,
                 rule_set_version=time_rule_set_version,
@@ -2001,6 +2145,13 @@ async def execute_r1_1_b3_sync_command(
                 blocking_reasons=reasons,
                 required_decisions=req_dec or None,
             ) from exc
+
+        stored_mat_events = build_stored_materialized_events(
+            relative_items=relative_items,
+            materialized_events=materialized_events,
+            preview=fresh_mat,
+            effective_resolutions=effective_resolutions,
+        )
 
         # Apply any DST-adjusted local times (NEXT_VALID / SHIFT_FORWARD) cleanly onto plan items.
         adjusted_minutes: dict[str, int] = {}
@@ -2056,6 +2207,7 @@ async def execute_r1_1_b3_sync_command(
                 replace(bt, id=uuid4()) for bt in existing_plan.boundary_transits
             ),
             day_trips=tuple(updated_day_trips),
+            materialized_events=stored_mat_events,
             updated_at=now,
         )
         saved_plan = await domain_uow.itinerary.upsert_plan_snapshot(
@@ -2307,13 +2459,44 @@ async def execute_r1_1_b3_sync_command(
                     blocking_reasons=["SELECTED_OPTION_NOT_FOUND"],
                 )
 
-        if "estimated_minor" in provided:
+        next_included: bool = (
+            bool(canonical_payload["included_in_main_ticket"])
+            if "included_in_main_ticket" in provided
+            else (
+                selected_opt.included_in_main_ticket
+                if selected_opt is not None
+                else target_tr.included_in_main_ticket
+            )
+        )
+        explicit_est_provided = "estimated_minor" in provided
+        explicit_est_val: int | None = None
+        if explicit_est_provided:
             raw_est = canonical_payload["estimated_minor"]
-            next_est: int | None = int(raw_est) if raw_est is not None else None
-        elif selected_opt is not None:
-            next_est = selected_opt.estimated_minor
+            explicit_est_val = int(raw_est) if raw_est is not None else None
+
+        if (
+            explicit_est_provided
+            or selected_opt is not None
+            or ("selected_option_id" in provided and next_selected is None)
+            or ("included_in_main_ticket" in provided)
+        ):
+            tr_pricing = _resolve_transit_option_pricing(
+                selected_opt=selected_opt,
+                explicit_minor=explicit_est_val,
+                explicit_minor_provided=explicit_est_provided,
+                expected_travelers=existing_plan.expected_travelers,
+                included_in_main_ticket=next_included,
+            )
+            next_est: int | None = tr_pricing.group_total_minor
         else:
             next_est = target_tr.estimated_minor
+            tr_pricing = _TransitPricingResolution(
+                group_total_minor=next_est,
+                unit_basis="GROUP_FLAT",
+                unit_amount_minor=next_est or 0,
+                vehicle_capacity=4,
+                included_in_main_ticket=next_included,
+            )
 
         if "estimated_duration_minutes" in provided:
             next_dur: int | None = canonical_payload["estimated_duration_minutes"]
@@ -2364,15 +2547,6 @@ async def execute_r1_1_b3_sync_command(
             if "departure_minute_of_day" in provided
             else target_tr.departure_minute_of_day
         )
-        next_included: bool = (
-            bool(canonical_payload["included_in_main_ticket"])
-            if "included_in_main_ticket" in provided
-            else (
-                selected_opt.included_in_main_ticket
-                if selected_opt is not None
-                else target_tr.included_in_main_ticket
-            )
-        )
 
         next_tr = replace(
             target_tr,
@@ -2389,7 +2563,7 @@ async def execute_r1_1_b3_sync_command(
             included_in_main_ticket=next_included,
         )
         next_plan_rev = existing_plan.plan_revision + 1
-        candidate_plan = replace(
+        raw_candidate_plan = replace(
             existing_plan,
             plan_revision=next_plan_rev,
             plan_revision_id=f"{existing_plan.id}-rev-{next_plan_rev}",
@@ -2403,6 +2577,10 @@ async def execute_r1_1_b3_sync_command(
             ),
             day_trips=tuple(replace(dt, id=uuid4()) for dt in existing_plan.day_trips),
             updated_at=now,
+        )
+        candidate_plan = replace(
+            raw_candidate_plan,
+            materialized_events=prune_stale_materialized_events(raw_candidate_plan),
         )
         try:
             assert_plan_invariants(candidate_plan.to_domain(trip_state=trip_state))
@@ -2438,110 +2616,149 @@ async def execute_r1_1_b3_sync_command(
             )
         ]
 
-        cost_changed = (
-            next_est != target_tr.estimated_minor
-            or next_included != target_tr.included_in_main_ticket
-        )
-        if existing_budget is not None and cost_changed:
-            identity_fx = await _ensure_identity_fx_snapshot(domain_uow, trip=trip, now=now)
-            kept_est = [
-                replace(it, id=uuid4(), updated_at=now)
+        if existing_budget is not None:
+            prior_tr_items = [
+                it
                 for it in existing_budget.estimates
-                if not (it.level == "INTERNAL_TRANSIT" and it.source_ref_id == transit_key)
+                if it.is_active
+                and it.level == "INTERNAL_TRANSIT"
+                and it.source_ref_id == transit_key
             ]
-            if next_est is not None or next_included:
-                amt = 0 if next_included else (next_est or 0)
-                kept_est.append(
-                    StoredBudgetEstimateItem(
+            prior_tr_sig = [
+                (
+                    it.converted_trip_minor,
+                    it.included_in_main_ticket,
+                    it.unit_basis,
+                    it.unit_amount_minor,
+                    it.vehicle_capacity,
+                )
+                for it in prior_tr_items
+            ]
+            desired_tr_sig = (
+                [
+                    (
+                        0
+                        if tr_pricing.included_in_main_ticket
+                        else (tr_pricing.group_total_minor or 0),
+                        tr_pricing.included_in_main_ticket,
+                        tr_pricing.unit_basis,
+                        tr_pricing.unit_amount_minor,
+                        tr_pricing.vehicle_capacity,
+                    )
+                ]
+                if (tr_pricing.group_total_minor is not None or tr_pricing.included_in_main_ticket)
+                else []
+            )
+            cost_inputs_touched = (
+                explicit_est_provided
+                or "options" in provided
+                or "selected_option_id" in provided
+                or "included_in_main_ticket" in provided
+            )
+            if cost_inputs_touched and prior_tr_sig != desired_tr_sig:
+                identity_fx = await _ensure_identity_fx_snapshot(domain_uow, trip=trip, now=now)
+                kept_est = [
+                    replace(it, id=uuid4(), updated_at=now)
+                    for it in existing_budget.estimates
+                    if not (it.level == "INTERNAL_TRANSIT" and it.source_ref_id == transit_key)
+                ]
+                if tr_pricing.group_total_minor is not None or tr_pricing.included_in_main_ticket:
+                    amt = (
+                        0
+                        if tr_pricing.included_in_main_ticket
+                        else (tr_pricing.group_total_minor or 0)
+                    )
+                    kept_est.append(
+                        StoredBudgetEstimateItem(
+                            id=uuid4(),
+                            budget_state_id=existing_budget.id,
+                            trip_id=trip.id,
+                            scope_id=trip.scope_id,
+                            owner_account_id=trip.owner_account_id,
+                            estimate_key=f"__agg_transit_{transit_key}",
+                            level="INTERNAL_TRANSIT",
+                            source_ref_id=transit_key,
+                            category="INTER_LEG_TRANSIT",
+                            unit_basis=tr_pricing.unit_basis,
+                            unit_amount_minor=tr_pricing.unit_amount_minor,
+                            days_applied=1,
+                            nights_applied=0,
+                            room_capacity=2,
+                            vehicle_capacity=tr_pricing.vehicle_capacity,
+                            trips_count=1,
+                            source_amount_minor=amt,
+                            source_currency=trip.base_currency,
+                            converted_trip_minor=amt,
+                            trip_currency=trip.base_currency,
+                            currency_registry_version=trip.currency_registry_version,
+                            fx_snapshot_id=identity_fx.id,
+                            fx_snapshot=identity_fx,
+                            included_in_main_ticket=tr_pricing.included_in_main_ticket,
+                            country_code=None,
+                            is_reentry_surcharge=False,
+                            is_active=True,
+                            notes="",
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                forecast_total = sum(
+                    it.converted_trip_minor
+                    for it in kept_est
+                    if it.is_active and not it.included_in_main_ticket
+                )
+                next_frev = existing_budget.forecast_revision + 1
+                await domain_uow.finance.replace_budget_estimates(
+                    budget_state_id=existing_budget.id,
+                    items=kept_est,
+                    retired_at=now,
+                )
+                await domain_uow.finance.append_forecast_revision(
+                    StoredForecastRevisionSnapshot(
                         id=uuid4(),
                         budget_state_id=existing_budget.id,
                         trip_id=trip.id,
                         scope_id=trip.scope_id,
                         owner_account_id=trip.owner_account_id,
-                        estimate_key=f"__agg_transit_{transit_key}",
-                        level="INTERNAL_TRANSIT",
-                        source_ref_id=transit_key,
-                        category="INTER_LEG_TRANSIT",
-                        unit_basis="GROUP_FLAT",
-                        unit_amount_minor=amt,
-                        days_applied=1,
-                        nights_applied=0,
-                        room_capacity=2,
-                        vehicle_capacity=4,
-                        trips_count=1,
-                        source_amount_minor=amt,
-                        source_currency=trip.base_currency,
-                        converted_trip_minor=amt,
-                        trip_currency=trip.base_currency,
-                        currency_registry_version=trip.currency_registry_version,
-                        fx_snapshot_id=identity_fx.id,
-                        fx_snapshot=identity_fx,
-                        included_in_main_ticket=next_included,
-                        country_code=None,
-                        is_reentry_surcharge=False,
-                        is_active=True,
-                        notes="",
+                        revision=next_frev,
+                        recorded_at_utc=now,
+                        reason="TRANSIT_OPTION_SELECTED",
+                        forecast_total_minor=forecast_total,
+                        unbooked_estimates_minor=forecast_total,
+                        confirmed_bookings_minor=0,
                         created_at=now,
+                    )
+                )
+                saved_budget = await domain_uow.finance.update_budget_state(
+                    replace(
+                        existing_budget,
+                        forecast_revision=next_frev,
+                        version=existing_budget.version + 1,
                         updated_at=now,
                     )
                 )
-            forecast_total = sum(
-                it.converted_trip_minor
-                for it in kept_est
-                if it.is_active and not it.included_in_main_ticket
-            )
-            next_frev = existing_budget.forecast_revision + 1
-            await domain_uow.finance.replace_budget_estimates(
-                budget_state_id=existing_budget.id,
-                items=kept_est,
-                retired_at=now,
-            )
-            await domain_uow.finance.append_forecast_revision(
-                StoredForecastRevisionSnapshot(
-                    id=uuid4(),
-                    budget_state_id=existing_budget.id,
-                    trip_id=trip.id,
+                budget_dto = saved_budget.to_sync_dto()
+                budget_ch = await domain_uow.sync.append_sync_change(
                     scope_id=trip.scope_id,
-                    owner_account_id=trip.owner_account_id,
-                    revision=next_frev,
-                    recorded_at_utc=now,
-                    reason="TRANSIT_OPTION_SELECTED",
-                    forecast_total_minor=forecast_total,
-                    unbooked_estimates_minor=forecast_total,
-                    confirmed_bookings_minor=0,
-                    created_at=now,
-                )
-            )
-            saved_budget = await domain_uow.finance.update_budget_state(
-                replace(
-                    existing_budget,
-                    forecast_revision=next_frev,
-                    version=existing_budget.version + 1,
-                    updated_at=now,
-                )
-            )
-            budget_dto = saved_budget.to_sync_dto()
-            budget_ch = await domain_uow.sync.append_sync_change(
-                scope_id=trip.scope_id,
-                entity_type="trip_budget",
-                entity_id=saved_budget.id,
-                change_type=SyncChangeType.UPSERT.value,
-                entity_version=saved_budget.version,
-                origin_operation_id=operation_id,
-                payload_json=budget_dto,
-                occurred_at=now,
-            )
-            affected.append(
-                AffectedEntityAck(
                     entity_type="trip_budget",
                     entity_id=saved_budget.id,
-                    scope_id=trip.scope_id,
-                    committed_version=saved_budget.version,
-                    change_seq=budget_ch.change_seq,
-                    deleted_at=None,
-                    snapshot=budget_dto,
+                    change_type=SyncChangeType.UPSERT.value,
+                    entity_version=saved_budget.version,
+                    origin_operation_id=operation_id,
+                    payload_json=budget_dto,
+                    occurred_at=now,
                 )
-            )
+                affected.append(
+                    AffectedEntityAck(
+                        entity_type="trip_budget",
+                        entity_id=saved_budget.id,
+                        scope_id=trip.scope_id,
+                        committed_version=saved_budget.version,
+                        change_seq=budget_ch.change_seq,
+                        deleted_at=None,
+                        snapshot=budget_dto,
+                    )
+                )
 
         await domain_uow.record_audit(
             principal=auth_principal,
@@ -2581,6 +2798,23 @@ async def execute_r1_1_b3_sync_command(
                 "conflict_entity_id": str(existing_plan.id),
                 "server_version": existing_plan.plan_revision,
                 "server_snapshot": existing_plan.to_sync_dto(),
+                "server_bundle": bundle,
+            },
+        )
+    exp_versions = canonical_payload["expected_versions"]
+    if (
+        "budget_version" in exp_versions
+        and existing_budget is not None
+        and existing_budget.version != exp_versions["budget_version"]
+    ):
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Trip budget version conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "trip_budget",
+                "conflict_entity_id": str(existing_budget.id),
+                "server_version": existing_budget.version,
+                "server_snapshot": existing_budget.to_sync_dto(),
                 "server_bundle": bundle,
             },
         )
@@ -2778,6 +3012,171 @@ async def execute_r1_1_b3_sync_command(
         payload_json=plan_dto,
         occurred_at=now,
     )
+    affected = [
+        AffectedEntityAck(
+            entity_type="trip_plan",
+            entity_id=saved_plan.id,
+            scope_id=trip.scope_id,
+            committed_version=saved_plan.plan_revision,
+            change_seq=plan_ch.change_seq,
+            deleted_at=None,
+            snapshot=plan_dto,
+        )
+    ]
+
+    if existing_budget is not None:
+        resulting_bt = next(
+            (bt for bt in saved_plan.boundary_transits if bt.boundary_kind == b_kind),
+            None,
+        )
+        selected_bt_opt: TransitOption | None = None
+        if resulting_bt is not None and resulting_bt.selected_option_id is not None:
+            selected_bt_opt = next(
+                (o for o in resulting_bt.options if o.option_id == resulting_bt.selected_option_id),
+                None,
+            )
+        bt_pricing = _resolve_transit_option_pricing(
+            selected_opt=selected_bt_opt,
+            explicit_minor=None,
+            explicit_minor_provided=False,
+            expected_travelers=existing_plan.expected_travelers,
+            included_in_main_ticket=(
+                selected_bt_opt.included_in_main_ticket if selected_bt_opt is not None else False
+            ),
+        )
+        bt_est_key = f"__agg_boundary_{b_kind.lower()}"
+        bt_source_ref = f"boundary:{b_kind}"
+        prior_bt_items = [
+            it for it in existing_budget.estimates if it.is_active and it.estimate_key == bt_est_key
+        ]
+        prior_bt_sig = [
+            (
+                it.converted_trip_minor,
+                it.included_in_main_ticket,
+                it.unit_basis,
+                it.unit_amount_minor,
+                it.vehicle_capacity,
+            )
+            for it in prior_bt_items
+        ]
+        desired_bt_sig = (
+            [
+                (
+                    0
+                    if bt_pricing.included_in_main_ticket
+                    else (bt_pricing.group_total_minor or 0),
+                    bt_pricing.included_in_main_ticket,
+                    bt_pricing.unit_basis,
+                    bt_pricing.unit_amount_minor,
+                    bt_pricing.vehicle_capacity,
+                )
+            ]
+            if (bt_pricing.group_total_minor is not None or bt_pricing.included_in_main_ticket)
+            else []
+        )
+        if prior_bt_sig != desired_bt_sig:
+            identity_fx = await _ensure_identity_fx_snapshot(domain_uow, trip=trip, now=now)
+            kept_est = [
+                replace(it, id=uuid4(), updated_at=now)
+                for it in existing_budget.estimates
+                if it.estimate_key != bt_est_key
+            ]
+            if bt_pricing.group_total_minor is not None or bt_pricing.included_in_main_ticket:
+                amt = (
+                    0 if bt_pricing.included_in_main_ticket else (bt_pricing.group_total_minor or 0)
+                )
+                kept_est.append(
+                    StoredBudgetEstimateItem(
+                        id=uuid4(),
+                        budget_state_id=existing_budget.id,
+                        trip_id=trip.id,
+                        scope_id=trip.scope_id,
+                        owner_account_id=trip.owner_account_id,
+                        estimate_key=bt_est_key,
+                        level="TRIP_LEVEL",
+                        source_ref_id=bt_source_ref,
+                        category="MAIN_TICKET",
+                        unit_basis=bt_pricing.unit_basis,
+                        unit_amount_minor=bt_pricing.unit_amount_minor,
+                        days_applied=1,
+                        nights_applied=0,
+                        room_capacity=2,
+                        vehicle_capacity=bt_pricing.vehicle_capacity,
+                        trips_count=1,
+                        source_amount_minor=amt,
+                        source_currency=trip.base_currency,
+                        converted_trip_minor=amt,
+                        trip_currency=trip.base_currency,
+                        currency_registry_version=trip.currency_registry_version,
+                        fx_snapshot_id=identity_fx.id,
+                        fx_snapshot=identity_fx,
+                        included_in_main_ticket=bt_pricing.included_in_main_ticket,
+                        country_code=None,
+                        is_reentry_surcharge=False,
+                        is_active=True,
+                        notes="",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            forecast_total = sum(
+                it.converted_trip_minor
+                for it in kept_est
+                if it.is_active and not it.included_in_main_ticket
+            )
+            next_frev = existing_budget.forecast_revision + 1
+            await domain_uow.finance.replace_budget_estimates(
+                budget_state_id=existing_budget.id,
+                items=kept_est,
+                retired_at=now,
+            )
+            await domain_uow.finance.append_forecast_revision(
+                StoredForecastRevisionSnapshot(
+                    id=uuid4(),
+                    budget_state_id=existing_budget.id,
+                    trip_id=trip.id,
+                    scope_id=trip.scope_id,
+                    owner_account_id=trip.owner_account_id,
+                    revision=next_frev,
+                    recorded_at_utc=now,
+                    reason="BOUNDARY_TRANSIT_SELECTED",
+                    forecast_total_minor=forecast_total,
+                    unbooked_estimates_minor=forecast_total,
+                    confirmed_bookings_minor=0,
+                    created_at=now,
+                )
+            )
+            saved_budget = await domain_uow.finance.update_budget_state(
+                replace(
+                    existing_budget,
+                    forecast_revision=next_frev,
+                    version=existing_budget.version + 1,
+                    updated_at=now,
+                )
+            )
+            budget_dto = saved_budget.to_sync_dto()
+            budget_ch = await domain_uow.sync.append_sync_change(
+                scope_id=trip.scope_id,
+                entity_type="trip_budget",
+                entity_id=saved_budget.id,
+                change_type=SyncChangeType.UPSERT.value,
+                entity_version=saved_budget.version,
+                origin_operation_id=operation_id,
+                payload_json=budget_dto,
+                occurred_at=now,
+            )
+            affected.append(
+                AffectedEntityAck(
+                    entity_type="trip_budget",
+                    entity_id=saved_budget.id,
+                    scope_id=trip.scope_id,
+                    committed_version=saved_budget.version,
+                    change_seq=budget_ch.change_seq,
+                    deleted_at=None,
+                    snapshot=budget_dto,
+                )
+            )
+
     await domain_uow.record_audit(
         principal=auth_principal,
         action="plan.boundary_transit.set",
@@ -2797,17 +3196,7 @@ async def execute_r1_1_b3_sync_command(
         trip=trip,
         primary_version=saved_plan.plan_revision,
         primary_deleted_at=None,
-        affected=[
-            AffectedEntityAck(
-                entity_type="trip_plan",
-                entity_id=saved_plan.id,
-                scope_id=trip.scope_id,
-                committed_version=saved_plan.plan_revision,
-                change_seq=plan_ch.change_seq,
-                deleted_at=None,
-                snapshot=plan_dto,
-            )
-        ],
+        affected=affected,
         now=now,
         status_code=200,
         ctx=ctx,

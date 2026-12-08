@@ -26,6 +26,7 @@ from travel_partner.modules.itinerary.application.ports import ItineraryReadUnit
 from travel_partner.modules.itinerary.application.structure_codec import (
     build_relative_items_from_plan,
     compute_plan_materialization_input_hash,
+    merge_persisted_materialization_resolutions,
     parse_and_canonicalize_materialize_resolutions,
     parse_and_canonicalize_plan_structure_command,
     parse_iso_calendar_date,
@@ -321,12 +322,19 @@ class ItineraryService:
         now = self._clock.now()
         expires_at = now + timedelta(seconds=DEFAULT_PREVIEW_TTL_SECONDS)
         relative_items = build_relative_items_from_plan(plan)
+        effective_resolutions = merge_persisted_materialization_resolutions(
+            plan,
+            trip_start_date=start_date,
+            relative_items=relative_items,
+            explicit_resolutions=resolutions,
+            tz_provider=self._tz_provider,
+        )
         try:
             mat_preview = preview_materialize_trip_dates(
                 trip_start_date=start_date,
                 total_days=plan.total_days,
                 relative_items=relative_items,
-                resolutions=resolutions,
+                resolutions=effective_resolutions,
                 tz_provider=self._tz_provider,
                 rule_set_version=self._time_rule_set_version,
             )

@@ -31,6 +31,7 @@ class TripPlanResponse(BaseModel):
     wishlist_place_ids: list[str]
     bookings: list[dict[str, Any]]
     schedule_items: list[dict[str, Any]]
+    materialized_events: list[dict[str, Any]] = Field(default_factory=list)
     source_candidate_route_id: UUID | None = None
     legs: list[dict[str, Any]]
     inter_leg_transits: list[dict[str, Any]]
@@ -60,6 +61,7 @@ class TripPlanResponse(BaseModel):
             wishlist_place_ids=dto["wishlist_place_ids"],
             bookings=dto["bookings"],
             schedule_items=dto["schedule_items"],
+            materialized_events=dto["materialized_events"],
             source_candidate_route_id=plan.source_candidate_route_id,
             legs=dto["legs"],
             inter_leg_transits=dto["inter_leg_transits"],

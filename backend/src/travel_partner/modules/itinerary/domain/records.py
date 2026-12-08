@@ -38,6 +38,111 @@ from travel_partner.modules.trips.domain.entities import format_utc_iso
 
 NeedsReviewSourceKind = Literal["HARD_BOOKING", "BOOKING", "TRANSIT", "DAY_TRIP", "SCHEDULE_ITEM"]
 NeedsReviewResolutionStatus = Literal["OPEN", "RESOLVED"]
+MaterializedTimeBasis = Literal["FIXED_INSTANT", "FIXED_LOCAL", "CALENDAR_DATE_ONLY"]
+MaterializedAmbiguousPolicy = Literal["REJECT", "EARLIER", "LATER"]
+MaterializedNonexistentPolicy = Literal["REJECT", "NEXT_VALID", "SHIFT_FORWARD"]
+
+
+@dataclass(frozen=True, slots=True)
+class StoredMaterializedEvent:
+    """Lossless persisted TIME-01 materialized temporal record for a TripPlan item."""
+
+    item_id: str
+    title: str
+    time_basis: MaterializedTimeBasis
+    day_index: int
+    local_date: str
+    local_time: str | None
+    iana_timezone: str
+    utc_instant: str | None
+    offset_at_confirmation_seconds: int | None
+    fold: Literal[0, 1] | None
+    disambiguation: MaterializedAmbiguousPolicy | None
+    nonexistent_policy: MaterializedNonexistentPolicy | None
+    duration_minutes: int | None
+    is_hard_booking: bool
+    tzdb_version: str
+
+
+def materialized_events_to_json(
+    events: tuple[StoredMaterializedEvent, ...],
+) -> list[dict[str, Any]]:
+    ordered = sorted(events, key=lambda ev: ev.item_id)
+    return [
+        {
+            "item_id": ev.item_id,
+            "title": ev.title,
+            "time_basis": ev.time_basis,
+            "day_index": ev.day_index,
+            "local_date": ev.local_date,
+            "local_time": ev.local_time,
+            "iana_timezone": ev.iana_timezone,
+            "utc_instant": ev.utc_instant,
+            "offset_at_confirmation_seconds": ev.offset_at_confirmation_seconds,
+            "fold": ev.fold,
+            "disambiguation": ev.disambiguation,
+            "nonexistent_policy": ev.nonexistent_policy,
+            "duration_minutes": ev.duration_minutes,
+            "is_hard_booking": ev.is_hard_booking,
+            "tzdb_version": ev.tzdb_version,
+        }
+        for ev in ordered
+    ]
+
+
+def materialized_events_from_json(
+    raw_list: list[dict[str, Any]],
+) -> tuple[StoredMaterializedEvent, ...]:
+    result: list[StoredMaterializedEvent] = []
+    for raw in raw_list:
+        basis_raw = str(raw.get("time_basis", "FIXED_LOCAL"))
+        basis: MaterializedTimeBasis = (
+            "FIXED_INSTANT"
+            if basis_raw == "FIXED_INSTANT"
+            else ("CALENDAR_DATE_ONLY" if basis_raw == "CALENDAR_DATE_ONLY" else "FIXED_LOCAL")
+        )
+        fold_raw = raw.get("fold")
+        fold_val: Literal[0, 1] | None = 0 if fold_raw == 0 else (1 if fold_raw == 1 else None)
+        dis_raw = raw.get("disambiguation")
+        dis_val: MaterializedAmbiguousPolicy | None = (
+            "EARLIER"
+            if dis_raw == "EARLIER"
+            else ("LATER" if dis_raw == "LATER" else ("REJECT" if dis_raw == "REJECT" else None))
+        )
+        nonex_raw = raw.get("nonexistent_policy")
+        nonex_val: MaterializedNonexistentPolicy | None = (
+            "NEXT_VALID"
+            if nonex_raw == "NEXT_VALID"
+            else (
+                "SHIFT_FORWARD"
+                if nonex_raw == "SHIFT_FORWARD"
+                else ("REJECT" if nonex_raw == "REJECT" else None)
+            )
+        )
+        off_raw = raw.get("offset_at_confirmation_seconds")
+        dur_raw = raw.get("duration_minutes")
+        result.append(
+            StoredMaterializedEvent(
+                item_id=str(raw["item_id"]),
+                title=str(raw["title"]),
+                time_basis=basis,
+                day_index=int(raw["day_index"]),
+                local_date=str(raw["local_date"]),
+                local_time=(str(raw["local_time"]) if raw.get("local_time") is not None else None),
+                iana_timezone=str(raw["iana_timezone"]),
+                utc_instant=(
+                    str(raw["utc_instant"]) if raw.get("utc_instant") is not None else None
+                ),
+                offset_at_confirmation_seconds=(int(off_raw) if off_raw is not None else None),
+                fold=fold_val,
+                disambiguation=dis_val,
+                nonexistent_policy=nonex_val,
+                duration_minutes=int(dur_raw) if dur_raw is not None else None,
+                is_hard_booking=bool(raw.get("is_hard_booking", False)),
+                tzdb_version=str(raw["tzdb_version"]),
+            )
+        )
+    return tuple(sorted(result, key=lambda ev: ev.item_id))
 
 
 def bookings_to_json(bookings: tuple[BookingRecord, ...]) -> list[dict[str, Any]]:
@@ -395,6 +500,7 @@ class StoredTripPlan:
     boundary_transits: tuple[StoredTripBoundaryTransit, ...] = ()
     day_trips: tuple[StoredDayTripDestination, ...] = ()
     needs_review: tuple[StoredNeedsReviewEntry, ...] = ()
+    materialized_events: tuple[StoredMaterializedEvent, ...] = ()
 
     def to_domain(
         self,
@@ -462,6 +568,7 @@ class StoredTripPlan:
             "wishlist_place_ids": list(self.wishlist_place_ids),
             "bookings": bookings_to_json(self.bookings),
             "schedule_items": schedule_items_to_json(self.schedule_items),
+            "materialized_events": materialized_events_to_json(self.materialized_events),
             "source_candidate_route_id": (
                 str(self.source_candidate_route_id)
                 if self.source_candidate_route_id is not None

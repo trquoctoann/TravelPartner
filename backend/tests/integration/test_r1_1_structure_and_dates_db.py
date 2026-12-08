@@ -783,7 +783,43 @@ async def test_r1_1_b3_postgres_e2e_structure_dst_materialization_expiry_upgrade
                 assert r_fold_ok.status_code == 200
                 assert r_fold_ok.json()["version"] == 6
 
-                # 6. Verify sync v2 snapshot checksum matches compute_snapshot_checksum_v2.
+                # 6. Verify materialized_events persisted in Postgres, exposed in /plan & snapshot,
+                #    and fresh preview with no resolutions resolves directly without re-prompting!
+                r_plan_pg = await client.get(
+                    f"/api/v1/trips/{trip_id}/plan",
+                    headers={"Authorization": f"Bearer {alpha_tok}"},
+                )
+                assert r_plan_pg.status_code == 200
+                pg_tr_ev = next(
+                    ev
+                    for ev in r_plan_pg.json()["materialized_events"]
+                    if ev["item_id"] == f"transit:{tr_key}"
+                )
+                assert pg_tr_ev["time_basis"] == "FIXED_INSTANT"
+                assert pg_tr_ev["utc_instant"] == "2026-11-01T06:30:00Z"
+                assert pg_tr_ev["offset_at_confirmation_seconds"] == -18000
+                assert pg_tr_ev["fold"] == 1
+                assert pg_tr_ev["disambiguation"] == "LATER"
+
+                r_fresh_prev = await client.post(
+                    f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-11-01"},
+                    headers={"Authorization": f"Bearer {alpha_tok}"},
+                )
+                assert r_fresh_prev.status_code == 200
+                assert r_fresh_prev.json()["can_apply_directly"] is True
+                assert r_fresh_prev.json()["unresolved_dst_item_ids"] == []
+
+                # Verify budget includes both PER_PERSON Acela (15k*2=30k) and DL400 (32k*2=64k):
+                # 40k (NYC) + 25k (BOS) + 30k (Acela) + 64k (DL400 START) + 4k (Queens) = 163000!
+                r_bud_pg = await client.get(
+                    f"/api/v1/trips/{trip_id}/budget",
+                    headers={"Authorization": f"Bearer {alpha_tok}"},
+                )
+                assert r_bud_pg.status_code == 200
+                assert r_bud_pg.json()["current_forecast"]["total_minor"] == "163000"
+
+                # Verify sync v2 snapshot checksum matches compute_snapshot_checksum_v2.
                 r_snap = await client.get(
                     "/api/v1/sync/snapshot?protocol_version=2",
                     headers={"Authorization": f"Bearer {alpha_tok}"},
@@ -802,6 +838,11 @@ async def test_r1_1_b3_postgres_e2e_structure_dst_materialization_expiry_upgrade
                 )
                 assert snap_body["checksum_sha256"] == expected_csum
                 assert snap_body["trip_plans"][0]["day_trips"][0]["return_minute_of_day"] == 180
+                assert any(
+                    ev["item_id"] == f"transit:{tr_key}"
+                    and ev["utc_instant"] == "2026-11-01T06:30:00Z"
+                    for ev in snap_body["trip_plans"][0]["materialized_events"]
+                )
 
                 # 7. Cross-user Beta tp_app RLS isolation: 404 on previews & B3 commands.
                 assert (
@@ -847,7 +888,9 @@ async def test_r1_1_b3_postgres_e2e_structure_dst_materialization_expiry_upgrade
                     )
                 ).json()
 
-            # 8. Upgrade to time-rules/v2 -> 409 REPREVIEW_REQUIRED_RULE_SET_UPGRADED on PG!
+            # 8. Upgrade to time-rules/v2:
+            #    - Committed v1 command replays cleanly (200 replayed=True)!
+            #    - Uncommitted stale v1 command returns 409 REPREVIEW_REQUIRED_RULE_SET_UPGRADED!
             app_v2 = create_app(
                 settings,
                 clock=clock,
@@ -862,6 +905,25 @@ async def test_r1_1_b3_postgres_e2e_structure_dst_materialization_expiry_upgrade
                     base_url="http://testserver",
                 ) as client_v2,
             ):
+                r_rep_v2 = await _post_cmd(
+                    client_v2,
+                    alpha_tok,
+                    op_id="b3-fold-ok",
+                    command_type="plan.dates.materialize",
+                    entity_id=plan_id,
+                    base_version=5,
+                    now=clock.now(),
+                    payload={
+                        "trip_start_date": "2026-11-01",
+                        "rule_set_version": fresh_fold_prev["rule_set_version"],
+                        "preview_input_hash": fresh_fold_prev["preview_input_hash"],
+                        "preview_token": fresh_fold_prev["preview_token"],
+                        "resolutions": fold_res,
+                    },
+                )
+                assert r_rep_v2.status_code == 200, r_rep_v2.text
+                assert r_rep_v2.json()["replayed"] is True
+
                 r_upg = await _post_cmd(
                     client_v2,
                     alpha_tok,
@@ -902,3 +964,18 @@ async def test_r1_1_b3_postgres_e2e_structure_dst_materialization_expiry_upgrade
             await mig_engine.dispose()
     finally:
         await _cleanup_all_tables(migrator_db_url)
+
+
+async def test_migration_0006_reversibility_twice_and_zero_alembic_diff(
+    migrator_db_url: str,
+) -> None:
+    """Migration 0006 MUST survive 2x upgrade->downgrade->upgrade with zero alembic check diff."""
+    assert _run_alembic(migrator_db_url, "upgrade", "head").returncode == 0
+    for _ in range(2):
+        down = _run_alembic(migrator_db_url, "downgrade", "20261207_0005")
+        assert down.returncode == 0, down.stderr
+        up = _run_alembic(migrator_db_url, "upgrade", "head")
+        assert up.returncode == 0, up.stderr
+
+    chk = _run_alembic(migrator_db_url, "check")
+    assert chk.returncode == 0, f"Unexpected autogenerate diff: {chk.stdout}\n{chk.stderr}"

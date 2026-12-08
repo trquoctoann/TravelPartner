@@ -219,10 +219,14 @@ class SyncService:
                 raw_payload=command.raw_payload if command.raw_payload is not None else {},
             )
             canonical_payload = r1_1_canonical
+            # Bind idempotency fingerprint to the submitted command's rule version (or stable
+            # baseline constant) rather than the live upgraded server rule version so committed
+            # commands replay cleanly across server rule-set upgrades, while uncommitted stale
+            # intents fail closed with 409 REPREVIEW_REQUIRED inside the handler.
             rule_set_version = (
-                self._time_rule_set_version
-                if command.command_type == SyncCommandType.PLAN_DATES_MATERIALIZE
-                else self._route_rule_set_version
+                str(r1_1_canonical["rule_set_version"])
+                if "rule_set_version" in r1_1_canonical
+                else ROUTE_RULE_SET_VERSION
             )
 
         # Pre-check ACTIVE account, ACTIVE signed session, and scope membership BEFORE claiming

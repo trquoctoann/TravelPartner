@@ -2174,8 +2174,13 @@ def _domain_plan_to_stored(
     source_route_id: UUID,
     created_at: datetime,
     now: datetime,
+    existing_plan: StoredTripPlan | None = None,
 ) -> StoredTripPlan:
-    return StoredTripPlan(
+    from travel_partner.modules.itinerary.application.structure_codec import (
+        prune_stale_materialized_events,
+    )
+
+    built_plan = StoredTripPlan(
         id=plan_uuid,
         trip_id=trip.id,
         scope_id=trip.scope_id,
@@ -2280,7 +2285,11 @@ def _domain_plan_to_stored(
             )
             for nr in domain_plan.needs_review
         ),
+        materialized_events=(
+            existing_plan.materialized_events if existing_plan is not None else ()
+        ),
     )
+    return replace(built_plan, materialized_events=prune_stale_materialized_events(built_plan))
 
 
 async def execute_r1_1_sync_command(
@@ -3495,6 +3504,7 @@ async def execute_r1_1_sync_command(
                 source_route_id=route.id,
                 created_at=existing_plan.created_at if existing_plan is not None else now,
                 now=now,
+                existing_plan=existing_plan,
             )
             saved_plan = await domain_uow.itinerary.upsert_plan_snapshot(
                 stored_plan, retired_at=now

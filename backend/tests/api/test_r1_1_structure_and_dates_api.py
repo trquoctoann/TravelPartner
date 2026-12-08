@@ -1543,7 +1543,8 @@ async def test_time_materialization_dst_gap_fold_and_transit_boundary_commands()
             )
             assert tr_budget["initial_target_budget_minor"] == "77000"
             assert tr_budget["forecast_revision"] == 2
-            assert tr_budget["current_forecast_total_minor"] == "83000"
+            # 40000 (NYC) + 25000 (BOS) + 18000*2 (Acela PER_PERSON x 2 travelers) = 101000.
+            assert tr_budget["current_forecast_total_minor"] == "101000"
 
             # Stale plan_revision on plan.transit.select_option -> 409 VERSION_CONFLICT.
             assert (
@@ -1606,14 +1607,24 @@ async def test_time_materialization_dst_gap_fold_and_transit_boundary_commands()
                 },
             )
             assert r_bt_ok.status_code == 200
+            bt_plan_snap = next(
+                e["snapshot"]
+                for e in r_bt_ok.json()["affected_entities"]
+                if e["entity_type"] == "trip_plan"
+            )
             bt_snap = next(
-                b
-                for b in r_bt_ok.json()["affected_entities"][0]["snapshot"]["boundary_transits"]
-                if b["boundary_kind"] == "START"
+                b for b in bt_plan_snap["boundary_transits"] if b["boundary_kind"] == "START"
             )
             assert bt_snap["selected_option_id"] == "ua-sfo-jfk"
+            bt_budget_snap = next(
+                e["snapshot"]
+                for e in r_bt_ok.json()["affected_entities"]
+                if e["entity_type"] == "trip_budget"
+            )
+            # 101000 + 35000*2 (UA515 PER_PERSON x 2 travelers) = 171000.
+            assert bt_budget_snap["current_forecast_total_minor"] == "171000"
 
-            # Changing start_boundary to LAX clears stale SFO->NYC option instead of copying it!
+            # Changing start_boundary to LAX clears stale SFO->NYC option and drops its 70000 cost!
             r_bt_lax = await _post_cmd(
                 client,
                 alpha_tok,
@@ -1632,14 +1643,23 @@ async def test_time_materialization_dst_gap_fold_and_transit_boundary_commands()
                 },
             )
             assert r_bt_lax.status_code == 200
+            bt_lax_plan = next(
+                e["snapshot"]
+                for e in r_bt_lax.json()["affected_entities"]
+                if e["entity_type"] == "trip_plan"
+            )
             bt_lax = next(
-                b
-                for b in r_bt_lax.json()["affected_entities"][0]["snapshot"]["boundary_transits"]
-                if b["boundary_kind"] == "START"
+                b for b in bt_lax_plan["boundary_transits"] if b["boundary_kind"] == "START"
             )
             assert bt_lax["from_location_code"] == "LAX"
             assert bt_lax["options"] == []
             assert bt_lax["selected_option_id"] is None
+            bt_lax_budget = next(
+                e["snapshot"]
+                for e in r_bt_lax.json()["affected_entities"]
+                if e["entity_type"] == "trip_budget"
+            )
+            assert bt_lax_budget["current_forecast_total_minor"] == "101000"
 
             # 3. Add + schedule a DayTrip on day 1 at 02:30 (150 min) to trigger spring-forward gap
             #    on 2026-03-08 America/New_York!
@@ -2347,3 +2367,1040 @@ async def test_r1_1_b3_edge_cases_promote_merge_boundary_hard_booking_and_extend
             assert r_bt_hb.status_code == 422
             assert "HARD_BOOKING_PROTECTION_REQUIRED" in r_bt_hb.json()["blocking_reasons"]
             assert r_bt_hb.json()["required_decisions"] == ["bk-flight-sgn-han"]
+
+
+async def test_r1_1_b3_review_regressions_all_six_findings() -> None:
+    """Regression suite covering all 5 P2 and 1 P3 findings from B3 review."""
+    import base64
+
+    now = datetime(2026, 12, 8, 9, 0, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+    (
+        accounts_store,
+        sync_store,
+        signer,
+        accounts_service,
+        trips_service,
+        sync_service,
+        exploration_service,
+        itinerary_service,
+        finance_service,
+    ) = _build_services(clock)
+
+    with _running_ec_jwks() as (jwks_server, ec_priv):
+        settings = load_app_settings(
+            env_file=None,
+            auth_enabled=True,
+            auth_issuer=jwks_server.issuer,
+            auth_audience=("authenticated",),
+            auth_jwks_url=jwks_server.jwks_url,
+            auth_algorithms=(AuthAlgorithm.ES256,),
+        )
+        app = create_app(
+            settings,
+            clock=clock,
+            accounts_service=accounts_service,
+            trips_service=trips_service,
+            sync_service=sync_service,
+            exploration_service=exploration_service,
+            itinerary_service=itinerary_service,
+            finance_service=finance_service,
+        )
+        tok = _make_token(
+            ec_priv,
+            issuer=jwks_server.issuer,
+            sub="sub-b3-reg-alpha",
+            now=now,
+            session_id="sess-b3-reg-alpha",
+        )
+        trip_id = uuid4()
+        route_id = uuid4()
+        plan_id = uuid4()
+        budget_id = uuid4()
+
+        # Second trip for HAN->HUE->HAN mixed synthetic+explicit merge test (P2 #4).
+        trip_merge_id = uuid4()
+        route_merge_id = uuid4()
+        plan_merge_id = uuid4()
+        budget_merge_id = uuid4()
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            assert (
+                await client.post(
+                    "/api/v1/account/bootstrap",
+                    json={"display_name": "Reg Alpha", "preferred_currency": "USD"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).status_code == 201
+
+            # --- Setup Trip 1: 4 travelers, forecast = 10, NYC -> BOS, START SFO ---
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="reg-t1",
+                    command_type="trip.create",
+                    entity_id=trip_id,
+                    now=now,
+                    payload={
+                        "title": "4-Traveler US Trip",
+                        "destination_summary": "NYC & BOS",
+                        "base_currency": "USD",
+                        "expected_travelers": 4,
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="reg-r1",
+                    command_type="route.create",
+                    entity_id=route_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "title": "US Group Route",
+                        "total_days": 4,
+                        "expected_travelers": 4,
+                        "start_boundary": {
+                            "location_code": "SFO",
+                            "country_code": "US",
+                            "timezone": "America/Los_Angeles",
+                        },
+                        "end_boundary": {
+                            "location_code": "SFO",
+                            "country_code": "US",
+                            "timezone": "America/Los_Angeles",
+                        },
+                        "day_budget_contexts": [
+                            [1, "s-nyc"],
+                            [2, "s-nyc"],
+                            [3, "s-bos"],
+                            [4, "s-bos"],
+                        ],
+                        "main_stops": [
+                            {
+                                "stop_key": "s-nyc",
+                                "city_code": "NYC",
+                                "country_code": "US",
+                                "timezone": "America/New_York",
+                                "nights": 2,
+                                "estimated_minor": "10",
+                            },
+                            {
+                                "stop_key": "s-bos",
+                                "city_code": "BOS",
+                                "country_code": "US",
+                                "timezone": "America/New_York",
+                                "nights": 1,
+                                "estimated_minor": "0",
+                            },
+                        ],
+                        "transits": [
+                            {
+                                "transit_key": "tr-nb",
+                                "from_stop_key": "s-nyc",
+                                "to_stop_key": "s-bos",
+                                "status": "SPECIFIED",
+                                "estimated_minor": "0",
+                                "estimated_duration_minutes": 180,
+                            }
+                        ],
+                    },
+                )
+            ).status_code == 201
+
+            # --- P3 #6: Non-ASCII Unicode preview token with decodable 32-byte MAC -> 409! ---
+            fake_mac = base64.urlsafe_b64encode(b"\xab" * 32).rstrip(b"=").decode("ascii")
+            unicode_token = f"tpv1.éééé.{fake_mac}"
+            ins_cmd = {
+                "type": "CandidateInsertStop",
+                "insert_index": 2,
+                "stop": {
+                    "stop_key": "s-dc",
+                    "city_code": "WAS",
+                    "country_code": "US",
+                    "timezone": "America/New_York",
+                    "nights": 0,
+                    "estimated_minor": "0",
+                },
+            }
+            p_cand = (
+                await client.post(
+                    f"/api/v1/trips/{trip_id}/routes/{route_id}/structure/preview",
+                    json={"command": ins_cmd},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            r_uni = await _post_cmd(
+                client,
+                tok,
+                op_id="reg-unicode-tok",
+                command_type="route.structure.apply",
+                entity_id=route_id,
+                base_version=1,
+                now=now,
+                payload={
+                    "command": ins_cmd,
+                    "rule_set_version": p_cand["rule_set_version"],
+                    "preview_input_hash": p_cand["preview_input_hash"],
+                    "preview_token": unicode_token,
+                },
+            )
+            assert r_uni.status_code == 409
+            assert r_uni.json()["code"] == "REPREVIEW_REQUIRED"
+            assert r_uni.json()["blocking_reasons"] == ["REPREVIEW_REQUIRED_INVALID_TOKEN"]
+
+            # Finalize Trip 1 (baseline & initial forecast = 10).
+            r_fin = await _post_cmd(
+                client,
+                tok,
+                op_id="reg-fin",
+                command_type="trip.finalize_route",
+                entity_id=trip_id,
+                base_version=1,
+                now=now,
+                payload={
+                    "candidate_route_id": str(route_id),
+                    "plan_id": str(plan_id),
+                    "budget_id": str(budget_id),
+                },
+            )
+            assert r_fin.status_code == 200, r_fin.text
+            plan_snap = next(
+                e["snapshot"]
+                for e in r_fin.json()["affected_entities"]
+                if e["entity_type"] == "trip_plan"
+            )
+            tr_key = plan_snap["inter_leg_transits"][0]["transit_key"]
+
+            # --- P2 #5: Selecting START flight 100/person for 4 travelers -> forecast 410! ---
+            r_bt_4 = await _post_cmd(
+                client,
+                tok,
+                op_id="reg-bt-4pax",
+                command_type="plan.boundary_transit.set",
+                entity_id=plan_id,
+                base_version=1,
+                now=now,
+                payload={
+                    "boundary_kind": "START",
+                    "options": [
+                        {
+                            "option_id": "flt-start",
+                            "mode": "FLIGHT",
+                            "label": "SFO-JFK",
+                            "estimated_minor": "100",
+                            "pricing_basis": "PER_PERSON",
+                            "segments": [
+                                {
+                                    "segment_id": "seg-1",
+                                    "origin_code": "SFO",
+                                    "destination_code": "NYC",
+                                    "mode": "FLIGHT",
+                                    "duration_minutes": 300,
+                                }
+                            ],
+                        }
+                    ],
+                    "selected_option_id": "flt-start",
+                    "departure_day": 1,
+                },
+            )
+            assert r_bt_4.status_code == 200
+            bt_4_budget = next(
+                e["snapshot"]
+                for e in r_bt_4.json()["affected_entities"]
+                if e["entity_type"] == "trip_budget"
+            )
+            assert bt_4_budget["current_forecast_total_minor"] == "410"
+            assert bt_4_budget["forecast_revision"] == 2
+
+            # Clear START boundary selection -> forecast drops back to 10!
+            r_bt_clear = await _post_cmd(
+                client,
+                tok,
+                op_id="reg-bt-clear",
+                command_type="plan.boundary_transit.set",
+                entity_id=plan_id,
+                base_version=2,
+                now=now,
+                payload={"boundary_kind": "START", "selected_option_id": None},
+            )
+            assert r_bt_clear.status_code == 200
+            bt_clr_budget = next(
+                e["snapshot"]
+                for e in r_bt_clear.json()["affected_entities"]
+                if e["entity_type"] == "trip_budget"
+            )
+            assert bt_clr_budget["current_forecast_total_minor"] == "10"
+
+            # --- P2 #3: Transit pricing rules (PER_PERSON, participants, PER_VEHICLE cap) ---
+            # 3a. PER_PERSON 100 x 4 travelers -> forecast = 410!
+            r_tr_pp = await _post_cmd(
+                client,
+                tok,
+                op_id="reg-tr-pp",
+                command_type="plan.transit.select_option",
+                entity_id=plan_id,
+                base_version=3,
+                now=now,
+                payload={
+                    "transit_key": tr_key,
+                    "options": [
+                        {
+                            "option_id": "opt-pp-all",
+                            "mode": "TRAIN",
+                            "label": "Train all 4",
+                            "estimated_minor": "100",
+                            "pricing_basis": "PER_PERSON",
+                            "segments": [
+                                {
+                                    "segment_id": "s1",
+                                    "origin_code": "NYC",
+                                    "destination_code": "BOS",
+                                    "mode": "TRAIN",
+                                    "duration_minutes": 180,
+                                }
+                            ],
+                        },
+                        {
+                            "option_id": "opt-pp-2",
+                            "mode": "TRAIN",
+                            "label": "Train 2 pax",
+                            "estimated_minor": "100",
+                            "pricing_basis": "PER_PERSON",
+                            "participant_ids": ["p1", "p2"],
+                            "segments": [
+                                {
+                                    "segment_id": "s2",
+                                    "origin_code": "NYC",
+                                    "destination_code": "BOS",
+                                    "mode": "TRAIN",
+                                    "duration_minutes": 180,
+                                }
+                            ],
+                        },
+                        {
+                            "option_id": "opt-veh",
+                            "mode": "CAR",
+                            "label": "Sedan cap 3",
+                            "estimated_minor": "150",
+                            "pricing_basis": "PER_VEHICLE",
+                            "vehicle_capacity": 3,
+                            "segments": [
+                                {
+                                    "segment_id": "s3",
+                                    "origin_code": "NYC",
+                                    "destination_code": "BOS",
+                                    "mode": "CAR",
+                                    "duration_minutes": 240,
+                                }
+                            ],
+                        },
+                    ],
+                    "selected_option_id": "opt-pp-all",
+                    "departure_day": 1,
+                    "departure_minute_of_day": 90,
+                },
+            )
+            assert r_tr_pp.status_code == 200
+            b_pp = next(
+                e["snapshot"]
+                for e in r_tr_pp.json()["affected_entities"]
+                if e["entity_type"] == "trip_budget"
+            )
+            assert b_pp["current_forecast_total_minor"] == "410"
+
+            # 3b. Partial participation (2 of 4 travelers) -> 2 * 100 + 10 = 210!
+            r_tr_2 = await _post_cmd(
+                client,
+                tok,
+                op_id="reg-tr-2pax",
+                command_type="plan.transit.select_option",
+                entity_id=plan_id,
+                base_version=4,
+                now=now,
+                payload={"transit_key": tr_key, "selected_option_id": "opt-pp-2"},
+            )
+            assert r_tr_2.status_code == 200
+            b_2 = next(
+                e["snapshot"]
+                for e in r_tr_2.json()["affected_entities"]
+                if e["entity_type"] == "trip_budget"
+            )
+            assert b_2["current_forecast_total_minor"] == "210"
+
+            # 3c. PER_VEHICLE cap=3 for 4 travelers -> ceil(4/3) = 2 vehicles * 150 + 10 = 310!
+            r_tr_veh = await _post_cmd(
+                client,
+                tok,
+                op_id="reg-tr-veh",
+                command_type="plan.transit.select_option",
+                entity_id=plan_id,
+                base_version=5,
+                now=now,
+                payload={"transit_key": tr_key, "selected_option_id": "opt-veh"},
+            )
+            assert r_tr_veh.status_code == 200
+            b_veh = next(
+                e["snapshot"]
+                for e in r_tr_veh.json()["affected_entities"]
+                if e["entity_type"] == "trip_budget"
+            )
+            assert b_veh["current_forecast_total_minor"] == "310"
+
+            # --- P2 #1: Persist resolved temporal events (EARLIER 05:30Z vs LATER 06:30Z) ---
+            res_earlier = {f"transit:{tr_key}": {"ambiguous_policy": "EARLIER"}}
+            p_ear = (
+                await client.post(
+                    f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-11-01", "resolutions": res_earlier},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert p_ear["can_apply_directly"] is True
+            r_mat_ear = await _post_cmd(
+                client,
+                tok,
+                op_id="reg-mat-earlier",
+                command_type="plan.dates.materialize",
+                entity_id=plan_id,
+                base_version=6,
+                now=now,
+                payload={
+                    "trip_start_date": "2026-11-01",
+                    "rule_set_version": p_ear["rule_set_version"],
+                    "preview_input_hash": p_ear["preview_input_hash"],
+                    "preview_token": p_ear["preview_token"],
+                    "resolutions": res_earlier,
+                },
+            )
+            assert r_mat_ear.status_code == 200
+
+            # Verify GET /plan & GET /sync/snapshot expose EARLIER (05:30Z, fold=0, -14400, tzdb).
+            plan_ear = (
+                await client.get(
+                    f"/api/v1/trips/{trip_id}/plan",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            ev_ear = next(
+                ev for ev in plan_ear["materialized_events"] if ev["item_id"] == f"transit:{tr_key}"
+            )
+            assert ev_ear["time_basis"] == "FIXED_INSTANT"
+            assert ev_ear["utc_instant"] == "2026-11-01T05:30:00Z"
+            assert ev_ear["offset_at_confirmation_seconds"] == -14400
+            assert ev_ear["fold"] == 0
+            assert ev_ear["disambiguation"] == "EARLIER"
+            assert ev_ear["tzdb_version"]
+
+            snap_ear = (
+                await client.get(
+                    "/api/v1/sync/snapshot?protocol_version=2",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            snap_ev_ear = next(
+                ev
+                for ev in snap_ear["trip_plans"][0]["materialized_events"]
+                if ev["item_id"] == f"transit:{tr_key}"
+            )
+            assert snap_ev_ear == ev_ear
+
+            # Fresh preview with NO resolutions MUST NOT re-prompt; resolves directly to 05:30Z!
+            p_fresh_ear = (
+                await client.post(
+                    f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-11-01"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert p_fresh_ear["can_apply_directly"] is True
+            assert p_fresh_ear["unresolved_dst_item_ids"] == []
+            fresh_tr_ear = next(
+                it for it in p_fresh_ear["items"] if it["item_id"] == f"transit:{tr_key}"
+            )
+            assert fresh_tr_ear["resolved_utc_instant"] == "2026-11-01T05:30:00Z"
+
+            # Explicit switch to LATER persists DISTINCT schedule data (06:30Z, fold=1, -18000)!
+            res_later = {f"transit:{tr_key}": {"ambiguous_policy": "LATER"}}
+            p_lat = (
+                await client.post(
+                    f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-11-01", "resolutions": res_later},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            mat_later_payload = {
+                "trip_start_date": "2026-11-01",
+                "rule_set_version": p_lat["rule_set_version"],
+                "preview_input_hash": p_lat["preview_input_hash"],
+                "preview_token": p_lat["preview_token"],
+                "resolutions": res_later,
+            }
+            r_mat_lat = await _post_cmd(
+                client,
+                tok,
+                op_id="reg-mat-later",
+                command_type="plan.dates.materialize",
+                entity_id=plan_id,
+                base_version=7,
+                now=now,
+                payload=mat_later_payload,
+            )
+            assert r_mat_lat.status_code == 200
+            plan_lat = (
+                await client.get(
+                    f"/api/v1/trips/{trip_id}/plan",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            ev_lat = next(
+                ev for ev in plan_lat["materialized_events"] if ev["item_id"] == f"transit:{tr_key}"
+            )
+            assert ev_lat["utc_instant"] == "2026-11-01T06:30:00Z"
+            assert ev_lat["offset_at_confirmation_seconds"] == -18000
+            assert ev_lat["fold"] == 1
+            assert ev_lat["disambiguation"] == "LATER"
+            assert ev_lat != ev_ear
+
+            # Fresh preview with NO resolutions now resolves directly to 06:30Z!
+            p_fresh_lat = (
+                await client.post(
+                    f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-11-01"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert p_fresh_lat["can_apply_directly"] is True
+            fresh_tr_lat = next(
+                it for it in p_fresh_lat["items"] if it["item_id"] == f"transit:{tr_key}"
+            )
+            assert fresh_tr_lat["resolved_utc_instant"] == "2026-11-01T06:30:00Z"
+
+            # --- P2 #4: HAN(synth 100) -> HUE(50) -> HAN(explicit 200) -> merge = 300! ---
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mrg-t",
+                    command_type="trip.create",
+                    entity_id=trip_merge_id,
+                    now=now,
+                    payload={
+                        "title": "Merge Forecast Repro",
+                        "destination_summary": "HAN-HUE-HAN",
+                        "base_currency": "USD",
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mrg-r",
+                    command_type="route.create",
+                    entity_id=route_merge_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_merge_id),
+                        "title": "HAN-HUE-HAN Mixed",
+                        "total_days": 6,
+                        "expected_travelers": 1,
+                        "start_boundary": {
+                            "location_code": "SGN",
+                            "country_code": "VN",
+                            "timezone": "Asia/Ho_Chi_Minh",
+                        },
+                        "end_boundary": {
+                            "location_code": "SGN",
+                            "country_code": "VN",
+                            "timezone": "Asia/Ho_Chi_Minh",
+                        },
+                        "day_budget_contexts": [
+                            [1, "s-han-1"],
+                            [2, "s-han-1"],
+                            [3, "s-hue"],
+                            [4, "s-hue"],
+                            [5, "s-han-2"],
+                            [6, "s-han-2"],
+                        ],
+                        "main_stops": [
+                            {
+                                "stop_key": "s-han-1",
+                                "city_code": "HAN",
+                                "country_code": "VN",
+                                "timezone": "Asia/Ho_Chi_Minh",
+                                "nights": 2,
+                                "estimated_minor": "100",
+                            },
+                            {
+                                "stop_key": "s-hue",
+                                "city_code": "HUI",
+                                "country_code": "VN",
+                                "timezone": "Asia/Ho_Chi_Minh",
+                                "nights": 1,
+                                "estimated_minor": "50",
+                            },
+                            {
+                                "stop_key": "s-han-2",
+                                "city_code": "HAN",
+                                "country_code": "VN",
+                                "timezone": "Asia/Ho_Chi_Minh",
+                                "nights": 2,
+                                "estimated_minor": "200",
+                            },
+                        ],
+                        "transits": [
+                            {
+                                "transit_key": "tr-1",
+                                "from_stop_key": "s-han-1",
+                                "to_stop_key": "s-hue",
+                                "status": "SPECIFIED",
+                                "estimated_minor": "0",
+                                "estimated_duration_minutes": 60,
+                            },
+                            {
+                                "transit_key": "tr-2",
+                                "from_stop_key": "s-hue",
+                                "to_stop_key": "s-han-2",
+                                "status": "SPECIFIED",
+                                "estimated_minor": "0",
+                                "estimated_duration_minutes": 60,
+                            },
+                        ],
+                    },
+                )
+            ).status_code == 201
+            # Add explicit lodging cost line 200 on s-han-2!
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="mrg-cl",
+                    command_type="route.cost_line.upsert",
+                    entity_id=route_merge_id,
+                    base_version=1,
+                    now=now,
+                    payload={
+                        "line_key": "cl-han2-lodging",
+                        "level": "DESTINATION_MAIN_STOP",
+                        "source_ref_id": "s-han-2",
+                        "category": "LODGING",
+                        "unit_basis": "GROUP_FLAT",
+                        "unit_amount_minor": "200",
+                        "unit_currency": "USD",
+                        "fx_snapshot": {
+                            "snapshot_key": "fx-usd-id",
+                            "base_currency": "USD",
+                            "quote_currency": "USD",
+                            "rate": "1",
+                            "source_type": "MANUAL_OVERRIDE",
+                            "source_ref": "identity",
+                            "observed_at_utc": now.isoformat(),
+                        },
+                    },
+                )
+            ).status_code == 200
+            r_mrg_fin = await _post_cmd(
+                client,
+                tok,
+                op_id="mrg-fin",
+                command_type="trip.finalize_route",
+                entity_id=trip_merge_id,
+                base_version=1,
+                now=now,
+                payload={
+                    "candidate_route_id": str(route_merge_id),
+                    "plan_id": str(plan_merge_id),
+                    "budget_id": str(budget_merge_id),
+                },
+            )
+            assert r_mrg_fin.status_code == 200, r_mrg_fin.text
+            mrg_plan = next(
+                e["snapshot"]
+                for e in r_mrg_fin.json()["affected_entities"]
+                if e["entity_type"] == "trip_plan"
+            )
+            leg_hue = mrg_plan["legs"][1]["leg_key"]
+            tr_m1, tr_m2 = [t["transit_key"] for t in mrg_plan["inter_leg_transits"]]
+
+            rm_hue_cmd = {"type": "RemoveTripLeg", "leg_key": leg_hue}
+            p_rm_hue = (
+                await client.post(
+                    f"/api/v1/trips/{trip_merge_id}/structure/preview",
+                    json={"command": rm_hue_cmd},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            rm_hue_payload = {
+                "command": rm_hue_cmd,
+                "rule_set_version": p_rm_hue["rule_set_version"],
+                "preview_input_hash": p_rm_hue["preview_input_hash"],
+                "preview_token": p_rm_hue["preview_token"],
+                "decisions": {
+                    "transit_data_actions": {
+                        tr_m1: "DISCARD_WITH_CONFIRMATION",
+                        tr_m2: "DISCARD_WITH_CONFIRMATION",
+                    },
+                    "confirm_adjacent_city_merge": True,
+                },
+            }
+            r_rm_hue = await _post_cmd(
+                client,
+                tok,
+                op_id="mrg-rm-hue",
+                command_type="plan.structure.apply",
+                entity_id=plan_merge_id,
+                base_version=1,
+                now=now,
+                payload=rm_hue_payload,
+            )
+            assert r_rm_hue.status_code == 200, r_rm_hue.text
+            mrg_budget = next(
+                e["snapshot"]
+                for e in r_rm_hue.json()["affected_entities"]
+                if e["entity_type"] == "trip_budget"
+            )
+            # MUST be 100 (synthetic) + 200 (explicit) = 300, NEVER double-counted 500!
+            assert mrg_budget["current_forecast_total_minor"] == "300"
+
+            # Symmetric merge check: HAN(explicit 100) -> HUE(50) -> HAN(synthetic 200) -> 300
+            # across BOTH CandidateRoute and TripPlan structural merges!
+            trip_sym_id = uuid4()
+            route_sym_id = uuid4()
+            route_sym_plan_id = uuid4()
+            plan_sym_id = uuid4()
+            budget_sym_id = uuid4()
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="sym-trip",
+                    command_type="trip.create",
+                    entity_id=trip_sym_id,
+                    now=now,
+                    payload={
+                        "title": "Symmetric Merge Test",
+                        "destination_summary": "Vietnam",
+                        "expected_travelers": 1,
+                    },
+                )
+            ).status_code == 201
+            sym_route_payload = {
+                "trip_id": str(trip_sym_id),
+                "title": "HAN explicit - HUE - HAN synth",
+                "total_days": 6,
+                "expected_travelers": 1,
+                "start_boundary": {
+                    "location_code": "SGN",
+                    "country_code": "VN",
+                    "timezone": "Asia/Ho_Chi_Minh",
+                },
+                "end_boundary": {
+                    "location_code": "SGN",
+                    "country_code": "VN",
+                    "timezone": "Asia/Ho_Chi_Minh",
+                },
+                "day_budget_contexts": [
+                    [1, "s-han-1"],
+                    [2, "s-han-1"],
+                    [3, "s-hue"],
+                    [4, "s-hue"],
+                    [5, "s-han-2"],
+                    [6, "s-han-2"],
+                ],
+                "main_stops": [
+                    {
+                        "stop_key": "s-han-1",
+                        "city_code": "HAN",
+                        "country_code": "VN",
+                        "timezone": "Asia/Ho_Chi_Minh",
+                        "nights": 2,
+                        "estimated_minor": "100",
+                    },
+                    {
+                        "stop_key": "s-hue",
+                        "city_code": "HUI",
+                        "country_code": "VN",
+                        "timezone": "Asia/Ho_Chi_Minh",
+                        "nights": 1,
+                        "estimated_minor": "50",
+                    },
+                    {
+                        "stop_key": "s-han-2",
+                        "city_code": "HAN",
+                        "country_code": "VN",
+                        "timezone": "Asia/Ho_Chi_Minh",
+                        "nights": 2,
+                        "estimated_minor": "200",
+                    },
+                ],
+                "transits": [
+                    {
+                        "transit_key": "tr-1",
+                        "from_stop_key": "s-han-1",
+                        "to_stop_key": "s-hue",
+                        "status": "SPECIFIED",
+                        "estimated_minor": "0",
+                        "estimated_duration_minutes": 60,
+                    },
+                    {
+                        "transit_key": "tr-2",
+                        "from_stop_key": "s-hue",
+                        "to_stop_key": "s-han-2",
+                        "status": "SPECIFIED",
+                        "estimated_minor": "0",
+                        "estimated_duration_minutes": 60,
+                    },
+                ],
+                "cost_lines": [
+                    {
+                        "line_key": "cl-han1-lodging",
+                        "level": "DESTINATION_MAIN_STOP",
+                        "source_ref_id": "s-han-1",
+                        "category": "LODGING",
+                        "unit_basis": "GROUP_FLAT",
+                        "unit_amount_minor": "100",
+                        "unit_currency": "USD",
+                        "fx_snapshot": {
+                            "snapshot_key": "fx-usd-id-sym",
+                            "base_currency": "USD",
+                            "quote_currency": "USD",
+                            "rate": "1",
+                            "source_type": "MANUAL_OVERRIDE",
+                            "source_ref": "identity",
+                            "observed_at_utc": now.isoformat(),
+                        },
+                    }
+                ],
+            }
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="sym-route-1",
+                    command_type="route.create",
+                    entity_id=route_sym_id,
+                    now=now,
+                    payload=sym_route_payload,
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="sym-route-2",
+                    command_type="route.create",
+                    entity_id=route_sym_plan_id,
+                    now=now,
+                    payload=dict(sym_route_payload, title="Copy for TripPlan merge"),
+                )
+            ).status_code == 201
+
+            # 4a. CandidateRoute structural remove HUE -> HAN(explicit 100) + HAN(synth 200) = 300!
+            cand_rm_hue_cmd = {"type": "CandidateRemoveStop", "stop_key": "s-hue"}
+            p_cand_rm = (
+                await client.post(
+                    f"/api/v1/trips/{trip_sym_id}/routes/{route_sym_id}/structure/preview",
+                    json={"command": cand_rm_hue_cmd},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            r_cand_rm = await _post_cmd(
+                client,
+                tok,
+                op_id="sym-cand-rm-hue",
+                command_type="route.structure.apply",
+                entity_id=route_sym_id,
+                base_version=1,
+                now=now,
+                payload={
+                    "command": cand_rm_hue_cmd,
+                    "rule_set_version": p_cand_rm["rule_set_version"],
+                    "preview_input_hash": p_cand_rm["preview_input_hash"],
+                    "preview_token": p_cand_rm["preview_token"],
+                    "decisions": {
+                        "transit_data_actions": {
+                            "tr-1": "DISCARD_WITH_CONFIRMATION",
+                            "tr-2": "DISCARD_WITH_CONFIRMATION",
+                        },
+                        "confirm_adjacent_city_merge": True,
+                    },
+                },
+            )
+            assert r_cand_rm.status_code == 200, r_cand_rm.text
+            r_sym_routes = await client.get(
+                f"/api/v1/trips/{trip_sym_id}/routes",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            merged_route_dto = next(
+                r for r in r_sym_routes.json()["items"] if r["id"] == str(route_sym_id)
+            )
+            assert merged_route_dto["cost_rollup"]["group_total_minor"] == "300"
+
+            # 4b. TripPlan structural remove HUE -> HAN(explicit 100) + HAN(synth 200) = 300!
+            r_sym_fin = await _post_cmd(
+                client,
+                tok,
+                op_id="sym-fin",
+                command_type="trip.finalize_route",
+                entity_id=trip_sym_id,
+                base_version=1,
+                now=now,
+                payload={
+                    "candidate_route_id": str(route_sym_plan_id),
+                    "plan_id": str(plan_sym_id),
+                    "budget_id": str(budget_sym_id),
+                },
+            )
+            assert r_sym_fin.status_code == 200, r_sym_fin.text
+            sym_plan_dto = next(
+                e["snapshot"]
+                for e in r_sym_fin.json()["affected_entities"]
+                if e["entity_type"] == "trip_plan"
+            )
+            sym_hue_leg = sym_plan_dto["legs"][1]["leg_key"]
+            sym_tr1, sym_tr2 = [t["transit_key"] for t in sym_plan_dto["inter_leg_transits"]]
+            sym_rm_cmd = {"type": "RemoveTripLeg", "leg_key": sym_hue_leg}
+            p_sym_rm = (
+                await client.post(
+                    f"/api/v1/trips/{trip_sym_id}/structure/preview",
+                    json={"command": sym_rm_cmd},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            r_sym_rm = await _post_cmd(
+                client,
+                tok,
+                op_id="sym-plan-rm-hue",
+                command_type="plan.structure.apply",
+                entity_id=plan_sym_id,
+                base_version=1,
+                now=now,
+                payload={
+                    "command": sym_rm_cmd,
+                    "rule_set_version": p_sym_rm["rule_set_version"],
+                    "preview_input_hash": p_sym_rm["preview_input_hash"],
+                    "preview_token": p_sym_rm["preview_token"],
+                    "decisions": {
+                        "transit_data_actions": {
+                            sym_tr1: "DISCARD_WITH_CONFIRMATION",
+                            sym_tr2: "DISCARD_WITH_CONFIRMATION",
+                        },
+                        "confirm_adjacent_city_merge": True,
+                    },
+                },
+            )
+            assert r_sym_rm.status_code == 200, r_sym_rm.text
+            sym_budget = next(
+                e["snapshot"]
+                for e in r_sym_rm.json()["affected_entities"]
+                if e["entity_type"] == "trip_budget"
+            )
+            assert sym_budget["current_forecast_total_minor"] == "300"
+
+        # --- P2 #2: Server upgrades route-rules/v1->v2 and time-rules/v1->v2! ---
+        (
+            _,
+            _,
+            _,
+            acc_v2,
+            trp_v2,
+            sync_v2,
+            exp_v2,
+            itin_v2,
+            fin_v2,
+        ) = _build_services(
+            clock,
+            preview_signer=signer,
+            route_rule_set_version="route-rules/v2",
+            time_rule_set_version="time-rules/v2",
+            existing_accounts_store=accounts_store,
+            existing_sync_store=sync_store,
+        )
+        app_v2 = create_app(
+            settings,
+            clock=clock,
+            accounts_service=acc_v2,
+            trips_service=trp_v2,
+            sync_service=sync_v2,
+            exploration_service=exp_v2,
+            itinerary_service=itin_v2,
+            finance_service=fin_v2,
+        )
+        async with (
+            app_v2.router.lifespan_context(app_v2),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app_v2),
+                base_url="http://testserver",
+            ) as client_v2,
+        ):
+            # 2a. Already-committed plan.structure.apply under route-rules/v1 replays 200!
+            r_rep_struct = await _post_cmd(
+                client_v2,
+                tok,
+                op_id="mrg-rm-hue",
+                command_type="plan.structure.apply",
+                entity_id=plan_merge_id,
+                base_version=1,
+                now=now,
+                payload=rm_hue_payload,
+            )
+            assert r_rep_struct.status_code == 200, r_rep_struct.text
+            assert r_rep_struct.json()["replayed"] is True
+            assert r_rep_struct.json()["version"] == 2
+
+            # 2b. Already-committed plan.dates.materialize under time-rules/v1 replays 200!
+            r_rep_mat = await _post_cmd(
+                client_v2,
+                tok,
+                op_id="reg-mat-later",
+                command_type="plan.dates.materialize",
+                entity_id=plan_id,
+                base_version=7,
+                now=now,
+                payload=mat_later_payload,
+            )
+            assert r_rep_mat.status_code == 200, r_rep_mat.text
+            assert r_rep_mat.json()["replayed"] is True
+
+            # 2c. Brand-new uncommitted stale v1 intent STILL gets 409 REPREVIEW_REQUIRED!
+            r_stale_new = await _post_cmd(
+                client_v2,
+                tok,
+                op_id="reg-uncommitted-v1",
+                command_type="plan.dates.materialize",
+                entity_id=plan_id,
+                base_version=8,
+                now=now,
+                payload=mat_later_payload,
+            )
+            assert r_stale_new.status_code == 409
+            assert r_stale_new.json()["code"] == "REPREVIEW_REQUIRED"
+            assert r_stale_new.json()["blocking_reasons"] == [
+                "REPREVIEW_REQUIRED_RULE_SET_UPGRADED"
+            ]
+
+            # 2d. Tampering with committed op_id's rule_set_version STILL gets IDEMPOTENCY_MISMATCH!
+            tampered_payload = dict(rm_hue_payload, rule_set_version="route-rules/v2")
+            r_tamper = await _post_cmd(
+                client_v2,
+                tok,
+                op_id="mrg-rm-hue",
+                command_type="plan.structure.apply",
+                entity_id=plan_merge_id,
+                base_version=1,
+                now=now,
+                payload=tampered_payload,
+            )
+            assert r_tamper.status_code == 409
+            assert r_tamper.json()["code"] == "IDEMPOTENCY_MISMATCH"

@@ -37,6 +37,8 @@ from travel_partner.modules.itinerary.domain.records import (
     StoredTripPlan,
     bookings_from_json,
     bookings_to_json,
+    materialized_events_from_json,
+    materialized_events_to_json,
     schedule_items_from_json,
     schedule_items_to_json,
 )
@@ -248,6 +250,9 @@ class SqlAlchemyItineraryRepository:
                     boundary_transits=tuple(boundaries_by_plan.get(m.id, ())),
                     day_trips=tuple(dts_by_plan.get(m.id, ())),
                     needs_review=tuple(nr_by_plan.get(m.id, ())),
+                    materialized_events=materialized_events_from_json(
+                        list(m.materialized_events_json)
+                    ),
                 )
             )
         return result
@@ -306,6 +311,7 @@ class SqlAlchemyItineraryRepository:
                     wishlist_place_ids_json=list(plan.wishlist_place_ids),
                     bookings_json=bookings_to_json(plan.bookings),
                     schedule_items_json=schedule_items_to_json(plan.schedule_items),
+                    materialized_events_json=materialized_events_to_json(plan.materialized_events),
                     source_candidate_route_id=plan.source_candidate_route_id,
                     created_at=plan.created_at,
                     updated_at=plan.updated_at,
@@ -332,6 +338,7 @@ class SqlAlchemyItineraryRepository:
                     wishlist_place_ids_json=list(plan.wishlist_place_ids),
                     bookings_json=bookings_to_json(plan.bookings),
                     schedule_items_json=schedule_items_to_json(plan.schedule_items),
+                    materialized_events_json=materialized_events_to_json(plan.materialized_events),
                     source_candidate_route_id=plan.source_candidate_route_id,
                     updated_at=plan.updated_at,
                 )

@@ -92,6 +92,8 @@ class PreviewTokenSigner:
 
     def verify(self, token: str) -> PreviewTokenClaims | None:
         """Verify HMAC signature and decode strict claims; return None on any mismatch."""
+        if not token or not token.isascii():
+            return None
         parts = token.split(".")
         if len(parts) != 3 or parts[0] != _ENVELOPE_VERSION:
             return None
@@ -99,7 +101,10 @@ class PreviewTokenSigner:
         provided_mac = _b64url_decode(encoded_mac)
         if provided_mac is None or len(provided_mac) != 32:
             return None
-        signing_input = f"{_ENVELOPE_VERSION}.{encoded_payload}".encode("ascii")
+        try:
+            signing_input = f"{_ENVELOPE_VERSION}.{encoded_payload}".encode("ascii")
+        except UnicodeEncodeError:
+            return None
         expected_mac = hmac.new(self._secret_key, signing_input, hashlib.sha256).digest()
         if not hmac.compare_digest(provided_mac, expected_mac):
             return None

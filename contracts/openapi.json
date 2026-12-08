@@ -3119,6 +3119,14 @@
             "title": "Legs",
             "type": "array"
           },
+          "materialized_events": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Materialized Events",
+            "type": "array"
+          },
           "needs_review": {
             "items": {
               "additionalProperties": true,
