@@ -223,10 +223,26 @@ async def test_b7_fault_proxy_end_to_end_against_real_fastapi_and_postgres_17(
                     assert r_fin.json()["code"] == "PROXY_INJECTED_LOST_ACK"
                     assert proxy_state.filler_changes_seeded == 48
                     assert proxy_state.finalize_committed is True
+                    assert proxy_state.auto_armed_pull_barrier is True
+                    assert proxy_state.phase == "HOLD_PAGE_2"
+                    assert phase_file.read_text(encoding="utf-8").strip() == "HOLD_PAGE_2"
 
-                    # Phase 2: HOLD_PAGE_2 -> Page 1 (limit=50) ends on trip_plan (#50) with
-                    # has_more=true; Page 2 returns 503 leaving trip_budget (#51) unpulled.
-                    phase_file.write_text("HOLD_PAGE_2\n", encoding="utf-8")
+                    # Automatic client retry BEFORE any manual operator phase switch:
+                    # Push retry is held (503), Page 1 (limit=50) ends on trip_plan (#50) with
+                    # has_more=true, and Page 2 is immediately blocked with 503.
+                    r_early_push = await _post_cmd(
+                        client,
+                        tok,
+                        op_id=finalize_op_id,
+                        command_type="trip.finalize_route",
+                        entity_id=trip_id,
+                        base_version=1,
+                        now=now,
+                        payload=finalize_payload,
+                    )
+                    assert r_early_push.status_code == 503
+                    assert r_early_push.json()["code"] == "PROXY_INJECTED_LOST_ACK"
+
                     r_p1 = await client.get(
                         f"/api/v1/sync/changes?protocol_version=2&cursor={c0_cursor}&limit=50",
                         headers=auth_headers,
@@ -246,6 +262,15 @@ async def test_b7_fault_proxy_end_to_end_against_real_fastapi_and_postgres_17(
                     )
                     assert r_p2.status_code == 503
                     assert r_p2.json()["code"] == "PROXY_INJECTED_PAGE2_HOLD"
+
+                    # Redundant manual switch to HOLD_PAGE_2 keeps Page 2 barrier locked.
+                    phase_file.write_text("HOLD_PAGE_2\n", encoding="utf-8")
+                    r_p2_retry = await client.get(
+                        f"/api/v1/sync/changes?protocol_version=2&cursor={p1_next_cursor}&limit=50",
+                        headers=auth_headers,
+                    )
+                    assert r_p2_retry.status_code == 503
+                    assert r_p2_retry.json()["code"] == "PROXY_INJECTED_PAGE2_HOLD"
 
                     # Advance watermark strictly past Page 1 cursor (to change #51 trip_budget).
                     async with mig_engine.begin() as conn:

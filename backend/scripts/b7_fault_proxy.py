@@ -10,11 +10,14 @@ Supports four deterministic phases (controlled via `--phase-file` or `POST /_pro
     `POST /api/v1/sync/commands` with `command_type == "trip.finalize_route"`, first seed
     `filler_count` (default `48`) `sync_changes` rows on an auxiliary filler trip via upstream,
     then forward `trip.finalize_route` so upstream commits rows #49..#51 (`trip`, `trip_plan`,
-    `trip_budget`), and return HTTP `503` to simulate a lost ACK so the client retains the
-    pending operation while its stored cursor remains before the filler batch.
+    `trip_budget`), automatically arm `HOLD_PAGE_2` (updating `--phase-file` if configured so
+    automatic client retries cannot bypass the Page 1 / Page 2 barrier or replay the finalize
+    command before manual operator inspection), and return HTTP `503` to simulate a lost ACK.
   - `HOLD_PAGE_2`: pass the first `GET /api/v1/sync/changes` (`limit=50`, returning rows
-    #1..#50 with `has_more=true`), then return HTTP `503` on the second page request so
-    `pullOnce()` halts deterministically at the exact Page 1 / Page 2 split.
+    #1..#50 with `has_more=true`), return HTTP `503` on the second and subsequent page requests
+    so `pullOnce()` halts deterministically at the exact Page 1 / Page 2 split, and hold
+    `POST /api/v1/sync/commands` with HTTP `503` while `finalize_committed` is true so retries
+    cannot clear the pending finalize operation prematurely.
   - `ALLOW_410_AND_SNAPSHOT_HOLD_PUSH`: forward `GET /api/v1/sync/changes` (`410` then
     post-snapshot `200` catch-up) and `GET /api/v1/sync/snapshot` (`200`), while returning
     HTTP `503` on `POST /api/v1/sync/commands` to hold deferred replay deterministically.
@@ -104,6 +107,7 @@ class FaultProxyState:
     filler_changes_seeded: int = 0
     finalize_committed: bool = False
     finalize_operation_id: str | None = None
+    auto_armed_pull_barrier: bool = False
     page_pull_count_in_hold_phase: int = 0
     page1_next_cursor: str | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
@@ -165,6 +169,7 @@ class FaultProxyState:
             "filler_changes_seeded": self.filler_changes_seeded,
             "finalize_committed": self.finalize_committed,
             "finalize_operation_id": self.finalize_operation_id,
+            "auto_armed_pull_barrier": self.auto_armed_pull_barrier,
             "page_pull_count_in_hold_phase": self.page_pull_count_in_hold_phase,
             "page1_next_cursor": self.page1_next_cursor,
             "events": list(self.events),
@@ -307,6 +312,7 @@ def create_fault_proxy_app(
             state.filler_changes_seeded = 0
             state.finalize_committed = False
             state.finalize_operation_id = None
+            state.auto_armed_pull_barrier = False
             state.page_pull_count_in_hold_phase = 0
             state.page1_next_cursor = None
             state.events.clear()
@@ -431,21 +437,52 @@ def create_fault_proxy_app(
                     state.finalize_committed = True
                     op_id = parsed_body.get("operation_id")
                     state.finalize_operation_id = str(op_id) if op_id is not None else None
+                    # Immediately arm the Page 1 / Page 2 pull & push barrier so automatic
+                    # client retries after the 503 cannot consume all 51 changes or clear
+                    # the pending finalize op before the operator inspects SQL.
+                    state.set_phase("HOLD_PAGE_2", persist_file=True)
+                    state.auto_armed_pull_barrier = True
                     state.record_event(
                         method=method,
                         path=rel_path,
                         upstream_status=upstream_resp.status_code,
                         client_status=503,
-                        note=f"seeded_{state.filler_changes_seeded}_and_dropped_finalize_ack",
+                        note=(
+                            f"seeded_{state.filler_changes_seeded}_and_dropped_finalize_ack_"
+                            "armed_hold_page_2"
+                        ),
                     )
                     return _problem_503(
                         "PROXY_INJECTED_LOST_ACK",
                         "Upstream committed finalize after filler seeding; ACK intentionally "
-                        "dropped by b7_fault_proxy.",
+                        "dropped and HOLD_PAGE_2 barrier automatically armed by b7_fault_proxy.",
                     )
 
-            # Phase: HOLD_PAGE_2
-            if phase == "HOLD_PAGE_2" and method == "GET" and rel_path == "/api/v1/sync/changes":
+            # Pull & push barrier: active in HOLD_PAGE_2 and also defensively whenever
+            # finalize_committed is already true in SEED_AND_DROP_FINALIZE_ACK.
+            in_pull_barrier = phase == "HOLD_PAGE_2" or (
+                phase == "SEED_AND_DROP_FINALIZE_ACK" and state.finalize_committed
+            )
+            if (
+                in_pull_barrier
+                and state.finalize_committed
+                and method == "POST"
+                and rel_path == "/api/v1/sync/commands"
+            ):
+                state.record_event(
+                    method=method,
+                    path=rel_path,
+                    upstream_status=None,
+                    client_status=503,
+                    note="held_push_while_pull_barrier_active",
+                )
+                return _problem_503(
+                    "PROXY_INJECTED_LOST_ACK",
+                    "Push intentionally held while Category 5 pull barrier is active.",
+                )
+
+            # Phase: HOLD_PAGE_2 (or post-drop SEED_AND_DROP_FINALIZE_ACK barrier)
+            if in_pull_barrier and method == "GET" and rel_path == "/api/v1/sync/changes":
                 state.page_pull_count_in_hold_phase += 1
                 if state.page_pull_count_in_hold_phase >= 2:
                     state.record_event(

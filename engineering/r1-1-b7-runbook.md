@@ -234,8 +234,8 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
      Verify proxy health and current phase via `Invoke-RestMethod http://127.0.0.1:8000/_proxy/state`.
   3. Supported deterministic phases (switch via `Set-Content .local\r1-1-b7-e2e\proxy_phase.txt "<PHASE>"` or `Invoke-RestMethod -Method Post http://127.0.0.1:8000/_proxy/phase -ContentType application/json -Body '{"phase":"<PHASE>"}'`):
      - `PASSTHROUGH`: forwards every request unmodified to upstream FastAPI (`127.0.0.1:8010`).
-     - `SEED_AND_DROP_FINALIZE_ACK`: passes initial empty `GET /api/v1/sync/changes`, then upon receiving `POST /api/v1/sync/commands` for `trip.finalize_route`: (a) commits **`48` filler `sync_changes` rows** on an auxiliary trip (`B7 Page Boundary Filler`: `1` `trip.create` + `47` `trip.update` calls via `127.0.0.1:8010` using the caller's Bearer token), (b) forwards `trip.finalize_route` to `127.0.0.1:8010` (committing rows **#49 `trip`**, **#50 `trip_plan` rev 1**, and **#51 `trip_budget` v1** in one `xid8` transaction), and (c) returns HTTP `503` (`PROXY_INJECTED_LOST_ACK`) so `trip.finalize_route` remains `PENDING` on-device while the phone's cursor remains at `C0`.
-     - `HOLD_PAGE_2`: passes the **first** `GET /api/v1/sync/changes` (`limit=50`, returning rows #1..#50 with `has_more = true`), then returns HTTP `503` (`PROXY_INJECTED_PAGE2_HOLD`) on the **second** `GET /api/v1/sync/changes` (Page 2), halting `pullOnce()` cleanly at the exact Page 1 / Page 2 split before `trip_budget` (#51) or `pushPending()` runs.
+     - `SEED_AND_DROP_FINALIZE_ACK`: passes initial empty `GET /api/v1/sync/changes`, then upon receiving `POST /api/v1/sync/commands` for `trip.finalize_route`: (a) commits **`48` filler `sync_changes` rows** on an auxiliary trip (`B7 Page Boundary Filler`: `1` `trip.create` + `47` `trip.update` calls via `127.0.0.1:8010` using the caller's Bearer token), (b) forwards `trip.finalize_route` to `127.0.0.1:8010` (committing rows **#49 `trip`**, **#50 `trip_plan` rev 1**, and **#51 `trip_budget` v1** in one `xid8` transaction), (c) **immediately auto-arms `HOLD_PAGE_2`** (updating `--phase-file` so any automatic mobile retry cannot consume all 51 changes or clear the pending finalize op while the operator inspects SQL), and (d) returns HTTP `503` (`PROXY_INJECTED_LOST_ACK`).
+     - `HOLD_PAGE_2`: passes the **first** `GET /api/v1/sync/changes` (`limit=50`, returning rows #1..#50 with `has_more = true`), returns HTTP `503` (`PROXY_INJECTED_PAGE2_HOLD`) on the **second** and subsequent `GET /api/v1/sync/changes` (Page 2), and holds `POST /api/v1/sync/commands` with HTTP `503` (`PROXY_INJECTED_LOST_ACK`) while `finalize_committed` is true so `pullOnce()` halts cleanly at the exact Page 1 / Page 2 split before `trip_budget` (#51) or `pushPending()` completes.
      - `ALLOW_410_AND_SNAPSHOT_HOLD_PUSH`: forwards `GET /api/v1/sync/changes` (`410` then post-snapshot `200` catch-up `changes: []`) and `GET /api/v1/sync/snapshot` (`200`), while returning HTTP `503` (`PROXY_INJECTED_DEFERRED_REPLAY_HOLD`) for `POST /api/v1/sync/commands` so deferred replay is held deterministically.
 - **Procedure**:
   1. Start with `Japan Autumn Loop` synced at cursor `C0` (`EXPLORING`, Candidate Route A ready to finalize, `0` unpulled server changes). Record `C0` from Diagnostics or `sync_changes` max `(commit_xid, change_seq)`.
@@ -244,7 +244,7 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
      ```powershell
      Invoke-RestMethod http://127.0.0.1:8000/_proxy/state | ConvertTo-Json -Depth 4
      ```
-     Confirm `filler_changes_seeded == 48` and `finalize_committed == true`, then verify in PostgreSQL:
+     Confirm `filler_changes_seeded == 48`, `finalize_committed == true`, `auto_armed_pull_barrier == true`, and `phase == "HOLD_PAGE_2"` (automatically armed to prevent background client retries from pulling Page 2 during inspection), then verify in PostgreSQL:
      ```sql
      SELECT row_number() OVER (ORDER BY commit_xid, change_seq) AS pos,
             commit_xid::text, change_seq, entity_type, entity_version, origin_operation_id
@@ -253,7 +253,7 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
      ORDER BY commit_xid, change_seq;
      ```
      Confirm **51** rows exist with `pos = 49` (`trip`), `pos = 50` (`trip_plan`, `entity_version = 1`), and `pos = 51` (`trip_budget`, `entity_version = 1`). Record `(X50, S50)` from row `pos = 50` and `S51` from row `pos = 51`.
-  4. Switch phase: `Set-Content .local\r1-1-b7-e2e\proxy_phase.txt "HOLD_PAGE_2"` and tap **Sync now** on the phone -> verify `GET /_proxy/state` records `passed_page_1_sync_changes` (`200`, `page1_next_cursor = v2:<X50>:<S50>`) followed by `held_page_2_sync_changes` (`503`).
+  4. If the phone has not already automatically pulled Page 1, tap **Sync now** while the proxy is in `HOLD_PAGE_2` -> verify `GET /_proxy/state` records `passed_page_1_sync_changes` (`200`, `page1_next_cursor = v2:<X50>:<S50>`) followed by `held_page_2_sync_changes` (`503`).
   5. Advance `public.sync_watermarks` strictly past the Page 1 cursor `(X50, S50)` and strictly below `pg_snapshot_xmin(pg_current_snapshot())` as `tp_migrator` on isolated `travel_partner_test`:
      ```sql
      UPDATE public.sync_watermarks

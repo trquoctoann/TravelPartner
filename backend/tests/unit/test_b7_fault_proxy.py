@@ -101,6 +101,9 @@ async def test_b7_fault_proxy_deterministic_four_phase_sequence_and_cleanup(
         assert r_fin.json()["code"] == "PROXY_INJECTED_LOST_ACK"
         assert state.filler_changes_seeded == 4
         assert state.finalize_committed is True
+        assert state.auto_armed_pull_barrier is True
+        assert state.phase == "HOLD_PAGE_2"
+        assert phase_file.read_text(encoding="utf-8").strip() == "HOLD_PAGE_2"
         assert [c["command_type"] for c in upstream_commands] == [
             "trip.create",
             "trip.update",
@@ -111,14 +114,31 @@ async def test_b7_fault_proxy_deterministic_four_phase_sequence_and_cleanup(
         # Verify base_version sequence 1, 2, 3 on filler updates.
         assert [c["base_version"] for c in upstream_commands[1:4]] == [1, 2, 3]
 
-        # Phase 2: HOLD_PAGE_2 passes Page 1 and holds Page 2 with 503.
-        phase_file.write_text("HOLD_PAGE_2\n", encoding="utf-8")
+        # Automatic client retry BEFORE manual operator phase switch:
+        # 1) Retried finalize push stays held with 503 so pending op is never cleared early.
+        r_auto_push = await client.post(
+            "/api/v1/sync/commands",
+            json={
+                "operation_id": "op-fin-1",
+                "command_type": "trip.finalize_route",
+                "entity_id": "trip-1",
+            },
+            headers=headers,
+        )
+        assert r_auto_push.status_code == 503
+        assert r_auto_push.json()["code"] == "PROXY_INJECTED_LOST_ACK"
+        # 2) Incremental pull passes Page 1 and immediately blocks Page 2 with 503.
         r_p1 = await client.get("/api/v1/sync/changes?protocol_version=2&cursor=v2:0:0")
         assert r_p1.status_code == 200
         assert state.page1_next_cursor == "v2:100:50"
         r_p2 = await client.get("/api/v1/sync/changes?protocol_version=2&cursor=v2:100:50")
         assert r_p2.status_code == 503
         assert r_p2.json()["code"] == "PROXY_INJECTED_PAGE2_HOLD"
+        # Redundant manual write of HOLD_PAGE_2 keeps Page 2 locked.
+        phase_file.write_text("HOLD_PAGE_2\n", encoding="utf-8")
+        r_p2_again = await client.get("/api/v1/sync/changes?protocol_version=2&cursor=v2:100:50")
+        assert r_p2_again.status_code == 503
+        assert r_p2_again.json()["code"] == "PROXY_INJECTED_PAGE2_HOLD"
 
         # Phase 3: ALLOW_410_AND_SNAPSHOT_HOLD_PUSH passes 410 + snapshot and holds push replay.
         return_410_on_changes = True
