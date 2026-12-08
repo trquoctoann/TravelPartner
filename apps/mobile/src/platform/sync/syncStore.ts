@@ -401,6 +401,26 @@ CREATE TABLE IF NOT EXISTS local_structure_preimages (
 
 CREATE INDEX IF NOT EXISTS idx_local_preimages_entity
   ON local_structure_preimages (entity_type, entity_id);
+
+CREATE TABLE IF NOT EXISTS reconciled_pull_origins (
+  operation_id TEXT PRIMARY KEY NOT NULL,
+  scope_id TEXT NOT NULL,
+  reconciled_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reconciled_pull_origins_scope
+  ON reconciled_pull_origins (scope_id);
+`;
+
+const RECONCILED_PULL_ORIGINS_DDL = `
+CREATE TABLE IF NOT EXISTS reconciled_pull_origins (
+  operation_id TEXT PRIMARY KEY NOT NULL,
+  scope_id TEXT NOT NULL,
+  reconciled_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reconciled_pull_origins_scope
+  ON reconciled_pull_origins (scope_id);
 `;
 
 const LOCAL_SYNC_SCHEMA_V2_DDL = `
@@ -598,6 +618,7 @@ function splitSqlStatements(script: string): string[] {
 
 const LOCAL_SYNC_SCHEMA_V2_STATEMENTS = splitSqlStatements(LOCAL_SYNC_SCHEMA_V2_DDL);
 const MIGRATE_V1_TO_V2_STATEMENTS = splitSqlStatements(MIGRATE_V1_TO_V2_DDL);
+const RECONCILED_PULL_ORIGINS_STATEMENTS = splitSqlStatements(RECONCILED_PULL_ORIGINS_DDL);
 
 interface RawPendingRow {
   readonly seq: number;
@@ -917,6 +938,9 @@ export class SyncStore {
       const currentVersion = row?.user_version ?? 0;
 
       if (currentVersion === LOCAL_ACCOUNT_SCHEMA_VERSION) {
+        for (const stmt of RECONCILED_PULL_ORIGINS_STATEMENTS) {
+          await tx.runAsync(stmt);
+        }
         return LOCAL_ACCOUNT_SCHEMA_VERSION;
       }
 
@@ -2833,6 +2857,10 @@ export class SyncStore {
       "DELETE FROM local_structure_preimages WHERE scope_id = ?",
       params.scopeId
     );
+    await tx.runAsync(
+      "DELETE FROM reconciled_pull_origins WHERE scope_id = ?",
+      params.scopeId
+    );
     await tx.runAsync("DELETE FROM sync_conflicts WHERE scope_id = ?", params.scopeId);
     await tx.runAsync("DELETE FROM pending_operations WHERE scope_id = ?", params.scopeId);
   }
@@ -3066,7 +3094,8 @@ export class SyncStore {
           });
         }
 
-        // Pull-before-ACK reconciliation across single- and multi-entity commands.
+        // Pull-before-ACK reconciliation across single- and multi-entity commands, persisted
+        // across paginated pull responses and app restarts via `reconciled_pull_origins`.
         let matched = matchedOriginOpIds.has(ch.origin_operation_id);
         if (!matched) {
           const pendingMatch = await tx.getFirstAsync<{ operation_id: string }>(
@@ -3077,6 +3106,15 @@ export class SyncStore {
             matched = true;
             matchedOriginOpIds.add(ch.origin_operation_id);
             await tx.runAsync(
+              "INSERT INTO reconciled_pull_origins (operation_id, scope_id, reconciled_at) " +
+                "VALUES (?, ?, ?) " +
+                "ON CONFLICT(operation_id) DO UPDATE SET " +
+                "scope_id = excluded.scope_id, reconciled_at = excluded.reconciled_at",
+              ch.origin_operation_id,
+              ch.scope_id,
+              ch.occurred_at
+            );
+            await tx.runAsync(
               "DELETE FROM local_structure_preimages WHERE operation_id = ?",
               ch.origin_operation_id
             );
@@ -3084,11 +3122,28 @@ export class SyncStore {
               "DELETE FROM pending_operations WHERE operation_id = ?",
               ch.origin_operation_id
             );
+          } else {
+            const persistedMatch = await tx.getFirstAsync<{ operation_id: string }>(
+              "SELECT operation_id FROM reconciled_pull_origins WHERE operation_id = ?",
+              ch.origin_operation_id
+            );
+            if (persistedMatch) {
+              matched = true;
+              matchedOriginOpIds.add(ch.origin_operation_id);
+            }
           }
         }
         if (matched) {
           await this.rebaseNextPendingOpInTx(tx, ch.entity_type, ch.entity_id, ch.entity_version);
         }
+      }
+
+      if (matchedOriginOpIds.size > 0) {
+        await tx.runAsync(
+          "DELETE FROM reconciled_pull_origins WHERE rowid NOT IN (" +
+            "SELECT rowid FROM reconciled_pull_origins ORDER BY rowid DESC LIMIT 512" +
+            ")"
+        );
       }
 
       // 3. Advance domain cursor atomically with all applied changes.
@@ -3257,6 +3312,7 @@ export class SyncStore {
     const isV2 = snapshot.protocol_version >= 2;
     const newlyRevokedScopeIds = await this.db.withTransactionAsync(async (tx) => {
       await this.clearAllStagingTablesInTx(tx);
+      await tx.runAsync("DELETE FROM reconciled_pull_origins");
 
       // 1. Stage Trips + Trip Tombstones
       for (const itemDto of snapshot.items) {
@@ -3584,6 +3640,7 @@ export class SyncStore {
       }
 
       await this.clearAllStagingTablesInTx(tx);
+      await tx.runAsync("DELETE FROM reconciled_pull_origins");
 
       // 5. Advance cursors & protocol upgrade state atomically.
       await this.setMeta("cursor", snapshot.snapshot_cursor, tx);

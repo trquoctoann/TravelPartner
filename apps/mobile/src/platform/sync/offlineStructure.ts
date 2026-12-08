@@ -631,6 +631,7 @@ export function wireTripPlanToDomain(
     country_code: asString(dt.country_code),
     scheduled_day: asNullableInt(dt.scheduled_day),
     return_minute_of_day: asNullableInt(dt.return_minute_of_day),
+    place_ids: Array.isArray(dt.place_ids) ? dt.place_ids.map((p) => asString(p)) : [],
     estimated_minor: asMinorStrOrNull(dt.estimated_minor),
   }));
 
@@ -673,6 +674,362 @@ export function wireTripPlanToDomain(
   };
 }
 
+interface WireRelativeItemMeta {
+  readonly itemId: string;
+  readonly title: string;
+  readonly dayIndex: number;
+  readonly localTime: string | null;
+  readonly ianaTimezone: string;
+  readonly targetBasis: "FIXED_INSTANT" | "FIXED_LOCAL";
+  readonly durationMinutes: number;
+  readonly isHardBooking: boolean;
+}
+
+function formatMinuteToIsoTime(minute: number): string {
+  const clamped = Math.max(0, Math.min(1439, Math.trunc(minute)));
+  const hh = Math.floor(clamped / 60);
+  const mm = clamped % 60;
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:00`;
+}
+
+function compareCodePoint(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function buildRelativeItemsFromWirePlan(
+  wirePlan: Readonly<Record<string, unknown>>
+): Map<string, WireRelativeItemMeta> {
+  const rawLegs = Array.isArray(wirePlan.legs) ? wirePlan.legs.map(asRecord) : [];
+  const orderedLegs = [...rawLegs].sort((a, b) => asInt(a.position, 0) - asInt(b.position, 0));
+  const result = new Map<string, WireRelativeItemMeta>();
+  if (orderedLegs.length === 0) {
+    return result;
+  }
+
+  const legTz = new Map<string, string>();
+  for (const leg of orderedLegs) {
+    legTz.set(asString(leg.leg_key || leg.leg_id), asString(leg.timezone, "UTC"));
+  }
+  const defaultLegKey = asString(orderedLegs[0]!.leg_key || orderedLegs[0]!.leg_id);
+  const defaultTz = asString(orderedLegs[0]!.timezone, "UTC");
+
+  const rawDayTrips = Array.isArray(wirePlan.day_trips) ? wirePlan.day_trips.map(asRecord) : [];
+  const dtBaseLeg = new Map<string, string>();
+  for (const dt of rawDayTrips) {
+    dtBaseLeg.set(
+      asString(dt.day_trip_key || dt.day_trip_id),
+      asString(dt.base_leg_key || dt.base_leg_id)
+    );
+  }
+
+  const rawBookings = Array.isArray(wirePlan.bookings) ? wirePlan.bookings.map(asRecord) : [];
+  const activeHardTransits = new Set<string>();
+  const activeHardDayTrips = new Set<string>();
+  for (const bk of rawBookings) {
+    if (bk.status !== "ACTIVE" || bk.is_hard_booking !== true) continue;
+    if (bk.target_kind === "TRANSIT") activeHardTransits.add(asString(bk.target_id));
+    if (bk.target_kind === "DAY_TRIP") activeHardDayTrips.add(asString(bk.target_id));
+  }
+
+  const usedIds = new Set<string>();
+  const rawScheds = Array.isArray(wirePlan.schedule_items)
+    ? wirePlan.schedule_items.map(asRecord)
+    : [];
+  const sortedScheds = [...rawScheds].sort((a, b) =>
+    compareCodePoint(asString(a.item_id), asString(b.item_id))
+  );
+  for (const sched of sortedScheds) {
+    const dayIndex = asNullableInt(sched.day_index);
+    if (sched.status !== "SCHEDULED" || dayIndex === null) {
+      continue;
+    }
+    const itemId = asString(sched.item_id);
+    const legId = asNullableString(sched.leg_id);
+    const dayTripId = asNullableString(sched.day_trip_id);
+    const resolvedLegId =
+      legId !== null && legTz.has(legId)
+        ? legId
+        : dayTripId !== null
+          ? (dtBaseLeg.get(dayTripId) ?? defaultLegKey)
+          : defaultLegKey;
+    const tzName = legTz.get(resolvedLegId) ?? defaultTz;
+    const startMin = asInt(sched.start_minute, 0);
+    const endMin = asInt(sched.end_minute, startMin);
+    const isHard = sched.fixity === "HARD_BOOKING";
+    usedIds.add(itemId);
+    result.set(itemId, {
+      itemId,
+      title: asString(sched.title),
+      dayIndex,
+      localTime: formatMinuteToIsoTime(startMin),
+      ianaTimezone: tzName,
+      targetBasis: isHard ? "FIXED_INSTANT" : "FIXED_LOCAL",
+      durationMinutes: Math.max(1, endMin - startMin),
+      isHardBooking: isHard,
+    });
+  }
+
+  const rawTransits = Array.isArray(wirePlan.inter_leg_transits)
+    ? wirePlan.inter_leg_transits.map(asRecord)
+    : [];
+  const sortedTransits = [...rawTransits].sort((a, b) =>
+    compareCodePoint(
+      asString(a.transit_key || a.transit_id),
+      asString(b.transit_key || b.transit_id)
+    )
+  );
+  for (const tr of sortedTransits) {
+    const depDay = asNullableInt(tr.departure_day);
+    if (depDay === null) continue;
+    const trKey = asString(tr.transit_key || tr.transit_id);
+    const itemId = `transit:${trKey}`;
+    if (usedIds.has(itemId)) continue;
+    usedIds.add(itemId);
+    const fromKey = asString(tr.from_leg_key || tr.from_leg_id);
+    const toKey = asString(tr.to_leg_key || tr.to_leg_id);
+    const depMin = asNullableInt(tr.departure_minute_of_day);
+    const estDur = asNullableInt(tr.estimated_duration_minutes);
+    result.set(itemId, {
+      itemId,
+      title: `Transit ${fromKey} -> ${toKey}`,
+      dayIndex: depDay,
+      localTime: depMin !== null ? formatMinuteToIsoTime(depMin) : null,
+      ianaTimezone: legTz.get(fromKey) ?? defaultTz,
+      targetBasis: "FIXED_INSTANT",
+      durationMinutes: Math.max(1, estDur ?? 60),
+      isHardBooking: activeHardTransits.has(trKey),
+    });
+  }
+
+  const sortedDts = [...rawDayTrips].sort((a, b) =>
+    compareCodePoint(
+      asString(a.day_trip_key || a.day_trip_id),
+      asString(b.day_trip_key || b.day_trip_id)
+    )
+  );
+  for (const dt of sortedDts) {
+    const schedDay = asNullableInt(dt.scheduled_day);
+    if (schedDay === null) continue;
+    const dtKey = asString(dt.day_trip_key || dt.day_trip_id);
+    const itemId = `day_trip:${dtKey}`;
+    if (usedIds.has(itemId)) continue;
+    usedIds.add(itemId);
+    const baseKey = asString(dt.base_leg_key || dt.base_leg_id);
+    const retMin = asNullableInt(dt.return_minute_of_day);
+    result.set(itemId, {
+      itemId,
+      title: `Day trip ${asString(dt.city_code)}`,
+      dayIndex: schedDay,
+      localTime: retMin !== null ? formatMinuteToIsoTime(retMin) : null,
+      ianaTimezone: legTz.get(baseKey) ?? defaultTz,
+      targetBasis: "FIXED_LOCAL",
+      durationMinutes: 60,
+      isHardBooking: activeHardDayTrips.has(dtKey),
+    });
+  }
+
+  return result;
+}
+
+function resolveParkedHardBookingMetaWire(
+  wirePlan: Readonly<Record<string, unknown>>,
+  ev: Readonly<Record<string, unknown>>
+): { readonly title: string; readonly durationMinutes: number } | null {
+  if (ev.is_hard_booking !== true || asNullableInt(ev.day_index) !== null) {
+    return null;
+  }
+  const rawLegs = Array.isArray(wirePlan.legs) ? wirePlan.legs.map(asRecord) : [];
+  const orderedLegs = [...rawLegs].sort((a, b) => asInt(a.position, 0) - asInt(b.position, 0));
+  if (orderedLegs.length === 0) {
+    return null;
+  }
+  const legTz = new Map<string, string>();
+  for (const leg of orderedLegs) {
+    legTz.set(asString(leg.leg_key || leg.leg_id), asString(leg.timezone, "UTC"));
+  }
+  const defaultTz = asString(orderedLegs[0]!.timezone, "UTC");
+
+  const rawDayTrips = Array.isArray(wirePlan.day_trips) ? wirePlan.day_trips.map(asRecord) : [];
+  const dtByKey = new Map(
+    rawDayTrips.map((dt) => [asString(dt.day_trip_key || dt.day_trip_id), dt])
+  );
+  const rawScheds = Array.isArray(wirePlan.schedule_items)
+    ? wirePlan.schedule_items.map(asRecord)
+    : [];
+  const schedById = new Map(rawScheds.map((s) => [asString(s.item_id), s]));
+  const rawTransits = Array.isArray(wirePlan.inter_leg_transits)
+    ? wirePlan.inter_leg_transits.map(asRecord)
+    : [];
+  const trByKey = new Map(
+    rawTransits.map((tr) => [asString(tr.transit_key || tr.transit_id), tr])
+  );
+  const rawBookings = Array.isArray(wirePlan.bookings) ? wirePlan.bookings.map(asRecord) : [];
+
+  const itemId = asString(ev.item_id);
+  const evTz = asString(ev.iana_timezone);
+  const evLocalTime = asNullableString(ev.local_time);
+  const evTimeBasis = asString(ev.time_basis);
+
+  const sched = schedById.get(itemId);
+  if (sched) {
+    if (
+      sched.fixity !== "HARD_BOOKING" ||
+      sched.status !== "UNSCHEDULED" ||
+      asNullableInt(sched.day_index) !== null
+    ) {
+      return null;
+    }
+    let tzName: string | null = null;
+    const legId = asNullableString(sched.leg_id);
+    if (legId !== null) {
+      tzName = legTz.get(legId) ?? null;
+      if (tzName === null) {
+        return null;
+      }
+    }
+    const dayTripId = asNullableString(sched.day_trip_id);
+    if (dayTripId !== null) {
+      const dtOwner = dtByKey.get(dayTripId);
+      const ownerBaseKey = dtOwner ? asString(dtOwner.base_leg_key || dtOwner.base_leg_id) : "";
+      if (!dtOwner || !legTz.has(ownerBaseKey)) {
+        return null;
+      }
+      if (tzName === null) {
+        tzName = legTz.get(ownerBaseKey)!;
+      }
+    }
+    if (tzName === null) {
+      tzName = defaultTz;
+    }
+    const startMin = asInt(sched.start_minute, 0);
+    const endMin = asInt(sched.end_minute, startMin);
+    if (
+      tzName !== evTz ||
+      formatMinuteToIsoTime(startMin) !== evLocalTime ||
+      evTimeBasis !== "FIXED_INSTANT"
+    ) {
+      return null;
+    }
+    return {
+      title: asString(sched.title),
+      durationMinutes: Math.max(1, endMin - startMin),
+    };
+  }
+
+  if (itemId.startsWith("transit:")) {
+    const trKey = itemId.slice("transit:".length);
+    const tr = trByKey.get(trKey);
+    const depMin = tr ? asNullableInt(tr.departure_minute_of_day) : null;
+    if (!tr || asNullableInt(tr.departure_day) !== null || depMin === null) {
+      return null;
+    }
+    const hasHb = rawBookings.some(
+      (bk) =>
+        bk.is_hard_booking === true &&
+        bk.target_kind === "TRANSIT" &&
+        asString(bk.target_id) === trKey &&
+        (bk.status === "ACTIVE" || bk.status === "NEEDS_REVIEW")
+    );
+    if (!hasHb) return null;
+    const fromKey = asString(tr.from_leg_key || tr.from_leg_id);
+    const toKey = asString(tr.to_leg_key || tr.to_leg_id);
+    if (
+      legTz.get(fromKey) !== evTz ||
+      formatMinuteToIsoTime(depMin) !== evLocalTime ||
+      evTimeBasis !== "FIXED_INSTANT"
+    ) {
+      return null;
+    }
+    return {
+      title: `Transit ${fromKey} -> ${toKey}`,
+      durationMinutes: Math.max(1, asNullableInt(tr.estimated_duration_minutes) ?? 60),
+    };
+  }
+
+  if (itemId.startsWith("day_trip:")) {
+    const dtKey = itemId.slice("day_trip:".length);
+    const dt = dtByKey.get(dtKey);
+    const retMin = dt ? asNullableInt(dt.return_minute_of_day) : null;
+    if (!dt || asNullableInt(dt.scheduled_day) !== null || retMin === null) {
+      return null;
+    }
+    const hasHb = rawBookings.some(
+      (bk) =>
+        bk.is_hard_booking === true &&
+        bk.target_kind === "DAY_TRIP" &&
+        asString(bk.target_id) === dtKey &&
+        (bk.status === "ACTIVE" || bk.status === "NEEDS_REVIEW")
+    );
+    if (!hasHb) return null;
+    const baseKey = asString(dt.base_leg_key || dt.base_leg_id);
+    if (
+      legTz.get(baseKey) !== evTz ||
+      formatMinuteToIsoTime(retMin) !== evLocalTime ||
+      evTimeBasis !== "FIXED_LOCAL"
+    ) {
+      return null;
+    }
+    return {
+      title: `Day trip ${asString(dt.city_code)}`,
+      durationMinutes: 60,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Mirrors backend `prune_stale_materialized_events` (`itinerary/application/structure_codec.py`):
+ * drops materialized events whose source item moved/changed start time/timezone/basis or vanished,
+ * refreshes `title`/`duration_minutes`/`is_hard_booking` in place for unchanged items, and
+ * preserves authoritative fixed `HardBooking` instants (both scheduled and parked in Needs Review).
+ */
+export function pruneStaleMaterializedEventsTs(
+  wirePlan: Readonly<Record<string, unknown>>
+): Record<string, unknown>[] {
+  const rawEvents = Array.isArray(wirePlan.materialized_events)
+    ? wirePlan.materialized_events.map(asRecord)
+    : [];
+  if (rawEvents.length === 0) {
+    return [];
+  }
+  const currentById = buildRelativeItemsFromWirePlan(wirePlan);
+  const kept: Record<string, unknown>[] = [];
+
+  for (const ev of rawEvents) {
+    const itemId = asString(ev.item_id);
+    const rel = currentById.get(itemId);
+    if (!rel) {
+      const parked = resolveParkedHardBookingMetaWire(wirePlan, ev);
+      if (parked !== null) {
+        kept.push({
+          ...ev,
+          title: parked.title,
+          duration_minutes: parked.durationMinutes,
+        });
+      }
+      continue;
+    }
+    const expectedBasis = rel.localTime === null ? "CALENDAR_DATE_ONLY" : rel.targetBasis;
+    if (
+      rel.dayIndex !== asNullableInt(ev.day_index) ||
+      rel.localTime !== asNullableString(ev.local_time) ||
+      rel.ianaTimezone !== asString(ev.iana_timezone) ||
+      asString(ev.time_basis) !== expectedBasis
+    ) {
+      continue;
+    }
+    kept.push({
+      ...ev,
+      title: rel.title,
+      duration_minutes: rel.durationMinutes,
+      is_hard_booking: rel.isHardBooking,
+    });
+  }
+
+  return kept.sort((a, b) => compareCodePoint(asString(a.item_id), asString(b.item_id)));
+}
+
 export function domainTripPlanToWire(
   originalWire: Readonly<Record<string, unknown>>,
   updated: TripPlanDto,
@@ -683,18 +1040,57 @@ export function domainTripPlanToWire(
       .map(asRecord)
       .map((l) => [asString(l.leg_key || l.leg_id), l])
   );
-  const origBoundariesByKind = new Map(
+  const boundarySig = (kind: string, from: string, to: string, legKey: string): string =>
+    `${kind}\u0000${from}\u0000${to}\u0000${legKey}`;
+  const origBoundariesBySig = new Map(
     (Array.isArray(originalWire.boundary_transits) ? originalWire.boundary_transits : [])
       .map(asRecord)
-      .map((bt) => [asString(bt.boundary_kind), bt])
+      .map((bt) => [
+        boundarySig(
+          asString(bt.boundary_kind),
+          asString(bt.from_location_code),
+          asString(bt.to_location_code),
+          asString(bt.leg_key || bt.leg_id)
+        ),
+        bt,
+      ])
   );
   const origDtsByKey = new Map(
     (Array.isArray(originalWire.day_trips) ? originalWire.day_trips : [])
       .map(asRecord)
       .map((dt) => [asString(dt.day_trip_key || dt.day_trip_id), dt])
   );
+  const origNeedsReviewByKey = new Map(
+    (Array.isArray(originalWire.needs_review) ? originalWire.needs_review : [])
+      .map(asRecord)
+      .map((nr) => [asString(nr.entry_key || nr.entry_id), nr])
+  );
 
-  return {
+  const wireNeedsReview: Record<string, unknown>[] = [];
+  const seenNrKeys = new Set<string>();
+  for (const nr of updated.needs_review ?? []) {
+    if (seenNrKeys.has(nr.entry_id)) {
+      continue;
+    }
+    seenNrKeys.add(nr.entry_id);
+    const prev = origNeedsReviewByKey.get(nr.entry_id);
+    const resolutionStatus =
+      prev && (prev.resolution_status === "RESOLVED" || prev.resolution_status === "OPEN")
+        ? prev.resolution_status
+        : "OPEN";
+    const resolvedAt = prev && typeof prev.resolved_at === "string" ? prev.resolved_at : null;
+    wireNeedsReview.push({
+      entry_key: nr.entry_id,
+      source_kind: nr.source_kind,
+      source_id: nr.source_id,
+      reason: nr.reason,
+      original_target_id: nr.original_target_id,
+      resolution_status: resolutionStatus,
+      resolved_at: resolvedAt,
+    });
+  }
+
+  const built: Record<string, unknown> = {
     ...originalWire,
     plan_revision: updated.plan_revision,
     total_days: updated.total_days,
@@ -733,7 +1129,9 @@ export function domainTripPlanToWire(
       included_in_main_ticket: Boolean(t.included_in_main_ticket),
     })),
     boundary_transits: (updated.boundary_transits ?? []).map((bt) => {
-      const prev = origBoundariesByKind.get(bt.boundary_kind);
+      const prev = origBoundariesBySig.get(
+        boundarySig(bt.boundary_kind, bt.from_location_code, bt.to_location_code, bt.leg_id)
+      );
       return {
         boundary_key: bt.boundary_transit_id,
         boundary_kind: bt.boundary_kind,
@@ -755,24 +1153,22 @@ export function domainTripPlanToWire(
         country_code: dt.country_code,
         scheduled_day: dt.scheduled_day ?? null,
         return_minute_of_day: dt.return_minute_of_day ?? null,
-        place_ids: prev && Array.isArray(prev.place_ids) ? prev.place_ids : [],
+        place_ids: prev && Array.isArray(prev.place_ids) ? prev.place_ids : (dt.place_ids ?? []),
         estimated_minor: asMinorStrOrNull(dt.estimated_minor),
         notes: prev ? asString(prev.notes) : "",
       };
     }),
     bookings: updated.bookings ?? [],
     schedule_items: updated.schedule_items ?? [],
-    needs_review: (updated.needs_review ?? []).map((nr) => ({
-      entry_key: nr.entry_id,
-      source_kind: nr.source_kind,
-      source_id: nr.source_id,
-      reason: nr.reason,
-      original_target_id: nr.original_target_id,
-      resolution_status: "OPEN",
-    })),
+    needs_review: wireNeedsReview,
     wishlist_place_ids: updated.wishlist_place_ids ?? [],
     updated_at: nowUtcIso,
   };
+
+  if (Array.isArray(originalWire.materialized_events)) {
+    built.materialized_events = pruneStaleMaterializedEventsTs(built);
+  }
+  return built;
 }
 
 export function wirePlanCommandToDomain(
