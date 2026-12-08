@@ -49,7 +49,6 @@ from travel_partner.modules.places.domain.entities import (
     VALID_WISHLIST_PRIORITIES,
     DuplicateCandidate,
     GeoPoint,
-    LegAssignmentStatus,
     PlaceCandidate,
     PlaceSourceType,
     RouteDurationEstimate,
@@ -61,6 +60,10 @@ from travel_partner.modules.places.domain.entities import (
     validate_country_code,
     validate_place_name,
     validate_wgs84_coordinate,
+)
+from travel_partner.modules.places.domain.locality import (
+    localities_match,
+    resolve_canonical_city_key,
 )
 from travel_partner.modules.places.domain.routing import estimate_haversine_route
 from travel_partner.modules.trips.domain.entities import MembershipStatus
@@ -237,6 +240,7 @@ async def _find_owner_duplicates_for_candidate(
         display_name=candidate.display_name,
         native_name=candidate.native_name,
         city=candidate.city,
+        country_code=candidate.country_code,
         latitude=candidate.latitude,
         longitude=candidate.longitude,
         source_type=candidate.source_type,
@@ -822,6 +826,47 @@ class PlacesService:
             mode=typed_mode,
         )
 
+        def _fallback_or_raise(
+            *,
+            provider_status: ProviderStatusCode,
+            retry_after_seconds: int | None,
+        ) -> RoutingEstimateResult:
+            if allow_offline_fallback:
+                self._metrics.observe_map_provider_request(
+                    provider=provider_name,
+                    operation="route",
+                    outcome="fallback",
+                )
+                return RoutingEstimateResult(
+                    estimate=estimate_haversine_route(
+                        origin_lat=o_lat,
+                        origin_lon=o_lon,
+                        destination_lat=d_lat,
+                        destination_lon=d_lon,
+                        mode=typed_mode,
+                        observed_at_utc=now,
+                        is_fallback=True,
+                    ),
+                    provider_status="FALLBACK_HAVERSINE",
+                    cache_hit=False,
+                )
+            raise AppError(
+                code=ErrorCode.PROVIDER_UNAVAILABLE,
+                detail=(
+                    "Routing duration provider is unavailable; "
+                    "use offline Haversine estimation or enter a manual duration."
+                ),
+                headers=(
+                    {"Retry-After": str(retry_after_seconds)}
+                    if retry_after_seconds is not None
+                    else None
+                ),
+                extensions={
+                    "provider_status": provider_status,
+                    "retry_after_seconds": retry_after_seconds,
+                },
+            )
+
         async with self._uow_factory.open_for_principal(principal) as uow:
             auth = await resolve_authenticated_account_session(uow, principal)
             await require_authorized(
@@ -863,23 +908,15 @@ class PlacesService:
                 )
 
             if not self._routing_provider.is_enabled:
-                self._metrics.observe_map_provider_request(
-                    provider=provider_name,
-                    operation="route",
-                    outcome="fallback",
-                )
-                return RoutingEstimateResult(
-                    estimate=estimate_haversine_route(
-                        origin_lat=o_lat,
-                        origin_lon=o_lon,
-                        destination_lat=d_lat,
-                        destination_lon=d_lon,
-                        mode=typed_mode,
-                        observed_at_utc=now,
-                        is_fallback=True,
-                    ),
-                    provider_status="FALLBACK_HAVERSINE",
-                    cache_hit=False,
+                if not allow_offline_fallback:
+                    self._metrics.observe_map_provider_error(
+                        provider=provider_name,
+                        operation="route",
+                        reason="disabled",
+                    )
+                return _fallback_or_raise(
+                    provider_status="DISABLED",
+                    retry_after_seconds=None,
                 )
 
             cached = await uow.cache.get_fresh_entry(cache_key=cache_key, now=now)
@@ -898,47 +935,6 @@ class PlacesService:
                     provider_status="CACHED",
                     cache_hit=True,
                 )
-
-        def _fallback_or_raise(
-            *,
-            provider_status: ProviderStatusCode,
-            retry_after_seconds: int | None,
-        ) -> RoutingEstimateResult:
-            if allow_offline_fallback:
-                self._metrics.observe_map_provider_request(
-                    provider=provider_name,
-                    operation="route",
-                    outcome="fallback",
-                )
-                return RoutingEstimateResult(
-                    estimate=estimate_haversine_route(
-                        origin_lat=o_lat,
-                        origin_lon=o_lon,
-                        destination_lat=d_lat,
-                        destination_lon=d_lon,
-                        mode=typed_mode,
-                        observed_at_utc=now,
-                        is_fallback=True,
-                    ),
-                    provider_status="FALLBACK_HAVERSINE",
-                    cache_hit=False,
-                )
-            raise AppError(
-                code=ErrorCode.PROVIDER_UNAVAILABLE,
-                detail=(
-                    "Routing duration provider is temporarily unavailable; "
-                    "use offline Haversine estimation or enter a manual duration."
-                ),
-                headers=(
-                    {"Retry-After": str(retry_after_seconds)}
-                    if retry_after_seconds is not None
-                    else None
-                ),
-                extensions={
-                    "provider_status": provider_status,
-                    "retry_after_seconds": retry_after_seconds,
-                },
-            )
 
         cb = self._circuit.check(provider_name, now=now)
         if not cb.allowed:
@@ -1104,37 +1100,49 @@ class PlacesService:
                     if found_place is not None and found_place.deleted_at is None:
                         places_by_id[item.place_id] = found_place
 
-        # Resolve TripPlan leg + day-trip city keys for shared multi-leg matching (BR-03.1/3.2).
-        leg_city_keys: dict[str, str] = {}
-        day_trip_city_keys_by_base_leg: dict[str, set[str]] = {}
-        day_trip_keys_by_base_leg: dict[str, set[str]] = {}
+        # Resolve TripPlan leg + day-trip localities via canonical resolver (BR-03.1/3.2/AC-03.9).
+        leg_localities: dict[str, tuple[str, str]] = {}
+        day_trips_by_base_leg: dict[str, list[tuple[str, str, str]]] = {}
         resolved_leg_key: str | None = None
-        target_leg_city_key: str | None = None
+        target_leg_locality: tuple[str, str] | None = None
+        resolved_day_trip_key: str | None = None
+        target_day_trip_locality: tuple[str, str] | None = None
         if plan is not None:
             for leg in plan.legs:
-                leg_city_keys[leg.leg_key] = normalize_city_key(leg.city_code)
+                leg_localities[leg.leg_key] = (leg.city_code, leg.country_code)
                 if cleaned_leg_filter is not None and (
                     str(leg.id) == cleaned_leg_filter or leg.leg_key == cleaned_leg_filter
                 ):
                     resolved_leg_key = leg.leg_key
-                    target_leg_city_key = leg_city_keys[leg.leg_key]
+                    target_leg_locality = (leg.city_code, leg.country_code)
             for dt in plan.day_trips:
-                day_trip_city_keys_by_base_leg.setdefault(dt.base_leg_key, set()).add(
-                    normalize_city_key(dt.city_code)
+                day_trips_by_base_leg.setdefault(dt.base_leg_key, []).append(
+                    (dt.day_trip_key, dt.city_code, dt.country_code)
                 )
-                day_trip_keys_by_base_leg.setdefault(dt.base_leg_key, set()).add(dt.day_trip_key)
+                if cleaned_leg_filter is not None and (
+                    str(dt.id) == cleaned_leg_filter or dt.day_trip_key == cleaned_leg_filter
+                ):
+                    resolved_day_trip_key = dt.day_trip_key
+                    target_day_trip_locality = (dt.city_code, dt.country_code)
 
-        # Preserve explicit assignment key filter even when a trip has no TripPlan yet.
-        effective_leg_key = resolved_leg_key if resolved_leg_key is not None else cleaned_leg_filter
+        effective_leg_key = (
+            resolved_leg_key
+            if resolved_leg_key is not None
+            else (
+                resolved_day_trip_key if resolved_day_trip_key is not None else cleaned_leg_filter
+            )
+        )
 
-        # Collect attached day-trip cities when filtering by city_key + expand_day_trip_cities.
-        expanded_dt_cities_for_city: set[str] = set()
+        # Collect attached day-trip localities when filtering by city_key + expand_day_trip_cities.
+        expanded_dt_localities_for_city: list[tuple[str, str]] = []
         if expand_day_trip_cities and normalized_city_filter is not None and plan is not None:
-            for leg_key, l_city in leg_city_keys.items():
-                if l_city == normalized_city_filter:
-                    expanded_dt_cities_for_city.update(
-                        day_trip_city_keys_by_base_leg.get(leg_key, set())
-                    )
+            for leg_key, (leg_city, leg_cc) in leg_localities.items():
+                if (
+                    resolve_canonical_city_key(leg_city, country_code=leg_cc)
+                    == normalized_city_filter
+                ):
+                    for _dt_key, dt_city, dt_cc in day_trips_by_base_leg.get(leg_key, ()):
+                        expanded_dt_localities_for_city.append((dt_city, dt_cc))
 
         views: list[TripWishlistItemView] = []
         for item in raw_items:
@@ -1144,36 +1152,57 @@ class PlacesService:
             if normalized_priority is not None and item.priority != normalized_priority:
                 continue
 
-            assignments_dict: dict[str, LegAssignmentStatus] = item.leg_assignments_dict()
-            matching_legs: list[str] = []
-            for leg_key, l_city in leg_city_keys.items():
-                if l_city == item.city_key or leg_key in assignments_dict:
-                    matching_legs.append(leg_key)
+            canonical_place_city_key = resolve_canonical_city_key(
+                place.city, country_code=place.country_code
+            )
+            matching_legs: list[str] = [
+                leg_key
+                for leg_key, (leg_city, leg_cc) in leg_localities.items()
+                if localities_match(place.city, place.country_code, leg_city, leg_cc)
+            ]
 
             is_dt_expansion_match = False
 
             if normalized_city_filter is not None:
-                if item.city_key == normalized_city_filter:
+                if canonical_place_city_key == normalized_city_filter:
                     pass
-                elif expand_day_trip_cities and item.city_key in expanded_dt_cities_for_city:
+                elif expand_day_trip_cities and any(
+                    localities_match(place.city, place.country_code, dt_city, dt_cc)
+                    for dt_city, dt_cc in expanded_dt_localities_for_city
+                ):
                     is_dt_expansion_match = True
                 else:
                     continue
 
             if effective_leg_key is not None:
-                direct_leg_match = (
-                    target_leg_city_key is not None and item.city_key == target_leg_city_key
-                ) or effective_leg_key in assignments_dict
-                if direct_leg_match:
-                    pass
-                elif expand_day_trip_cities and resolved_leg_key is not None:
-                    dt_cities = day_trip_city_keys_by_base_leg.get(resolved_leg_key, set())
-                    dt_keys = day_trip_keys_by_base_leg.get(resolved_leg_key, set())
-                    if item.city_key in dt_cities or any(k in assignments_dict for k in dt_keys):
+                if resolved_leg_key is not None and target_leg_locality is not None:
+                    # Direct leg filter matches ONLY places belonging to that leg's locality.
+                    if localities_match(
+                        place.city,
+                        place.country_code,
+                        target_leg_locality[0],
+                        target_leg_locality[1],
+                    ):
+                        pass
+                    elif expand_day_trip_cities and any(
+                        localities_match(place.city, place.country_code, dt_city, dt_cc)
+                        for _dt_key, dt_city, dt_cc in day_trips_by_base_leg.get(
+                            resolved_leg_key, ()
+                        )
+                    ):
                         is_dt_expansion_match = True
                     else:
                         continue
+                elif resolved_day_trip_key is not None and target_day_trip_locality is not None:
+                    if not localities_match(
+                        place.city,
+                        place.country_code,
+                        target_day_trip_locality[0],
+                        target_day_trip_locality[1],
+                    ):
+                        continue
                 else:
+                    # Unknown leg_id filter yields no matches rather than bypassing locality checks.
                     continue
 
             effective_hours = (

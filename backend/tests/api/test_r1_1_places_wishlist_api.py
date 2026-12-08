@@ -692,6 +692,433 @@ async def test_disabled_provider_rate_limit_and_places_scope_enforcement() -> No
             assert r3.headers.get("retry-after") is not None
 
 
+async def test_disabled_routing_provider_honors_allow_offline_fallback_policy() -> None:
+    """P2 #3 regression: disabled routing returns 503 when allow_offline_fallback=false."""
+    now = datetime(2026, 12, 9, 11, 30, 0, tzinfo=UTC)
+    clock = FixedClock(now)
+    with _running_ec_jwks() as (jwks, priv):
+        app, _store, _metrics = _build_b4_app(
+            issuer=jwks.issuer,
+            jwks_url=jwks.jwks_url,
+            clock=clock,
+            place_provider=DisabledPlaceSearchAdapter(),
+            routing_provider=DisabledRoutingAdapter(),
+        )
+        tok = _make_token(
+            priv, issuer=jwks.issuer, sub="b4-disabled-rt", now=now, session_id="sess-dis-rt"
+        )
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            await _bootstrap(client, tok, device_id="dev-dis-rt")
+
+            # Road mode CAR + allow_offline_fallback=True (default) -> 200 FALLBACK_HAVERSINE.
+            ok_fb = await client.post(
+                "/api/v1/routing/estimate",
+                json={
+                    "origin_latitude": 35.6812,
+                    "origin_longitude": 139.7671,
+                    "destination_latitude": 35.6586,
+                    "destination_longitude": 139.7454,
+                    "mode": "CAR",
+                },
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert ok_fb.status_code == 200
+            assert ok_fb.json()["provider_status"] == "FALLBACK_HAVERSINE"
+            assert ok_fb.json()["estimate"]["source_type"] == "HAVERSINE_OFFLINE"
+            assert ok_fb.json()["estimate"]["is_fallback"] is True
+
+            # Road mode CAR + allow_offline_fallback=False -> 503 PROVIDER_UNAVAILABLE (DISABLED).
+            strict_err = await client.post(
+                "/api/v1/routing/estimate",
+                json={
+                    "origin_latitude": 35.6812,
+                    "origin_longitude": 139.7671,
+                    "destination_latitude": 35.6586,
+                    "destination_longitude": 139.7454,
+                    "mode": "CAR",
+                    "allow_offline_fallback": False,
+                },
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert strict_err.status_code == 503, strict_err.text
+            assert strict_err.headers["content-type"].startswith(PROBLEM_MEDIA_TYPE)
+            assert strict_err.json()["code"] == "PROVIDER_UNAVAILABLE"
+            assert strict_err.json()["provider_status"] == "DISABLED"
+
+            # Non-road mode PLANE always uses calibrated Haversine natively (even with false).
+            plane_ok = await client.post(
+                "/api/v1/routing/estimate",
+                json={
+                    "origin_latitude": 35.6812,
+                    "origin_longitude": 139.7671,
+                    "destination_latitude": 21.0285,
+                    "destination_longitude": 105.8542,
+                    "mode": "PLANE",
+                    "allow_offline_fallback": False,
+                },
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert plane_ok.status_code == 200
+            assert plane_ok.json()["provider_status"] == "OK"
+            assert plane_ok.json()["estimate"]["is_fallback"] is False
+
+            m_text = (await client.get("/metrics")).text
+            assert 'reason="disabled"' in m_text
+
+
+async def test_route_code_city_identity_timezone_inheritance_and_ac03_9_assignment_validation() -> (
+    None
+):
+    """P2 #1 & #2 regressions: TYO<->Tokyo locality matching, TZ inheritance, and AC-03.9."""
+    now = datetime(2026, 12, 9, 12, 30, 0, tzinfo=UTC)
+    clock = FixedClock(now)
+    with _running_ec_jwks() as (jwks, priv):
+        app, _store, _metrics = _build_b4_app(
+            issuer=jwks.issuer,
+            jwks_url=jwks.jwks_url,
+            clock=clock,
+        )
+        tok = _make_token(
+            priv, issuer=jwks.issuer, sub="b4-tyo-user", now=now, session_id="sess-tyo-1"
+        )
+        trip_id = uuid4()
+        route_id = uuid4()
+        tokyo_tower_id = uuid4()
+        nikko_place_id = uuid4()
+        wl_tokyo_id = uuid4()
+        wl_nikko_id = uuid4()
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            await _bootstrap(client, tok, device_id="dev-tyo-1")
+
+            # Create Trip WITHOUT start_timezone so UTC would be assigned if leg lookup failed!
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="op-tyo-trip",
+                    command_type="trip.create",
+                    entity_id=trip_id,
+                    now=now,
+                    payload={"title": "Tokyo Only", "destination_summary": "TYO"},
+                )
+            ).status_code == 201
+
+            # Create Tokyo-only route using IATA route code `TYO` (no Day-Trips).
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="op-tyo-route",
+                    command_type="route.create",
+                    entity_id=route_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "title": "TYO Solo",
+                        "total_days": 4,
+                        "expected_travelers": 1,
+                        "main_stops": [
+                            {
+                                "stop_key": "s-tyo",
+                                "city_code": "TYO",
+                                "country_code": "JP",
+                                "timezone": "Asia/Tokyo",
+                                "nights": 3,
+                                "estimated_minor": "30000",
+                            }
+                        ],
+                        "transits": [],
+                    },
+                )
+            ).status_code == 201
+
+            # Exploring (before TripPlan): assigning to a leg is rejected; unscheduled is allowed.
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="op-tyo-place-exp",
+                    command_type="place.create_manual",
+                    entity_id=tokyo_tower_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "display_name": "Tokyo Tower",
+                        "city": "Tokyo",
+                        "country_code": "JP",
+                        "latitude": 35.6586,
+                        "longitude": 139.7454,
+                    },
+                )
+            ).status_code == 201
+            # Inherited Asia/Tokyo from the Exploring `TYO` stop (not UTC!).
+            exp_snap = (
+                await client.get(
+                    "/api/v1/sync/snapshot",
+                    params={"protocol_version": 2},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            tower_dto = next(p for p in exp_snap["places"] if p["id"] == str(tokyo_tower_id))
+            assert tower_dto["iana_timezone"] == "Asia/Tokyo"
+            assert tower_dto["city_key"] == "tokyo"
+
+            pre_plan_assign = await _post_cmd(
+                client,
+                tok,
+                op_id="op-pre-plan-assign",
+                command_type="wishlist.upsert",
+                entity_id=wl_tokyo_id,
+                now=now,
+                payload={
+                    "trip_id": str(trip_id),
+                    "place_id": str(tokyo_tower_id),
+                    "leg_assignments": {"leg-1": "SCHEDULED"},
+                },
+            )
+            assert pre_plan_assign.status_code == 422
+            assert "TRIP_PLAN_REQUIRED_FOR_ASSIGNMENT" in pre_plan_assign.json()["blocking_reasons"]
+
+            # Finalize via known-route shortcut -> creates TYO TripLeg with no Day-Trips.
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="op-tyo-start",
+                    command_type="trip.start_known_route",
+                    entity_id=trip_id,
+                    base_version=1,
+                    now=now,
+                    payload={"candidate_route_id": str(route_id)},
+                )
+            ).status_code == 200
+            plan_data = (
+                await client.get(
+                    f"/api/v1/trips/{trip_id}/plan",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            tyo_leg_key = plan_data["legs"][0]["leg_key"]
+
+            # Create second Tokyo place after plan exists (no explicit TZ -> inherits Asia/Tokyo!).
+            shibuya_id = uuid4()
+            shibuya_res = await _post_cmd(
+                client,
+                tok,
+                op_id="op-shibuya",
+                command_type="place.create_manual",
+                entity_id=shibuya_id,
+                now=now,
+                payload={
+                    "trip_id": str(trip_id),
+                    "display_name": "Shibuya Sky",
+                    "city": "Tokyo Metropolis",
+                    "country_code": "JP",
+                },
+            )
+            assert shibuya_res.status_code == 201
+            assert (
+                shibuya_res.json()["affected_entities"][0]["snapshot"]["iana_timezone"]
+                == "Asia/Tokyo"
+            )
+
+            # Tokyo Tower (city="Tokyo") assigned SCHEDULED to `TYO` leg succeeds & filters by leg!
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="op-wl-tower",
+                    command_type="wishlist.upsert",
+                    entity_id=wl_tokyo_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "place_id": str(tokyo_tower_id),
+                        "priority": "MUST_GO",
+                        "leg_assignments": {tyo_leg_key: "SCHEDULED"},
+                    },
+                )
+            ).status_code == 201
+
+            by_leg = await client.get(
+                f"/api/v1/trips/{trip_id}/wishlist",
+                params={"leg_id": tyo_leg_key},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert by_leg.status_code == 200
+            assert [i["place_id"] for i in by_leg.json()["items"]] == [str(tokyo_tower_id)]
+            assert by_leg.json()["items"][0]["matching_leg_keys"] == [tyo_leg_key]
+
+            for city_q in ("TYO", "Tokyo", "東京都"):
+                by_city = await client.get(
+                    f"/api/v1/trips/{trip_id}/wishlist",
+                    params={"city_key": city_q},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert [i["place_id"] for i in by_city.json()["items"]] == [str(tokyo_tower_id)]
+
+            # P2 #2 (AC-03.9): Nikko place CANNOT be assigned SCHEDULED (or UNSCHEDULED) to TYO leg!
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="op-nikko-place",
+                    command_type="place.create_manual",
+                    entity_id=nikko_place_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "display_name": "Toshogu Shrine",
+                        "city": "Nikko",
+                        "country_code": "JP",
+                    },
+                )
+            ).status_code == 201
+
+            bad_sched = await _post_cmd(
+                client,
+                tok,
+                op_id="op-nikko-bad-sched",
+                command_type="wishlist.upsert",
+                entity_id=wl_nikko_id,
+                now=now,
+                payload={
+                    "trip_id": str(trip_id),
+                    "place_id": str(nikko_place_id),
+                    "leg_assignments": {tyo_leg_key: "SCHEDULED"},
+                },
+            )
+            assert bad_sched.status_code == 422
+            assert "DAY_TRIP_DESTINATION_REQUIRED" in bad_sched.json()["blocking_reasons"]
+
+            bad_unsched_leg = await _post_cmd(
+                client,
+                tok,
+                op_id="op-nikko-bad-unsched",
+                command_type="wishlist.upsert",
+                entity_id=wl_nikko_id,
+                now=now,
+                payload={
+                    "trip_id": str(trip_id),
+                    "place_id": str(nikko_place_id),
+                    "leg_assignments": {tyo_leg_key: "UNSCHEDULED"},
+                },
+            )
+            assert bad_unsched_leg.status_code == 422
+            assert "ASSIGNMENT_CITY_MISMATCH" in bad_unsched_leg.json()["blocking_reasons"]
+
+            bad_unknown = await _post_cmd(
+                client,
+                tok,
+                op_id="op-nikko-bad-unknown",
+                command_type="wishlist.upsert",
+                entity_id=wl_nikko_id,
+                now=now,
+                payload={
+                    "trip_id": str(trip_id),
+                    "place_id": str(nikko_place_id),
+                    "leg_assignments": {"does-not-exist": "SCHEDULED"},
+                },
+            )
+            assert bad_unknown.status_code == 422
+            assert "UNKNOWN_ASSIGNMENT_TARGET" in bad_unknown.json()["blocking_reasons"]
+
+            # Unscheduled wishlist candidate (empty leg_assignments) IS allowed!
+            ok_candidate = await _post_cmd(
+                client,
+                tok,
+                op_id="op-nikko-unscheduled",
+                command_type="wishlist.upsert",
+                entity_id=wl_nikko_id,
+                now=now,
+                payload={
+                    "trip_id": str(trip_id),
+                    "place_id": str(nikko_place_id),
+                    "priority": "BACKUP",
+                },
+            )
+            assert ok_candidate.status_code == 201
+
+            # Update trying to schedule Nikko onto TYO leg is ALSO blocked!
+            bad_update = await _post_cmd(
+                client,
+                tok,
+                op_id="op-nikko-bad-upd",
+                command_type="wishlist.upsert",
+                entity_id=wl_nikko_id,
+                base_version=1,
+                now=now,
+                payload={"leg_assignments": {tyo_leg_key: "SCHEDULED"}},
+            )
+            assert bad_update.status_code == 422
+            assert "DAY_TRIP_DESTINATION_REQUIRED" in bad_update.json()["blocking_reasons"]
+
+            # Unfiltered wishlist has both; leg-filtered TYO wishlist shows ONLY Tokyo Tower.
+            unfiltered = await client.get(
+                f"/api/v1/trips/{trip_id}/wishlist",
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert {i["place_id"] for i in unfiltered.json()["items"]} == {
+                str(tokyo_tower_id),
+                str(nikko_place_id),
+            }
+            filtered_tyo = await client.get(
+                f"/api/v1/trips/{trip_id}/wishlist",
+                params={"leg_id": tyo_leg_key},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert [i["place_id"] for i in filtered_tyo.json()["items"]] == [str(tokyo_tower_id)]
+
+            # Even with inline place_snapshot, invalid assignment rolls back without creating Place!
+            orphan_place_id = uuid4()
+            bad_inline = await _post_cmd(
+                client,
+                tok,
+                op_id="op-bad-inline-snap",
+                command_type="wishlist.upsert",
+                entity_id=uuid4(),
+                now=now,
+                payload={
+                    "trip_id": str(trip_id),
+                    "place_id": str(orphan_place_id),
+                    "leg_assignments": {tyo_leg_key: "SCHEDULED"},
+                    "place_snapshot": {
+                        "display_name": "Kegon Falls",
+                        "city": "Nikko",
+                        "country_code": "JP",
+                        "latitude": 36.7380,
+                        "longitude": 139.5019,
+                        "source_type": "PROVIDER_GEOAPIFY",
+                        "source_ref": "geo:kegon-falls",
+                        "attribution_text": "Powered by Geoapify | © OpenStreetMap contributors",
+                    },
+                },
+            )
+            assert bad_inline.status_code == 422
+            assert "DAY_TRIP_DESTINATION_REQUIRED" in bad_inline.json()["blocking_reasons"]
+            after_snap = (
+                await client.get(
+                    "/api/v1/sync/snapshot",
+                    params={"protocol_version": 2},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert all(p["id"] != str(orphan_place_id) for p in after_snap["places"])
+
+
 async def test_manual_place_100m_dedup_shared_city_wishlist_day_trip_expansion_and_sync_v2() -> (
     None
 ):
@@ -834,6 +1261,7 @@ async def test_manual_place_100m_dedup_shared_city_wishlist_day_trip_expansion_a
             legs = plan_resp.json()["legs"]
             tyo_leg_1_key = legs[0]["leg_key"]
             tyo_leg_3_key = legs[2]["leg_key"]
+            nikko_dt_key = plan_resp.json()["day_trips"][0]["day_trip_key"]
 
             # 1. Protocol v1 rejects place.create_manual with 426 SYNC_PROTOCOL_UNSUPPORTED.
             v1_rej = await _post_cmd(
@@ -1089,7 +1517,7 @@ async def test_manual_place_100m_dedup_shared_city_wishlist_day_trip_expansion_a
                 "wishlist_item",
             ]
 
-            # Add a Nikko place (Day-Trip city attached to Tokyo Leg 1).
+            # Add a Nikko place (Day-Trip city attached to Tokyo Leg 1) assigned to `dt-nikko`!
             wl_nikko = await _post_cmd(
                 client,
                 tok_a,
@@ -1101,6 +1529,7 @@ async def test_manual_place_100m_dedup_shared_city_wishlist_day_trip_expansion_a
                     "trip_id": str(trip_id),
                     "place_id": str(place_nikko_id),
                     "priority": "MUST_GO",
+                    "leg_assignments": {nikko_dt_key: "SCHEDULED"},
                     "place_snapshot": {
                         "display_name": "Toshogu Shrine",
                         "native_name": "日光東照宮",
@@ -1118,6 +1547,20 @@ async def test_manual_place_100m_dedup_shared_city_wishlist_day_trip_expansion_a
                 },
             )
             assert wl_nikko.status_code == 201, wl_nikko.text
+
+            # Scheduling Nikko directly onto Tokyo Leg 1 is rejected even when dt-nikko exists!
+            nikko_on_tyo = await _post_cmd(
+                client,
+                tok_a,
+                op_id="op-wl-nikko-on-tyo",
+                command_type="wishlist.upsert",
+                entity_id=wl_nikko_id,
+                base_version=1,
+                now=now,
+                payload={"leg_assignments": {tyo_leg_1_key: "SCHEDULED"}},
+            )
+            assert nikko_on_tyo.status_code == 422
+            assert "DAY_TRIP_DESTINATION_REQUIRED" in nikko_on_tyo.json()["blocking_reasons"]
 
             # 8. Shared city wishlist across repeated Tokyo legs + expand_day_trip_cities toggle.
             list_leg1 = await client.get(

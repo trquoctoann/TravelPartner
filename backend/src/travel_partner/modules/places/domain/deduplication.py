@@ -19,6 +19,7 @@ from travel_partner.modules.places.domain.entities import (
     PlaceSourceType,
     StoredPlace,
 )
+from travel_partner.modules.places.domain.locality import resolve_canonical_city_key
 
 DUPLICATE_RADIUS_METERS = 100.0
 DUPLICATE_NAME_SIMILARITY_THRESHOLD = 0.72
@@ -49,10 +50,9 @@ def fold_vietnamese_text(raw: str) -> str:
     return " ".join("".join(chars).split())
 
 
-def normalize_city_key(city: str) -> str:
+def normalize_city_key(city: str, *, country_code: str | None = None) -> str:
     """Return canonical slug key for city-level Wishlist sharing across repeated-city legs."""
-    folded = fold_vietnamese_text(city)
-    return "-".join(folded.split())
+    return resolve_canonical_city_key(city, country_code=country_code)
 
 
 def haversine_distance_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -121,6 +121,7 @@ def find_duplicate_candidates(
     display_name: str,
     native_name: str | None,
     city: str,
+    country_code: str | None = None,
     latitude: float | None,
     longitude: float | None,
     source_type: PlaceSourceType,
@@ -202,10 +203,18 @@ def find_duplicate_candidates(
 
     # Step 3: Coordinate-free fallback on exact `(city_key, normalized_name)`.
     if latitude is None or longitude is None:
-        target_city_key = normalize_city_key(city)
+        target_city_key = normalize_city_key(city, country_code=country_code)
         target_folded = fold_vietnamese_text(display_name)
+        target_cc = country_code.strip().upper() if country_code and country_code.strip() else None
         for place in same_city_name_matches:
             if place.deleted_at is not None or str(place.id) in by_id:
+                continue
+            if (
+                target_cc
+                and target_cc != "XX"
+                and place.country_code != "XX"
+                and place.country_code != target_cc
+            ):
                 continue
             if place.city_key != target_city_key:
                 continue

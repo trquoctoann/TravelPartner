@@ -491,3 +491,225 @@ async def test_postgis_100m_dedup_ewkb_and_tp_app_private_unverified_rls_isolati
     finally:
         await mock_http.aclose()
         await _cleanup_all_tables(migrator_db_url)
+
+
+async def test_postgres_tyo_locality_matching_ac03_9_and_disabled_routing_policy(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    """Real PostgreSQL 17 regression for TYO<->Tokyo, AC-03.9 validation, and disabled routing."""
+    assert _run_alembic(migrator_db_url, "upgrade", "head").returncode == 0
+    await _cleanup_all_tables(migrator_db_url)
+
+    now = datetime(2026, 12, 9, 14, 0, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+
+    try:
+        with _running_ec_jwks() as (jwks_server, ec_priv):
+            # Default map/routing providers are `none` (Disabled).
+            settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                auth_enabled=True,
+                auth_issuer=jwks_server.issuer,
+                auth_audience=("authenticated",),
+                auth_jwks_url=jwks_server.jwks_url,
+                auth_algorithms=(AuthAlgorithm.ES256,),
+            )
+            app = create_app(settings, clock=clock)
+            tok = _sign_es256(
+                ec_priv,
+                issuer=jwks_server.issuer,
+                subject="pg-b4-p2-user",
+                session_id="sess-pg-b4-p2",
+                iat=now,
+                exp=now + timedelta(hours=2),
+            )
+            trip_id = uuid4()
+            route_id = uuid4()
+            tower_id = uuid4()
+            nikko_id = uuid4()
+            wl_tower_id = uuid4()
+            wl_nikko_id = uuid4()
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                await _bootstrap_user(
+                    client,
+                    token=tok,
+                    device_id="dev-pg-b4-p2",
+                    display_name="P2 Verifier",
+                    preferred_currency="JPY",
+                )
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-p2-trip",
+                        command_type="trip.create",
+                        entity_id=trip_id,
+                        now=now,
+                        payload={"title": "TYO Plan", "destination_summary": "TYO"},
+                    )
+                ).status_code == 201
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-p2-route",
+                        command_type="route.create",
+                        entity_id=route_id,
+                        now=now,
+                        payload={
+                            "trip_id": str(trip_id),
+                            "title": "TYO Only",
+                            "total_days": 3,
+                            "expected_travelers": 1,
+                            "main_stops": [
+                                {
+                                    "stop_key": "s-tyo",
+                                    "city_code": "TYO",
+                                    "country_code": "JP",
+                                    "timezone": "Asia/Tokyo",
+                                    "nights": 2,
+                                    "estimated_minor": "25000",
+                                }
+                            ],
+                            "transits": [],
+                        },
+                    )
+                ).status_code == 201
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-p2-start",
+                        command_type="trip.start_known_route",
+                        entity_id=trip_id,
+                        base_version=1,
+                        now=now,
+                        payload={"candidate_route_id": str(route_id)},
+                    )
+                ).status_code == 200
+                plan = (
+                    await client.get(
+                        f"/api/v1/trips/{trip_id}/plan",
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                tyo_leg_key = plan["legs"][0]["leg_key"]
+
+                # P2 #1: Tokyo Tower (city="Tokyo") inherits Asia/Tokyo from TYO leg & filters.
+                tower_cmd = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-p2-tower",
+                    command_type="place.create_manual",
+                    entity_id=tower_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "display_name": "Tokyo Tower",
+                        "city": "Tokyo",
+                        "country_code": "JP",
+                        "latitude": 35.6586,
+                        "longitude": 139.7454,
+                    },
+                )
+                assert tower_cmd.status_code == 201, tower_cmd.text
+                assert (
+                    tower_cmd.json()["affected_entities"][0]["snapshot"]["iana_timezone"]
+                    == "Asia/Tokyo"
+                )
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-p2-wl-tower",
+                        command_type="wishlist.upsert",
+                        entity_id=wl_tower_id,
+                        now=now,
+                        payload={
+                            "trip_id": str(trip_id),
+                            "place_id": str(tower_id),
+                            "leg_assignments": {tyo_leg_key: "SCHEDULED"},
+                        },
+                    )
+                ).status_code == 201
+
+                leg_wl = await client.get(
+                    f"/api/v1/trips/{trip_id}/wishlist",
+                    params={"leg_id": tyo_leg_key},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert leg_wl.status_code == 200
+                assert [i["place_id"] for i in leg_wl.json()["items"]] == [str(tower_id)]
+
+                # P2 #2: Nikko Place rejected when scheduled onto TYO leg; allowed unscheduled.
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-p2-nikko",
+                        command_type="place.create_manual",
+                        entity_id=nikko_id,
+                        now=now,
+                        payload={
+                            "trip_id": str(trip_id),
+                            "display_name": "Toshogu Shrine",
+                            "city": "Nikko",
+                            "country_code": "JP",
+                        },
+                    )
+                ).status_code == 201
+                nikko_bad = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-p2-nikko-bad",
+                    command_type="wishlist.upsert",
+                    entity_id=wl_nikko_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "place_id": str(nikko_id),
+                        "leg_assignments": {tyo_leg_key: "SCHEDULED"},
+                    },
+                )
+                assert nikko_bad.status_code == 422
+                assert "DAY_TRIP_DESTINATION_REQUIRED" in nikko_bad.json()["blocking_reasons"]
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-p2-nikko-ok",
+                        command_type="wishlist.upsert",
+                        entity_id=wl_nikko_id,
+                        now=now,
+                        payload={"trip_id": str(trip_id), "place_id": str(nikko_id)},
+                    )
+                ).status_code == 201
+
+                # P2 #3: Disabled routing provider + CAR + allow_offline_fallback=false -> 503.
+                dis_strict = await client.post(
+                    "/api/v1/routing/estimate",
+                    json={
+                        "origin_latitude": 35.6812,
+                        "origin_longitude": 139.7671,
+                        "destination_latitude": 35.6586,
+                        "destination_longitude": 139.7454,
+                        "mode": "CAR",
+                        "allow_offline_fallback": False,
+                    },
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert dis_strict.status_code == 503
+                assert dis_strict.json()["code"] == "PROVIDER_UNAVAILABLE"
+                assert dis_strict.json()["provider_status"] == "DISABLED"
+    finally:
+        await _cleanup_all_tables(migrator_db_url)

@@ -116,6 +116,7 @@ _ALLOWED_MAP_ERROR_REASONS: frozenset[str] = frozenset(
         "quota_exhausted",
         "quota_warning",
         "account_rate_limited",
+        "disabled",
         "other",
     }
 )

@@ -49,6 +49,7 @@ from travel_partner.modules.places.domain.entities import (
     validate_place_name,
     validate_wgs84_coordinate,
 )
+from travel_partner.modules.places.domain.locality import localities_match
 from travel_partner.modules.sync.application.ports import SyncIdempotentOutput, SyncUnitOfWork
 from travel_partner.modules.sync.domain.entities import (
     AffectedEntityAck,
@@ -615,20 +616,114 @@ async def _resolve_effective_timezone(
     domain_uow: SyncUnitOfWork,
     *,
     trip: Trip,
-    city_key: str,
+    city: str,
+    country_code: str,
     explicit_tz: str | None,
 ) -> str:
-    """Resolve explicit IANA timezone or inherit from matching city leg / trip start timezone."""
+    """Resolve explicit IANA timezone or inherit via canonical locality from leg/day-trip/route."""
     if explicit_tz is not None:
         return explicit_tz
     plan = await domain_uow.itinerary.get_plan_by_trip_id(trip_id=trip.id)
     if plan is not None:
+        legs_by_key = {leg.leg_key: leg for leg in plan.legs}
         for leg in plan.legs:
-            if normalize_city_key(leg.city_code) == city_key:
+            if localities_match(city, country_code, leg.city_code, leg.country_code):
                 return leg.timezone
+        for dt in plan.day_trips:
+            if localities_match(city, country_code, dt.city_code, dt.country_code):
+                base_leg = legs_by_key.get(dt.base_leg_key)
+                if base_leg is not None:
+                    return base_leg.timezone
+    else:
+        routes = await domain_uow.exploration.list_routes_for_trip(
+            trip_id=trip.id, include_deleted=False
+        )
+        # Prioritize anchor route when inheriting timezone during Exploring.
+        ordered_routes = sorted(routes, key=lambda r: (0 if r.is_anchor else 1, str(r.id)))
+        for route in ordered_routes:
+            stops_by_key = {s.stop_key: s for s in route.main_stops}
+            for stop in route.main_stops:
+                if localities_match(city, country_code, stop.city_code, stop.country_code):
+                    return stop.timezone
+            for route_dt in route.day_trips:
+                if localities_match(city, country_code, route_dt.city_code, route_dt.country_code):
+                    base_stop = stops_by_key.get(route_dt.base_stop_key)
+                    if base_stop is not None:
+                        return base_stop.timezone
     if trip.start_timezone:
         return trip.start_timezone
     return "UTC"
+
+
+async def _validate_wishlist_leg_assignments(
+    domain_uow: SyncUnitOfWork,
+    *,
+    trip: Trip,
+    place_city: str,
+    place_country_code: str,
+    leg_assignments: Mapping[str, LegAssignmentStatus],
+) -> None:
+    """Enforce AC-03.9 assignment target existence and city/Day-Trip locality alignment."""
+    if not leg_assignments:
+        return
+
+    plan = await domain_uow.itinerary.get_plan_by_trip_id(trip_id=trip.id)
+    if plan is None:
+        raise _val_err(
+            "body.payload.leg_assignments",
+            "value_error",
+            (
+                "Cannot assign wishlist places to legs or day trips before the trip has an "
+                "active plan."
+            ),
+            blocking_reasons=["TRIP_PLAN_REQUIRED_FOR_ASSIGNMENT"],
+        )
+
+    legs_by_key = {leg.leg_key: leg for leg in plan.legs}
+    day_trips_by_key = {dt.day_trip_key: dt for dt in plan.day_trips}
+
+    for target_key, status in sorted(leg_assignments.items()):
+        if target_key in legs_by_key:
+            leg = legs_by_key[target_key]
+            if not localities_match(
+                place_city, place_country_code, leg.city_code, leg.country_code
+            ):
+                if status == "SCHEDULED":
+                    raise _val_err(
+                        f"body.payload.leg_assignments.{target_key}",
+                        "value_error",
+                        (
+                            "Cannot schedule an outside-city place onto this leg; select or "
+                            "create a matching Day-Trip Destination first."
+                        ),
+                        blocking_reasons=["DAY_TRIP_DESTINATION_REQUIRED"],
+                    )
+                raise _val_err(
+                    f"body.payload.leg_assignments.{target_key}",
+                    "value_error",
+                    (
+                        "Target leg city does not match this place; leave leg_assignments empty "
+                        "for an unscheduled wishlist candidate or target a matching leg or "
+                        "Day-Trip Destination."
+                    ),
+                    blocking_reasons=["ASSIGNMENT_CITY_MISMATCH"],
+                )
+        elif target_key in day_trips_by_key:
+            dt = day_trips_by_key[target_key]
+            if not localities_match(place_city, place_country_code, dt.city_code, dt.country_code):
+                raise _val_err(
+                    f"body.payload.leg_assignments.{target_key}",
+                    "value_error",
+                    "Target Day-Trip Destination city does not match this place.",
+                    blocking_reasons=["ASSIGNMENT_CITY_MISMATCH"],
+                )
+        else:
+            raise _val_err(
+                f"body.payload.leg_assignments.{target_key}",
+                "value_error",
+                "Assignment target does not match any active TripLeg or DayTripDestination.",
+                blocking_reasons=["UNKNOWN_ASSIGNMENT_TARGET"],
+            )
 
 
 async def _check_and_gate_duplicates(
@@ -637,6 +732,7 @@ async def _check_and_gate_duplicates(
     display_name: str,
     native_name: str | None,
     city: str,
+    country_code: str,
     city_key: str,
     latitude: float | None,
     longitude: float | None,
@@ -674,6 +770,7 @@ async def _check_and_gate_duplicates(
         display_name=display_name,
         native_name=native_name,
         city=city,
+        country_code=country_code,
         latitude=latitude,
         longitude=longitude,
         source_type=source_type,
@@ -802,7 +899,8 @@ async def execute_r1_1_b4_sync_command(
             else None
         )
         city = str(canonical_payload["city"])
-        city_key = normalize_city_key(city)
+        country_code = str(canonical_payload["country_code"])
+        city_key = normalize_city_key(city, country_code=country_code)
         lat = (
             float(canonical_payload["latitude"])
             if canonical_payload.get("latitude") is not None
@@ -818,6 +916,7 @@ async def execute_r1_1_b4_sync_command(
             display_name=display_name,
             native_name=native_name,
             city=city,
+            country_code=country_code,
             city_key=city_key,
             latitude=lat,
             longitude=lon,
@@ -830,7 +929,8 @@ async def execute_r1_1_b4_sync_command(
         tz = await _resolve_effective_timezone(
             domain_uow,
             trip=trip,
-            city_key=city_key,
+            city=city,
+            country_code=country_code,
             explicit_tz=(
                 str(canonical_payload["iana_timezone"])
                 if canonical_payload.get("iana_timezone") is not None
@@ -965,7 +1065,18 @@ async def execute_r1_1_b4_sync_command(
                     else None
                 )
                 snap_city = str(place_snapshot["city"])
-                snap_city_key = normalize_city_key(snap_city)
+                snap_country = str(place_snapshot["country_code"])
+                snap_city_key = normalize_city_key(snap_city, country_code=snap_country)
+                raw_assign_pre = cast(
+                    dict[str, LegAssignmentStatus], canonical_payload["leg_assignments"]
+                )
+                await _validate_wishlist_leg_assignments(
+                    domain_uow,
+                    trip=trip,
+                    place_city=snap_city,
+                    place_country_code=snap_country,
+                    leg_assignments=raw_assign_pre,
+                )
                 snap_lat = (
                     float(place_snapshot["latitude"])
                     if place_snapshot.get("latitude") is not None
@@ -987,6 +1098,7 @@ async def execute_r1_1_b4_sync_command(
                     display_name=snap_display,
                     native_name=snap_native,
                     city=snap_city,
+                    country_code=snap_country,
                     city_key=snap_city_key,
                     latitude=snap_lat,
                     longitude=snap_lon,
@@ -1000,7 +1112,8 @@ async def execute_r1_1_b4_sync_command(
                 snap_tz = await _resolve_effective_timezone(
                     domain_uow,
                     trip=trip,
-                    city_key=snap_city_key,
+                    city=snap_city,
+                    country_code=snap_country,
                     explicit_tz=(
                         str(place_snapshot["iana_timezone"])
                         if place_snapshot.get("iana_timezone") is not None
@@ -1095,13 +1208,22 @@ async def execute_r1_1_b4_sync_command(
                 )
 
             raw_assign = cast(dict[str, LegAssignmentStatus], canonical_payload["leg_assignments"])
+            await _validate_wishlist_leg_assignments(
+                domain_uow,
+                trip=trip,
+                place_city=resolved_place.city,
+                place_country_code=resolved_place.country_code,
+                leg_assignments=raw_assign,
+            )
             new_item = StoredTripWishlistItem(
                 id=entity_id,
                 trip_id=trip.id,
                 scope_id=trip.scope_id,
                 owner_account_id=trip.owner_account_id,
                 place_id=resolved_place.id,
-                city_key=resolved_place.city_key,
+                city_key=normalize_city_key(
+                    resolved_place.city, country_code=resolved_place.country_code
+                ),
                 priority=cast(WishlistPriority, str(canonical_payload["priority"])),
                 leg_assignments=tuple(sorted(raw_assign.items())),
                 opening_hours_override=(
@@ -1210,17 +1332,26 @@ async def execute_r1_1_b4_sync_command(
             if "priority" in canonical_payload
             else existing.priority
         )
-        next_assignments = (
-            tuple(
-                sorted(
-                    cast(
-                        dict[str, LegAssignmentStatus], canonical_payload["leg_assignments"]
-                    ).items()
+        if "leg_assignments" in canonical_payload:
+            linked_place = await domain_uow.places.get_place_by_id(place_id=existing.place_id)
+            if linked_place is None or linked_place.deleted_at is not None:
+                raise AppError(
+                    code=ErrorCode.NOT_FOUND,
+                    detail="The requested place was not found.",
                 )
+            proposed_assign = cast(
+                dict[str, LegAssignmentStatus], canonical_payload["leg_assignments"]
             )
-            if "leg_assignments" in canonical_payload
-            else existing.leg_assignments
-        )
+            await _validate_wishlist_leg_assignments(
+                domain_uow,
+                trip=trip,
+                place_city=linked_place.city,
+                place_country_code=linked_place.country_code,
+                leg_assignments=proposed_assign,
+            )
+            next_assignments = tuple(sorted(proposed_assign.items()))
+        else:
+            next_assignments = existing.leg_assignments
         next_hours = (
             (
                 dict(canonical_payload["opening_hours_override"])

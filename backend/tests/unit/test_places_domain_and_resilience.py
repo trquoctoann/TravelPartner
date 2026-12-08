@@ -38,6 +38,10 @@ from travel_partner.modules.places.domain.entities import (
     StoredPlace,
     format_coordinate_canonical,
 )
+from travel_partner.modules.places.domain.locality import (
+    localities_match,
+    resolve_canonical_city_key,
+)
 from travel_partner.modules.places.domain.routing import estimate_haversine_route
 from travel_partner.modules.places.infrastructure.geo import (
     decode_ewkb_point,
@@ -96,7 +100,24 @@ def test_vietnamese_folding_and_city_keys_preserve_cjk_and_strip_diacritics() ->
     assert fold_vietnamese_text("京都市") == "京都市"
     assert normalize_city_key("Đà Nẵng") == "da-nang"
     assert normalize_city_key("  Hồ Chí Minh  ") == "ho-chi-minh"
-    assert normalize_city_key("京都市") == "京都市"
+    assert normalize_city_key("京都市", country_code="JP") == "kyoto"
+    assert normalize_city_key("宇治") == "宇治"
+
+    # Canonical locality identity unifies IATA/route codes, provider names, and admin wrappers.
+    assert resolve_canonical_city_key("TYO", country_code="JP") == "tokyo"
+    assert resolve_canonical_city_key("Tokyo", country_code="JP") == "tokyo"
+    assert resolve_canonical_city_key("Tokyo Metropolis", country_code="JP") == "tokyo"
+    assert resolve_canonical_city_key("東京都", country_code="JP") == "tokyo"
+    assert resolve_canonical_city_key("HAN", country_code="VN") == "hanoi"
+    assert resolve_canonical_city_key("Thành phố Hà Nội", country_code="VN") == "hanoi"
+    assert resolve_canonical_city_key("SGN", country_code="VN") == "ho-chi-minh"
+    assert resolve_canonical_city_key("Ho Chi Minh City", country_code="VN") == "ho-chi-minh"
+    assert resolve_canonical_city_key("Sài Gòn", country_code="VN") == "ho-chi-minh"
+    assert localities_match("Tokyo", "JP", "TYO", "JP") is True
+    assert localities_match("Hà Nội", "VN", "HAN", "VN") is True
+    assert localities_match("京都市", "JP", "KYO", "JP") is True
+    assert localities_match("Nikko", "JP", "TYO", "JP") is False
+    assert localities_match("Paris", "FR", "Paris", "US") is False
 
     assert compute_name_similarity("Phở Thìn Bờ Hồ", "Pho Thin Bo Ho") == 1.0
     assert compute_name_similarity("Chợ Bến Thành", "Cho Ben Thanh Market") >= 0.85
