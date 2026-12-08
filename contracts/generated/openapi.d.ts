@@ -286,6 +286,26 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/trips/{trip_id}/dates/materialize/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview RELATIVE_DAY -> FIXED_LOCAL/FIXED_INSTANT date materialization
+         * @description Pure Phase-1 TIME-01 preview mapping TripPlan relative days onto real IANA calendar dates with DST gap/fold diagnostics, out-of-range checks, tzdb_version, JCS preview_hash, and a server-signed preview_token.
+         */
+        post: operations["previewMaterializeTripDates"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/trips/{trip_id}/plan": {
         parameters: {
             query?: never;
@@ -326,6 +346,26 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/trips/{trip_id}/routes/{route_id}/structure/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview a structural edit on an Exploring CandidateRoute
+         * @description Pure, non-mutating Phase-1 impact preview for CandidateRoute structural edits (INSERT_STOP, REMOVE_STOP, REORDER_STOPS, REMOVE_DAY_TRIP, MERGE_ADJACENT_STOPS) returning broken transits with user data, reuse slots, orphaned Day-Trips, adjacent merge pairs, re-entry warnings, and a server-signed preview_token.
+         */
+        post: operations["previewCandidateRouteStructureChange"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/trips/{trip_id}/routes/comparison": {
         parameters: {
             query?: never;
@@ -340,6 +380,26 @@ export type paths = {
         get: operations["compareCandidateRoutes"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/structure/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview a structural edit on a Planning/Active TripPlan
+         * @description Pure, non-mutating Phase-1 impact preview for any TripPlan structural command (InsertTripLeg, RemoveTripLeg, MoveTripLeg, AddDayTrip, ScheduleDayTrip, RemoveDayTrip, PromoteDayTripToTripLeg, ApplyScheduleProposal, FullDaySwap) returning HardBooking/transit/Day-Trip impacts, blocking reasons, and a server-signed preview_token.
+         */
+        post: operations["previewStructureChange"];
         delete?: never;
         options?: never;
         head?: never;
@@ -785,6 +845,55 @@ export type components = {
              */
             trip_id: string;
         };
+        /**
+         * CandidateRouteImpactPreviewResponse
+         * @description Non-mutating Phase-1 impact preview for an Exploring CandidateRoute structural edit.
+         */
+        CandidateRouteImpactPreviewResponse: {
+            /** Adjacent Merge Pairs */
+            adjacent_merge_pairs: string[][];
+            /** Base Route Revision */
+            base_route_revision: number;
+            /** Blocking Reasons */
+            blocking_reasons: string[];
+            /** Broken Transits With Data Ids */
+            broken_transits_with_data_ids: string[];
+            /** Can Proceed With Decisions */
+            can_proceed_with_decisions: boolean;
+            /** Command Type */
+            command_type: string;
+            /** Country Reentry Warnings */
+            country_reentry_warnings: string[];
+            /**
+             * Expires At Utc
+             * Format: date-time
+             */
+            expires_at_utc: string;
+            /** Orphaned Day Trip Ids */
+            orphaned_day_trip_ids: string[];
+            /** Preview Input Hash */
+            preview_input_hash: string;
+            /** Preview Token */
+            preview_token: string;
+            /**
+             * Resulting Estimate Status
+             * @enum {string}
+             */
+            resulting_estimate_status: "COMPLETE" | "INCOMPLETE_ESTIMATE";
+            /** Resulting Stop Count */
+            resulting_stop_count: number;
+            /** Resulting Total Days */
+            resulting_total_days: number;
+            /** Reusable Broken Transit Ids */
+            reusable_broken_transit_ids: string[];
+            /**
+             * Route Id
+             * Format: uuid
+             */
+            route_id: string;
+            /** Rule Set Version */
+            rule_set_version: string;
+        };
         /** CandidateRouteListResponse */
         CandidateRouteListResponse: {
             /** Currency Registry Version */
@@ -818,6 +927,10 @@ export type components = {
             day_budget_contexts: unknown[][];
             /** Day Trips */
             day_trips: {
+                [key: string]: unknown;
+            }[];
+            /** Displaced Transits Needs Review */
+            displaced_transits_needs_review: {
                 [key: string]: unknown;
             }[];
             /** End Boundary */
@@ -986,7 +1099,7 @@ export type components = {
              * @description Authoritative Solo Trip, CandidateRoute, Finalization, or Budget command type.
              * @enum {string}
              */
-            command_type: "trip.create" | "trip.update" | "trip.delete" | "route.create" | "route.update_meta" | "route.set_anchor" | "route.stop.update_details" | "route.transit.upsert" | "route.day_trip.upsert" | "route.cost_line.upsert" | "route.cost_line.remove" | "route.delete" | "trip.finalize_route" | "trip.start_known_route" | "trip.return_to_exploring" | "budget.confirm_initial_baseline" | "budget.estimate.upsert";
+            command_type: "trip.create" | "trip.update" | "trip.delete" | "route.create" | "route.update_meta" | "route.set_anchor" | "route.stop.update_details" | "route.transit.upsert" | "route.day_trip.upsert" | "route.cost_line.upsert" | "route.cost_line.remove" | "route.structure.apply" | "route.delete" | "trip.finalize_route" | "trip.start_known_route" | "trip.return_to_exploring" | "plan.structure.apply" | "plan.dates.materialize" | "plan.transit.select_option" | "plan.boundary_transit.set" | "budget.confirm_initial_baseline" | "budget.estimate.upsert";
             /**
              * Device Id
              * @description Non-security client installation identifier recorded for audit metadata.
@@ -1035,6 +1148,96 @@ export type components = {
              * @constant
              */
             status: "alive";
+        };
+        /**
+         * MaterializationPreviewResponse
+         * @description Non-mutating Phase-1 TIME-01 date materialization preview with DST diagnostics.
+         */
+        MaterializationPreviewResponse: {
+            /** Base Plan Revision */
+            base_plan_revision: number;
+            /** Can Apply Directly */
+            can_apply_directly: boolean;
+            /**
+             * Expires At Utc
+             * Format: date-time
+             */
+            expires_at_utc: string;
+            /** Hard Booking Conflict Ids */
+            hard_booking_conflict_ids: string[];
+            /** Items */
+            items: {
+                [key: string]: unknown;
+            }[];
+            /** Out Of Range Item Ids */
+            out_of_range_item_ids: string[];
+            /**
+             * Plan Id
+             * Format: uuid
+             */
+            plan_id: string;
+            /** Preview Hash */
+            preview_hash: string;
+            /** Preview Input Hash */
+            preview_input_hash: string;
+            /** Preview Token */
+            preview_token: string;
+            /** Rule Set Version */
+            rule_set_version: string;
+            /** Trip End Date */
+            trip_end_date: string;
+            /** Trip Start Date */
+            trip_start_date: string;
+            /** Tzdb Version */
+            tzdb_version: string;
+            /** Unresolved Dst Item Ids */
+            unresolved_dst_item_ids: string[];
+        };
+        /**
+         * PreviewCandidateRouteStructureRequest
+         * @description Strict Phase-1 structural preview request for Exploring CandidateRoutes.
+         */
+        PreviewCandidateRouteStructureRequest: {
+            /**
+             * Command
+             * @description Typed CandidateStructureCommand object (CandidateInsertStop, CandidateRemoveStop, CandidateReorderStops, CandidateRemoveDayTrip, or CandidateMergeAdjacentStops).
+             */
+            command: {
+                [key: string]: unknown;
+            };
+        };
+        /**
+         * PreviewMaterializeDatesRequest
+         * @description Strict Phase-1 preview request for RELATIVE_DAY -> real calendar date materialization.
+         */
+        PreviewMaterializeDatesRequest: {
+            /**
+             * Resolutions
+             * @description Optional DST resolution choices keyed by item_id ({ambiguous_policy: REJECT|EARLIER|LATER, nonexistent_policy: REJECT|NEXT_VALID|SHIFT_FORWARD}).
+             */
+            resolutions?: {
+                [key: string]: {
+                    [key: string]: string;
+                };
+            } | null;
+            /**
+             * Trip Start Date
+             * @description ISO calendar start date (YYYY-MM-DD) for Day 1 of the TripPlan.
+             */
+            trip_start_date: string;
+        };
+        /**
+         * PreviewPlanStructureRequest
+         * @description Strict Phase-1 structural preview request for Planning/Active TripPlans.
+         */
+        PreviewPlanStructureRequest: {
+            /**
+             * Command
+             * @description Typed TripPlan StructureCommand (InsertTripLeg, RemoveTripLeg, MoveTripLeg, AddDayTrip, ScheduleDayTrip, RemoveDayTrip, PromoteDayTripToTripLeg, DemoteTripLegToDayTrip, ApplyScheduleProposal, or FullDaySwap).
+             */
+            command: {
+                [key: string]: unknown;
+            };
         };
         /**
          * ProblemDetails
@@ -1318,6 +1521,66 @@ export type components = {
              * @constant
              */
             session_status: "EXPIRED_NOT_REVOKED";
+        };
+        /**
+         * StructureImpactPreviewResponse
+         * @description Non-mutating Phase-1 impact preview for a TripPlan structural command.
+         */
+        StructureImpactPreviewResponse: {
+            /** Adjacent Merge Pairs */
+            adjacent_merge_pairs: string[][];
+            /** Affected Hard Booking Ids */
+            affected_hard_booking_ids: string[];
+            /** Affected Hard Booking Item Ids */
+            affected_hard_booking_item_ids: string[];
+            /** Affected Soft Booking Ids */
+            affected_soft_booking_ids: string[];
+            /** Base Plan Revision */
+            base_plan_revision: number;
+            /** Blocking Reasons */
+            blocking_reasons: string[];
+            /** Boundaries Changed */
+            boundaries_changed: string[];
+            /** Broken Transits With Data Ids */
+            broken_transits_with_data_ids: string[];
+            /** Budget Forecast Revision Needed */
+            budget_forecast_revision_needed: boolean;
+            /** Can Proceed With Decisions */
+            can_proceed_with_decisions: boolean;
+            /** Command Type */
+            command_type: string;
+            /**
+             * Expires At Utc
+             * Format: date-time
+             */
+            expires_at_utc: string;
+            /** Orphaned Day Trip Ids */
+            orphaned_day_trip_ids: string[];
+            /**
+             * Plan Id
+             * Format: uuid
+             */
+            plan_id: string;
+            /** Preserved Hard Booking Ids On Original Slot */
+            preserved_hard_booking_ids_on_original_slot: string[];
+            /** Preview Input Hash */
+            preview_input_hash: string;
+            /** Preview Token */
+            preview_token: string;
+            /** Red Conflict Item Ids */
+            red_conflict_item_ids: string[];
+            /** Resulting Leg Count */
+            resulting_leg_count: number;
+            /** Resulting Total Days */
+            resulting_total_days: number;
+            /** Reusable Broken Transit Ids */
+            reusable_broken_transit_ids: string[];
+            /** Rule Set Version */
+            rule_set_version: string;
+            /** Unscheduled Item Ids */
+            unscheduled_item_ids: string[];
+            /** Visa Reentry Warnings */
+            visa_reentry_warnings: string[];
         };
         /**
          * SyncChangeResponse
@@ -2904,6 +3167,77 @@ export interface operations {
             };
         };
     };
+    previewMaterializeTripDates: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreviewMaterializeDatesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaterializationPreviewResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip or finalized TripPlan was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid date/resolutions or trip not in PLANNING/ACTIVE. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
     getTripPlan: {
         parameters: {
             query?: never;
@@ -3038,6 +3372,78 @@ export interface operations {
             };
         };
     };
+    previewCandidateRouteStructureChange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                route_id: string;
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreviewCandidateRouteStructureRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CandidateRouteImpactPreviewResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip or CandidateRoute was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid command payload or trip is not in EXPLORING state. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
     compareCandidateRoutes: {
         parameters: {
             query?: never;
@@ -3086,6 +3492,77 @@ export interface operations {
                 };
             };
             /** @description Invalid trip_id UUID path parameter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    previewStructureChange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreviewPlanStructureRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StructureImpactPreviewResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip or finalized TripPlan was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid/unsupported command or trip not in PLANNING/ACTIVE. */
             422: {
                 headers: {
                     [name: string]: unknown;

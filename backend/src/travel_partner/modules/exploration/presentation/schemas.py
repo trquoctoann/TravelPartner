@@ -4,11 +4,12 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from travel_partner.modules.exploration.application.service import (
     CandidateRouteComparisonResult,
     CandidateRouteListResult,
+    CandidateRouteStructurePreviewResult,
 )
 from travel_partner.modules.finance.domain.money import Money
 
@@ -60,6 +61,7 @@ class CandidateRouteResponse(BaseModel):
     start_boundary: dict[str, Any] | None = None
     end_boundary: dict[str, Any] | None = None
     day_budget_contexts: list[list[Any]]
+    displaced_transits_needs_review: list[dict[str, Any]]
     source_plan_revision_id: str | None = None
     main_stops: list[dict[str, Any]]
     transits: list[dict[str, Any]]
@@ -99,6 +101,7 @@ class CandidateRouteListResponse(BaseModel):
                     start_boundary=dto["start_boundary"],
                     end_boundary=dto["end_boundary"],
                     day_budget_contexts=dto["day_budget_contexts"],
+                    displaced_transits_needs_review=dto["displaced_transits_needs_review"],
                     source_plan_revision_id=entry.route.source_plan_revision_id,
                     main_stops=dto["main_stops"],
                     transits=dto["transits"],
@@ -249,3 +252,44 @@ class CandidateRouteComparisonResponse(BaseModel):
             anchor_route_id=result.anchor_route_id,
             entries=entries,
         )
+
+
+class PreviewCandidateRouteStructureRequest(BaseModel):
+    """Strict Phase-1 structural preview request for Exploring CandidateRoutes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    command: dict[str, Any] = Field(
+        description=(
+            "Typed CandidateStructureCommand object (CandidateInsertStop, CandidateRemoveStop, "
+            "CandidateReorderStops, CandidateRemoveDayTrip, or CandidateMergeAdjacentStops)."
+        )
+    )
+
+
+class CandidateRouteImpactPreviewResponse(BaseModel):
+    """Non-mutating Phase-1 impact preview for an Exploring CandidateRoute structural edit."""
+
+    command_type: str
+    route_id: UUID
+    base_route_revision: int
+    rule_set_version: str
+    preview_input_hash: str
+    preview_token: str
+    expires_at_utc: datetime
+    can_proceed_with_decisions: bool
+    resulting_stop_count: int
+    resulting_total_days: int
+    blocking_reasons: list[str]
+    broken_transits_with_data_ids: list[str]
+    reusable_broken_transit_ids: list[str]
+    orphaned_day_trip_ids: list[str]
+    adjacent_merge_pairs: list[list[str]]
+    country_reentry_warnings: list[str]
+    resulting_estimate_status: Literal["COMPLETE", "INCOMPLETE_ESTIMATE"]
+
+    @classmethod
+    def from_result(
+        cls, result: CandidateRouteStructurePreviewResult
+    ) -> CandidateRouteImpactPreviewResponse:
+        return cls.model_validate(result.serialized)

@@ -454,6 +454,153 @@ class SqlAlchemyExplorationRepository:
             raise RuntimeError("Failed to reload updated candidate_routes row.")
         return hydrated
 
+    async def replace_route_snapshot(
+        self,
+        route: StoredCandidateRoute,
+        *,
+        retired_at: datetime,
+    ) -> StoredCandidateRoute:
+        """Atomically replace a CandidateRoute's structural children via soft-retire (no DELETE)."""
+        upd = (
+            update(CandidateRouteModel)
+            .where(CandidateRouteModel.id == route.id)
+            .values(
+                title=route.title,
+                notes=route.notes,
+                is_anchor=route.is_anchor,
+                total_days=route.total_days,
+                expected_travelers=route.expected_travelers,
+                start_boundary_json=boundary_to_dict(route.start_boundary),
+                end_boundary_json=boundary_to_dict(route.end_boundary),
+                day_budget_contexts_json=[[d, sid] for d, sid in sorted(route.day_budget_contexts)],
+                displaced_transits_json=displaced_transits_to_json(route.displaced_transits),
+                source_plan_revision_id=route.source_plan_revision_id,
+                version=route.version,
+                deleted_at=route.deleted_at,
+                updated_at=route.updated_at,
+            )
+        )
+        await self._session.execute(upd)
+        for child_model in (
+            CandidateMainStopModel,
+            CandidateTransitModel,
+            CandidateDayTripModel,
+            RouteCostLineModel,
+        ):
+            await self._session.execute(
+                update(child_model)
+                .where(
+                    child_model.route_id == route.id,
+                    child_model.deleted_at.is_(None),
+                )
+                .values(deleted_at=retired_at, updated_at=retired_at)
+            )
+        await self._session.flush()
+
+        for s in route.main_stops:
+            self._session.add(
+                CandidateMainStopModel(
+                    id=s.id,
+                    route_id=route.id,
+                    trip_id=route.trip_id,
+                    scope_id=route.scope_id,
+                    owner_account_id=route.owner_account_id,
+                    stop_key=s.stop_key,
+                    position=s.position,
+                    city_code=s.city_code,
+                    country_code=s.country_code,
+                    timezone=s.timezone,
+                    nights=s.nights,
+                    estimated_minor=s.estimated_minor,
+                    overlap_lodging_minor=s.overlap_lodging_minor,
+                    spend_tier=s.spend_tier,
+                    notes=s.notes,
+                    deleted_at=None,
+                    created_at=route.updated_at,
+                    updated_at=route.updated_at,
+                )
+            )
+        for t in route.transits:
+            self._session.add(
+                CandidateTransitModel(
+                    id=t.id,
+                    route_id=route.id,
+                    trip_id=route.trip_id,
+                    scope_id=route.scope_id,
+                    owner_account_id=route.owner_account_id,
+                    transit_key=t.transit_key,
+                    position=t.position,
+                    from_stop_key=t.from_stop_key,
+                    to_stop_key=t.to_stop_key,
+                    status=t.status,
+                    options_json=transit_options_to_json(t.options),
+                    selected_option_id=t.selected_option_id,
+                    estimated_minor=t.estimated_minor,
+                    estimated_duration_minutes=t.estimated_duration_minutes,
+                    overnight_kind=t.overnight_kind,
+                    overnight_nights=t.overnight_nights,
+                    included_in_main_ticket=t.included_in_main_ticket,
+                    deleted_at=None,
+                    created_at=route.updated_at,
+                    updated_at=route.updated_at,
+                )
+            )
+        for d in route.day_trips:
+            self._session.add(
+                CandidateDayTripModel(
+                    id=d.id,
+                    route_id=route.id,
+                    trip_id=route.trip_id,
+                    scope_id=route.scope_id,
+                    owner_account_id=route.owner_account_id,
+                    day_trip_key=d.day_trip_key,
+                    base_stop_key=d.base_stop_key,
+                    city_code=d.city_code,
+                    country_code=d.country_code,
+                    estimated_minor=d.estimated_minor,
+                    notes=d.notes,
+                    deleted_at=None,
+                    created_at=route.updated_at,
+                    updated_at=route.updated_at,
+                )
+            )
+        for line in route.cost_lines:
+            self._session.add(
+                RouteCostLineModel(
+                    id=line.id,
+                    route_id=route.id,
+                    trip_id=route.trip_id,
+                    scope_id=route.scope_id,
+                    owner_account_id=route.owner_account_id,
+                    line_key=line.line_key,
+                    level=line.level,
+                    source_ref_id=line.source_ref_id,
+                    category=line.category,
+                    unit_basis=line.unit_basis,
+                    unit_amount_minor=line.unit_amount_minor,
+                    unit_currency=line.unit_currency,
+                    currency_registry_version=line.currency_registry_version,
+                    fx_snapshot_id=line.fx_snapshot_id,
+                    days_applied=line.days_applied,
+                    nights_applied=line.nights_applied,
+                    room_capacity=line.room_capacity,
+                    vehicle_capacity=line.vehicle_capacity,
+                    trips_count=line.trips_count,
+                    included_in_main_ticket=line.included_in_main_ticket,
+                    country_code=line.country_code,
+                    is_reentry_surcharge=line.is_reentry_surcharge,
+                    notes=line.notes,
+                    deleted_at=None,
+                    created_at=route.updated_at,
+                    updated_at=route.updated_at,
+                )
+            )
+        await self._session.flush()
+        hydrated = await self.get_route_by_id(route_id=route.id)
+        if hydrated is None:
+            raise RuntimeError("Failed to reload replaced candidate_routes row.")
+        return hydrated
+
     async def update_stop_details(
         self,
         *,

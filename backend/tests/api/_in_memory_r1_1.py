@@ -126,6 +126,16 @@ class InMemoryExplorationRepo:
         self._routes[route.id] = updated
         return updated
 
+    async def replace_route_snapshot(
+        self,
+        route: StoredCandidateRoute,
+        *,
+        retired_at: datetime,
+    ) -> StoredCandidateRoute:
+        _ = retired_at
+        self._routes[route.id] = route
+        return route
+
     async def update_stop_details(
         self,
         *,

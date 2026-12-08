@@ -48,14 +48,18 @@ All writes execute inside one `SqlAlchemyUnitOfWork` under `IdempotencyService` 
 | `route.create` | `candidate_route` | `route_id` (new UUID) | `null` or `0` | None (`trip_id` in payload) | `candidate_route` (`UPSERT`, v1) [+ previous anchor `candidate_route` if `is_anchor=true` replaces an existing anchor] |
 | `route.update_meta`, `route.stop.update_details`, `route.transit.upsert`, `route.day_trip.upsert`, `route.cost_line.upsert`, `route.cost_line.remove` | `candidate_route` | `route_id` | `route.version` (`>= 1`) | None | `candidate_route` (`UPSERT`) |
 | `route.set_anchor` | `candidate_route` | `route_id` | `route.version` (`>= 1`) | None | Previous anchor `candidate_route` (`UPSERT`, if changed) + target `candidate_route` (`UPSERT`) |
-| `route.delete` | `candidate_route` | `route_id` | `route.version` (`>= 1`) | None | `candidate_route` (`TOMBSTONE`) |
+| `route.cost_line.upsert`, `route.cost_line.remove`, `route.delete` | `candidate_route` | `route_id` | `route.version` (`>= 1`) | None | `candidate_route` (`UPSERT` / `TOMBSTONE`) |
+| `route.structure.apply` (`R1.1-B3`) | `candidate_route` | `route_id` | `route.version` (`>= 1`) | `rule_set_version`, `preview_input_hash`, optional server-signed `preview_token` (`409 REPREVIEW_REQUIRED`) | `candidate_route` (`UPSERT`) |
 | `trip.finalize_route` | `trip` | `trip_id` | `trip.version` (`>= 1`) | `candidate_route_version?`, `plan_revision?`, `budget_version?` | `trip` (`UPSERT`), `trip_plan` (`UPSERT`, unless exact restore leaves revision unchanged), `trip_budget` (`UPSERT`, unless exact restore leaves budget unchanged) |
 | `trip.start_known_route` | `trip` | `trip_id` | `trip.version` (`>= 1`) | `candidate_route_version?` | `trip` (`UPSERT`), `trip_plan` (`UPSERT`, rev 1), `trip_budget` (`UPSERT`, v1, `UNSET`) |
 | `trip.return_to_exploring` | `trip` | `trip_id` | `trip.version` (`>= 1`) | `plan_revision?` | `trip` (`UPSERT`), mirrored `candidate_route` (`UPSERT`, v1) |
+| `plan.structure.apply` (`R1.1-B3`) | `trip_plan` | `plan_id` | `plan.plan_revision` (`>= 1`) | `rule_set_version`, `preview_input_hash`, optional server-signed `preview_token` (`409 REPREVIEW_REQUIRED`), `expected_versions.{trip_version?, budget_version?}` | `trip_plan` (`UPSERT`), `trip_budget` (`UPSERT` when `budget_forecast_revision_needed`), `trip` (`UPSERT` when materialized trip duration changes) |
+| `plan.dates.materialize` (`R1.1-B3`) | `trip_plan` | `plan_id` | `plan.plan_revision` (`>= 1`) | `rule_set_version` (`time-rules/v1`), `preview_input_hash`, optional server-signed `preview_token` (`409 REPREVIEW_REQUIRED`), `expected_versions.{trip_version?, budget_version?}` | `trip_plan` (`UPSERT`), `trip` (`UPSERT`), `trip_budget` (`UPSERT` if present) |
+| `plan.transit.select_option` (`R1.1-B3`) | `trip_plan` | `plan_id` | `plan.plan_revision` (`>= 1`) | `expected_versions.budget_version?` | `trip_plan` (`UPSERT`) [+ `trip_budget` (`UPSERT`) when transit estimate changes] |
+| `plan.boundary_transit.set` (`R1.1-B3`) | `trip_plan` | `plan_id` | `plan.plan_revision` (`>= 1`) | None | `trip_plan` (`UPSERT`) |
 | `budget.confirm_initial_baseline` | `trip_budget` | `budget_id` | `budget.version` (`>= 1`) | None | `trip_budget` (`UPSERT`) |
 | `budget.estimate.upsert` | `trip_budget` | `budget_id` | `budget.version` (`>= 1`) | None | `trip_budget` (`UPSERT`) |
 
-*Reserved for `R1.1-B3`*: `route.structure.apply` (`entity_type="candidate_route"`, `base_version=route_revision`, `409 REPREVIEW_REQUIRED`), `plan.structure.apply` / `plan.dates.materialize` (`entity_type="trip_plan"`, `base_version=plan_revision`, `409 REPREVIEW_REQUIRED`), `plan.transit.select_option`, `plan.boundary_transit.set`.
 *Reserved for `R1.1-B4`*: `place.create_manual` (`entity_type="place"`), `wishlist.upsert` / `wishlist.remove` / `wishlist.override_hours` (`entity_type="wishlist_item"`).
 
 ### 3.2. `SyncCommandResponse` (`v1`-Compatible + Multi-Entity `affected_entities`)

@@ -704,6 +704,127 @@
         "title": "CandidateRouteComparisonResponse",
         "type": "object"
       },
+      "CandidateRouteImpactPreviewResponse": {
+        "description": "Non-mutating Phase-1 impact preview for an Exploring CandidateRoute structural edit.",
+        "properties": {
+          "adjacent_merge_pairs": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Adjacent Merge Pairs",
+            "type": "array"
+          },
+          "base_route_revision": {
+            "title": "Base Route Revision",
+            "type": "integer"
+          },
+          "blocking_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocking Reasons",
+            "type": "array"
+          },
+          "broken_transits_with_data_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Broken Transits With Data Ids",
+            "type": "array"
+          },
+          "can_proceed_with_decisions": {
+            "title": "Can Proceed With Decisions",
+            "type": "boolean"
+          },
+          "command_type": {
+            "title": "Command Type",
+            "type": "string"
+          },
+          "country_reentry_warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Country Reentry Warnings",
+            "type": "array"
+          },
+          "expires_at_utc": {
+            "format": "date-time",
+            "title": "Expires At Utc",
+            "type": "string"
+          },
+          "orphaned_day_trip_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Orphaned Day Trip Ids",
+            "type": "array"
+          },
+          "preview_input_hash": {
+            "title": "Preview Input Hash",
+            "type": "string"
+          },
+          "preview_token": {
+            "title": "Preview Token",
+            "type": "string"
+          },
+          "resulting_estimate_status": {
+            "enum": [
+              "COMPLETE",
+              "INCOMPLETE_ESTIMATE"
+            ],
+            "title": "Resulting Estimate Status",
+            "type": "string"
+          },
+          "resulting_stop_count": {
+            "title": "Resulting Stop Count",
+            "type": "integer"
+          },
+          "resulting_total_days": {
+            "title": "Resulting Total Days",
+            "type": "integer"
+          },
+          "reusable_broken_transit_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reusable Broken Transit Ids",
+            "type": "array"
+          },
+          "route_id": {
+            "format": "uuid",
+            "title": "Route Id",
+            "type": "string"
+          },
+          "rule_set_version": {
+            "title": "Rule Set Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command_type",
+          "route_id",
+          "base_route_revision",
+          "rule_set_version",
+          "preview_input_hash",
+          "preview_token",
+          "expires_at_utc",
+          "can_proceed_with_decisions",
+          "resulting_stop_count",
+          "resulting_total_days",
+          "blocking_reasons",
+          "broken_transits_with_data_ids",
+          "reusable_broken_transit_ids",
+          "orphaned_day_trip_ids",
+          "adjacent_merge_pairs",
+          "country_reentry_warnings",
+          "resulting_estimate_status"
+        ],
+        "title": "CandidateRouteImpactPreviewResponse",
+        "type": "object"
+      },
       "CandidateRouteListResponse": {
         "properties": {
           "currency_registry_version": {
@@ -769,6 +890,14 @@
               "type": "object"
             },
             "title": "Day Trips",
+            "type": "array"
+          },
+          "displaced_transits_needs_review": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Displaced Transits Needs Review",
             "type": "array"
           },
           "end_boundary": {
@@ -879,6 +1008,7 @@
           "total_days",
           "expected_travelers",
           "day_budget_contexts",
+          "displaced_transits_needs_review",
           "main_stops",
           "transits",
           "day_trips",
@@ -1110,10 +1240,15 @@
               "route.day_trip.upsert",
               "route.cost_line.upsert",
               "route.cost_line.remove",
+              "route.structure.apply",
               "route.delete",
               "trip.finalize_route",
               "trip.start_known_route",
               "trip.return_to_exploring",
+              "plan.structure.apply",
+              "plan.dates.materialize",
+              "plan.transit.select_option",
+              "plan.boundary_transit.set",
               "budget.confirm_initial_baseline",
               "budget.estimate.upsert"
             ],
@@ -1237,6 +1372,175 @@
           "status"
         ],
         "title": "LivenessResponse",
+        "type": "object"
+      },
+      "MaterializationPreviewResponse": {
+        "description": "Non-mutating Phase-1 TIME-01 date materialization preview with DST diagnostics.",
+        "properties": {
+          "base_plan_revision": {
+            "title": "Base Plan Revision",
+            "type": "integer"
+          },
+          "can_apply_directly": {
+            "title": "Can Apply Directly",
+            "type": "boolean"
+          },
+          "expires_at_utc": {
+            "format": "date-time",
+            "title": "Expires At Utc",
+            "type": "string"
+          },
+          "hard_booking_conflict_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Hard Booking Conflict Ids",
+            "type": "array"
+          },
+          "items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "out_of_range_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Out Of Range Item Ids",
+            "type": "array"
+          },
+          "plan_id": {
+            "format": "uuid",
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "preview_hash": {
+            "title": "Preview Hash",
+            "type": "string"
+          },
+          "preview_input_hash": {
+            "title": "Preview Input Hash",
+            "type": "string"
+          },
+          "preview_token": {
+            "title": "Preview Token",
+            "type": "string"
+          },
+          "rule_set_version": {
+            "title": "Rule Set Version",
+            "type": "string"
+          },
+          "trip_end_date": {
+            "title": "Trip End Date",
+            "type": "string"
+          },
+          "trip_start_date": {
+            "title": "Trip Start Date",
+            "type": "string"
+          },
+          "tzdb_version": {
+            "title": "Tzdb Version",
+            "type": "string"
+          },
+          "unresolved_dst_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unresolved Dst Item Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "plan_id",
+          "base_plan_revision",
+          "trip_start_date",
+          "trip_end_date",
+          "tzdb_version",
+          "rule_set_version",
+          "preview_hash",
+          "preview_input_hash",
+          "preview_token",
+          "expires_at_utc",
+          "can_apply_directly",
+          "items",
+          "out_of_range_item_ids",
+          "unresolved_dst_item_ids",
+          "hard_booking_conflict_ids"
+        ],
+        "title": "MaterializationPreviewResponse",
+        "type": "object"
+      },
+      "PreviewCandidateRouteStructureRequest": {
+        "additionalProperties": false,
+        "description": "Strict Phase-1 structural preview request for Exploring CandidateRoutes.",
+        "properties": {
+          "command": {
+            "additionalProperties": true,
+            "description": "Typed CandidateStructureCommand object (CandidateInsertStop, CandidateRemoveStop, CandidateReorderStops, CandidateRemoveDayTrip, or CandidateMergeAdjacentStops).",
+            "title": "Command",
+            "type": "object"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "title": "PreviewCandidateRouteStructureRequest",
+        "type": "object"
+      },
+      "PreviewMaterializeDatesRequest": {
+        "additionalProperties": false,
+        "description": "Strict Phase-1 preview request for RELATIVE_DAY -> real calendar date materialization.",
+        "properties": {
+          "resolutions": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional DST resolution choices keyed by item_id ({ambiguous_policy: REJECT|EARLIER|LATER, nonexistent_policy: REJECT|NEXT_VALID|SHIFT_FORWARD}).",
+            "title": "Resolutions"
+          },
+          "trip_start_date": {
+            "description": "ISO calendar start date (YYYY-MM-DD) for Day 1 of the TripPlan.",
+            "maxLength": 10,
+            "minLength": 10,
+            "title": "Trip Start Date",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trip_start_date"
+        ],
+        "title": "PreviewMaterializeDatesRequest",
+        "type": "object"
+      },
+      "PreviewPlanStructureRequest": {
+        "additionalProperties": false,
+        "description": "Strict Phase-1 structural preview request for Planning/Active TripPlans.",
+        "properties": {
+          "command": {
+            "additionalProperties": true,
+            "description": "Typed TripPlan StructureCommand (InsertTripLeg, RemoveTripLeg, MoveTripLeg, AddDayTrip, ScheduleDayTrip, RemoveDayTrip, PromoteDayTripToTripLeg, DemoteTripLegToDayTrip, ApplyScheduleProposal, or FullDaySwap).",
+            "title": "Command",
+            "type": "object"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "title": "PreviewPlanStructureRequest",
         "type": "object"
       },
       "ProblemDetails": {
@@ -1816,6 +2120,179 @@
           "session_status"
         ],
         "title": "SessionStatusResponse",
+        "type": "object"
+      },
+      "StructureImpactPreviewResponse": {
+        "description": "Non-mutating Phase-1 impact preview for a TripPlan structural command.",
+        "properties": {
+          "adjacent_merge_pairs": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Adjacent Merge Pairs",
+            "type": "array"
+          },
+          "affected_hard_booking_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected Hard Booking Ids",
+            "type": "array"
+          },
+          "affected_hard_booking_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected Hard Booking Item Ids",
+            "type": "array"
+          },
+          "affected_soft_booking_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected Soft Booking Ids",
+            "type": "array"
+          },
+          "base_plan_revision": {
+            "title": "Base Plan Revision",
+            "type": "integer"
+          },
+          "blocking_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocking Reasons",
+            "type": "array"
+          },
+          "boundaries_changed": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Boundaries Changed",
+            "type": "array"
+          },
+          "broken_transits_with_data_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Broken Transits With Data Ids",
+            "type": "array"
+          },
+          "budget_forecast_revision_needed": {
+            "title": "Budget Forecast Revision Needed",
+            "type": "boolean"
+          },
+          "can_proceed_with_decisions": {
+            "title": "Can Proceed With Decisions",
+            "type": "boolean"
+          },
+          "command_type": {
+            "title": "Command Type",
+            "type": "string"
+          },
+          "expires_at_utc": {
+            "format": "date-time",
+            "title": "Expires At Utc",
+            "type": "string"
+          },
+          "orphaned_day_trip_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Orphaned Day Trip Ids",
+            "type": "array"
+          },
+          "plan_id": {
+            "format": "uuid",
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "preserved_hard_booking_ids_on_original_slot": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Preserved Hard Booking Ids On Original Slot",
+            "type": "array"
+          },
+          "preview_input_hash": {
+            "title": "Preview Input Hash",
+            "type": "string"
+          },
+          "preview_token": {
+            "title": "Preview Token",
+            "type": "string"
+          },
+          "red_conflict_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Red Conflict Item Ids",
+            "type": "array"
+          },
+          "resulting_leg_count": {
+            "title": "Resulting Leg Count",
+            "type": "integer"
+          },
+          "resulting_total_days": {
+            "title": "Resulting Total Days",
+            "type": "integer"
+          },
+          "reusable_broken_transit_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Reusable Broken Transit Ids",
+            "type": "array"
+          },
+          "rule_set_version": {
+            "title": "Rule Set Version",
+            "type": "string"
+          },
+          "unscheduled_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unscheduled Item Ids",
+            "type": "array"
+          },
+          "visa_reentry_warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Visa Reentry Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "command_type",
+          "plan_id",
+          "base_plan_revision",
+          "rule_set_version",
+          "preview_input_hash",
+          "preview_token",
+          "expires_at_utc",
+          "can_proceed_with_decisions",
+          "resulting_leg_count",
+          "resulting_total_days",
+          "blocking_reasons",
+          "affected_hard_booking_ids",
+          "affected_hard_booking_item_ids",
+          "affected_soft_booking_ids",
+          "broken_transits_with_data_ids",
+          "reusable_broken_transit_ids",
+          "orphaned_day_trip_ids",
+          "unscheduled_item_ids",
+          "preserved_hard_booking_ids_on_original_slot",
+          "red_conflict_item_ids",
+          "adjacent_merge_pairs",
+          "boundaries_changed",
+          "visa_reentry_warnings",
+          "budget_forecast_revision_needed"
+        ],
+        "title": "StructureImpactPreviewResponse",
         "type": "object"
       },
       "SyncChangeResponse": {
@@ -4283,6 +4760,105 @@
         ]
       }
     },
+    "/api/v1/trips/{trip_id}/dates/materialize/preview": {
+      "post": {
+        "description": "Pure Phase-1 TIME-01 preview mapping TripPlan relative days onto real IANA calendar dates with DST gap/fold diagnostics, out-of-range checks, tzdb_version, JCS preview_hash, and a server-signed preview_token.",
+        "operationId": "previewMaterializeTripDates",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewMaterializeDatesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaterializationPreviewResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing trips:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip or finalized TripPlan was not found."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid date/resolutions or trip not in PLANNING/ACTIVE."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preview RELATIVE_DAY -> FIXED_LOCAL/FIXED_INSTANT date materialization",
+        "tags": [
+          "Itinerary"
+        ]
+      }
+    },
     "/api/v1/trips/{trip_id}/plan": {
       "get": {
         "description": "Returns the active structured TripPlan including ordered TripLegs, N-1 InterLegTransits, TripBoundaryTransits, DayTripDestinations, and NeedsReviewEntries.",
@@ -4547,6 +5123,214 @@
         "summary": "Compare active CandidateRoutes against the Trip Anchor route",
         "tags": [
           "Exploration"
+        ]
+      }
+    },
+    "/api/v1/trips/{trip_id}/routes/{route_id}/structure/preview": {
+      "post": {
+        "description": "Pure, non-mutating Phase-1 impact preview for CandidateRoute structural edits (INSERT_STOP, REMOVE_STOP, REORDER_STOPS, REMOVE_DAY_TRIP, MERGE_ADJACENT_STOPS) returning broken transits with user data, reuse slots, orphaned Day-Trips, adjacent merge pairs, re-entry warnings, and a server-signed preview_token.",
+        "operationId": "previewCandidateRouteStructureChange",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "route_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Route Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewCandidateRouteStructureRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CandidateRouteImpactPreviewResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing trips:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip or CandidateRoute was not found."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid command payload or trip is not in EXPLORING state."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preview a structural edit on an Exploring CandidateRoute",
+        "tags": [
+          "Exploration"
+        ]
+      }
+    },
+    "/api/v1/trips/{trip_id}/structure/preview": {
+      "post": {
+        "description": "Pure, non-mutating Phase-1 impact preview for any TripPlan structural command (InsertTripLeg, RemoveTripLeg, MoveTripLeg, AddDayTrip, ScheduleDayTrip, RemoveDayTrip, PromoteDayTripToTripLeg, ApplyScheduleProposal, FullDaySwap) returning HardBooking/transit/Day-Trip impacts, blocking reasons, and a server-signed preview_token.",
+        "operationId": "previewStructureChange",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewPlanStructureRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StructureImpactPreviewResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing trips:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip or finalized TripPlan was not found."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid/unsupported command or trip not in PLANNING/ACTIVE."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preview a structural edit on a Planning/Active TripPlan",
+        "tags": [
+          "Itinerary"
         ]
       }
     },

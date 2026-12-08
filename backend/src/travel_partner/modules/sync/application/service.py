@@ -16,6 +16,7 @@ from travel_partner.core.auth import (
 from travel_partner.core.canonical_json import CanonicalJsonError, compute_command_fingerprint
 from travel_partner.core.clock import Clock
 from travel_partner.core.errors import AppError, ErrorCode
+from travel_partner.core.preview_tokens import PreviewTokenSigner
 from travel_partner.modules.accounts.application.service import (
     SESSION_LAST_SEEN_THROTTLE,
     resolve_authenticated_account_session,
@@ -23,6 +24,11 @@ from travel_partner.modules.accounts.application.service import (
 from travel_partner.modules.accounts.domain.entities import SessionStatus
 from travel_partner.modules.accounts.domain.validators import validate_device_id
 from travel_partner.modules.exploration.domain.entities import ROUTE_RULE_SET_VERSION
+from travel_partner.modules.itinerary.domain.temporal import (
+    DEFAULT_TZ_PROVIDER,
+    TIME_RULE_SET_VERSION,
+    TzProvider,
+)
 from travel_partner.modules.sync.application.ports import (
     DuplicateTripIdentifierError,
     SyncIdempotencyCoordinator,
@@ -161,11 +167,23 @@ class SyncService:
         idempotency_coordinator: SyncIdempotencyCoordinator,
         authorizer: Authorizer,
         clock: Clock,
+        preview_token_signer: PreviewTokenSigner | None = None,
+        route_rule_set_version: str = ROUTE_RULE_SET_VERSION,
+        time_rule_set_version: str = TIME_RULE_SET_VERSION,
+        tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
     ) -> None:
         self._uow_factory = uow_factory
         self._idempotency = idempotency_coordinator
         self._authorizer = authorizer
         self._clock = clock
+        self._preview_signer = (
+            preview_token_signer
+            if preview_token_signer is not None
+            else PreviewTokenSigner.generate()
+        )
+        self._route_rule_set_version = route_rule_set_version
+        self._time_rule_set_version = time_rule_set_version
+        self._tz_provider = tz_provider
 
     async def execute_sync_command(
         self,
@@ -201,7 +219,11 @@ class SyncService:
                 raw_payload=command.raw_payload if command.raw_payload is not None else {},
             )
             canonical_payload = r1_1_canonical
-            rule_set_version = ROUTE_RULE_SET_VERSION
+            rule_set_version = (
+                self._time_rule_set_version
+                if command.command_type == SyncCommandType.PLAN_DATES_MATERIALIZE
+                else self._route_rule_set_version
+            )
 
         # Pre-check ACTIVE account, ACTIVE signed session, and scope membership BEFORE claiming
         # or replaying any idempotency record (FND-06 + ADR-006 anti-bypass).
@@ -363,6 +385,10 @@ class SyncService:
                 request_id=request_id,
                 correlation_id=correlation_id,
                 ctx=r1_1_ctx,
+                preview_signer=self._preview_signer,
+                route_rule_set_version=self._route_rule_set_version,
+                time_rule_set_version=self._time_rule_set_version,
+                tz_provider=self._tz_provider,
             )
 
         execution = await self._idempotency.execute(
@@ -521,6 +547,19 @@ class SyncService:
                     detail="The requested trip budget state was not found.",
                 )
             return budget.trip_id
+        if command.command_type in {
+            SyncCommandType.PLAN_STRUCTURE_APPLY,
+            SyncCommandType.PLAN_DATES_MATERIALIZE,
+            SyncCommandType.PLAN_TRANSIT_SELECT_OPTION,
+            SyncCommandType.PLAN_BOUNDARY_TRANSIT_SET,
+        }:
+            plan = await pre_uow.itinerary.get_plan_by_id(plan_id=command.entity_id)
+            if plan is None:
+                raise AppError(
+                    code=ErrorCode.NOT_FOUND,
+                    detail="The requested trip plan was not found.",
+                )
+            return plan.trip_id
         route = await pre_uow.exploration.get_route_by_id(route_id=command.entity_id)
         if route is None:
             raise AppError(

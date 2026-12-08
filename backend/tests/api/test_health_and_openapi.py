@@ -177,7 +177,10 @@ def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
         "/api/v1/trips/{trip_id}",
         "/api/v1/trips/{trip_id}/routes",
         "/api/v1/trips/{trip_id}/routes/comparison",
+        "/api/v1/trips/{trip_id}/routes/{route_id}/structure/preview",
         "/api/v1/trips/{trip_id}/plan",
+        "/api/v1/trips/{trip_id}/structure/preview",
+        "/api/v1/trips/{trip_id}/dates/materialize/preview",
         "/api/v1/trips/{trip_id}/budget",
         "/api/v1/sync/commands",
         "/api/v1/sync/changes",
@@ -218,7 +221,21 @@ def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
         schema["paths"]["/api/v1/trips/{trip_id}/routes/comparison"]["get"]["operationId"]
         == "compareCandidateRoutes"
     )
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/routes/{route_id}/structure/preview"]["post"][
+            "operationId"
+        ]
+        == "previewCandidateRouteStructureChange"
+    )
     assert schema["paths"]["/api/v1/trips/{trip_id}/plan"]["get"]["operationId"] == "getTripPlan"
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/structure/preview"]["post"]["operationId"]
+        == "previewStructureChange"
+    )
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/dates/materialize/preview"]["post"]["operationId"]
+        == "previewMaterializeTripDates"
+    )
     assert (
         schema["paths"]["/api/v1/trips/{trip_id}/budget"]["get"]["operationId"] == "getTripBudget"
     )

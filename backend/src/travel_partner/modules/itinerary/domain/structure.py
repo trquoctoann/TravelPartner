@@ -351,10 +351,16 @@ def _compute_adjacent_merge_plan(
     for leg in ordered_legs:
         if merged and normalize_city(merged[-1].city_code) == normalize_city(leg.city_code):
             keeper = merged[-1]
+            merged_est: int | None
+            if keeper.estimated_minor is None and leg.estimated_minor is None:
+                merged_est = None
+            else:
+                merged_est = (keeper.estimated_minor or 0) + (leg.estimated_minor or 0)
             merged[-1] = replace(
                 keeper,
                 end_day=max(keeper.end_day, leg.end_day),
                 nights=keeper.nights + leg.nights,
+                estimated_minor=merged_est,
             )
             merge_pairs.append((keeper.leg_id, leg.leg_id))
             merged_from_to[leg.leg_id] = keeper.leg_id
@@ -441,6 +447,7 @@ def _build_promoted_legs(
             start_day=promoted_leg.end_day,
             end_day=promoted_leg.end_day + second_nights,
             nights=second_nights,
+            estimated_minor=None,
         )
         return (
             *plan.legs[:base_idx],

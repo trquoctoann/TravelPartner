@@ -45,6 +45,13 @@ class ExplorationRepository(Protocol):
 
     async def update_route_header(self, route: StoredCandidateRoute) -> StoredCandidateRoute: ...
 
+    async def replace_route_snapshot(
+        self,
+        route: StoredCandidateRoute,
+        *,
+        retired_at: datetime,
+    ) -> StoredCandidateRoute: ...
+
     async def update_stop_details(
         self,
         *,

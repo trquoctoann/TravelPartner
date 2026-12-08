@@ -33,6 +33,7 @@ from travel_partner.core.auth import (
 )
 from travel_partner.core.clock import Clock, SystemUtcClock
 from travel_partner.core.ports import ReadinessChecker, UnwiredReadinessChecker
+from travel_partner.core.preview_tokens import PreviewTokenSigner
 from travel_partner.core.storage import ObjectStorage
 from travel_partner.modules.accounts.application.service import AccountsService
 from travel_partner.modules.accounts.domain.policies import R1PolicyAuthorizer
@@ -41,6 +42,7 @@ from travel_partner.modules.accounts.infrastructure.repositories import (
 )
 from travel_partner.modules.accounts.presentation.router import create_accounts_router
 from travel_partner.modules.exploration.application.service import ExplorationService
+from travel_partner.modules.exploration.domain.entities import ROUTE_RULE_SET_VERSION
 from travel_partner.modules.exploration.infrastructure.repositories import (
     SqlAlchemyExplorationReadUnitOfWorkFactory,
 )
@@ -51,6 +53,11 @@ from travel_partner.modules.finance.infrastructure.repositories import (
 )
 from travel_partner.modules.finance.presentation.router import create_finance_router
 from travel_partner.modules.itinerary.application.service import ItineraryService
+from travel_partner.modules.itinerary.domain.temporal import (
+    DEFAULT_TZ_PROVIDER,
+    TIME_RULE_SET_VERSION,
+    TzProvider,
+)
 from travel_partner.modules.itinerary.infrastructure.repositories import (
     SqlAlchemyItineraryReadUnitOfWorkFactory,
 )
@@ -165,6 +172,10 @@ def create_app(
     metrics: ApiMetrics | None = None,
     schema_manifest: SchemaManifest | None = None,
     http_client_factory: HttpClientFactory | None = None,
+    preview_token_signer: PreviewTokenSigner | None = None,
+    route_rule_set_version: str = ROUTE_RULE_SET_VERSION,
+    time_rule_set_version: str = TIME_RULE_SET_VERSION,
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
 ) -> FastAPI:
     """Build the FastAPI application without triggering I/O or cloud calls at creation time."""
     resolved_settings = settings if settings is not None else load_app_settings()
@@ -177,6 +188,9 @@ def create_app(
     )
     resolved_clock = clock if clock is not None else SystemUtcClock()
     resolved_authorizer = authorizer if authorizer is not None else R1PolicyAuthorizer()
+    resolved_preview_signer = (
+        preview_token_signer if preview_token_signer is not None else PreviewTokenSigner.generate()
+    )
     # Each FastAPI app owns an isolated CollectorRegistry to keep tests and instances independent.
     resolved_metrics = metrics if metrics is not None else ApiMetrics()
     client_factory = (
@@ -277,6 +291,10 @@ def create_app(
                     ),
                     authorizer=resolved_authorizer,
                     clock=resolved_clock,
+                    preview_token_signer=resolved_preview_signer,
+                    route_rule_set_version=route_rule_set_version,
+                    time_rule_set_version=time_rule_set_version,
+                    tz_provider=tz_provider,
                 )
             else:
                 active_sync_service = None
@@ -289,6 +307,9 @@ def create_app(
                         session_factory=session_factory,
                     ),
                     authorizer=resolved_authorizer,
+                    clock=resolved_clock,
+                    preview_token_signer=resolved_preview_signer,
+                    route_rule_set_version=route_rule_set_version,
                 )
             else:
                 active_exploration_service = None
@@ -301,6 +322,11 @@ def create_app(
                         session_factory=session_factory,
                     ),
                     authorizer=resolved_authorizer,
+                    clock=resolved_clock,
+                    preview_token_signer=resolved_preview_signer,
+                    route_rule_set_version=route_rule_set_version,
+                    time_rule_set_version=time_rule_set_version,
+                    tz_provider=tz_provider,
                 )
             else:
                 active_itinerary_service = None

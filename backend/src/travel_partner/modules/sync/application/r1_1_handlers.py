@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from travel_partner.core.auth import Principal
 from travel_partner.core.errors import AppError, ErrorCode
+from travel_partner.core.preview_tokens import PreviewTokenSigner
 from travel_partner.modules.exploration.application.ports import DuplicateRouteIdentifierError
 from travel_partner.modules.exploration.domain.entities import (
     ROUTE_RULE_SET_VERSION,
@@ -85,7 +86,17 @@ from travel_partner.modules.itinerary.domain.records import (
     StoredTripLeg,
     StoredTripPlan,
 )
+from travel_partner.modules.itinerary.domain.temporal import (
+    DEFAULT_TZ_PROVIDER,
+    TIME_RULE_SET_VERSION,
+    TzProvider,
+)
 from travel_partner.modules.sync.application.ports import SyncIdempotentOutput, SyncUnitOfWork
+from travel_partner.modules.sync.application.r1_1_b3_handlers import (
+    B3_SYNC_COMMAND_TYPES,
+    execute_r1_1_b3_sync_command,
+    validate_and_canonicalize_b3_command,
+)
 from travel_partner.modules.sync.domain.entities import (
     AffectedEntityAck,
     SyncChangeType,
@@ -752,7 +763,14 @@ def validate_and_canonicalize_r1_1_command(
     base_version: int | None,
     raw_payload: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Validate and canonicalize any R1.1-B2 command payload (strict extra='forbid')."""
+    """Validate and canonicalize any R1.1-B2/B3 command payload (strict extra='forbid')."""
+    if command_type in B3_SYNC_COMMAND_TYPES:
+        return validate_and_canonicalize_b3_command(
+            command_type=command_type,
+            entity_id=entity_id,
+            base_version=base_version,
+            raw_payload=raw_payload,
+        )
     if command_type == SyncCommandType.ROUTE_CREATE:
         if base_version is not None and base_version != 0:
             raise _val_err(
@@ -2280,11 +2298,44 @@ async def execute_r1_1_sync_command(
     request_id: str | None,
     correlation_id: str | None,
     ctx: CommandExecutionContext,
+    preview_signer: PreviewTokenSigner | None = None,
+    route_rule_set_version: str = ROUTE_RULE_SET_VERSION,
+    time_rule_set_version: str = TIME_RULE_SET_VERSION,
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
 ) -> SyncIdempotentOutput:
-    """Execute one R1.1-B2 command inside an active transaction holding `trips FOR UPDATE`."""
+    """Execute one R1.1-B2/B3 command inside an active transaction holding `trips FOR UPDATE`."""
     trip = await domain_uow.sync.get_trip_for_update(trip_id=trip_id)
     if trip is None:
         raise AppError(code=ErrorCode.NOT_FOUND, detail="The requested trip was not found.")
+
+    if command_type in B3_SYNC_COMMAND_TYPES:
+        if base_version is None or base_version < 1:
+            raise _val_err(
+                "body.base_version",
+                "greater_than_equal",
+                f"base_version >= 1 is required for {command_type.value}.",
+            )
+        return await execute_r1_1_b3_sync_command(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            trip=trip,
+            command_type=command_type,
+            entity_id=entity_id,
+            base_version=base_version,
+            operation_id=operation_id,
+            device_id=device_id,
+            canonical_payload=canonical_payload,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+            preview_signer=(
+                preview_signer if preview_signer is not None else PreviewTokenSigner.generate()
+            ),
+            route_rule_set_version=route_rule_set_version,
+            time_rule_set_version=time_rule_set_version,
+            tz_provider=tz_provider,
+        )
 
     if command_type == SyncCommandType.ROUTE_CREATE:
         if trip.deleted_at is not None:
