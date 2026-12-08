@@ -216,17 +216,35 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
 ### Category 5 — Partial Pull -> `410` Snapshot -> Deferred Replay -> Offline Edit Convergence
 
 - **Why Deterministic Seeding & Fault Injection Are Required**: Production `SyncCoordinator` pulls pages of **`DEFAULT_PULL_PAGE_LIMIT = 50`** (`apps/mobile/src/platform/sync/syncCoordinator.ts`) and runs `pullOnce() -> pushPending() -> pullOnce()` in one cycle. A standalone `trip.finalize_route` emits only `3` `sync_changes` rows (`trip`, `trip_plan`, `trip_budget`), so without deterministic page-boundary seeding it fits on Page 1, and manually toggling Airplane Mode cannot reliably intercept `pushPending()` between snapshot catch-up and replay.
-- **Deterministic Setup**:
-  1. Start FastAPI temporarily on loopback port **`127.0.0.1:8010`** (keeping `adb reverse tcp:8000 tcp:8000` pointed at port `8000`).
-  2. Run a tiny local Python HTTP fault-injection proxy on **`127.0.0.1:8000 -> 127.0.0.1:8010`** (stored strictly in gitignored `.local/r1-1-b7-e2e/b7_fault_proxy.py`) controlled by a phase file (`.local/r1-1-b7-e2e/proxy_phase.txt`) supporting 4 deterministic modes:
-     - `PASSTHROUGH`: forwards all requests unmodified.
-     - `SEED_AND_DROP_FINALIZE_ACK`: passes initial `GET /api/v1/sync/changes` (`0` changes at baseline cursor `C0`), then upon receiving `POST /api/v1/sync/commands` for `trip.finalize_route`: (a) first commits **`48` filler `sync_changes` rows** on an auxiliary trip (`B7 Page Boundary Filler`: `1` `trip.create` + `47` `trip.update` calls via `127.0.0.1:8010` using `Alpha`'s JWT and `device_id = "host-second-device"`), (b) forwards the phone's `trip.finalize_route` to `127.0.0.1:8010` (committing rows **#49 `trip`**, **#50 `trip_plan` rev 1**, and **#51 `trip_budget` v1** in one `xid8` transaction), and (c) returns HTTP `503` to the phone so the ACK is dropped while `trip.finalize_route` stays `PENDING` on-device and the phone's cursor stays at `C0`.
-     - `HOLD_PAGE_2`: passes the **first** `GET /api/v1/sync/changes` (`limit=50`, returning rows #1..#50 with `has_more = true`), then immediately returns HTTP `503` on the **second** `GET /api/v1/sync/changes` (Page 2), halting `pullOnce()` cleanly at the exact Page 1 / Page 2 split before `trip_budget` (#51) or `pushPending()` runs.
-     - `ALLOW_410_AND_SNAPSHOT_HOLD_PUSH`: passes `GET /api/v1/sync/changes` (`410`), `GET /api/v1/sync/snapshot` (`200`), and the post-snapshot catch-up `GET /api/v1/sync/changes` (`200`, `changes: []`), then returns HTTP `503` for `POST /api/v1/sync/commands` so deferred replay is held deterministically.
+- **Deterministic Setup (Reusable Helper `backend/scripts/b7_fault_proxy.py`)**:
+  1. Start FastAPI temporarily on loopback port **`127.0.0.1:8010`** (same env vars as §2.2 Terminal 3, changing only `$env:TP_HTTP_PORT = "8010"`), while keeping `adb reverse tcp:8000 tcp:8000` pointed at port `8000`.
+  2. Launch the checked-in loopback fault-injection proxy (`backend/scripts/b7_fault_proxy.py`, refuses non-loopback listen/upstream hosts) in a separate terminal:
+     ```powershell
+     New-Item -ItemType Directory -Force .local\r1-1-b7-e2e | Out-Null
+     Set-Content .local\r1-1-b7-e2e\proxy_phase.txt "PASSTHROUGH"
+     Push-Location backend
+     .\.venv\Scripts\python.exe scripts/b7_fault_proxy.py `
+       --host 127.0.0.1 `
+       --port 8000 `
+       --upstream http://127.0.0.1:8010 `
+       --phase-file ..\.local\r1-1-b7-e2e\proxy_phase.txt `
+       --filler-count 48
+     Pop-Location
+     ```
+     Verify proxy health and current phase via `Invoke-RestMethod http://127.0.0.1:8000/_proxy/state`.
+  3. Supported deterministic phases (switch via `Set-Content .local\r1-1-b7-e2e\proxy_phase.txt "<PHASE>"` or `Invoke-RestMethod -Method Post http://127.0.0.1:8000/_proxy/phase -ContentType application/json -Body '{"phase":"<PHASE>"}'`):
+     - `PASSTHROUGH`: forwards every request unmodified to upstream FastAPI (`127.0.0.1:8010`).
+     - `SEED_AND_DROP_FINALIZE_ACK`: passes initial empty `GET /api/v1/sync/changes`, then upon receiving `POST /api/v1/sync/commands` for `trip.finalize_route`: (a) commits **`48` filler `sync_changes` rows** on an auxiliary trip (`B7 Page Boundary Filler`: `1` `trip.create` + `47` `trip.update` calls via `127.0.0.1:8010` using the caller's Bearer token), (b) forwards `trip.finalize_route` to `127.0.0.1:8010` (committing rows **#49 `trip`**, **#50 `trip_plan` rev 1**, and **#51 `trip_budget` v1** in one `xid8` transaction), and (c) returns HTTP `503` (`PROXY_INJECTED_LOST_ACK`) so `trip.finalize_route` remains `PENDING` on-device while the phone's cursor remains at `C0`.
+     - `HOLD_PAGE_2`: passes the **first** `GET /api/v1/sync/changes` (`limit=50`, returning rows #1..#50 with `has_more = true`), then returns HTTP `503` (`PROXY_INJECTED_PAGE2_HOLD`) on the **second** `GET /api/v1/sync/changes` (Page 2), halting `pullOnce()` cleanly at the exact Page 1 / Page 2 split before `trip_budget` (#51) or `pushPending()` runs.
+     - `ALLOW_410_AND_SNAPSHOT_HOLD_PUSH`: forwards `GET /api/v1/sync/changes` (`410` then post-snapshot `200` catch-up `changes: []`) and `GET /api/v1/sync/snapshot` (`200`), while returning HTTP `503` (`PROXY_INJECTED_DEFERRED_REPLAY_HOLD`) for `POST /api/v1/sync/commands` so deferred replay is held deterministically.
 - **Procedure**:
   1. Start with `Japan Autumn Loop` synced at cursor `C0` (`EXPLORING`, Candidate Route A ready to finalize, `0` unpulled server changes). Record `C0` from Diagnostics or `sync_changes` max `(commit_xid, change_seq)`.
-  2. Set `proxy_phase.txt` to **`SEED_AND_DROP_FINALIZE_ACK`**, then tap **Finalize** on Candidate Route A on the phone.
-  3. **Verify Page-Boundary Seeding in PostgreSQL (`travel_partner_test`)**:
+  2. Switch phase: `Set-Content .local\r1-1-b7-e2e\proxy_phase.txt "SEED_AND_DROP_FINALIZE_ACK"`, then tap **Finalize** on Candidate Route A on the phone.
+  3. **Verify Page-Boundary Seeding (`_proxy/state` + PostgreSQL `travel_partner_test`)**:
+     ```powershell
+     Invoke-RestMethod http://127.0.0.1:8000/_proxy/state | ConvertTo-Json -Depth 4
+     ```
+     Confirm `filler_changes_seeded == 48` and `finalize_committed == true`, then verify in PostgreSQL:
      ```sql
      SELECT row_number() OVER (ORDER BY commit_xid, change_seq) AS pos,
             commit_xid::text, change_seq, entity_type, entity_version, origin_operation_id
@@ -234,11 +252,10 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
      WHERE (commit_xid, change_seq) > ('<C0_XID>'::xid8, <C0_SEQ>)
      ORDER BY commit_xid, change_seq;
      ```
-     Confirm **51** rows exist with `pos = 49` (`trip`), `pos = 50` (`trip_plan`, `entity_version = 1`), and `pos = 51` (`trip_budget`, `entity_version = 1`). Record `(X50, S50)` from row `pos = 50` (the Page 1 boundary cursor).
-  4. Set `proxy_phase.txt` to **`HOLD_PAGE_2`** and tap **Sync now** on the phone -> verify proxy logs show Page 1 `GET /sync/changes` returned `200` (`50` changes, `has_more = true`, caching committed `trip_plan` rev `1` while retaining `trip.finalize_route` as `PENDING`) and Page 2 returned `503`.
+     Confirm **51** rows exist with `pos = 49` (`trip`), `pos = 50` (`trip_plan`, `entity_version = 1`), and `pos = 51` (`trip_budget`, `entity_version = 1`). Record `(X50, S50)` from row `pos = 50` and `S51` from row `pos = 51`.
+  4. Switch phase: `Set-Content .local\r1-1-b7-e2e\proxy_phase.txt "HOLD_PAGE_2"` and tap **Sync now** on the phone -> verify `GET /_proxy/state` records `passed_page_1_sync_changes` (`200`, `page1_next_cursor = v2:<X50>:<S50>`) followed by `held_page_2_sync_changes` (`503`).
   5. Advance `public.sync_watermarks` strictly past the Page 1 cursor `(X50, S50)` and strictly below `pg_snapshot_xmin(pg_current_snapshot())` as `tp_migrator` on isolated `travel_partner_test`:
      ```sql
-     -- Ensure a newer committed xid exists strictly below safe_xmin, then advance past (X50, S50):
      UPDATE public.sync_watermarks
      SET min_retained_xid = (SELECT commit_xid FROM public.sync_changes WHERE change_seq = <S51>),
          min_retained_seq = <S51>,
@@ -248,15 +265,25 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
            < pg_snapshot_xmin(pg_current_snapshot());
      ```
      Confirm `UPDATE 1` before continuing.
-  6. Set `proxy_phase.txt` to **`ALLOW_410_AND_SNAPSHOT_HOLD_PUSH`** and tap **Sync now** on the phone -> verify proxy logs show exact sequence: `GET /sync/changes` -> **`410`**, `GET /sync/snapshot?protocol_version=2` -> **`200`**, catch-up `GET /sync/changes` -> **`200`** (`changes: []`), followed by `POST /sync/commands` -> **`503`** (deferred replay held).
+  6. Switch phase: `Set-Content .local\r1-1-b7-e2e\proxy_phase.txt "ALLOW_410_AND_SNAPSHOT_HOLD_PUSH"` and tap **Sync now** on the phone -> verify `GET /_proxy/state` records exact sequence: `GET /api/v1/sync/changes` -> **`410`**, `GET /api/v1/sync/snapshot` -> **`200`**, catch-up `GET /api/v1/sync/changes` -> **`200`**, followed by `POST /api/v1/sync/commands` -> **`503`** (`held_deferred_replay_push`).
   7. **Pre-Replay Assertions (Zero Double-Projection)**:
      - Open **Trip Plan** and **Budget** on-device while replay is held: confirm `TripPlan` displays committed revision `1` (NOT double-projected to revision `2`), `TripBudget` displays committed version `1` (NOT version `2`), and `trip.finalize_route` remains queued without duplicating legs or budget items.
-     - While `POST /sync/commands` is still held (or in Airplane Mode), queue a dependent offline edit (e.g., `AddDayTrip` on `leg-*` and/or `budget.estimate.upsert`).
-  8. **Convergence Assertions**: Set `proxy_phase.txt` to **`PASSTHROUGH`**, tap **Sync now**, and verify proxy/FastAPI logs show:
+     - While `POST /api/v1/sync/commands` is still held (or in Airplane Mode), queue a dependent offline edit (e.g., `AddDayTrip` on `leg-*` and/or `budget.estimate.upsert`).
+  8. **Convergence Assertions**: Switch phase: `Set-Content .local\r1-1-b7-e2e\proxy_phase.txt "PASSTHROUGH"`, tap **Sync now**, and verify `GET /_proxy/state` + FastAPI logs show:
      - `trip.finalize_route` returns `200` with `replayed: true` (idempotent replay, zero duplicate server state),
      - Dependent offline edit uploads with exact `base_version = 1` and returns `200` (advancing plan/budget to version `2`), with **`0`** `409 VERSION_CONFLICT` and **`0`** `422` errors,
      - PostgreSQL `trip_plans` / `trip_budget_states` match the on-device UI (`Synced` badge).
-  9. **Mandatory Cleanup**: Stop `b7_fault_proxy.py`, restart FastAPI directly on `127.0.0.1:8000` for subsequent categories, reset `public.sync_watermarks` (`UPDATE public.sync_watermarks SET min_retained_xid = '0'::xid8, min_retained_seq = 0, updated_at = NOW() WHERE id = 1;`) on `travel_partner_test`, and soft-delete the auxiliary `B7 Page Boundary Filler` trip.
+  9. **Mandatory Cleanup**:
+     ```powershell
+     # 1. Soft-delete the auxiliary filler trip via the proxy cleanup endpoint (pass Alpha's Bearer token):
+     Invoke-RestMethod -Method Post http://127.0.0.1:8000/_proxy/cleanup-filler `
+       -Headers @{ Authorization = "Bearer <ALPHA_ACCESS_TOKEN>" }
+
+     # 2. Reset sync_watermarks on isolated travel_partner_test:
+     docker exec travel-partner-postgres psql -U tp_migrator -d travel_partner_test `
+       -c "UPDATE public.sync_watermarks SET min_retained_xid = '0'::xid8, min_retained_seq = 0, updated_at = NOW() WHERE id = 1;"
+     ```
+     Then stop `b7_fault_proxy.py` (`Ctrl+C`), remove `.local\r1-1-b7-e2e\proxy_phase.txt`, and restart FastAPI directly on `127.0.0.1:8000` for subsequent categories.
 - **Expected Outcome**: Committed lifecycle state is never double-projected across `partial pull -> 410 snapshot -> deferred replay`, and subsequent offline edits bind to the exact committed revision (`base_version = 1`) and converge cleanly.
 - **Evidence Capture (`PENDING_DEVICE`)**:
   - Status: `PENDING_DEVICE`

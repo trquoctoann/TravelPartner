@@ -108,6 +108,14 @@ Target environment: Windows `win32` host, `D:\Android\Sdk` (`aapt2` `build-tools
 | `app-debug.apk` | `standard_dev_debug_apk` | `16:59:27`–`17:02:19` | `56,969,291` | `a7ab31a29cd57ffc359c9594e74f5a2aa838970de4e8b3077be4c512ab2d6eb4` | **PASS** (`21/21` prebuild checks, `18/18` APK checks, `21` DEX files, `lib/arm64-v8a/libexpo-sqlite.so`, `lib/arm64-v8a/libcrypto.so`, `TravelPartnerCryptoModule`, `allowBackup=false`, `FLAG_SECURE`, `ReactHost.reload` on fontScale) |
 | `app-debug-standalone-offline.apk` | `standalone_offline_debug_apk` | `17:02:20`–`17:05:44` | `59,084,594` | `f7666bd4b17057fcb020e9d99ee512763c1460d1aec189be1feaf32649da5c99` | **PASS** (`21/21` prebuild checks, `19/19` APK checks including `has_embedded_js_bundle: true`, `21` DEX files, zero `ClosureCryptoModule` spike symbols) |
 
+### 3.5. Executable Category 5 Fault-Injection Proxy Local-Stack Validation (`2026-12-08`)
+
+To close the `R1.1-B7-B` Category 5 tooling gap without requiring an operator to implement custom proxy code, `backend/scripts/b7_fault_proxy.py` provides a reusable, loopback-only fault-injection proxy (`PASSTHROUGH`, `SEED_AND_DROP_FINALIZE_ACK`, `HOLD_PAGE_2`, `ALLOW_410_AND_SNAPSHOT_HOLD_PUSH`) with live phase-file / `POST /_proxy/phase` switching, `GET /_proxy/state` observability (zero tokens/PII), and `POST /_proxy/cleanup-filler` cleanup as documented in [r1-1-b7-runbook.md](./r1-1-b7-runbook.md).
+
+- **Unit validation (`2026-12-08T18:10+07:00`)**: `pytest tests/unit/test_b7_fault_proxy.py -v` — **PASS (`2 passed`)**, covering loopback host enforcement, phase transitions, `503` fault injection, and zero-token state sanitization.
+- **Local-stack integration validation (`2026-12-08T18:25:15`–`18:27:57+07:00`)**: `pytest -m integration tests/integration/test_b7_fault_proxy_db.py -v` (also verified inside the full `52 passed` PostgreSQL 17 integration run on isolated `travel_partner_test`) — **PASS (`1 passed`)**, proving all four proxy phases against live FastAPI + ES256 JWKS + PostgreSQL 17: automatic 48-row filler seeding + `trip.finalize_route` upstream commit + `503` lost-ACK drop, exact `limit=50` Page 1 split at `trip_plan` revision `1` while Page 2 returns `503`, `sync_watermarks` advance -> `410 SYNC_CURSOR_EXPIRED` -> `/api/v1/sync/snapshot` -> held replay `503`, `PASSTHROUGH` idempotent replay (`replayed=true`) + dependent `budget.estimate.upsert` at `v1 -> v2`, `/_proxy/cleanup-filler` deletion, and `TP_ROUTING_PROVIDER=none` `FALLBACK_HAVERSINE` behavior.
+- Physical Android client execution against this proxy remains **`PENDING_DEVICE`** (Category 5 in §6).
+
 ---
 
 ## 4. Native Map Decision Recorded (`ADR-008` `v1.2`)
