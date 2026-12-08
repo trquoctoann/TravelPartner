@@ -2662,4 +2662,534 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
     });
     fixedView.unmount();
   });
+
+  it("prioritizes pending re-finalization over cached Tokyo-Osaka plan across reads, budget, UI, and queued Kyoto edits", async () => {
+    const fixture = createTrackedFixture({ initialOffline: true });
+    const tripId = "77777777-7777-4777-8777-777777777771";
+    const planId = "77777777-7777-4777-8777-777777777772";
+    const budgetId = "77777777-7777-4777-8777-777777777773";
+    const oldRouteId = "77777777-7777-4777-8777-777777777774";
+    const kyotoRouteId = "77777777-7777-4777-8777-777777777775";
+    const scopeId = tripScopeId(tripId);
+
+    const existingPlanDto: Record<string, unknown> = {
+      id: planId,
+      trip_id: tripId,
+      scope_id: scopeId,
+      source_candidate_route_id: oldRouteId,
+      plan_revision: 1,
+      plan_revision_id: `${planId}-rev-1`,
+      rule_set_version: "route-01/v1",
+      total_days: 6,
+      expected_travelers: 2,
+      start_boundary: { location_code: "SGN", country_code: "VN", timezone: "Asia/Ho_Chi_Minh" },
+      end_boundary: { location_code: "SGN", country_code: "VN", timezone: "Asia/Ho_Chi_Minh" },
+      day_budget_contexts: [
+        [1, "s-tyo"],
+        [2, "s-tyo"],
+        [3, "s-tyo"],
+        [4, "s-osa"],
+        [5, "s-osa"],
+        [6, "s-osa"],
+      ],
+      legs: [
+        {
+          leg_key: "leg-s-tyo",
+          position: 0,
+          city_code: "TYO",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          start_day: 1,
+          end_day: 4,
+          nights: 3,
+          requires_lodging: true,
+          started: false,
+          estimated_minor: "20000",
+          source_stop_key: "s-tyo",
+        },
+        {
+          leg_key: "leg-s-osa",
+          position: 1,
+          city_code: "OSA",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          start_day: 4,
+          end_day: 6,
+          nights: 2,
+          requires_lodging: true,
+          started: false,
+          estimated_minor: "15000",
+          source_stop_key: "s-osa",
+        },
+      ],
+      inter_leg_transits: [
+        {
+          transit_key: "ilt-tr-tyo-osa",
+          position: 0,
+          from_leg_key: "leg-s-tyo",
+          to_leg_key: "leg-s-osa",
+          status: "SPECIFIED",
+          options: [],
+          selected_option_id: null,
+          overnight_kind: "NONE",
+          overnight_nights: 0,
+          departure_day: 4,
+          departure_minute_of_day: null,
+          started: false,
+          estimated_minor: "5000",
+          estimated_duration_minutes: 150,
+          included_in_main_ticket: false,
+        },
+      ],
+      boundary_transits: [
+        {
+          boundary_key: "bt-end-leg-s-osa",
+          boundary_kind: "END",
+          from_location_code: "OSA",
+          to_location_code: "SGN",
+          leg_key: "leg-s-osa",
+          status: "UNSPECIFIED",
+          options: [],
+          selected_option_id: null,
+          departure_day: null,
+        },
+        {
+          boundary_key: "bt-start-leg-s-tyo",
+          boundary_kind: "START",
+          from_location_code: "SGN",
+          to_location_code: "TYO",
+          leg_key: "leg-s-tyo",
+          status: "UNSPECIFIED",
+          options: [],
+          selected_option_id: null,
+          departure_day: null,
+        },
+      ],
+      day_trips: [
+        {
+          day_trip_key: "dt-kobe",
+          base_leg_key: "leg-s-osa",
+          city_code: "UKB",
+          country_code: "JP",
+          scheduled_day: 5,
+          return_minute_of_day: 1140,
+          place_ids: ["place-kobe-beef"],
+          estimated_minor: "2000",
+          notes: "Day trip from Osaka",
+        },
+      ],
+      bookings: [
+        {
+          booking_id: "bk-tyo-hotel",
+          title: "Tokyo Shibuya Hotel",
+          is_hard_booking: true,
+          target_kind: "LEG",
+          target_id: "leg-s-tyo",
+          scheduled_day: 2,
+          status: "ACTIVE",
+        },
+        {
+          booking_id: "bk-osa-soft",
+          title: "Osaka Soft Hold",
+          is_hard_booking: false,
+          target_kind: "LEG",
+          target_id: "leg-s-osa",
+          scheduled_day: 5,
+          status: "ACTIVE",
+        },
+      ],
+      schedule_items: [
+        {
+          item_id: "sched-tyo-1",
+          leg_id: "leg-s-tyo",
+          day_trip_id: null,
+          title: "Senso-ji Morning",
+          day_index: 2,
+          start_minute: 540,
+          end_minute: 660,
+          fixity: "FLEXIBLE",
+          booking_id: null,
+          place_id: "place-sensoji",
+          participants: ["owner"],
+          status: "SCHEDULED",
+        },
+        {
+          item_id: "sched-osa-1",
+          leg_id: "leg-s-osa",
+          day_trip_id: null,
+          title: "Dotonbori Dinner",
+          day_index: 5,
+          start_minute: 1080,
+          end_minute: 1200,
+          fixity: "FLEXIBLE",
+          booking_id: null,
+          place_id: "place-dotonbori",
+          participants: ["owner"],
+          status: "SCHEDULED",
+        },
+      ],
+      needs_review: [],
+      wishlist_place_ids: [],
+      materialized_events: [],
+    };
+
+    const existingBudgetDto: Record<string, unknown> = {
+      id: budgetId,
+      trip_id: tripId,
+      scope_id: scopeId,
+      version: 1,
+      trip_currency: "JPY",
+      currency_registry_version: "iso4217-subset/v1",
+      initial_target_budget_status: "SET",
+      initial_target_budget_minor: "40000",
+      forecast_revision: 1,
+      current_forecast_total_minor: "40000",
+      actual_spending_total_minor: "0",
+      estimates: [
+        {
+          estimate_key: "__agg_stop_leg-s-tyo",
+          level: "DESTINATION_MAIN_STOP",
+          source_ref_id: "leg-s-tyo",
+          category: "LODGING",
+          unit_basis: "GROUP_FLAT",
+          unit_amount_minor: "20000",
+          source_amount_minor: "20000",
+          source_currency: "JPY",
+          converted_trip_minor: "20000",
+          included_in_main_ticket: false,
+          is_active: true,
+        },
+        {
+          estimate_key: "__agg_stop_leg-s-osa",
+          level: "DESTINATION_MAIN_STOP",
+          source_ref_id: "leg-s-osa",
+          category: "LODGING",
+          unit_basis: "GROUP_FLAT",
+          unit_amount_minor: "15000",
+          source_amount_minor: "15000",
+          source_currency: "JPY",
+          converted_trip_minor: "15000",
+          included_in_main_ticket: false,
+          is_active: true,
+        },
+        {
+          estimate_key: "__agg_transit_ilt-tr-tyo-osa",
+          level: "INTERNAL_TRANSIT",
+          source_ref_id: "ilt-tr-tyo-osa",
+          category: "INTER_LEG_TRANSIT",
+          unit_basis: "GROUP_FLAT",
+          unit_amount_minor: "5000",
+          source_amount_minor: "5000",
+          source_currency: "JPY",
+          converted_trip_minor: "5000",
+          included_in_main_ticket: false,
+          is_active: true,
+        },
+      ],
+    };
+
+    const kyotoRouteDto: Record<string, unknown> = {
+      id: kyotoRouteId,
+      trip_id: tripId,
+      scope_id: scopeId,
+      title: "Tokyo + Kyoto Refined",
+      notes: "Replaced Osaka with Kyoto",
+      is_anchor: true,
+      total_days: 7,
+      expected_travelers: 2,
+      version: 1,
+      route_revision: 1,
+      start_boundary: { location_code: "SGN", country_code: "VN", timezone: "Asia/Ho_Chi_Minh" },
+      end_boundary: { location_code: "SGN", country_code: "VN", timezone: "Asia/Ho_Chi_Minh" },
+      day_budget_contexts: [
+        [1, "s-tyo"],
+        [2, "s-tyo"],
+        [3, "s-tyo"],
+        [4, "s-kyo"],
+        [5, "s-kyo"],
+        [6, "s-kyo"],
+        [7, "s-kyo"],
+      ],
+      main_stops: [
+        {
+          stop_key: "s-tyo",
+          position: 0,
+          city_code: "TYO",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          nights: 3,
+          estimated_minor: "20000",
+          overlap_lodging_minor: "0",
+          spend_tier: "MID",
+          notes: "Tokyo",
+        },
+        {
+          stop_key: "s-kyo",
+          position: 1,
+          city_code: "KYO",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          nights: 3,
+          estimated_minor: "30000",
+          overlap_lodging_minor: "0",
+          spend_tier: "MID",
+          notes: "Kyoto",
+        },
+      ],
+      transits: [
+        {
+          transit_key: "tr-tyo-kyo",
+          position: 0,
+          from_stop_key: "s-tyo",
+          to_stop_key: "s-kyo",
+          status: "SPECIFIED",
+          options: [],
+          selected_option_id: null,
+          estimated_minor: "5000",
+          estimated_duration_minutes: 135,
+          overnight_kind: "NONE",
+          overnight_nights: 0,
+          included_in_main_ticket: false,
+        },
+      ],
+      day_trips: [],
+      cost_lines: [],
+    };
+
+    await seedAuthenticatedR11World(fixture, async (store) => {
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:220:30",
+        changes: [
+          makeUpsertSyncChange(
+            makeTestTripDto({
+              id: tripId,
+              status: "EXPLORING",
+              title: "Japan Refinalize Trip",
+              base_currency: "JPY",
+              expected_travelers: 2,
+              version: 2,
+            }),
+            27,
+            "op-seed-refin-trip"
+          ),
+          {
+            change_seq: 28,
+            change_type: "UPSERT",
+            cursor: "v2:220:28",
+            entity_type: "trip_plan",
+            entity_id: planId,
+            entity_version: 1,
+            scope_id: scopeId,
+            origin_operation_id: "op-seed-refin-plan",
+            occurred_at: "2026-12-04T02:00:00Z",
+            payload: existingPlanDto,
+          },
+          {
+            change_seq: 29,
+            change_type: "UPSERT",
+            cursor: "v2:220:29",
+            entity_type: "trip_budget",
+            entity_id: budgetId,
+            entity_version: 1,
+            scope_id: scopeId,
+            origin_operation_id: "op-seed-refin-budget",
+            occurred_at: "2026-12-04T02:00:00Z",
+            payload: existingBudgetDto,
+          },
+          {
+            change_seq: 30,
+            change_type: "UPSERT",
+            cursor: "v2:220:30",
+            entity_type: "candidate_route",
+            entity_id: kyotoRouteId,
+            entity_version: 1,
+            scope_id: scopeId,
+            origin_operation_id: "op-seed-refin-route",
+            occurred_at: "2026-12-04T02:00:00Z",
+            payload: kyotoRouteDto,
+          },
+        ],
+      });
+    });
+
+    // 1. Offline re-finalization via RouteCompareScreen (Tokyo-Osaka rev 1 -> Tokyo-Kyoto rev 2)
+    const onFinalized = jest.fn();
+    const compareView = renderWithAppProviders(
+      fixture,
+      <RouteCompareScreen tripId={tripId} onFinalized={onFinalized} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId(`compare-finalize-button-${kyotoRouteId}`)).toBeTruthy();
+    });
+    fireEvent.press(screen.getByTestId(`compare-finalize-button-${kyotoRouteId}`));
+    await waitFor(() => {
+      expect(onFinalized).toHaveBeenCalledTimes(1);
+    });
+    compareView.unmount();
+
+    // 2. Verify SyncStore reads IMMEDIATELY prioritize the pending re-finalization over cached Tokyo-Osaka!
+    let projectedPlanWire!: Record<string, unknown>;
+    let projectedBudgetWire!: Record<string, unknown>;
+    await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      const planByTrip = await store.getTripPlanForTrip(tripId);
+      const planById = await store.getTripPlan(planId);
+      const budgetByTrip = await store.getTripBudgetForTrip(tripId);
+
+      expect(planByTrip).not.toBeNull();
+      expect(planById).not.toBeNull();
+      expect(budgetByTrip).not.toBeNull();
+
+      // Both getTripPlanForTrip and getTripPlan return Tokyo-Kyoto at revision 2 (NOT Osaka rev 1!)
+      expect(planByTrip!.id).toBe(planId);
+      expect(planByTrip!.version).toBe(2);
+      expect(planById!.version).toBe(2);
+      expect(planByTrip!.data).toEqual(planById!.data);
+      const projectedLegs = planByTrip!.data.legs as Array<Record<string, unknown>>;
+      expect(projectedLegs.map((l) => [l.leg_key, l.city_code])).toEqual([
+        ["leg-s-tyo", "TYO"],
+        ["leg-s-kyo", "KYO"],
+      ]);
+
+      // Immutable SET baseline (40000) is preserved while forecast updates to 55000 at rev 2!
+      expect(budgetByTrip!.id).toBe(budgetId);
+      expect(budgetByTrip!.version).toBe(2);
+      expect(budgetByTrip!.data).toMatchObject({
+        initial_target_budget_status: "SET",
+        initial_target_budget_minor: "40000",
+        current_forecast_total_minor: "55000",
+        forecast_revision: 2,
+      });
+
+      projectedPlanWire = planByTrip!.data;
+      projectedBudgetWire = budgetByTrip!.data;
+    });
+
+    // 3. TripPlanScreen immediately renders Tokyo + Kyoto (NOT Osaka!) and updated 55000 forecast
+    const planView = renderWithAppProviders(
+      fixture,
+      <TripPlanScreen tripId={tripId} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("plan-leg-row-leg-s-tyo")).toBeTruthy();
+      expect(screen.getByTestId("plan-leg-row-leg-s-kyo")).toBeTruthy();
+      expect(screen.queryByTestId("plan-leg-row-leg-s-osa")).toBeNull();
+      expect(screen.getByText("[SET] Baseline locked")).toBeTruthy();
+      expect(screen.getByTestId("plan-current-forecast-text").props.children).toContain(
+        "55000 JPY"
+      );
+    });
+    planView.unmount();
+
+    // 4. Queue an offline structural edit targeting the NEW Kyoto leg (`leg-s-kyo`) via StructurePreviewScreen!
+    const onApplied = jest.fn();
+    const previewView = renderWithAppProviders(
+      fixture,
+      <StructurePreviewScreen
+        tripId={tripId}
+        draft={{
+          targetKind: "trip_plan",
+          tripId,
+          entityId: planId,
+          command: {
+            type: "AddDayTrip",
+            day_trip: {
+              base_leg_key: "leg-s-kyo",
+              day_trip_key: "nara-refin",
+              city_code: "NAR",
+              country_code: "JP",
+              estimated_minor: "3000",
+              notes: "Nara deer park from Kyoto",
+            },
+          },
+          summaryLabel: "Add NAR day trip to Kyoto",
+        }}
+        onApplied={onApplied}
+      />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("structure-preview-apply-button")).toBeTruthy();
+      expect(
+        screen.getByTestId("structure-preview-apply-button").props.accessibilityState?.disabled
+      ).toBe(false);
+    });
+    fireEvent.press(screen.getByTestId("structure-preview-apply-button"));
+    await waitFor(() => {
+      expect(onApplied).toHaveBeenCalledTimes(1);
+    });
+    previewView.unmount();
+
+    // 5. Verify queued ops, post-edit overlay at rev 3, AND REAL Python backend execution convergence!
+    const ops = await readPendingOps(fixture);
+    expect(ops.map((o) => o.commandType)).toEqual(["trip.finalize_route", "plan.structure.apply"]);
+    expect(ops[1]!.entityId).toBe(planId);
+    expect(ops[1]!.baseVersion).toBe(2);
+
+    assertAllPendingOperationsAcceptedByBackend(ops);
+    assertOfflineFinalizationAndQueuedEditConvergeOnBackend({
+      routeDto: kyotoRouteDto,
+      tripCurrency: "JPY",
+      offlinePlanWire: projectedPlanWire,
+      offlineBudgetWire: projectedBudgetWire,
+      queuedStructureOp: ops[1]!,
+      existingPlanDto,
+      existingBudgetDto,
+    });
+
+    // 6. Verify post-edit read returns rev 3 with Nara day trip AND SyncStore ACK converges cleanly!
+    await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      const postEditPlan = await store.getTripPlanForTrip(tripId);
+      expect(postEditPlan?.version).toBe(3);
+      const postEditDayTrips = (postEditPlan?.data.day_trips as Array<Record<string, unknown>>) ?? [];
+      expect(postEditDayTrips.some((dt) => dt.base_leg_key === "leg-s-kyo" && dt.city_code === "NAR")).toBe(
+        true
+      );
+
+      // FIFO barrier ensures trip.finalize_route uploads before plan.structure.apply
+      expect((await store.getNextUploadableOperation())?.operationId).toBe(ops[0]!.operationId);
+
+      // Simulate server ACK for trip.finalize_route at plan rev 2 + budget v2
+      await store.applyCommandAck({
+        operationId: ops[0]!.operationId,
+        committedVersion: 3,
+        serverTrip: makeTestTripDto({
+          id: tripId,
+          status: "PLANNING",
+          title: "Japan Refinalize Trip",
+          base_currency: "JPY",
+          expected_travelers: 2,
+          version: 3,
+        }),
+        affectedEntities: [
+          {
+            entity_type: "trip_plan",
+            entity_id: planId,
+            scope_id: scopeId,
+            committed_version: 2,
+            change_seq: 31,
+            deleted_at: null,
+            snapshot: projectedPlanWire,
+          },
+          {
+            entity_type: "trip_budget",
+            entity_id: budgetId,
+            scope_id: scopeId,
+            committed_version: 2,
+            change_seq: 32,
+            deleted_at: null,
+            snapshot: projectedBudgetWire,
+          },
+        ],
+      });
+
+      // Dependent plan.structure.apply is now immediately uploadable at exact baseVersion 2!
+      const nextUploadable = await store.getNextUploadableOperation();
+      expect(nextUploadable?.operationId).toBe(ops[1]!.operationId);
+      expect(nextUploadable?.baseVersion).toBe(2);
+    });
+  });
 });

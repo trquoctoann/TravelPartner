@@ -298,9 +298,22 @@ from travel_partner.modules.itinerary.application.structure_codec import (
     parse_and_canonicalize_plan_decisions,
     parse_and_canonicalize_plan_structure_command,
 )
+from travel_partner.modules.itinerary.domain.entities import (
+    BookingRecord,
+    ScheduleItemRecord,
+)
 from travel_partner.modules.itinerary.domain.finalization import (
+    RefinalizeDecisions,
     finalize_candidate_route,
     start_planning_from_known_route,
+)
+from travel_partner.modules.itinerary.domain.records import (
+    StoredDayTripDestination,
+    StoredInterLegTransit,
+    StoredNeedsReviewEntry,
+    StoredTripBoundaryTransit,
+    StoredTripLeg,
+    StoredTripPlan,
 )
 from travel_partner.modules.itinerary.domain.structure import (
     apply_structure_change,
@@ -441,7 +454,7 @@ stored_route = StoredCandidateRoute(
     end_boundary=_parse_boundary(route_raw.get("end_boundary")),
     day_budget_contexts=tuple((int(d), str(s)) for d, s in route_raw.get("day_budget_contexts", [])),
     displaced_transits=(),
-    source_plan_revision_id=None,
+    source_plan_revision_id=route_raw.get("source_plan_revision_id"),
     version=int(route_raw.get("version", 1)),
     deleted_at=None,
     created_at=now,
@@ -452,11 +465,202 @@ stored_route = StoredCandidateRoute(
     cost_lines=tuple(cost_lines),
 )
 
+existing_plan_raw = data.get("existing_plan_dto")
+existing_budget_raw = data.get("existing_budget_dto")
+existing_stored_plan = None
+existing_domain_plan = None
+if existing_plan_raw is not None:
+    ep_uuid = UUID(existing_plan_raw["id"])
+    ep_legs = tuple(
+        StoredTripLeg(
+            id=uuid4(),
+            plan_id=ep_uuid,
+            leg_key=l["leg_key"],
+            position=int(l.get("position", idx)),
+            city_code=l["city_code"],
+            country_code=l["country_code"],
+            timezone=l["timezone"],
+            start_day=int(l["start_day"]),
+            end_day=int(l["end_day"]),
+            nights=int(l["nights"]),
+            started=bool(l.get("started", False)),
+            estimated_minor=int(l["estimated_minor"]) if l.get("estimated_minor") is not None else None,
+            source_stop_key=l.get("source_stop_key"),
+        )
+        for idx, l in enumerate(existing_plan_raw.get("legs", []))
+    )
+    ep_transits = tuple(
+        StoredInterLegTransit(
+            id=uuid4(),
+            plan_id=ep_uuid,
+            transit_key=t["transit_key"],
+            position=int(t.get("position", idx)),
+            from_leg_key=t["from_leg_key"],
+            to_leg_key=t["to_leg_key"],
+            status=t.get("status", "UNSPECIFIED"),
+            options=transit_options_from_json(t.get("options", [])),
+            selected_option_id=t.get("selected_option_id"),
+            overnight_kind=t.get("overnight_kind", "NONE"),
+            overnight_nights=int(t.get("overnight_nights") or 0),
+            departure_day=int(t["departure_day"]) if t.get("departure_day") is not None else None,
+            departure_minute_of_day=(
+                int(t["departure_minute_of_day"])
+                if t.get("departure_minute_of_day") is not None
+                else None
+            ),
+            started=bool(t.get("started", False)),
+            estimated_minor=int(t["estimated_minor"]) if t.get("estimated_minor") is not None else None,
+            estimated_duration_minutes=t.get("estimated_duration_minutes"),
+            included_in_main_ticket=bool(t.get("included_in_main_ticket", False)),
+        )
+        for idx, t in enumerate(existing_plan_raw.get("inter_leg_transits", []))
+    )
+    ep_boundaries = tuple(
+        StoredTripBoundaryTransit(
+            id=uuid4(),
+            plan_id=ep_uuid,
+            boundary_key=bt["boundary_key"],
+            boundary_kind=bt["boundary_kind"],
+            from_location_code=bt["from_location_code"],
+            to_location_code=bt["to_location_code"],
+            leg_key=bt["leg_key"],
+            status=bt.get("status", "UNSPECIFIED"),
+            options=(),
+            selected_option_id=None,
+            departure_day=int(bt["departure_day"]) if bt.get("departure_day") is not None else None,
+        )
+        for bt in existing_plan_raw.get("boundary_transits", [])
+    )
+    ep_day_trips = tuple(
+        StoredDayTripDestination(
+            id=uuid4(),
+            plan_id=ep_uuid,
+            day_trip_key=dt["day_trip_key"],
+            base_leg_key=dt["base_leg_key"],
+            city_code=dt["city_code"],
+            country_code=dt["country_code"],
+            scheduled_day=int(dt["scheduled_day"]) if dt.get("scheduled_day") is not None else None,
+            return_minute_of_day=(
+                int(dt["return_minute_of_day"])
+                if dt.get("return_minute_of_day") is not None
+                else None
+            ),
+            place_ids=tuple(dt.get("place_ids", [])),
+            estimated_minor=int(dt["estimated_minor"]) if dt.get("estimated_minor") is not None else None,
+            notes=dt.get("notes", ""),
+        )
+        for dt in existing_plan_raw.get("day_trips", [])
+    )
+    ep_bookings = tuple(
+        BookingRecord(
+            booking_id=bk["booking_id"],
+            title=bk["title"],
+            is_hard_booking=bool(bk["is_hard_booking"]),
+            target_kind=bk["target_kind"],
+            target_id=bk["target_id"],
+            scheduled_day=int(bk["scheduled_day"]) if bk.get("scheduled_day") is not None else None,
+            status=bk.get("status", "ACTIVE"),
+        )
+        for bk in existing_plan_raw.get("bookings", [])
+    )
+    ep_schedule_items = tuple(
+        ScheduleItemRecord(
+            item_id=it["item_id"],
+            leg_id=it.get("leg_id"),
+            day_trip_id=it.get("day_trip_id"),
+            title=it["title"],
+            day_index=int(it["day_index"]) if it.get("day_index") is not None else None,
+            start_minute=int(it["start_minute"]),
+            end_minute=int(it["end_minute"]),
+            fixity=it["fixity"],
+            booking_id=it.get("booking_id"),
+            place_id=it.get("place_id"),
+            participants=tuple(it.get("participants", ["owner"])),
+            status=it.get("status", "SCHEDULED"),
+        )
+        for it in existing_plan_raw.get("schedule_items", [])
+    )
+    ep_needs_review = tuple(
+        StoredNeedsReviewEntry(
+            id=uuid4(),
+            plan_id=ep_uuid,
+            entry_key=nr.get("entry_key") or nr.get("entry_id"),
+            source_kind=nr["source_kind"],
+            source_id=nr["source_id"],
+            reason=nr["reason"],
+            original_target_id=nr["original_target_id"],
+            resolution_status=nr.get("resolution_status", "OPEN"),
+            resolved_at=None,
+        )
+        for nr in existing_plan_raw.get("needs_review", [])
+    )
+    src_route_raw = existing_plan_raw.get("source_candidate_route_id")
+    existing_stored_plan = StoredTripPlan(
+        id=ep_uuid,
+        trip_id=trip_uuid,
+        scope_id=route_raw["scope_id"],
+        owner_account_id=owner_uuid,
+        plan_revision=int(existing_plan_raw.get("plan_revision", 1)),
+        plan_revision_id=existing_plan_raw.get("plan_revision_id")
+        or f"{existing_plan_raw['id']}-rev-{existing_plan_raw.get('plan_revision', 1)}",
+        rule_set_version=existing_plan_raw.get("rule_set_version", "route-01/v1"),
+        total_days=int(existing_plan_raw["total_days"]),
+        expected_travelers=int(existing_plan_raw.get("expected_travelers", 1)),
+        start_boundary=_parse_boundary(existing_plan_raw.get("start_boundary")),
+        end_boundary=_parse_boundary(existing_plan_raw.get("end_boundary")),
+        day_budget_contexts=tuple(
+            (int(d), str(s)) for d, s in existing_plan_raw.get("day_budget_contexts", [])
+        ),
+        wishlist_place_ids=tuple(existing_plan_raw.get("wishlist_place_ids", [])),
+        bookings=ep_bookings,
+        schedule_items=ep_schedule_items,
+        source_candidate_route_id=UUID(src_route_raw) if src_route_raw else None,
+        created_at=now,
+        updated_at=now,
+        legs=ep_legs,
+        inter_leg_transits=ep_transits,
+        boundary_transits=ep_boundaries,
+        day_trips=ep_day_trips,
+        needs_review=ep_needs_review,
+        materialized_events=(),
+    )
+    ep_baseline_status = (
+        existing_budget_raw.get("initial_target_budget_status", "UNSET")
+        if existing_budget_raw is not None
+        else "UNSET"
+    )
+    ep_baseline_minor = (
+        int(existing_budget_raw["initial_target_budget_minor"])
+        if existing_budget_raw is not None
+        and existing_budget_raw.get("initial_target_budget_minor") is not None
+        else None
+    )
+    ep_forecast_rev = (
+        int(existing_budget_raw.get("forecast_revision", 1))
+        if existing_budget_raw is not None
+        else 1
+    )
+    existing_domain_plan = existing_stored_plan.to_domain(
+        trip_state="PLANNING",
+        baseline_status=ep_baseline_status,
+        baseline_minor=ep_baseline_minor,
+        forecast_revision=ep_forecast_rev,
+    )
+
 domain_route = stored_route.to_domain(trip_currency=trip_currency)
+raw_decisions = data.get("refinalize_decisions") or []
+decisions_obj = RefinalizeDecisions(
+    hard_booking_actions=tuple((str(pair[0]), str(pair[1])) for pair in raw_decisions)
+)
 if is_known:
     raw_domain_plan = start_planning_from_known_route(domain_route, plan_id=plan_id)
 else:
-    raw_domain_plan = finalize_candidate_route(domain_route, plan_id=plan_id)
+    raw_domain_plan = finalize_candidate_route(
+        domain_route,
+        plan_id=plan_id,
+        existing_plan=existing_domain_plan,
+        decisions=decisions_obj,
+    )
 
 fake_trip = Trip(
     id=trip_uuid,
@@ -486,11 +690,42 @@ stored_plan = _domain_plan_to_stored(
     source_route_id=route_uuid,
     created_at=now,
     now=now,
+    existing_plan=existing_stored_plan,
 )
 domain_plan = stored_plan.to_domain(trip_state="PLANNING")
 
 rollup = stored_route.rollup_cost(trip_currency=trip_currency)
 forecast_total_minor = str(rollup.group_total_minor)
+plan_changed = (
+    existing_stored_plan is None
+    or raw_domain_plan.plan_revision != existing_stored_plan.plan_revision
+)
+if existing_budget_raw is not None and not plan_changed:
+    expected_baseline_status = existing_budget_raw.get("initial_target_budget_status", "UNSET")
+    expected_baseline_minor = existing_budget_raw.get("initial_target_budget_minor")
+    expected_forecast_rev = int(existing_budget_raw.get("forecast_revision", 1))
+    expected_forecast_total = str(existing_budget_raw.get("current_forecast_total_minor", forecast_total_minor))
+elif is_known:
+    expected_baseline_status = "UNSET"
+    expected_baseline_minor = None
+    expected_forecast_rev = 1
+    expected_forecast_total = forecast_total_minor
+else:
+    expected_baseline_status = "SET"
+    if (
+        existing_budget_raw is not None
+        and existing_budget_raw.get("initial_target_budget_status") == "SET"
+        and existing_budget_raw.get("initial_target_budget_minor") is not None
+    ):
+        expected_baseline_minor = str(existing_budget_raw["initial_target_budget_minor"])
+    else:
+        expected_baseline_minor = forecast_total_minor
+    expected_forecast_rev = (
+        int(existing_budget_raw.get("forecast_revision", 1)) + 1
+        if existing_budget_raw is not None
+        else 1
+    )
+    expected_forecast_total = forecast_total_minor
 
 struct_result = None
 queued_op = data.get("queued_structure_op")
@@ -534,6 +769,7 @@ if queued_op is not None:
     }
 
 print(json.dumps({
+    "plan_revision": domain_plan.plan_revision,
     "legs": [
         {
             "leg_key": l.leg_id,
@@ -575,19 +811,37 @@ print(json.dumps({
         for dt in domain_plan.day_trips
     ],
     "day_budget_contexts": [[d, s] for d, s in domain_plan.day_budget_contexts],
+    "bookings": [
+        {"booking_id": bk.booking_id, "status": bk.status, "target_id": bk.target_id}
+        for bk in domain_plan.bookings
+    ],
+    "schedule_items": [
+        {
+            "item_id": it.item_id,
+            "status": it.status,
+            "leg_id": it.leg_id,
+            "day_trip_id": it.day_trip_id,
+            "day_index": it.day_index,
+        }
+        for it in domain_plan.schedule_items
+    ],
+    "needs_review_keys": [nr.entry_id for nr in domain_plan.needs_review],
+    "wishlist_place_ids": list(domain_plan.wishlist_place_ids),
     "expected_budget": {
-        "initial_target_budget_status": "UNSET" if is_known else "SET",
-        "initial_target_budget_minor": None if is_known else forecast_total_minor,
-        "current_forecast_total_minor": forecast_total_minor,
+        "initial_target_budget_status": expected_baseline_status,
+        "initial_target_budget_minor": expected_baseline_minor,
+        "current_forecast_total_minor": expected_forecast_total,
+        "forecast_revision": expected_forecast_rev,
     },
     "structure_execution": struct_result,
 }))
 `;
 
 /**
- * Executes a CandidateRoute finalization + any queued offline `plan.structure.apply` edit on the
- * REAL Python backend domain engine and asserts byte-for-byte convergence of topology, overnight
- * day ranges, boundaries, day_budget_contexts, finalized budget baseline/forecast, and
+ * Executes a CandidateRoute finalization or existing-plan re-finalization + any queued offline
+ * `plan.structure.apply` edit on the REAL Python backend domain engine and asserts byte-for-byte
+ * convergence of plan revision, topology, reconciled bookings/schedule_items/needs_review/wishlist,
+ * overnight day ranges, boundaries, day_budget_contexts, finalized budget baseline/forecast, and
  * `preview_input_hash` (preventing `UNKNOWN_BASE_LEG` or hash drift on sync!).
  */
 export function assertOfflineFinalizationAndQueuedEditConvergeOnBackend(params: {
@@ -597,18 +851,27 @@ export function assertOfflineFinalizationAndQueuedEditConvergeOnBackend(params: 
   readonly offlineBudgetWire: Readonly<Record<string, unknown>>;
   readonly queuedStructureOp?: PendingOperationRecord | null;
   readonly isKnownRouteShortcut?: boolean;
+  readonly existingPlanDto?: Readonly<Record<string, unknown>> | null;
+  readonly existingBudgetDto?: Readonly<Record<string, unknown>> | null;
+  readonly refinalizeDecisions?: ReadonlyArray<readonly [string, string]> | null;
 }): void {
   const planId = String(params.offlinePlanWire.id ?? "");
   const backendResult = runBackendPythonJson<{
+    readonly plan_revision: number;
     readonly legs: Array<Record<string, unknown>>;
     readonly inter_leg_transits: Array<Record<string, unknown>>;
     readonly boundary_transits: Array<Record<string, unknown>>;
     readonly day_trips: Array<Record<string, unknown>>;
     readonly day_budget_contexts: Array<[number, string]>;
+    readonly bookings: Array<Record<string, unknown>>;
+    readonly schedule_items: Array<Record<string, unknown>>;
+    readonly needs_review_keys: string[];
+    readonly wishlist_place_ids: string[];
     readonly expected_budget: {
       readonly initial_target_budget_status: string;
       readonly initial_target_budget_minor: string | null;
       readonly current_forecast_total_minor: string;
+      readonly forecast_revision: number;
     };
     readonly structure_execution: {
       readonly backend_preview_input_hash: string;
@@ -622,6 +885,9 @@ export function assertOfflineFinalizationAndQueuedEditConvergeOnBackend(params: 
     trip_currency: params.tripCurrency,
     plan_id: planId,
     is_known_route_shortcut: Boolean(params.isKnownRouteShortcut),
+    existing_plan_dto: params.existingPlanDto ?? null,
+    existing_budget_dto: params.existingBudgetDto ?? null,
+    refinalize_decisions: params.refinalizeDecisions ?? null,
     queued_structure_op: params.queuedStructureOp
       ? {
           command_type: params.queuedStructureOp.commandType,
@@ -631,6 +897,8 @@ export function assertOfflineFinalizationAndQueuedEditConvergeOnBackend(params: 
         }
       : null,
   });
+
+  expect(params.offlinePlanWire.plan_revision).toBe(backendResult.plan_revision);
 
   const mobileLegs = ((params.offlinePlanWire.legs as Array<Record<string, unknown>>) ?? []).map(
     (l) => ({
@@ -678,16 +946,47 @@ export function assertOfflineFinalizationAndQueuedEditConvergeOnBackend(params: 
 
   expect(params.offlinePlanWire.day_budget_contexts).toEqual(backendResult.day_budget_contexts);
 
+  const mobileBookings = (
+    (params.offlinePlanWire.bookings as Array<Record<string, unknown>>) ?? []
+  ).map((bk) => ({
+    booking_id: bk.booking_id,
+    status: bk.status,
+    target_id: bk.target_id,
+  }));
+  expect(mobileBookings).toEqual(backendResult.bookings);
+
+  const mobileScheduleItems = (
+    (params.offlinePlanWire.schedule_items as Array<Record<string, unknown>>) ?? []
+  ).map((it) => ({
+    item_id: it.item_id,
+    status: it.status,
+    leg_id: it.leg_id ?? null,
+    day_trip_id: it.day_trip_id ?? null,
+    day_index: it.day_index ?? null,
+  }));
+  expect(mobileScheduleItems).toEqual(backendResult.schedule_items);
+
+  const mobileNeedsReviewKeys = (
+    (params.offlinePlanWire.needs_review as Array<Record<string, unknown>>) ?? []
+  ).map((nr) => String(nr.entry_key ?? nr.entry_id ?? ""));
+  expect(mobileNeedsReviewKeys).toEqual(backendResult.needs_review_keys);
+
+  expect(params.offlinePlanWire.wishlist_place_ids ?? []).toEqual(backendResult.wishlist_place_ids);
+
   expect({
     initial_target_budget_status: params.offlineBudgetWire.initial_target_budget_status,
     initial_target_budget_minor: params.offlineBudgetWire.initial_target_budget_minor,
     current_forecast_total_minor: params.offlineBudgetWire.current_forecast_total_minor,
+    forecast_revision: params.offlineBudgetWire.forecast_revision,
   }).toEqual(backendResult.expected_budget);
 
   if (params.queuedStructureOp) {
     expect(backendResult.structure_execution).not.toBeNull();
     expect(backendResult.structure_execution!.mobile_preview_input_hash).toBe(
       backendResult.structure_execution!.backend_preview_input_hash
+    );
+    expect(backendResult.structure_execution!.resulting_plan_revision).toBe(
+      backendResult.plan_revision + 1
     );
   }
 }
