@@ -24,7 +24,7 @@ import {
   createMoneyTs,
   type RoundingMode,
 } from "../../domain/money";
-import { ROUTE_RULE_SET_VERSION, type TripState } from "../../domain/route";
+import { ROUTE_RULE_SET_VERSION, RouteDomainErrorTs, type TripState } from "../../domain/route";
 import type {
   AccountProfileResponseDto,
   AffectedEntityAckResponseDto,
@@ -56,6 +56,7 @@ import {
 import {
   computeTransitOptionDoorToDoorMinutes,
   computeTransitOptionGroupMinor,
+  deriveCommittedFinalizedPlanProjection,
   evaluateOfflineCandidateRouteStructureChange,
   evaluateOfflineTripPlanStructureChange,
   type OfflineCandidateStructureResult,
@@ -1538,6 +1539,25 @@ export class SyncStore {
     return { scopeId: createOp.scopeId, wire };
   }
 
+  private async loadReconciledTargetsByOpIdInTx(
+    tx: EncryptedSqliteAdapter,
+    scopeId: string
+  ): Promise<ReadonlyMap<string, ReadonlySet<string>>> {
+    const rows = await tx.getAllAsync<{
+      operation_id: string;
+      reconciled_targets_json: string;
+    }>(
+      "SELECT operation_id, reconciled_targets_json FROM reconciled_pull_origins WHERE scope_id = ?",
+      scopeId
+    );
+    const map = new Map<string, Set<string>>();
+    for (const row of rows) {
+      const parsed = parseJsonRecord(row.reconciled_targets_json) ?? {};
+      map.set(row.operation_id, new Set(Object.keys(parsed)));
+    }
+    return map;
+  }
+
   private async resolvePendingOfflinePlanInTx(
     tx: EncryptedSqliteAdapter,
     filter: { readonly tripId?: string; readonly planId?: string }
@@ -1550,6 +1570,7 @@ export class SyncStore {
     readonly baseWire: Record<string, unknown>;
     readonly routeWire: Record<string, unknown> | null;
     readonly projection: OfflineFinalizedPlanProjection | null;
+    readonly reconciledTargetsByOpId: ReadonlyMap<string, ReadonlySet<string>>;
     readonly lifecycleSteps: readonly {
       readonly op: PendingOperationRecord;
       readonly routeWire: Record<string, unknown> | null;
@@ -1601,10 +1622,29 @@ export class SyncStore {
         continue;
       }
 
-      const tripCurrency = await this.resolveTripCurrencyInTx(tx, opTripId, pendingOps);
+      const [tripCurrency, reconciledTargetsByOpId] = await Promise.all([
+        this.resolveTripCurrencyInTx(tx, opTripId, pendingOps),
+        this.loadReconciledTargetsByOpIdInTx(tx, targetOp.scopeId),
+      ]);
+      const planTargetKey = `trip_plan:${planId}`;
       const planEntityOps = pendingOps.filter(
-        (op) => op.entityType === "trip_plan" && op.entityId === planId
+        (op) =>
+          op.entityType === "trip_plan" &&
+          op.entityId === planId &&
+          !reconciledTargetsByOpId.get(op.operationId)?.has(planTargetKey)
       );
+
+      // If a partial pull already cached the committed `trip_plan` for any lifecycle step while
+      // retaining its pending row for pagination / 410 recovery, never project that lifecycle
+      // step a second time over the committed server snapshot.
+      let lastReconciledPlanStepSeq = 0;
+      if (existingServerPlanRow !== null) {
+        for (const stepOp of tripLifecycleOps) {
+          if (reconciledTargetsByOpId.get(stepOp.operationId)?.has(planTargetKey)) {
+            lastReconciledPlanStepSeq = Math.max(lastReconciledPlanStepSeq, stepOp.seq);
+          }
+        }
+      }
 
       let currentPlanWire: Record<string, unknown> | null = parseJsonRecord(
         existingServerPlanRow?.payload_json ?? null
@@ -1616,8 +1656,44 @@ export class SyncStore {
         readonly projection: OfflineFinalizedPlanProjection | null;
       }> = [];
       let resolvedTarget = false;
+      let projectionRejected = false;
 
       for (const stepOp of tripLifecycleOps) {
+        const stepPayload = parseJsonRecord(stepOp.payloadJson) ?? {};
+        const sourceRouteId =
+          typeof stepPayload.candidate_route_id === "string" &&
+          stepPayload.candidate_route_id.trim().length > 0
+            ? stepPayload.candidate_route_id.trim()
+            : typeof stepPayload.route_id === "string" && stepPayload.route_id.trim().length > 0
+              ? stepPayload.route_id.trim()
+              : null;
+        const resolvedRoute = sourceRouteId
+          ? await this.getEffectiveCandidateRouteWireInTx(tx, sourceRouteId, stepOp.seq)
+          : null;
+
+        if (stepOp.seq <= lastReconciledPlanStepSeq && existingServerPlanRow !== null) {
+          // Server already committed this lifecycle step's TripPlan snapshot during partial pull.
+          currentPlanWire = parseJsonRecord(existingServerPlanRow.payload_json) ?? currentPlanWire;
+          const committedProjection =
+            currentPlanWire !== null && resolvedRoute
+              ? deriveCommittedFinalizedPlanProjection({
+                  committedPlanWire: currentPlanWire,
+                  routeWire: resolvedRoute.wire,
+                  tripCurrency,
+                })
+              : null;
+          lifecycleSteps.push({
+            op: stepOp,
+            routeWire: resolvedRoute?.wire ?? null,
+            projection: committedProjection,
+          });
+          if (stepOp.operationId === targetOp.operationId) {
+            resolvedTarget = true;
+          }
+          lastAnchorSeq = stepOp.seq;
+          continue;
+        }
+
         if (currentPlanWire !== null) {
           const windowPreimage = await tx.getFirstAsync<{
             optimistic_image_json: string;
@@ -1644,32 +1720,32 @@ export class SyncStore {
           );
         }
 
-        const stepPayload = parseJsonRecord(stepOp.payloadJson) ?? {};
-        const sourceRouteId =
-          typeof stepPayload.candidate_route_id === "string" &&
-          stepPayload.candidate_route_id.trim().length > 0
-            ? stepPayload.candidate_route_id.trim()
-            : typeof stepPayload.route_id === "string" && stepPayload.route_id.trim().length > 0
-              ? stepPayload.route_id.trim()
-              : null;
-        const resolvedRoute = sourceRouteId
-          ? await this.getEffectiveCandidateRouteWireInTx(tx, sourceRouteId, stepOp.seq)
-          : null;
-
         if (resolvedRoute) {
-          const projection = projectOfflineFinalizedPlanWire({
-            planId,
-            tripId: opTripId,
-            scopeId: stepOp.scopeId,
-            sourceRouteId,
-            routeWire: resolvedRoute.wire,
-            tripCurrency,
-            existingPlanWire: currentPlanWire,
-          });
-          currentPlanWire = projection.wirePlan;
-          lifecycleSteps.push({ op: stepOp, routeWire: resolvedRoute.wire, projection });
-          if (stepOp.operationId === targetOp.operationId) {
-            resolvedTarget = true;
+          try {
+            const projection = projectOfflineFinalizedPlanWire({
+              planId,
+              tripId: opTripId,
+              scopeId: stepOp.scopeId,
+              sourceRouteId,
+              routeWire: resolvedRoute.wire,
+              tripCurrency,
+              existingPlanWire: currentPlanWire,
+              decisions: stepPayload.decisions,
+              enforceDecisions: true,
+            });
+            currentPlanWire = projection.wirePlan;
+            lifecycleSteps.push({ op: stepOp, routeWire: resolvedRoute.wire, projection });
+            if (stepOp.operationId === targetOp.operationId) {
+              resolvedTarget = true;
+            }
+          } catch (error) {
+            if (error instanceof RouteDomainErrorTs) {
+              // Fail closed: an undecided/cancelled HardBooking re-finalization cannot succeed
+              // on the backend (422), so do not fabricate an optimistic projected plan.
+              projectionRejected = true;
+              break;
+            }
+            throw error;
           }
         } else if (stepOp.commandType === "trip.start_known_route" && Array.isArray(stepPayload.legs)) {
           // Legacy fallback if an older queued start_known_route payload carried inline legs.
@@ -1734,7 +1810,12 @@ export class SyncStore {
         lastAnchorSeq = stepOp.seq;
       }
 
-      if (resolvedTarget && currentPlanWire !== null && lifecycleSteps.length > 0) {
+      if (
+        !projectionRejected &&
+        resolvedTarget &&
+        currentPlanWire !== null &&
+        lifecycleSteps.length > 0
+      ) {
         const lastStep = lifecycleSteps[lifecycleSteps.length - 1]!;
         return {
           planId,
@@ -1745,6 +1826,7 @@ export class SyncStore {
           baseWire: currentPlanWire,
           routeWire: lastStep.routeWire,
           projection: lastStep.projection,
+          reconciledTargetsByOpId,
           lifecycleSteps,
         };
       }
@@ -1762,15 +1844,19 @@ export class SyncStore {
     readonly wire: Record<string, unknown>;
   } | null> {
     const pendingOps = await this.listPendingOperationsInTx(tx);
-    const entityOps = pendingOps.filter(
-      (op) => op.entityType === "trip_plan" && op.entityId === planId
-    );
+    const planTargetKey = `trip_plan:${planId}`;
 
     // Prioritize an active pending lifecycle finalization / re-finalization over the cached
     // server row (which is used inside `resolvePendingOfflinePlanInTx` as reconciliation input),
     // overlaying only structural preimages and non-structural ops queued AFTER `originOp.seq`.
     const offlineOrigin = await this.resolvePendingOfflinePlanInTx(tx, { planId });
     if (offlineOrigin) {
+      const entityOps = pendingOps.filter(
+        (op) =>
+          op.entityType === "trip_plan" &&
+          op.entityId === planId &&
+          !offlineOrigin.reconciledTargetsByOpId.get(op.operationId)?.has(planTargetKey)
+      );
       const latestPostOriginPreimage = await tx.getFirstAsync<{
         optimistic_image_json: string;
         seq: number;
@@ -1801,6 +1887,16 @@ export class SyncStore {
     if (!serverRow) {
       return null;
     }
+    const reconciledTargetsByOpId = await this.loadReconciledTargetsByOpIdInTx(
+      tx,
+      serverRow.scope_id
+    );
+    const entityOps = pendingOps.filter(
+      (op) =>
+        op.entityType === "trip_plan" &&
+        op.entityId === planId &&
+        !reconciledTargetsByOpId.get(op.operationId)?.has(planTargetKey)
+    );
     const latestPreimage = await tx.getFirstAsync<{ optimistic_image_json: string; seq: number }>(
       "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
         "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
@@ -5006,6 +5102,7 @@ export class SyncStore {
     readonly scopeId: string;
     readonly originOp: PendingOperationRecord;
     readonly baseWire: Record<string, unknown>;
+    readonly reconciledTargetsByOpId: ReadonlyMap<string, ReadonlySet<string>>;
   }): Promise<VisibleEntityOverlay> {
     const [pendingOps, latestPostOriginPreimage] = await Promise.all([
       this.listAllPendingOperations(),
@@ -5018,17 +5115,21 @@ export class SyncStore {
         offlineOrigin.originOp.seq
       ),
     ]);
+    const planTargetKey = `trip_plan:${offlineOrigin.planId}`;
     const planOps = pendingOps.filter(
       (op) =>
         (op.entityType === "trip_plan" && op.entityId === offlineOrigin.planId) ||
         op.operationId === offlineOrigin.originOp.operationId
+    );
+    const unreconciledPlanOps = planOps.filter(
+      (op) => !offlineOrigin.reconciledTargetsByOpId.get(op.operationId)?.has(planTargetKey)
     );
     const baseData = latestPostOriginPreimage
       ? (parseJsonRecord(latestPostOriginPreimage.optimistic_image_json) ?? offlineOrigin.baseWire)
       : offlineOrigin.baseWire;
     const data = this.applyPendingTripPlanNonStructuralOverlay(
       baseData,
-      planOps,
+      unreconciledPlanOps,
       Math.max(latestPostOriginPreimage?.seq ?? 0, offlineOrigin.originOp.seq)
     );
     return {
@@ -5097,7 +5198,7 @@ export class SyncStore {
     if (!(await this.isScopeAccessible(row.scope_id))) {
       return null;
     }
-    const [pendingOps, latestPreimage] = await Promise.all([
+    const [pendingOps, latestPreimage, reconciledTargetsByOpId] = await Promise.all([
       this.listAllPendingOperations(),
       this.db.getFirstAsync<{ optimistic_image_json: string; seq: number }>(
         "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
@@ -5106,15 +5207,20 @@ export class SyncStore {
           "ORDER BY o.seq DESC LIMIT 1",
         planId
       ),
+      this.loadReconciledTargetsByOpIdInTx(this.db, row.scope_id),
     ]);
+    const planTargetKey = `trip_plan:${planId}`;
     const entityOps = pendingOps.filter(
       (op) => op.entityType === "trip_plan" && op.entityId === planId
+    );
+    const unreconciledEntityOps = entityOps.filter(
+      (op) => !reconciledTargetsByOpId.get(op.operationId)?.has(planTargetKey)
     );
     const baseData =
       parseJsonRecord(latestPreimage?.optimistic_image_json ?? row.payload_json) ?? {};
     const data = this.applyPendingTripPlanNonStructuralOverlay(
       baseData,
-      entityOps,
+      unreconciledEntityOps,
       latestPreimage?.seq ?? 0
     );
     return {
@@ -5152,7 +5258,8 @@ export class SyncStore {
     ]);
 
     // Prioritize an active pending lifecycle finalization / re-finalization over the cached
-    // server budget row, preserving any immutable SET baseline while updating forecast estimates.
+    // server budget row, preserving any immutable SET baseline while updating forecast estimates
+    // and never re-applying a step whose `trip_budget` change was already cached by partial pull.
     if (offlinePlan) {
       const firstStepOp = offlinePlan.lifecycleSteps[0]?.op ?? offlinePlan.originOp;
       const firstPayload = parseJsonRecord(firstStepOp.payloadJson) ?? {};
@@ -5161,13 +5268,16 @@ export class SyncStore {
         (typeof firstPayload.budget_id === "string" && firstPayload.budget_id.trim().length > 0
           ? firstPayload.budget_id.trim()
           : firstStepOp.operationId);
+      const budgetTargetKey = `trip_budget:${budgetId}`;
       const resolvedCurrency =
         offlinePlan.tripCurrency ??
         tripRow?.base_currency ??
         (await this.resolveTripCurrencyInTx(this.db, tripId, pendingOps));
       const allBudgetOps = pendingOps.filter(
         (op) =>
-          op.entityType === "trip_budget" && (op.entityId === budgetId || op.scopeId === scopeId)
+          op.entityType === "trip_budget" &&
+          (op.entityId === budgetId || op.scopeId === scopeId) &&
+          !offlinePlan.reconciledTargetsByOpId.get(op.operationId)?.has(budgetTargetKey)
       );
       const badgeOps = pendingOps.filter(
         (op) =>
@@ -5175,11 +5285,25 @@ export class SyncStore {
           op.operationId === offlinePlan.originOp.operationId
       );
 
+      let lastReconciledBudgetStepSeq = 0;
+      if (row !== null) {
+        for (const step of offlinePlan.lifecycleSteps) {
+          if (offlinePlan.reconciledTargetsByOpId.get(step.op.operationId)?.has(budgetTargetKey)) {
+            lastReconciledBudgetStepSeq = Math.max(lastReconciledBudgetStepSeq, step.op.seq);
+          }
+        }
+      }
+
       let currentBudgetWire: Record<string, unknown> | null = parseJsonRecord(
         row?.payload_json ?? null
       );
       let lastAnchorSeq = 0;
       for (const step of offlinePlan.lifecycleSteps) {
+        if (step.op.seq <= lastReconciledBudgetStepSeq && row !== null) {
+          currentBudgetWire = parseJsonRecord(row.payload_json) ?? currentBudgetWire;
+          lastAnchorSeq = step.op.seq;
+          continue;
+        }
         if (currentBudgetWire !== null) {
           const intermediateOps = allBudgetOps.filter(
             (op) => op.seq > lastAnchorSeq && op.seq < step.op.seq
@@ -5293,11 +5417,19 @@ export class SyncStore {
         ...computeEntitySyncBadge(budgetOps),
       };
     }
+    const reconciledTargetsByOpId = await this.loadReconciledTargetsByOpIdInTx(
+      this.db,
+      row.scope_id
+    );
+    const budgetTargetKey = `trip_budget:${row.id}`;
     const entityOps = pendingOps.filter(
       (op) => op.entityType === "trip_budget" && op.entityId === row.id
     );
+    const unreconciledEntityOps = entityOps.filter(
+      (op) => !reconciledTargetsByOpId.get(op.operationId)?.has(budgetTargetKey)
+    );
     const baseData = parseJsonRecord(row.payload_json) ?? {};
-    const data = this.applyPendingBudgetOverlay(baseData, entityOps);
+    const data = this.applyPendingBudgetOverlay(baseData, unreconciledEntityOps);
     return {
       id: row.id,
       scopeId: row.scope_id,

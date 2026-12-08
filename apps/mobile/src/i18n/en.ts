@@ -360,6 +360,15 @@ export const en = {
     finalizeBlockedTitle: "Finalization blocked",
     finalizeBlockedBody:
       "Complete every missing stop, transit, or structural issue before standard finalization.",
+    refinalizeHardBookingsTitle: "HardBooking decisions required",
+    refinalizeHardBookingsBody:
+      "Re-finalizing this route displaces existing HardBookings. Choose an explicit disposition for each item before finalizing.",
+    refinalizeMoveToNeedsReview: "Move to Needs Review",
+    refinalizeCancelOperation: "Cancel re-finalization",
+    refinalizeDecisionsPendingNote:
+      "Choose Move to Needs Review for every displaced HardBooking to enable finalization.",
+    refinalizeDecisionsCancelledNote:
+      "Re-finalization is blocked while any displaced HardBooking is set to Cancel.",
     validationRequired: "Enter required fields with valid positive values.",
   },
   plan: {

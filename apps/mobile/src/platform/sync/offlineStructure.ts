@@ -1585,6 +1585,7 @@ export interface OfflineFinalizedPlanProjection {
   readonly transitToPlanKey: ReadonlyMap<string, string>;
   readonly dayTripToPlanKey: ReadonlyMap<string, string>;
   readonly isExactRestore: boolean;
+  readonly refinalizeImpact: OfflineRefinalizeImpactPreview;
 }
 
 function canonicalBoundaryKey(bp: BoundaryPointDto | null | undefined): unknown {
@@ -1808,6 +1809,59 @@ function transitHasUserData(tr: InterLegTransitDto): boolean {
   );
 }
 
+export interface OfflineRefinalizeDisplacedHardItem {
+  readonly id: string;
+  readonly title: string;
+  readonly targetKind: string;
+  readonly targetId: string;
+  readonly kind: "HARD_BOOKING" | "HARD_SCHEDULE_ITEM";
+}
+
+export interface OfflineRefinalizeImpactPreview {
+  readonly isExactRestore: boolean;
+  readonly displacedHardBookings: readonly OfflineRefinalizeDisplacedHardItem[];
+  readonly displacedHardBookingIds: readonly string[];
+  readonly displacedHardScheduleItemIds: readonly string[];
+  readonly displacedSoftBookingIds: readonly string[];
+  readonly unscheduledItemIds: readonly string[];
+  readonly displacedTransitIds: readonly string[];
+  readonly displacedDayTripIds: readonly string[];
+}
+
+function parseWireRefinalizeDecisions(raw: unknown): Map<string, string> {
+  const result = new Map<string, string>();
+  if (raw === null || raw === undefined) {
+    return result;
+  }
+  const actionsRaw =
+    Array.isArray(raw)
+      ? raw
+      : typeof raw === "object" && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>).hard_booking_actions
+        : null;
+  if (Array.isArray(actionsRaw)) {
+    for (const entry of actionsRaw) {
+      if (
+        Array.isArray(entry) &&
+        entry.length === 2 &&
+        typeof entry[0] === "string" &&
+        typeof entry[1] === "string" &&
+        entry[0].trim().length > 0 &&
+        entry[1].trim().length > 0
+      ) {
+        result.set(entry[0].trim(), entry[1].trim());
+      }
+    }
+  } else if (actionsRaw && typeof actionsRaw === "object" && !Array.isArray(actionsRaw)) {
+    for (const [k, v] of Object.entries(actionsRaw as Record<string, unknown>)) {
+      if (typeof v === "string" && k.trim().length > 0 && v.trim().length > 0) {
+        result.set(k.trim(), v.trim());
+      }
+    }
+  }
+  return result;
+}
+
 function reconcileExistingPlanDetailsForFinalize(params: {
   readonly existingDomain: TripPlanDto;
   readonly existingPlanWire: Readonly<Record<string, unknown>>;
@@ -1835,11 +1889,20 @@ function reconcileExistingPlanDetailsForFinalize(params: {
   readonly newStartBoundary: BoundaryPointDto | null;
   readonly newEndBoundary: BoundaryPointDto | null;
   readonly totalDays: number;
+  readonly decisionsMap: ReadonlyMap<string, string>;
+  readonly enforceDecisions: boolean;
 }): {
   readonly bookings: BookingRecordDto[];
   readonly scheduleItems: ScheduleItemRecordDto[];
   readonly wishlistPlaceIds: string[];
   readonly needsReview: Record<string, unknown>[];
+  readonly displacedHardBookings: OfflineRefinalizeDisplacedHardItem[];
+  readonly displacedHardBookingIds: string[];
+  readonly displacedHardScheduleItemIds: string[];
+  readonly displacedSoftBookingIds: string[];
+  readonly unscheduledItemIds: string[];
+  readonly displacedTransitIds: string[];
+  readonly displacedDayTripIds: string[];
 } {
   const { existingDomain, existingPlanWire, totalDays } = params;
   const legById = new Map(params.legs.map((l) => [l.leg_key, l]));
@@ -2060,14 +2123,60 @@ function reconcileExistingPlanDetailsForFinalize(params: {
     );
   };
 
+  const { decisionsMap, enforceDecisions } = params;
   const carriedBookings: BookingRecordDto[] = [];
   const displacedBookingIds = new Set<string>();
+  const displacedHardBookingIds = new Set<string>();
+  const displacedHardBookingList: string[] = [];
+  const displacedSoftBookingList: string[] = [];
+  const displacedHardItemsForUi: OfflineRefinalizeDisplacedHardItem[] = [];
+
   for (const bk of existingDomain.bookings ?? []) {
     if (bk.status === "NEEDS_REVIEW" || isBookingValid(bk)) {
       carriedBookings.push(bk);
       continue;
     }
     displacedBookingIds.add(bk.booking_id);
+    if (bk.is_hard_booking) {
+      displacedHardBookingIds.add(bk.booking_id);
+      displacedHardBookingList.push(bk.booking_id);
+      displacedHardItemsForUi.push({
+        id: bk.booking_id,
+        title: bk.title || bk.booking_id,
+        targetKind: bk.target_kind,
+        targetId: bk.target_id,
+        kind: "HARD_BOOKING",
+      });
+      if (enforceDecisions) {
+        const action = decisionsMap.get(bk.booking_id);
+        if (!action) {
+          throw new RouteDomainErrorTs(
+            "HARD_BOOKING_DECISION_REQUIRED",
+            `HardBooking ${bk.booking_id} requires an explicit disposition.`
+          );
+        }
+        if (action === "CANCEL_OPERATION") {
+          throw new RouteDomainErrorTs(
+            "OPERATION_CANCELLED_BY_HARD_BOOKING_DECISION",
+            `Re-finalization cancelled by HardBooking ${bk.booking_id} decision.`
+          );
+        }
+        if (action === "REATTACH_IF_VALID") {
+          throw new RouteDomainErrorTs(
+            "HARD_BOOKING_REATTACH_INVALID",
+            `HardBooking ${bk.booking_id} target ${bk.target_id} is no longer valid on the updated candidate route.`
+          );
+        }
+        if (action !== "KEEP_IN_NEEDS_REVIEW") {
+          throw new RouteDomainErrorTs(
+            "INVALID_HARD_BOOKING_ACTION",
+            `Unsupported HardBooking action '${action}' for ${bk.booking_id}.`
+          );
+        }
+      }
+    } else {
+      displacedSoftBookingList.push(bk.booking_id);
+    }
     carriedBookings.push({ ...bk, status: "NEEDS_REVIEW" });
     appendReview({
       entry_key: `nr-refinalize-${bk.booking_id}`,
@@ -2079,6 +2188,8 @@ function reconcileExistingPlanDetailsForFinalize(params: {
   }
 
   const carriedItems: ScheduleItemRecordDto[] = [];
+  const displacedHardScheduleItemList: string[] = [];
+  const unscheduledItemList: string[] = [];
   for (const it of existingDomain.schedule_items ?? []) {
     if (it.status === "NEEDS_REVIEW") {
       carriedItems.push(it);
@@ -2156,6 +2267,48 @@ function reconcileExistingPlanDetailsForFinalize(params: {
     }
 
     if (it.fixity === "HARD_BOOKING") {
+      displacedHardScheduleItemList.push(it.item_id);
+      const linkedAlreadyHandled = Boolean(
+        it.booking_id && displacedHardBookingIds.has(it.booking_id)
+      );
+      if (!linkedAlreadyHandled) {
+        displacedHardItemsForUi.push({
+          id: it.item_id,
+          title: it.title || it.item_id,
+          targetKind: it.day_trip_id ? "DAY_TRIP" : "LEG",
+          targetId: it.leg_id ?? it.day_trip_id ?? "plan",
+          kind: "HARD_SCHEDULE_ITEM",
+        });
+      }
+      if (enforceDecisions) {
+        const action =
+          decisionsMap.get(it.item_id) ??
+          (it.booking_id ? decisionsMap.get(it.booking_id) : undefined);
+        if (action === "CANCEL_OPERATION") {
+          throw new RouteDomainErrorTs(
+            "OPERATION_CANCELLED_BY_HARD_BOOKING_DECISION",
+            `Re-finalization cancelled by HardBooking item ${it.item_id} decision.`
+          );
+        }
+        if (action === "REATTACH_IF_VALID") {
+          throw new RouteDomainErrorTs(
+            "HARD_BOOKING_REATTACH_INVALID",
+            `HardBooking schedule item ${it.item_id} is no longer valid on the updated candidate route.`
+          );
+        }
+        if (!action && !linkedAlreadyHandled) {
+          throw new RouteDomainErrorTs(
+            "HARD_BOOKING_DECISION_REQUIRED",
+            `HardBooking schedule item ${it.item_id} requires an explicit disposition.`
+          );
+        }
+        if (action && action !== "KEEP_IN_NEEDS_REVIEW") {
+          throw new RouteDomainErrorTs(
+            "INVALID_HARD_BOOKING_ACTION",
+            `Unsupported HardBooking action '${action}' for schedule item ${it.item_id}.`
+          );
+        }
+      }
       carriedItems.push({ ...it, status: "NEEDS_REVIEW" });
       appendReview({
         entry_key: `nr-refinalize-item-${it.item_id}`,
@@ -2165,6 +2318,7 @@ function reconcileExistingPlanDetailsForFinalize(params: {
         original_target_id: it.leg_id ?? it.day_trip_id ?? "plan",
       });
     } else {
+      unscheduledItemList.push(it.item_id);
       const newLegId = legOk && it.leg_id && legById.has(it.leg_id) ? it.leg_id : null;
       const newDtId = dtOk && it.day_trip_id && dayTripById.has(it.day_trip_id) ? it.day_trip_id : null;
       carriedItems.push({
@@ -2187,8 +2341,10 @@ function reconcileExistingPlanDetailsForFinalize(params: {
     }
   }
 
+  const displacedTransitList: string[] = [];
   for (const oldTr of existingDomain.inter_leg_transits) {
     if (!transitById.has(oldTr.transit_id) && transitHasUserData(oldTr)) {
+      displacedTransitList.push(oldTr.transit_id);
       appendReview({
         entry_key: `nr-refinalize-transit-${oldTr.transit_id}`,
         source_kind: "TRANSIT",
@@ -2199,8 +2355,10 @@ function reconcileExistingPlanDetailsForFinalize(params: {
     }
   }
 
+  const displacedDayTripList: string[] = [];
   for (const oldDt of existingDomain.day_trips ?? []) {
     if (!dayTripById.has(oldDt.day_trip_id)) {
+      displacedDayTripList.push(oldDt.day_trip_id);
       for (const pid of oldDt.place_ids ?? []) {
         appendWishlist(pid);
       }
@@ -2215,12 +2373,20 @@ function reconcileExistingPlanDetailsForFinalize(params: {
   }
 
   carriedReview.sort((a, b) => compareCodePoint(asString(a.entry_key), asString(b.entry_key)));
+  displacedHardItemsForUi.sort((a, b) => compareCodePoint(a.id, b.id));
 
   return {
     bookings: carriedBookings,
     scheduleItems: carriedItems,
     wishlistPlaceIds: carriedWishlist,
     needsReview: carriedReview,
+    displacedHardBookings: displacedHardItemsForUi,
+    displacedHardBookingIds: [...displacedHardBookingList].sort(compareCodePoint),
+    displacedHardScheduleItemIds: [...displacedHardScheduleItemList].sort(compareCodePoint),
+    displacedSoftBookingIds: [...displacedSoftBookingList].sort(compareCodePoint),
+    unscheduledItemIds: [...unscheduledItemList].sort(compareCodePoint),
+    displacedTransitIds: [...displacedTransitList].sort(compareCodePoint),
+    displacedDayTripIds: [...displacedDayTripList].sort(compareCodePoint),
   };
 }
 
@@ -2240,6 +2406,8 @@ export function projectOfflineFinalizedPlanWire(params: {
   readonly routeWire: Readonly<Record<string, unknown>>;
   readonly tripCurrency: string;
   readonly existingPlanWire?: Readonly<Record<string, unknown>> | null;
+  readonly decisions?: unknown;
+  readonly enforceDecisions?: boolean;
 }): OfflineFinalizedPlanProjection {
   const domainRoute = wireCandidateRouteToDomain(params.routeWire, params.tripCurrency);
   const existingDomain = params.existingPlanWire
@@ -2312,6 +2480,16 @@ export function projectOfflineFinalizedPlanWire(params: {
       transitToPlanKey,
       dayTripToPlanKey,
       isExactRestore: true,
+      refinalizeImpact: {
+        isExactRestore: true,
+        displacedHardBookings: [],
+        displacedHardBookingIds: [],
+        displacedHardScheduleItemIds: [],
+        displacedSoftBookingIds: [],
+        unscheduledItemIds: [],
+        displacedTransitIds: [],
+        displacedDayTripIds: [],
+      },
     };
   }
 
@@ -2702,6 +2880,9 @@ export function projectOfflineFinalizedPlanWire(params: {
     .sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1].localeCompare(b[1])))
     .map(([day, stopId]) => [day, stopId]);
 
+  const decisionsMap = parseWireRefinalizeDecisions(params.decisions);
+  const enforceDecisions = params.enforceDecisions ?? true;
+
   const reconciledDetails =
     existingDomain && params.existingPlanWire
       ? reconcileExistingPlanDetailsForFinalize({
@@ -2714,12 +2895,21 @@ export function projectOfflineFinalizedPlanWire(params: {
           newStartBoundary: domainRoute.start_boundary ?? null,
           newEndBoundary: domainRoute.end_boundary ?? null,
           totalDays,
+          decisionsMap,
+          enforceDecisions,
         })
       : {
           bookings: [] as BookingRecordDto[],
           scheduleItems: [] as ScheduleItemRecordDto[],
           wishlistPlaceIds: [] as string[],
           needsReview: [] as Record<string, unknown>[],
+          displacedHardBookings: [] as OfflineRefinalizeDisplacedHardItem[],
+          displacedHardBookingIds: [] as string[],
+          displacedHardScheduleItemIds: [] as string[],
+          displacedSoftBookingIds: [] as string[],
+          unscheduledItemIds: [] as string[],
+          displacedTransitIds: [] as string[],
+          displacedDayTripIds: [] as string[],
         };
 
   const nextRev = existingDomain ? existingDomain.plan_revision + 1 : 1;
@@ -2754,7 +2944,133 @@ export function projectOfflineFinalizedPlanWire(params: {
     wirePlan.materialized_events = pruneStaleMaterializedEventsTs(wirePlan);
   }
 
-  return { wirePlan, stopToLegKey, transitToPlanKey, dayTripToPlanKey, isExactRestore: false };
+  return {
+    wirePlan,
+    stopToLegKey,
+    transitToPlanKey,
+    dayTripToPlanKey,
+    isExactRestore: false,
+    refinalizeImpact: {
+      isExactRestore: false,
+      displacedHardBookings: reconciledDetails.displacedHardBookings,
+      displacedHardBookingIds: reconciledDetails.displacedHardBookingIds,
+      displacedHardScheduleItemIds: reconciledDetails.displacedHardScheduleItemIds,
+      displacedSoftBookingIds: reconciledDetails.displacedSoftBookingIds,
+      unscheduledItemIds: reconciledDetails.unscheduledItemIds,
+      displacedTransitIds: reconciledDetails.displacedTransitIds,
+      displacedDayTripIds: reconciledDetails.displacedDayTripIds,
+    },
+  };
+}
+
+/**
+ * Pure Phase-1 preview mirroring backend `preview_refinalize_candidate_route`: reports whether
+ * finalizing `routeWire` onto `existingPlanWire` is an exact restore and lists every displaced
+ * HardBooking / standalone HARD_BOOKING schedule item that requires an explicit disposition.
+ */
+export function previewOfflineRefinalizePlanWire(params: {
+  readonly routeWire: Readonly<Record<string, unknown>>;
+  readonly tripCurrency: string;
+  readonly existingPlanWire: Readonly<Record<string, unknown>>;
+}): OfflineRefinalizeImpactPreview {
+  return projectOfflineFinalizedPlanWire({
+    planId: asString(params.existingPlanWire.id, "preview-plan"),
+    tripId: asString(params.existingPlanWire.trip_id, "preview-trip"),
+    scopeId: asString(params.existingPlanWire.scope_id, "trip:preview"),
+    sourceRouteId: asNullableString(params.routeWire.id),
+    routeWire: params.routeWire,
+    tripCurrency: params.tripCurrency,
+    existingPlanWire: params.existingPlanWire,
+    enforceDecisions: false,
+  }).refinalizeImpact;
+}
+
+/**
+ * Builds route-to-plan identity maps from an ALREADY-COMMITTED server `TripPlan` wire snapshot
+ * (e.g., when a partial pull cached `trip_plan` while `trip_budget` awaits a subsequent page),
+ * without re-projecting or incrementing `plan_revision`.
+ */
+export function deriveCommittedFinalizedPlanProjection(params: {
+  readonly committedPlanWire: Readonly<Record<string, unknown>>;
+  readonly routeWire: Readonly<Record<string, unknown>>;
+  readonly tripCurrency: string;
+}): OfflineFinalizedPlanProjection {
+  const domainRoute = wireCandidateRouteToDomain(params.routeWire, params.tripCurrency);
+  const committedDomain = wireTripPlanToDomain(params.committedPlanWire, "PLANNING");
+  const stopToLegKey = new Map<string, string>();
+  const rawLegs = Array.isArray(params.committedPlanWire.legs)
+    ? params.committedPlanWire.legs.map(asRecord)
+    : [];
+  for (const leg of rawLegs) {
+    const lk = asString(leg.leg_key || leg.leg_id);
+    const sk = asString(leg.source_stop_key || leg.source_stop_id);
+    if (lk) {
+      if (sk) {
+        stopToLegKey.set(sk, lk);
+      }
+      stopToLegKey.set(lk, lk);
+    }
+  }
+  for (let idx = 0; idx < domainRoute.main_stops.length; idx += 1) {
+    const stop = domainRoute.main_stops[idx]!;
+    if (!stopToLegKey.has(stop.stop_id)) {
+      const positionalLeg = committedDomain.legs[idx];
+      if (
+        positionalLeg &&
+        sameRouteDestination(
+          positionalLeg.city_code,
+          positionalLeg.country_code,
+          stop.city_code,
+          stop.country_code
+        )
+      ) {
+        stopToLegKey.set(stop.stop_id, positionalLeg.leg_id);
+      }
+    }
+  }
+
+  const transitToPlanKey = new Map<string, string>();
+  for (const tr of domainRoute.transits) {
+    const fromLeg = stopToLegKey.get(tr.from_stop_id) ?? `leg-${tr.from_stop_id}`;
+    const toLeg = stopToLegKey.get(tr.to_stop_id) ?? `leg-${tr.to_stop_id}`;
+    const matched = committedDomain.inter_leg_transits.find(
+      (ct) => ct.from_leg_id === fromLeg && ct.to_leg_id === toLeg
+    );
+    if (matched) {
+      transitToPlanKey.set(tr.transit_id, matched.transit_id);
+    }
+  }
+
+  const dayTripToPlanKey = new Map<string, string>();
+  for (const dt of domainRoute.day_trips) {
+    const baseLeg = stopToLegKey.get(dt.base_stop_id) ?? `leg-${dt.base_stop_id}`;
+    const matched = (committedDomain.day_trips ?? []).find(
+      (cdt) =>
+        cdt.base_leg_id === baseLeg &&
+        sameRouteDestination(cdt.city_code, cdt.country_code, dt.city_code, dt.country_code)
+    );
+    if (matched) {
+      dayTripToPlanKey.set(dt.day_trip_id, matched.day_trip_id);
+    }
+  }
+
+  return {
+    wirePlan: { ...params.committedPlanWire },
+    stopToLegKey,
+    transitToPlanKey,
+    dayTripToPlanKey,
+    isExactRestore: false,
+    refinalizeImpact: {
+      isExactRestore: false,
+      displacedHardBookings: [],
+      displacedHardBookingIds: [],
+      displacedHardScheduleItemIds: [],
+      displacedSoftBookingIds: [],
+      unscheduledItemIds: [],
+      displacedTransitIds: [],
+      displacedDayTripIds: [],
+    },
+  };
 }
 
 /**

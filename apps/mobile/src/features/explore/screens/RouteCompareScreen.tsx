@@ -11,6 +11,11 @@ import {
   StatusChip,
 } from "@/features/r1_1/shared";
 import { mapSyncBadgeToStatus } from "@/features/trips/tripHelpers";
+import {
+  type OfflineRefinalizeDisplacedHardItem,
+  type OfflineRefinalizeImpactPreview,
+  previewOfflineRefinalizePlanWire,
+} from "@/platform/sync/offlineStructure";
 import type { VisibleEntityOverlay } from "@/platform/sync/syncStore";
 import {
   ActionButton,
@@ -45,6 +50,7 @@ export function RouteCompareScreen({
     localDataRevision,
     mintUuidV4,
     loadTripCandidateRoutes,
+    loadTripPlan,
     queueR11CommandLocalFirst,
   } = useAppRuntime();
 
@@ -52,6 +58,10 @@ export function RouteCompareScreen({
   const tripCurrency = trip?.baseCurrency ?? "USD";
 
   const [routes, setRoutes] = useState<readonly VisibleEntityOverlay[]>([]);
+  const [existingPlan, setExistingPlan] = useState<VisibleEntityOverlay | null>(null);
+  const [hardBookingChoices, setHardBookingChoices] = useState<
+    Record<string, Record<string, "KEEP_IN_NEEDS_REVIEW" | "CANCEL_OPERATION">>
+  >({});
   const [loading, setLoading] = useState(true);
   const [finalizingId, setFinalizingId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -66,11 +76,12 @@ export function RouteCompareScreen({
     if (!hasLoadedRef.current) {
       setLoading(true);
     }
-    void loadTripCandidateRoutes(tripId)
-      .then((items) => {
+    void Promise.all([loadTripCandidateRoutes(tripId), loadTripPlan(tripId)])
+      .then(([items, plan]) => {
         if (!cancelled) {
           hasLoadedRef.current = true;
           setRoutes(items);
+          setExistingPlan(plan);
           setLoading(false);
         }
       })
@@ -84,18 +95,72 @@ export function RouteCompareScreen({
     return () => {
       cancelled = true;
     };
-  }, [loadTripCandidateRoutes, localDataRevision, sessionPhase, t, tripId]);
+  }, [loadTripCandidateRoutes, loadTripPlan, localDataRevision, sessionPhase, t, tripId]);
 
-  const evaluated = routes.map((route) => ({
-    route,
-    summary: evaluateCandidateRouteLocally(route.data, tripCurrency),
-  }));
+  const evaluated = routes.map((route) => {
+    const summary = evaluateCandidateRouteLocally(route.data, tripCurrency);
+    let refinalizePreview: OfflineRefinalizeImpactPreview | null = null;
+    if (existingPlan && summary.validation.is_structurally_valid) {
+      try {
+        refinalizePreview = previewOfflineRefinalizePlanWire({
+          routeWire: route.data,
+          tripCurrency,
+          existingPlanWire: existingPlan.data,
+        });
+      } catch {
+        refinalizePreview = null;
+      }
+    }
+    return {
+      route,
+      summary,
+      refinalizePreview,
+    };
+  });
 
   const anchorEntry =
     evaluated.find((item) => item.route.data.is_anchor === true) ?? evaluated[0] ?? null;
 
-  const handleFinalize = async (routeId: string): Promise<void> => {
+  const setHardBookingChoice = (
+    routeId: string,
+    itemId: string,
+    action: "KEEP_IN_NEEDS_REVIEW" | "CANCEL_OPERATION"
+  ): void => {
+    setHardBookingChoices((prev) => ({
+      ...prev,
+      [routeId]: {
+        ...(prev[routeId] ?? {}),
+        [itemId]: action,
+      },
+    }));
+  };
+
+  const handleFinalize = async (
+    routeId: string,
+    displacedHardBookings: readonly OfflineRefinalizeDisplacedHardItem[]
+  ): Promise<void> => {
     setErrorMessage(null);
+    const routeChoices = hardBookingChoices[routeId] ?? {};
+    if (displacedHardBookings.length > 0) {
+      const hasCancelled = displacedHardBookings.some(
+        (hb) => routeChoices[hb.id] === "CANCEL_OPERATION"
+      );
+      if (hasCancelled) {
+        setErrorMessage(t("explore.refinalizeDecisionsCancelledNote"));
+        return;
+      }
+      const hasUndecided = displacedHardBookings.some(
+        (hb) => routeChoices[hb.id] !== "KEEP_IN_NEEDS_REVIEW"
+      );
+      if (hasUndecided) {
+        setErrorMessage(t("explore.refinalizeDecisionsPendingNote"));
+        return;
+      }
+    }
+    const hardBookingActions = displacedHardBookings
+      .map((hb) => [hb.id, "KEEP_IN_NEEDS_REVIEW"] as const)
+      .sort((a, b) => a[0].localeCompare(b[0]));
+
     setFinalizingId(routeId);
     try {
       const planId = await mintUuidV4();
@@ -109,6 +174,13 @@ export function RouteCompareScreen({
           candidate_route_id: routeId,
           plan_id: planId,
           budget_id: budgetId,
+          ...(hardBookingActions.length > 0
+            ? {
+                decisions: {
+                  hard_booking_actions: hardBookingActions.map(([id, act]) => [id, act]),
+                },
+              }
+            : {}),
         },
       });
       onFinalized?.();
@@ -158,16 +230,25 @@ export function RouteCompareScreen({
           </ScalableText>
         </SectionCard>
       ) : (
-        evaluated.map(({ route, summary }) => {
+        evaluated.map(({ route, summary, refinalizePreview }) => {
           const isAnchor = anchorEntry?.route.id === route.id;
           const title = String(route.data.title ?? "Untitled route");
+          const isExactRestore = refinalizePreview?.isExactRestore === true;
           const canFinalize =
             summary.validation.is_structurally_valid &&
-            summary.validation.is_complete_for_standard_finalize;
+            (summary.validation.is_complete_for_standard_finalize || isExactRestore);
           const blockingReasons = [
             ...summary.validation.structural_errors,
-            ...summary.validation.completeness_issues,
+            ...(isExactRestore ? [] : summary.validation.completeness_issues),
           ];
+          const displacedHardBookings = refinalizePreview?.displacedHardBookings ?? [];
+          const routeChoices = hardBookingChoices[route.id] ?? {};
+          const hasCancelledHardBooking = displacedHardBookings.some(
+            (hb) => routeChoices[hb.id] === "CANCEL_OPERATION"
+          );
+          const hasPendingHardBookingDecisions = displacedHardBookings.some(
+            (hb) => routeChoices[hb.id] !== "KEEP_IN_NEEDS_REVIEW"
+          );
 
           const groupDelta = anchorEntry
             ? summary.rollup.groupTotalMinor - anchorEntry.summary.rollup.groupTotalMinor
@@ -273,6 +354,71 @@ export function RouteCompareScreen({
                 />
               ) : null}
 
+              {displacedHardBookings.length > 0 ? (
+                <View
+                  testID={`compare-refinalize-hb-card-${route.id}`}
+                  style={styles.hardBookingBlock}
+                >
+                  <StateBanner
+                    tone="warning"
+                    title={t("explore.refinalizeHardBookingsTitle")}
+                    message={t("explore.refinalizeHardBookingsBody")}
+                  />
+                  {displacedHardBookings.map((hb) => {
+                    const selected = routeChoices[hb.id];
+                    return (
+                      <View
+                        key={hb.id}
+                        testID={`compare-hb-row-${route.id}-${hb.id}`}
+                        style={styles.hardBookingRow}
+                      >
+                        <ScalableText
+                          softBreak
+                          style={[styles.sectionLabel, { fontSize: metrics.bodyFontSize }]}
+                        >
+                          {hb.title}
+                        </ScalableText>
+                        <ScalableText
+                          softBreak
+                          style={[styles.metaText, { fontSize: metrics.captionFontSize }]}
+                        >
+                          {`${humanizeCode(hb.targetKind)}: ${hb.targetId}`}
+                        </ScalableText>
+                        <View style={styles.actionsStack}>
+                          <ActionButton
+                            testID={`compare-hb-action-${route.id}-${hb.id}-KEEP_IN_NEEDS_REVIEW`}
+                            variant={selected === "KEEP_IN_NEEDS_REVIEW" ? "primary" : "secondary"}
+                            label={t("explore.refinalizeMoveToNeedsReview")}
+                            onPress={() =>
+                              setHardBookingChoice(route.id, hb.id, "KEEP_IN_NEEDS_REVIEW")
+                            }
+                          />
+                          <ActionButton
+                            testID={`compare-hb-action-${route.id}-${hb.id}-CANCEL_OPERATION`}
+                            variant={selected === "CANCEL_OPERATION" ? "danger" : "secondary"}
+                            label={t("explore.refinalizeCancelOperation")}
+                            onPress={() =>
+                              setHardBookingChoice(route.id, hb.id, "CANCEL_OPERATION")
+                            }
+                          />
+                        </View>
+                      </View>
+                    );
+                  })}
+                  {hasPendingHardBookingDecisions ? (
+                    <ScalableText
+                      softBreak
+                      testID={`compare-hb-status-${route.id}`}
+                      style={[styles.warningText, { fontSize: metrics.captionFontSize }]}
+                    >
+                      {hasCancelledHardBooking
+                        ? t("explore.refinalizeDecisionsCancelledNote")
+                        : t("explore.refinalizeDecisionsPendingNote")}
+                    </ScalableText>
+                  ) : null}
+                </View>
+              ) : null}
+
               <View style={styles.actionsStack}>
                 <ActionButton
                   testID={`compare-finalize-button-${route.id}`}
@@ -281,10 +427,12 @@ export function RouteCompareScreen({
                       ? t("explore.finalizing")
                       : t("explore.finalizeButton")
                   }
-                  disabled={!canFinalize || finalizingId !== null}
+                  disabled={
+                    !canFinalize || hasPendingHardBookingDecisions || finalizingId !== null
+                  }
                   loading={finalizingId === route.id}
                   onPress={() => {
-                    void handleFinalize(route.id);
+                    void handleFinalize(route.id, displacedHardBookings);
                   }}
                 />
                 {onOpenRoute ? (
@@ -347,5 +495,14 @@ const styles = StyleSheet.create({
   },
   actionsStack: {
     gap: spacing.sm,
+  },
+  hardBookingBlock: {
+    gap: spacing.sm,
+  },
+  hardBookingRow: {
+    gap: spacing.xs,
+    paddingTop: spacing.xs,
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
   },
 });
