@@ -13,7 +13,7 @@ import {
   type ExecuteSyncCommandRequestDto,
   type TripResponseDto,
 } from "@/platform/api/errors";
-import { tripScopeId, ZERO_CURSOR } from "@/platform/sync/cursor";
+import { tripScopeId, ZERO_CURSOR, ZERO_CURSOR_V2 } from "@/platform/sync/cursor";
 
 import {
   type ActWarningGuard,
@@ -549,43 +549,43 @@ describe("R1.0-B5 Local-First Solo Trips, Sync States, and Conflict Resolution U
       await store.applyPullBatch({
         entitlementEvents: [],
         nextControlCursor: ZERO_CURSOR,
-        nextCursor: "101:1",
+        nextCursor: "v2:101:1",
         changes: [makeUpsertSyncChange(tripV1, 1)],
       });
     });
 
     fixture.apiClient.pullSyncChanges
       .mockResolvedValueOnce({
-        protocol_version: 1,
+        protocol_version: 2,
         changes: [makeUpsertSyncChange(tripV2, 2, "op-remote-v2")],
-        next_cursor: "102:2",
+        next_cursor: "v2:102:2",
         entitlement_events: [],
         next_control_cursor: ZERO_CURSOR,
         has_more: false,
         server_time: "2026-12-04T02:00:00Z",
       })
       .mockResolvedValueOnce({
-        protocol_version: 1,
+        protocol_version: 2,
         changes: [],
-        next_cursor: "102:2",
+        next_cursor: "v2:102:2",
         entitlement_events: [],
         next_control_cursor: ZERO_CURSOR,
         has_more: false,
         server_time: "2026-12-04T02:00:01Z",
       })
       .mockResolvedValueOnce({
-        protocol_version: 1,
+        protocol_version: 2,
         changes: [makeUpsertSyncChange(tripV3, 3, "op-remote-v3")],
-        next_cursor: "103:3",
+        next_cursor: "v2:103:3",
         entitlement_events: [],
         next_control_cursor: ZERO_CURSOR,
         has_more: false,
         server_time: "2026-12-04T03:00:00Z",
       })
       .mockResolvedValue({
-        protocol_version: 1,
+        protocol_version: 2,
         changes: [],
-        next_cursor: "103:3",
+        next_cursor: "v2:103:3",
         entitlement_events: [],
         next_control_cursor: ZERO_CURSOR,
         has_more: false,
@@ -719,9 +719,9 @@ describe("R1.0-B5 Local-First Solo Trips, Sync States, and Conflict Resolution U
         })
       )
       .mockResolvedValue({
-        protocol_version: 1,
+        protocol_version: 2,
         changes: [],
-        next_cursor: ZERO_CURSOR,
+        next_cursor: ZERO_CURSOR_V2,
         entitlement_events: [],
         next_control_cursor: ZERO_CURSOR,
         has_more: false,
@@ -991,25 +991,25 @@ describe("R1.0-B5 Local-First Solo Trips, Sync States, and Conflict Resolution U
       await store.applyPullBatch({
         entitlementEvents: [],
         nextControlCursor: ZERO_CURSOR,
-        nextCursor: "101:1",
+        nextCursor: "v2:101:1",
         changes: [makeUpsertSyncChange(tripV1, 1)],
       });
     });
 
     fixture.apiClient.pullSyncChanges
       .mockResolvedValueOnce({
-        protocol_version: 1,
+        protocol_version: 2,
         changes: [makeUpsertSyncChange(tripV2, 2, "op-remote-reload-v2")],
-        next_cursor: "102:2",
+        next_cursor: "v2:102:2",
         entitlement_events: [],
         next_control_cursor: ZERO_CURSOR,
         has_more: false,
         server_time: "2026-12-04T02:00:00Z",
       })
       .mockResolvedValue({
-        protocol_version: 1,
+        protocol_version: 2,
         changes: [],
-        next_cursor: "102:2",
+        next_cursor: "v2:102:2",
         entitlement_events: [],
         next_control_cursor: ZERO_CURSOR,
         has_more: false,

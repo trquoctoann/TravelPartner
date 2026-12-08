@@ -1,0 +1,2259 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { createTravelPartnerApiClient } from "@/platform/api/client";
+import type {
+  BootstrapAccountResponseDto,
+  SyncChangesResponseDto,
+  SyncCommandResponseDto,
+  SyncSnapshotResponseDto,
+  TripResponseDto,
+} from "@/platform/api/errors";
+import { SupabaseAuthClient } from "@/platform/auth/authClient";
+import { AuthSessionManager } from "@/platform/auth/sessionManager";
+import type {
+  AeadCipherPort,
+  ExpoFileInfo,
+  ExpoFileSystemPort,
+  SecureStoreModulePort,
+} from "@/platform/security/contracts";
+import { EncryptedAccountVault } from "@/platform/security/encryptedVault";
+import { ExpoSecureStoreKeyVault } from "@/platform/security/keyVault";
+import { SecureTokenStore } from "@/platform/security/tokenStore";
+import {
+  compareCursor,
+  computeSnapshotChecksumV2,
+  isNonZeroBareV1Cursor,
+  isValidCursor,
+  isValidCursorForProtocol,
+  isValidV2Cursor,
+  SyncChecksumError,
+  tripScopeId,
+  ZERO_CURSOR,
+  ZERO_CURSOR_V2,
+} from "@/platform/sync/cursor";
+import {
+  evaluateOfflineCandidateRouteStructureChange,
+  evaluateOfflineTripPlanStructureChange,
+} from "@/platform/sync/offlineStructure";
+import { SyncCoordinator } from "@/platform/sync/syncCoordinator";
+import { LOCAL_ACCOUNT_SCHEMA_VERSION, SyncStore } from "@/platform/sync/syncStore";
+
+import { RealSqliteBridgeAdapter } from "./helpers/realSqliteAdapter";
+
+const LEGACY_V1_SCHEMA_STATEMENTS = [
+  `CREATE TABLE account_profile (
+    account_id TEXT PRIMARY KEY NOT NULL,
+    display_name TEXT NOT NULL,
+    preferred_locale TEXT NOT NULL,
+    preferred_currency TEXT NOT NULL,
+    home_timezone TEXT NOT NULL,
+    session_epoch INTEGER NOT NULL CHECK (session_epoch >= 1),
+    current_session_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE sync_meta (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+  )`,
+  `CREATE TABLE entitlement_scopes (
+    scope_id TEXT PRIMARY KEY NOT NULL,
+    scope_version INTEGER NOT NULL,
+    key_epoch INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'REVOKED')),
+    key_locked INTEGER NOT NULL DEFAULT 0 CHECK (key_locked IN (0, 1)),
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE server_trips (
+    id TEXT PRIMARY KEY NOT NULL,
+    scope_id TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'SOLO' CHECK (mode = 'SOLO'),
+    status TEXT NOT NULL DEFAULT 'EXPLORING',
+    title TEXT NOT NULL,
+    destination_summary TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    base_currency TEXT NOT NULL DEFAULT 'USD',
+    currency_registry_version TEXT NOT NULL DEFAULT 'iso4217-subset/v1',
+    expected_travelers INTEGER NOT NULL DEFAULT 1,
+    start_timezone TEXT NULL,
+    end_timezone TEXT NULL,
+    start_at_utc TEXT NULL,
+    end_at_utc TEXT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    deleted_at TEXT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE pending_operations (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id TEXT NOT NULL UNIQUE,
+    entity_id TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    command_type TEXT NOT NULL CHECK (command_type IN ('trip.create', 'trip.update', 'trip.delete')),
+    base_version INTEGER NULL,
+    payload_json TEXT NOT NULL,
+    client_created_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PENDING', 'CONFLICT', 'FAILED_TERMINAL')),
+    error_code TEXT NULL,
+    error_detail TEXT NULL,
+    retry_count INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE TABLE sync_conflicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    operation_id TEXT NOT NULL UNIQUE,
+    entity_id TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    local_draft_json TEXT NOT NULL,
+    server_snapshot_json TEXT NULL,
+    server_version INTEGER NULL,
+    resolution_status TEXT NOT NULL DEFAULT 'OPEN' CHECK (resolution_status IN ('OPEN', 'RESOLVED', 'DISCARDED')),
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE staging_snapshot_trips (
+    id TEXT PRIMARY KEY NOT NULL,
+    scope_id TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'SOLO' CHECK (mode = 'SOLO'),
+    status TEXT NOT NULL DEFAULT 'EXPLORING',
+    title TEXT NOT NULL,
+    destination_summary TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    base_currency TEXT NOT NULL DEFAULT 'USD',
+    currency_registry_version TEXT NOT NULL DEFAULT 'iso4217-subset/v1',
+    expected_travelers INTEGER NOT NULL DEFAULT 1,
+    start_timezone TEXT NULL,
+    end_timezone TEXT NULL,
+    start_at_utc TEXT NULL,
+    end_at_utc TEXT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    deleted_at TEXT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `PRAGMA user_version = 1`,
+];
+
+async function initLegacyV1Database(db: RealSqliteBridgeAdapter): Promise<void> {
+  await db.withTransactionAsync(async (tx) => {
+    for (const stmt of LEGACY_V1_SCHEMA_STATEMENTS) {
+      await tx.runAsync(stmt);
+    }
+  });
+}
+
+function makeJwt(expEpochSec: number): string {
+  const header = Buffer.from(JSON.stringify({ alg: "ES256", typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(
+    JSON.stringify({
+      iss: "https://proj.supabase.co/auth/v1",
+      aud: "authenticated",
+      role: "authenticated",
+      sub: "sub-b5",
+      session_id: "sid-b5",
+      iat: expEpochSec - 3600,
+      exp: expEpochSec,
+    })
+  ).toString("base64url");
+  return `${header}.${payload}.sig-b5`;
+}
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": status >= 400 ? "application/problem+json" : "application/json",
+    },
+  });
+}
+
+function problemBody(
+  status: number,
+  code: string,
+  detail: string,
+  extensions: Record<string, unknown> = {}
+): Record<string, unknown> {
+  return {
+    type: `https://api.travelpartner.app/problems/${code.toLowerCase()}`,
+    title: code,
+    status,
+    detail,
+    instance: `/api/v1/sync#${code}`,
+    code,
+    request_id: `req-${code.toLowerCase()}`,
+    ...extensions,
+  };
+}
+
+async function readFetchCall(
+  input: RequestInfo | URL,
+  init?: RequestInit
+): Promise<{ readonly url: URL; readonly bodyText: string }> {
+  const url = new URL(input instanceof Request ? input.url : String(input));
+  const bodyText =
+    init?.body !== undefined && init.body !== null
+      ? String(init.body)
+      : input instanceof Request
+        ? await input.clone().text()
+        : "";
+  return { url, bodyText };
+}
+
+function makeTripDto(overrides: Partial<TripResponseDto> = {}): TripResponseDto {
+  const id = overrides.id ?? "11111111-1111-4111-8111-111111111111";
+  return {
+    id,
+    scope_id: overrides.scope_id ?? tripScopeId(id),
+    mode: "SOLO",
+    status: "EXPLORING",
+    title: "Japan Autumn Loop",
+    destination_summary: "Tokyo & Osaka",
+    notes: "",
+    base_currency: "JPY",
+    currency_registry_version: "iso4217-subset/v1",
+    expected_travelers: 2,
+    start_timezone: "Asia/Tokyo",
+    end_timezone: "Asia/Tokyo",
+    start_at_utc: null,
+    end_at_utc: null,
+    version: 1,
+    deleted_at: null,
+    created_at: "2026-12-08T09:00:00Z",
+    updated_at: "2026-12-08T09:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeWireRoute(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const id = (overrides.id as string | undefined) ?? "33333333-3333-4333-8333-333333333333";
+  const tripId = (overrides.trip_id as string | undefined) ?? "11111111-1111-4111-8111-111111111111";
+  return {
+    id,
+    trip_id: tripId,
+    scope_id: tripScopeId(tripId),
+    title: "Classic Golden Route",
+    notes: "",
+    is_anchor: true,
+    total_days: 5,
+    expected_travelers: 2,
+    start_boundary: { location_code: "HAN", country_code: "VN", timezone: "Asia/Ho_Chi_Minh" },
+    end_boundary: { location_code: "HAN", country_code: "VN", timezone: "Asia/Ho_Chi_Minh" },
+    day_budget_contexts: [
+      [1, "s1"],
+      [2, "s1"],
+      [3, "s2"],
+      [4, "s2"],
+      [5, "s2"],
+    ],
+    displaced_transits_needs_review: [],
+    source_plan_revision_id: null,
+    main_stops: [
+      {
+        stop_key: "s1",
+        position: 0,
+        city_code: "TYO",
+        country_code: "JP",
+        timezone: "Asia/Tokyo",
+        nights: 2,
+        estimated_minor: "80000",
+        overlap_lodging_minor: "0",
+        spend_tier: "MID",
+        notes: "",
+      },
+      {
+        stop_key: "s2",
+        position: 1,
+        city_code: "OSA",
+        country_code: "JP",
+        timezone: "Asia/Tokyo",
+        nights: 2,
+        estimated_minor: "60000",
+        overlap_lodging_minor: "0",
+        spend_tier: "MID",
+        notes: "",
+      },
+    ],
+    transits: [
+      {
+        transit_key: "ct-1",
+        position: 0,
+        from_stop_key: "s1",
+        to_stop_key: "s2",
+        status: "SPECIFIED",
+        options: [],
+        selected_option_id: null,
+        estimated_minor: "25000",
+        estimated_duration_minutes: 150,
+        overnight_kind: "NONE",
+        overnight_nights: 0,
+        included_in_main_ticket: false,
+      },
+    ],
+    day_trips: [],
+    cost_lines: [],
+    version: 1,
+    deleted_at: null,
+    created_at: "2026-12-08T09:00:00Z",
+    updated_at: "2026-12-08T09:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeWirePlan(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const id = (overrides.id as string | undefined) ?? "55555555-5555-4555-8555-555555555555";
+  const tripId = (overrides.trip_id as string | undefined) ?? "11111111-1111-4111-8111-111111111111";
+  return {
+    id,
+    trip_id: tripId,
+    scope_id: tripScopeId(tripId),
+    plan_revision: 1,
+    plan_revision_id: "rev-1",
+    rule_set_version: "route-rules/v1",
+    total_days: 5,
+    expected_travelers: 2,
+    start_boundary: null,
+    end_boundary: null,
+    day_budget_contexts: [],
+    wishlist_place_ids: [],
+    bookings: [],
+    schedule_items: [],
+    materialized_events: [],
+    source_candidate_route_id: "33333333-3333-4333-8333-333333333333",
+    legs: [
+      {
+        leg_key: "l1",
+        position: 0,
+        city_code: "TYO",
+        country_code: "JP",
+        timezone: "Asia/Tokyo",
+        start_day: 1,
+        end_day: 3,
+        nights: 2,
+        requires_lodging: true,
+        started: false,
+        estimated_minor: "80000",
+        source_stop_key: "s1",
+      },
+      {
+        leg_key: "l2",
+        position: 1,
+        city_code: "OSA",
+        country_code: "JP",
+        timezone: "Asia/Tokyo",
+        start_day: 3,
+        end_day: 5,
+        nights: 2,
+        requires_lodging: true,
+        started: false,
+        estimated_minor: "60000",
+        source_stop_key: "s2",
+      },
+    ],
+    inter_leg_transits: [
+      {
+        transit_key: "tr-1",
+        position: 0,
+        from_leg_key: "l1",
+        to_leg_key: "l2",
+        status: "SPECIFIED",
+        options: [],
+        selected_option_id: null,
+        overnight_kind: "NONE",
+        overnight_nights: 0,
+        departure_day: 3,
+        departure_minute_of_day: null,
+        started: false,
+        estimated_minor: "25000",
+        estimated_duration_minutes: 150,
+        included_in_main_ticket: false,
+      },
+    ],
+    boundary_transits: [],
+    day_trips: [],
+    needs_review: [],
+    created_at: "2026-12-08T09:00:00Z",
+    updated_at: "2026-12-08T09:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeWireBudget(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const id = (overrides.id as string | undefined) ?? "66666666-6666-4666-8666-666666666666";
+  const tripId = (overrides.trip_id as string | undefined) ?? "11111111-1111-4111-8111-111111111111";
+  return {
+    id,
+    trip_id: tripId,
+    scope_id: tripScopeId(tripId),
+    trip_currency: "JPY",
+    currency_registry_version: "iso4217-subset/v1",
+    initial_target_budget_status: "SET",
+    initial_target_budget_minor: "165000",
+    forecast_revision: 1,
+    version: 1,
+    created_at: "2026-12-08T09:00:00Z",
+    updated_at: "2026-12-08T09:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeWirePlace(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: "77777777-7777-4777-8777-777777777777",
+    display_name: "Phở Bát Đàn",
+    native_name: null,
+    normalized_name: "pho bat dan",
+    city: "Hà Nội",
+    city_key: "ha noi",
+    country_code: "VN",
+    iana_timezone: "Asia/Ho_Chi_Minh",
+    address: "49 Bat Dan",
+    category: "FOOD",
+    latitude: "21.033781",
+    longitude: "105.84713",
+    source_type: "MANUAL_USER",
+    source_ref: null,
+    attribution_text: "",
+    is_verified: false,
+    opening_hours: null,
+    observed_at_utc: "2026-12-08T09:00:00Z",
+    expires_at_utc: null,
+    notes: "Unverified",
+    version: 1,
+    deleted_at: null,
+    created_at: "2026-12-08T09:00:00Z",
+    updated_at: "2026-12-08T09:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeWireWishlist(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  const tripId = (overrides.trip_id as string | undefined) ?? "11111111-1111-4111-8111-111111111111";
+  return {
+    id: "88888888-8888-4888-8888-888888888888",
+    trip_id: tripId,
+    scope_id: tripScopeId(tripId),
+    place_id: "77777777-7777-4777-8777-777777777777",
+    city_key: "ha noi",
+    priority: "MUST_GO",
+    leg_assignments: {},
+    opening_hours_override: null,
+    notes: "",
+    version: 1,
+    deleted_at: null,
+    created_at: "2026-12-08T09:00:00Z",
+    updated_at: "2026-12-08T09:00:00Z",
+    ...overrides,
+  };
+}
+
+class MemorySecureStore implements SecureStoreModulePort {
+  readonly WHEN_UNLOCKED_THIS_DEVICE_ONLY = 6;
+  readonly map = new Map<string, string>();
+  async isAvailableAsync(): Promise<boolean> {
+    return true;
+  }
+  async getItemAsync(key: string): Promise<string | null> {
+    return this.map.get(key) ?? null;
+  }
+  async setItemAsync(key: string, value: string): Promise<void> {
+    this.map.set(key, value);
+  }
+  async deleteItemAsync(key: string): Promise<void> {
+    this.map.delete(key);
+  }
+}
+
+class MemoryFs implements ExpoFileSystemPort {
+  readonly documentDirectory = "file:///b5-docs/";
+  readonly files = new Map<string, string>();
+  readonly dirs = new Set<string>(["file:///b5-docs"]);
+  private norm(u: string): string {
+    return u.replace(/\/+$/, "");
+  }
+  async getInfoAsync(uri: string): Promise<ExpoFileInfo> {
+    const k = this.norm(uri);
+    if (this.files.has(k)) return { exists: true, isDirectory: false };
+    if (this.dirs.has(k)) return { exists: true, isDirectory: true };
+    return { exists: false, isDirectory: false };
+  }
+  async makeDirectoryAsync(uri: string): Promise<void> {
+    this.dirs.add(this.norm(uri));
+  }
+  async readAsStringAsync(uri: string): Promise<string> {
+    const v = this.files.get(this.norm(uri));
+    if (v === undefined) throw new Error(`ENOENT: ${uri}`);
+    return v;
+  }
+  async writeAsStringAsync(uri: string, contents: string): Promise<void> {
+    this.files.set(this.norm(uri), contents);
+  }
+  async moveAsync(options: { from: string; to: string }): Promise<void> {
+    const v = await this.readAsStringAsync(options.from);
+    this.files.set(this.norm(options.to), v);
+    this.files.delete(this.norm(options.from));
+  }
+  async deleteAsync(uri: string): Promise<void> {
+    const k = this.norm(uri);
+    this.files.delete(k);
+    this.dirs.delete(k);
+  }
+  async readDirectoryAsync(uri: string): Promise<string[]> {
+    const prefix = `${this.norm(uri)}/`;
+    const names = new Set<string>();
+    for (const f of this.files.keys()) {
+      if (f.startsWith(prefix)) names.add(f.slice(prefix.length).split("/")[0]!);
+    }
+    return [...names];
+  }
+}
+
+class NodeCipher implements AeadCipherPort {
+  async randomBytes(length: number): Promise<Uint8Array> {
+    return new Uint8Array(crypto.randomBytes(length));
+  }
+  sha256Hex(data: Uint8Array | string): string {
+    return crypto.createHash("sha256").update(data).digest("hex");
+  }
+  async encryptAes256Gcm(key: Uint8Array, pt: Uint8Array, aad: string): Promise<Uint8Array> {
+    const iv = crypto.randomBytes(12);
+    const c = crypto.createCipheriv("aes-256-gcm", Buffer.from(key), iv);
+    c.setAAD(Buffer.from(aad, "utf8"));
+    const ct = Buffer.concat([c.update(Buffer.from(pt)), c.final()]);
+    return new Uint8Array(Buffer.concat([iv, ct, c.getAuthTag()]));
+  }
+  async decryptAes256Gcm(key: Uint8Array, env: Uint8Array, aad: string): Promise<Uint8Array> {
+    const buf = Buffer.from(env);
+    const d = crypto.createDecipheriv("aes-256-gcm", Buffer.from(key), buf.subarray(0, 12));
+    d.setAAD(Buffer.from(aad, "utf8"));
+    d.setAuthTag(buf.subarray(buf.length - 16));
+    return new Uint8Array(Buffer.concat([d.update(buf.subarray(12, buf.length - 16)), d.final()]));
+  }
+}
+
+async function createB5Harness(opts: {
+  readonly apiFetch: typeof fetch;
+  readonly seedLegacyV1?: (db: RealSqliteBridgeAdapter) => Promise<void>;
+  readonly onScopeRevokedHook?: (scopeId: string) => Promise<void> | void;
+}) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tp-b5-sync-v2-"));
+  const dbPath = path.join(tmpDir, "account.db");
+  const accountId = "acct-b5-001";
+  const nowMs = Date.parse("2026-12-08T10:00:00Z");
+
+  const secureStore = new MemorySecureStore();
+  const fileSystem = new MemoryFs();
+  const cipher = new NodeCipher();
+  const keyVault = new ExpoSecureStoreKeyVault(secureStore);
+  const tokenStore = new SecureTokenStore(secureStore);
+  const vault = new EncryptedAccountVault(fileSystem, accountId, keyVault, cipher);
+  await vault.unlock();
+  await vault.getOrCreateSqlCipherKeyHex();
+
+  const db = await RealSqliteBridgeAdapter.open(dbPath);
+  try {
+    if (opts.seedLegacyV1) {
+      await initLegacyV1Database(db);
+      await opts.seedLegacyV1(db);
+    }
+    const store = new SyncStore(db);
+    await store.initialize();
+
+    const bootstrap: BootstrapAccountResponseDto = {
+      account_id: accountId,
+      display_name: "Traveler B5",
+      preferred_locale: "en",
+      preferred_currency: "JPY",
+      home_timezone: "Asia/Tokyo",
+      status: "ACTIVE",
+      session_epoch: 1,
+      current_session_id: "sess-b5-1",
+      version: 1,
+      created_at: "2026-12-01T00:00:00Z",
+      updated_at: "2026-12-08T09:00:00Z",
+      created: false,
+    };
+    await store.saveAccountProfile(bootstrap);
+
+    await tokenStore.setAccessToken(makeJwt(Math.floor(nowMs / 1000) + 3600));
+    await tokenStore.setRefreshToken("rt-b5-1");
+    await tokenStore.setActiveAccountId(accountId);
+    await tokenStore.setDeviceId("device-b5-1");
+
+    const apiClient = createTravelPartnerApiClient({
+      baseUrl: "https://api.travelpartner.test",
+      tokenStore,
+      fetchImpl: opts.apiFetch,
+    });
+
+    const authClient = new SupabaseAuthClient({
+      authBaseUrl: "https://proj.supabase.co/auth/v1",
+      publishableKey: "sb_publishable_b5_test_key_123456",
+      redirectUrl: "travelpartner://auth/callback",
+      environment: "production",
+      fetchImpl: (jest.fn(async () => jsonResponse(500, {})) as unknown as typeof fetch),
+    });
+
+    const authSessionManager = new AuthSessionManager({
+      authClient,
+      apiClient,
+      tokenStore,
+      fileSystem,
+      nowMs: () => nowMs,
+      getKnownAccountContext: async () => ({ accountId, sessionEpoch: 1 }),
+      onLockProtectedData: async () => undefined,
+      onWipeAccountData: async () => undefined,
+      onAccountSessionReady: async () => undefined,
+    });
+
+    const coordinator = new SyncCoordinator({
+      apiClient,
+      authSessionManager,
+      store,
+      deviceId: "device-b5-1",
+      nowMs: () => nowMs,
+      jitterRandom: () => 0.5,
+      onScopeRevoked: async (scopeId) => {
+        await opts.onScopeRevokedHook?.(scopeId);
+        if (vault.isUnlocked()) {
+          await vault.wipeScope(scopeId);
+        }
+      },
+    });
+
+    return {
+      tmpDir,
+      dbPath,
+      db,
+      store,
+      vault,
+      coordinator,
+      cleanup: async () => {
+        await db.closeAsync();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      },
+    };
+  } catch (error) {
+    await db.closeAsync();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+describe("R1.1-B5 Sync v2 protocol, JCS parity, offline structural preview, and SQLCipher v1->v2", () => {
+  it("matches FastAPI compute_snapshot_checksum_v2 and structural preview_input_hash byte-for-byte", () => {
+    // Cursors (v1 bare vs v2 prefixed + silent-skip guard helper)
+    expect(isValidV2Cursor(ZERO_CURSOR_V2)).toBe(true);
+    expect(isValidV2Cursor("v2:9001:42")).toBe(true);
+    expect(isValidV2Cursor("9001:42")).toBe(false);
+    expect(isValidCursor("v2:9001:42")).toBe(true);
+    expect(isValidCursorForProtocol("v2:9001:42", 2)).toBe(true);
+    expect(isValidCursorForProtocol("v2:9001:42", 1)).toBe(false);
+    expect(isValidCursorForProtocol("0:0", 2)).toBe(true);
+    expect(isNonZeroBareV1Cursor("0:0")).toBe(false);
+    expect(isNonZeroBareV1Cursor("500:10")).toBe(true);
+    expect(isNonZeroBareV1Cursor("v2:500:10")).toBe(false);
+    expect(compareCursor("v2:10:2", "v2:10:10")).toBe(-1);
+    expect(compareCursor("v2:10:10", "10:10")).toBe(0);
+
+    // Golden SHA-256 generated directly by backend compute_snapshot_checksum_v2 over all 6 entity types
+    const expectedSnapshotV2Sha256 =
+      "17a36415c22e47df5a9b5c92cd61eb11ed1b318527a5fc434d1480b354e677cf";
+
+    const computedSnap = computeSnapshotChecksumV2({
+      snapshot_cursor: "v2:9001:42",
+      authorized_scopes: [
+        {
+          scope_id: "trip:11111111-1111-4111-8111-111111111111",
+          scope_version: 2,
+          key_epoch: 1,
+        },
+      ],
+      items: [
+        {
+          id: "11111111-1111-4111-8111-111111111111",
+          scope_id: "trip:11111111-1111-4111-8111-111111111111",
+          mode: "SOLO",
+          status: "PLANNING",
+          title: "Chuyến đi Đà Lạt 🏔️",
+          destination_summary: "Tokyo & Kyoto",
+          notes: "Cà phê sáng & 東京",
+          base_currency: "JPY",
+          currency_registry_version: "iso4217-subset/v1",
+          expected_travelers: 2,
+          start_timezone: "Asia/Tokyo",
+          end_timezone: "Asia/Tokyo",
+          start_at_utc: "2026-11-01T00:00:00Z",
+          end_at_utc: "2026-11-06T00:00:00Z",
+          version: 3,
+          deleted_at: null,
+          created_at: "2026-12-04T09:00:00Z",
+          updated_at: "2026-12-04T10:30:00Z",
+        },
+      ],
+      tombstones: [
+        {
+          id: "22222222-2222-4222-8222-222222222222",
+          scope_id: "trip:22222222-2222-4222-8222-222222222222",
+          version: 4,
+          deleted_at: "2026-12-04T11:00:00Z",
+          updated_at: "2026-12-04T11:00:00Z",
+        },
+      ],
+      candidate_routes: [
+        {
+          id: "33333333-3333-4333-8333-333333333333",
+          trip_id: "11111111-1111-4111-8111-111111111111",
+          scope_id: "trip:11111111-1111-4111-8111-111111111111",
+          title: "Option A",
+          notes: "",
+          is_anchor: true,
+          total_days: 6,
+          expected_travelers: 2,
+          start_boundary: {
+            location_code: "HAN",
+            country_code: "VN",
+            timezone: "Asia/Ho_Chi_Minh",
+          },
+          end_boundary: {
+            location_code: "HAN",
+            country_code: "VN",
+            timezone: "Asia/Ho_Chi_Minh",
+          },
+          day_budget_contexts: [
+            [1, "s1"],
+            [2, "s1"],
+            [3, "s1"],
+            [4, "s2"],
+            [5, "s2"],
+            [6, "s2"],
+          ],
+          displaced_transits_needs_review: [],
+          source_plan_revision_id: null,
+          main_stops: [
+            {
+              stop_key: "s1",
+              position: 0,
+              city_code: "TYO",
+              country_code: "JP",
+              timezone: "Asia/Tokyo",
+              nights: 3,
+              estimated_minor: "90000",
+              overlap_lodging_minor: "0",
+              spend_tier: "MID",
+              notes: "",
+            },
+          ],
+          transits: [],
+          day_trips: [],
+          cost_lines: [],
+          version: 2,
+          deleted_at: null,
+          created_at: "2026-12-04T09:00:00Z",
+          updated_at: "2026-12-04T09:30:00Z",
+        },
+      ],
+      candidate_route_tombstones: [
+        {
+          id: "44444444-4444-4444-8444-444444444444",
+          scope_id: "trip:11111111-1111-4111-8111-111111111111",
+          version: 2,
+          deleted_at: "2026-12-04T10:00:00Z",
+          updated_at: "2026-12-04T10:00:00Z",
+        },
+      ],
+      trip_plans: [
+        {
+          id: "55555555-5555-4555-8555-555555555555",
+          trip_id: "11111111-1111-4111-8111-111111111111",
+          scope_id: "trip:11111111-1111-4111-8111-111111111111",
+          plan_revision: 1,
+          plan_revision_id: "rev-1",
+          rule_set_version: "route-rules/v1",
+          total_days: 6,
+          expected_travelers: 2,
+          legs: [],
+          inter_leg_transits: [],
+          boundary_transits: [],
+          day_trips: [],
+          needs_review: [],
+          bookings: [],
+          schedule_items: [],
+          materialized_events: [],
+          created_at: "2026-12-04T09:00:00Z",
+          updated_at: "2026-12-04T09:30:00Z",
+        },
+      ],
+      trip_budgets: [
+        {
+          id: "66666666-6666-4666-8666-666666666666",
+          trip_id: "11111111-1111-4111-8111-111111111111",
+          scope_id: "trip:11111111-1111-4111-8111-111111111111",
+          trip_currency: "JPY",
+          currency_registry_version: "iso4217-subset/v1",
+          initial_target_budget_status: "SET",
+          initial_target_budget_minor: "150000",
+          forecast_revision: 1,
+          version: 1,
+          created_at: "2026-12-04T09:00:00Z",
+          updated_at: "2026-12-04T09:30:00Z",
+        },
+      ],
+      places: [
+        {
+          id: "77777777-7777-4777-8777-777777777777",
+          display_name: "Phở Bát Đàn",
+          native_name: null,
+          normalized_name: "pho bat dan",
+          city: "Hà Nội",
+          city_key: "ha noi",
+          country_code: "VN",
+          iana_timezone: "Asia/Ho_Chi_Minh",
+          address: "49 Bat Dan",
+          category: "FOOD",
+          latitude: "21.033781",
+          longitude: "105.84713",
+          source_type: "MANUAL_USER",
+          source_ref: null,
+          attribution_text: "",
+          is_verified: false,
+          opening_hours: null,
+          observed_at_utc: "2026-12-04T09:00:00Z",
+          expires_at_utc: null,
+          notes: "Unverified",
+          version: 1,
+          deleted_at: null,
+          created_at: "2026-12-04T09:00:00Z",
+          updated_at: "2026-12-04T09:00:00Z",
+        },
+      ],
+      wishlist_items: [
+        {
+          id: "88888888-8888-4888-8888-888888888888",
+          trip_id: "11111111-1111-4111-8111-111111111111",
+          scope_id: "trip:11111111-1111-4111-8111-111111111111",
+          place_id: "77777777-7777-4777-8777-777777777777",
+          city_key: "ha noi",
+          priority: "MUST_GO",
+          leg_assignments: {},
+          opening_hours_override: null,
+          notes: "",
+          version: 1,
+          deleted_at: null,
+          created_at: "2026-12-04T09:00:00Z",
+          updated_at: "2026-12-04T09:00:00Z",
+        },
+      ],
+      wishlist_item_tombstones: [
+        {
+          id: "99999999-9999-4999-8999-999999999999",
+          scope_id: "trip:11111111-1111-4111-8111-111111111111",
+          version: 2,
+          deleted_at: "2026-12-04T10:30:00Z",
+          updated_at: "2026-12-04T10:30:00Z",
+        },
+      ],
+    });
+    expect(computedSnap).toBe(expectedSnapshotV2Sha256);
+
+    // Golden structural preview_input_hash parity against backend Python domain
+    const routeEval = evaluateOfflineCandidateRouteStructureChange({
+      wireRoute: makeWireRoute(),
+      tripCurrency: "JPY",
+      wireCommand: {
+        type: "CandidateInsertStop",
+        insert_index: 1,
+        stop: {
+          stop_key: "s3",
+          city_code: "KYT",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          nights: 0,
+          estimated_minor: "10000",
+        },
+      },
+      wireDecisions: {
+        transit_data_actions: [["ct-1", "KEEP_IN_NEEDS_REVIEW"]],
+        day_trip_actions: [],
+        confirm_adjacent_city_merge: false,
+      },
+      nowUtcIso: "2026-12-08T10:00:00Z",
+    });
+    expect(routeEval.preview.preview_input_hash).toBe(
+      "738a69bcfd35477516da015ba79955488b948e15942f86f0310bafdf80bd0bc7"
+    );
+    expect(routeEval.commandPayload.preview_token).toBeNull();
+
+    const planEval = evaluateOfflineTripPlanStructureChange({
+      wirePlan: makeWirePlan(),
+      tripState: "PLANNING",
+      wireCommand: {
+        type: "InsertTripLeg",
+        insert_index: 1,
+        duration_strategy: "EXTEND_TRIP",
+        added_days: 2,
+        new_leg: {
+          leg_key: "l3",
+          city_code: "KYT",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          start_day: 3,
+          end_day: 5,
+          nights: 2,
+          estimated_minor: "50000",
+        },
+      },
+      wireDecisions: {
+        hard_booking_actions: [],
+        transit_data_actions: [["tr-1", "KEEP_IN_NEEDS_REVIEW"]],
+        day_trip_actions: [],
+        confirm_adjacent_city_merge: false,
+        confirm_pinned_swap: false,
+        confirm_apply_with_red_conflicts: false,
+      },
+      nowUtcIso: "2026-12-08T10:00:00Z",
+    });
+    expect(planEval.preview.preview_input_hash).toBe(
+      "95d3fb6397c217cc3e0a260a88002463c7700a72d95221810aa2ff7388f44668"
+    );
+    expect(planEval.commandPayload.preview_token).toBeNull();
+  });
+
+  it("migrates on-disk v1 SQLite atomically to v2, runs mandatory v2 snapshot before changes, and replays pre-upgrade v1 ops at protocol v1", async () => {
+    const tripExisting = "11111111-1111-4111-8111-111111111111";
+    const tripOfflineV1 = "22222222-2222-4222-8222-222222222222";
+    const routeNewV2 = "33333333-3333-4333-8333-333333333333";
+
+    const httpCalls: Array<{ readonly path: string; readonly query: string; readonly body?: unknown }> =
+      [];
+
+    const apiFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url, bodyText } = await readFetchCall(input, init);
+      const parsedBody = bodyText ? JSON.parse(bodyText) : undefined;
+      httpCalls.push({ path: url.pathname, query: url.search, body: parsedBody });
+
+      if (url.pathname === "/api/v1/sync/snapshot") {
+        expect(url.searchParams.get("protocol_version")).toBe("2");
+        const baseSnap: Omit<SyncSnapshotResponseDto, "checksum_sha256"> = {
+          protocol_version: 2,
+          snapshot_cursor: "v2:600:15",
+          latest_control_cursor: "600:2",
+          authorized_scopes: [
+            { scope_id: tripScopeId(tripExisting), scope_version: 2, key_epoch: 1 },
+          ],
+          items: [makeTripDto({ id: tripExisting, title: "Server Trip v2", version: 2 })],
+          tombstones: [],
+          candidate_routes: [],
+          candidate_route_tombstones: [],
+          trip_plans: [],
+          trip_budgets: [],
+          places: [makeWirePlace()],
+          wishlist_items: [makeWireWishlist({ trip_id: tripExisting })],
+          wishlist_item_tombstones: [],
+          generated_at: "2026-12-08T10:00:00Z",
+        };
+        return jsonResponse(200, {
+          ...baseSnap,
+          checksum_sha256: computeSnapshotChecksumV2(baseSnap),
+        });
+      }
+
+      if (url.pathname === "/api/v1/sync/changes") {
+        // Silent-skip defense: MUST NEVER be called with old bare v1 cursor "500:10"!
+        expect(url.searchParams.get("protocol_version")).toBe("2");
+        expect(url.searchParams.get("cursor")).toBe("v2:600:15");
+        const resp: SyncChangesResponseDto = {
+          protocol_version: 2,
+          entitlement_events: [],
+          next_control_cursor: "600:2",
+          changes: [],
+          next_cursor: "v2:600:15",
+          has_more: false,
+          server_time: "2026-12-08T10:00:01Z",
+        };
+        return jsonResponse(200, resp);
+      }
+
+      if (url.pathname === "/api/v1/sync/commands") {
+        const req = parsedBody as {
+          operation_id: string;
+          command_type: string;
+          entity_id: string;
+          sync_protocol_version: number;
+          base_version: number | null;
+        };
+        if (req.operation_id === "op-v1-lost-ack") {
+          expect(req.sync_protocol_version).toBe(1);
+          const ack: SyncCommandResponseDto = {
+            operation_id: req.operation_id,
+            replayed: true,
+            entity_type: "trip",
+            entity_id: tripExisting,
+            scope_id: tripScopeId(tripExisting),
+            version: 2,
+            change_seq: 12,
+            server_trip: makeTripDto({ id: tripExisting, title: "Server Trip v2", version: 2 }),
+            applied_at: "2026-12-08T09:50:00Z",
+          };
+          return jsonResponse(200, ack);
+        }
+        if (req.operation_id === "op-v1-offline-create") {
+          expect(req.sync_protocol_version).toBe(1);
+          const created = makeTripDto({
+            id: tripOfflineV1,
+            title: "Pre-Upgrade Offline Create",
+            version: 1,
+          });
+          return jsonResponse(201, {
+            operation_id: req.operation_id,
+            replayed: false,
+            entity_type: "trip",
+            entity_id: tripOfflineV1,
+            scope_id: tripScopeId(tripOfflineV1),
+            version: 1,
+            change_seq: 16,
+            server_trip: created,
+            applied_at: "2026-12-08T10:00:02Z",
+          } satisfies SyncCommandResponseDto);
+        }
+        if (req.operation_id === "op-v2-route-create") {
+          expect(req.sync_protocol_version).toBe(2);
+          const wireRoute = makeWireRoute({ id: routeNewV2, trip_id: tripExisting, version: 1 });
+          return jsonResponse(201, {
+            operation_id: req.operation_id,
+            replayed: false,
+            entity_type: "candidate_route",
+            entity_id: routeNewV2,
+            scope_id: tripScopeId(tripExisting),
+            version: 1,
+            change_seq: 17,
+            server_trip: makeTripDto({ id: tripExisting, title: "Server Trip v2", version: 2 }),
+            affected_entities: [
+              {
+                entity_type: "candidate_route",
+                entity_id: routeNewV2,
+                scope_id: tripScopeId(tripExisting),
+                committed_version: 1,
+                change_seq: 17,
+                deleted_at: null,
+                snapshot: wireRoute,
+              },
+            ],
+            applied_at: "2026-12-08T10:00:03Z",
+          } satisfies SyncCommandResponseDto);
+        }
+      }
+
+      throw new Error(`Unexpected call: ${url.toString()}`);
+    }) as unknown as typeof fetch;
+
+    const h = await createB5Harness({
+      apiFetch,
+      seedLegacyV1: async (db) => {
+        await db.withTransactionAsync(async (tx) => {
+          await tx.runAsync(
+            "INSERT INTO sync_meta (key, value) VALUES ('cursor', '500:10'), ('control_cursor', '500:1')"
+          );
+          await tx.runAsync(
+            "INSERT INTO entitlement_scopes (scope_id, scope_version, key_epoch, status, key_locked, updated_at) " +
+              "VALUES (?, 1, 1, 'ACTIVE', 0, '2026-12-07T00:00:00Z')",
+            tripScopeId(tripExisting)
+          );
+          await tx.runAsync(
+            "INSERT INTO server_trips (id, scope_id, mode, status, title, destination_summary, notes, " +
+              "base_currency, currency_registry_version, expected_travelers, version, created_at, updated_at) " +
+              "VALUES (?, ?, 'SOLO', 'EXPLORING', 'Old Title', 'Tokyo', '', 'JPY', 'iso4217-subset/v1', 2, 1, '2026-12-07T00:00:00Z', '2026-12-07T00:00:00Z')",
+            tripExisting,
+            tripScopeId(tripExisting)
+          );
+          await tx.runAsync(
+            "INSERT INTO pending_operations (seq, operation_id, entity_id, scope_id, command_type, base_version, payload_json, client_created_at, status) " +
+              "VALUES (1, 'op-v1-lost-ack', ?, ?, 'trip.update', 1, ?, '2026-12-07T12:00:00Z', 'PENDING')",
+            tripExisting,
+            tripScopeId(tripExisting),
+            JSON.stringify({ title: "Server Trip v2" })
+          );
+          await tx.runAsync(
+            "INSERT INTO pending_operations (seq, operation_id, entity_id, scope_id, command_type, base_version, payload_json, client_created_at, status) " +
+              "VALUES (2, 'op-v1-offline-create', ?, ?, 'trip.create', 0, ?, '2026-12-07T12:05:00Z', 'PENDING')",
+            tripOfflineV1,
+            tripScopeId(tripOfflineV1),
+            JSON.stringify({
+              title: "Pre-Upgrade Offline Create",
+              destination_summary: "Da Nang",
+            })
+          );
+          await tx.runAsync(
+            "INSERT INTO sync_conflicts (id, operation_id, entity_id, scope_id, local_draft_json, server_snapshot_json, server_version, resolution_status, created_at) " +
+              "VALUES (1, 'op-v1-old-conflict', ?, ?, ?, NULL, 2, 'RESOLVED', '2026-12-07T11:00:00Z')",
+            tripExisting,
+            tripScopeId(tripExisting),
+            JSON.stringify({ title: "Old Conflict Draft" })
+          );
+        });
+      },
+    });
+
+    try {
+      // Verify v1 -> v2 migration preserved rows & flagged mandatory v2 snapshot resync
+      expect(await h.store.getSchemaVersion()).toBe(LOCAL_ACCOUNT_SCHEMA_VERSION);
+      expect(await h.store.initialize()).toBe(LOCAL_ACCOUNT_SCHEMA_VERSION); // idempotent
+      expect(await h.store.getSyncProtocolMetadata()).toEqual({
+        syncedProtocolVersion: 1,
+        protocolUpgradeResyncRequired: true,
+        cursor: "500:10",
+        controlCursor: "500:1",
+      });
+      expect(await h.store.requiresProtocolUpgradeResync(2)).toBe(true);
+
+      const preservedConflicts = await h.store.listConflicts({ includeResolved: true });
+      expect(preservedConflicts).toHaveLength(1);
+      expect(preservedConflicts[0]).toMatchObject({
+        operationId: "op-v1-old-conflict",
+        conflictKind: "VERSION_CONFLICT",
+        entityType: "trip",
+        resolutionStatus: "RESOLVED",
+      });
+
+      // Queue a new post-upgrade R1.1 operation -> must get sync_protocol_version = 2 and seq > 2
+      const newOp = await h.store.queueCommand({
+        operationId: "op-v2-route-create",
+        commandType: "route.create",
+        entityId: routeNewV2,
+        scopeId: tripScopeId(tripExisting),
+        baseVersion: 0,
+        payload: { trip_id: tripExisting, title: "Classic Golden Route" },
+        clientCreatedAtIso: "2026-12-08T09:55:00Z",
+      });
+      expect(newOp.syncProtocolVersion).toBe(2);
+      expect(newOp.seq).toBeGreaterThan(2);
+
+      const preSyncOps = await h.store.listAllPendingOperations();
+      expect(preSyncOps.map((o) => [o.operationId, o.syncProtocolVersion])).toEqual([
+        ["op-v1-lost-ack", 1],
+        ["op-v1-offline-create", 1],
+        ["op-v2-route-create", 2],
+      ]);
+
+      // Execute first R1.1 sync cycle
+      const res = await h.coordinator.syncOnce();
+      expect(res.status).toBe("OK");
+      expect(res.resyncedFromSnapshot).toBe(true);
+      expect(res.pushedCount).toBe(3);
+      expect(res.replayedCount).toBe(1);
+
+      // First HTTP call MUST be /api/v1/sync/snapshot?protocol_version=2 (never changes with bare v1 cursor)
+      expect(httpCalls[0]?.path).toBe("/api/v1/sync/snapshot");
+      expect(httpCalls[1]?.path).toBe("/api/v1/sync/changes");
+
+      expect(await h.store.getSyncProtocolMetadata()).toEqual({
+        syncedProtocolVersion: 2,
+        protocolUpgradeResyncRequired: false,
+        cursor: "v2:600:15",
+        controlCursor: "600:2",
+      });
+      expect(await h.store.listPlaces()).toHaveLength(1);
+      expect(await h.store.listWishlistItemsForTrip(tripExisting)).toHaveLength(1);
+      expect(await h.store.listCandidateRoutesForTrip(tripExisting)).toHaveLength(1);
+      expect((await h.store.getVisibleTrip(tripOfflineV1))?.syncBadge).toBe("Synced");
+      expect(await h.db.integrityCheck()).toBe("ok");
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("rebases multi-entity dependent ops strictly to exact committed_version on lost-ACK replay and pull-before-ACK", async () => {
+    const tripId = "11111111-1111-4111-8111-111111111111";
+    const planId = "55555555-5555-4555-8555-555555555555";
+    const budgetId = "66666666-6666-4666-8666-666666666666";
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tp-b5-multi-ack-"));
+    const db = await RealSqliteBridgeAdapter.open(path.join(tmpDir, "account.db"));
+    const store = new SyncStore(db);
+    await store.initialize();
+
+    try {
+      await store.applyCommandAck({
+        operationId: "seed-trip",
+        committedVersion: 1,
+        serverTrip: makeTripDto({ id: tripId, version: 1, status: "EXPLORING" }),
+      });
+
+      // Queue multi-entity trip.finalize_route followed by dependent ops on trip, plan, and budget
+      await store.queueCommand({
+        operationId: "op-finalize-lost-ack",
+        commandType: "trip.finalize_route",
+        entityType: "trip",
+        entityId: tripId,
+        scopeId: tripScopeId(tripId),
+        baseVersion: 1,
+        payload: { candidate_route_id: "33333333-3333-4333-8333-333333333333" },
+        clientCreatedAtIso: "2026-12-08T10:00:00Z",
+      });
+      await store.queueUpdateTrip({
+        operationId: "op-dep-trip",
+        tripId,
+        patch: { notes: "Post-finalize note" },
+        clientCreatedAtIso: "2026-12-08T10:01:00Z",
+      });
+      await store.queueCommand({
+        operationId: "op-dep-plan",
+        commandType: "plan.boundary_transit.set",
+        entityType: "trip_plan",
+        entityId: planId,
+        scopeId: tripScopeId(tripId),
+        baseVersion: null,
+        payload: { boundary_kind: "START", status: "SPECIFIED" },
+        clientCreatedAtIso: "2026-12-08T10:02:00Z",
+      });
+      await store.queueCommand({
+        operationId: "op-dep-budget",
+        commandType: "budget.estimate.upsert",
+        entityType: "trip_budget",
+        entityId: budgetId,
+        scopeId: tripScopeId(tripId),
+        baseVersion: null,
+        payload: { estimate_key: "e1" },
+        clientCreatedAtIso: "2026-12-08T10:03:00Z",
+      });
+
+      // Per-trip barrier: ONLY op-finalize-lost-ack is uploadable while pending!
+      expect((await store.getNextUploadableOperation())?.operationId).toBe("op-finalize-lost-ack");
+
+      // Simulate lost-ACK replay where Device 2 already advanced trip->v3, plan->rev2, budget->v2,
+      // while op-finalize-lost-ack's exact committed_version values are 2, 1, 1!
+      await store.applyCommandAck({
+        operationId: "op-finalize-lost-ack",
+        entityType: "trip",
+        entityId: tripId,
+        committedVersion: 2,
+        serverTrip: makeTripDto({ id: tripId, version: 3, status: "PLANNING" }),
+        affectedEntities: [
+          {
+            entity_type: "trip",
+            entity_id: tripId,
+            scope_id: tripScopeId(tripId),
+            committed_version: 2,
+            change_seq: 10,
+            deleted_at: null,
+            snapshot: makeTripDto({ id: tripId, version: 3, status: "PLANNING" }),
+          },
+          {
+            entity_type: "trip_plan",
+            entity_id: planId,
+            scope_id: tripScopeId(tripId),
+            committed_version: 1,
+            change_seq: 11,
+            deleted_at: null,
+            snapshot: makeWirePlan({ id: planId, trip_id: tripId, plan_revision: 2 }),
+          },
+          {
+            entity_type: "trip_budget",
+            entity_id: budgetId,
+            scope_id: tripScopeId(tripId),
+            committed_version: 1,
+            change_seq: 12,
+            deleted_at: null,
+            snapshot: makeWireBudget({ id: budgetId, trip_id: tripId, version: 2 }),
+          },
+        ],
+      });
+
+      // Local server caches hold latest Device 2 versions (3, 2, 2), while dependent ops rebased
+      // strictly to committed_version (2, 1, 1) so conflicts trigger 409 cleanly!
+      expect((await store.getTripPlan(planId))?.version).toBe(2);
+      expect((await store.getTripBudgetForTrip(tripId))?.version).toBe(2);
+      expect((await store.getPendingOperation("op-dep-trip"))?.baseVersion).toBe(2);
+      expect((await store.getPendingOperation("op-dep-plan"))?.baseVersion).toBe(1);
+      expect((await store.getPendingOperation("op-dep-budget"))?.baseVersion).toBe(1);
+
+      // Now verify multi-entity pull-before-ACK across 2 entities sharing origin_operation_id
+      await store.queueCommand({
+        operationId: "op-transit-select",
+        commandType: "plan.transit.select_option",
+        entityType: "trip_plan",
+        entityId: planId,
+        scopeId: tripScopeId(tripId),
+        baseVersion: 2,
+        payload: { transit_key: "tr-1" },
+        clientCreatedAtIso: "2026-12-08T10:04:00Z",
+      });
+      await store.queueCommand({
+        operationId: "op-after-transit-plan",
+        commandType: "plan.boundary_transit.set",
+        entityType: "trip_plan",
+        entityId: planId,
+        scopeId: tripScopeId(tripId),
+        baseVersion: null,
+        payload: { boundary_kind: "END" },
+        clientCreatedAtIso: "2026-12-08T10:05:00Z",
+      });
+      await store.queueCommand({
+        operationId: "op-after-transit-budget",
+        commandType: "budget.estimate.upsert",
+        entityType: "trip_budget",
+        entityId: budgetId,
+        scopeId: tripScopeId(tripId),
+        baseVersion: null,
+        payload: { estimate_key: "e2" },
+        clientCreatedAtIso: "2026-12-08T10:06:00Z",
+      });
+
+      // Clear earlier op-dep-plan/op-dep-budget so op-after-transit-* are next in line per entity
+      await store.applyCommandAck({
+        operationId: "op-dep-plan",
+        entityType: "trip_plan",
+        entityId: planId,
+        committedVersion: 2,
+        serverTrip: makeTripDto({ id: tripId, version: 3, status: "PLANNING" }),
+      });
+      await store.applyCommandAck({
+        operationId: "op-dep-budget",
+        entityType: "trip_budget",
+        entityId: budgetId,
+        committedVersion: 2,
+        serverTrip: makeTripDto({ id: tripId, version: 3, status: "PLANNING" }),
+      });
+
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:700:21",
+        changes: [
+          {
+            change_seq: 20,
+            cursor: "v2:700:20",
+            scope_id: tripScopeId(tripId),
+            entity_type: "trip_plan",
+            entity_id: planId,
+            change_type: "UPSERT",
+            entity_version: 3,
+            origin_operation_id: "op-transit-select",
+            payload: makeWirePlan({ id: planId, trip_id: tripId, plan_revision: 3 }),
+            occurred_at: "2026-12-08T10:04:05Z",
+          },
+          {
+            change_seq: 21,
+            cursor: "v2:700:21",
+            scope_id: tripScopeId(tripId),
+            entity_type: "trip_budget",
+            entity_id: budgetId,
+            change_type: "UPSERT",
+            entity_version: 3,
+            origin_operation_id: "op-transit-select",
+            payload: makeWireBudget({ id: budgetId, trip_id: tripId, version: 3 }),
+            occurred_at: "2026-12-08T10:04:05Z",
+          },
+        ],
+      });
+
+      expect(await store.getPendingOperation("op-transit-select")).toBeNull();
+      expect((await store.getPendingOperation("op-after-transit-plan"))?.baseVersion).toBe(3);
+      expect((await store.getPendingOperation("op-after-transit-budget"))?.baseVersion).toBe(3);
+    } finally {
+      await db.closeAsync();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles offline CandidateRoute & TripPlan structural edits, 409 REPREVIEW_REQUIRED preservation, Re-apply, Discard, and per-trip barrier isolation", async () => {
+    const tripA = "11111111-1111-4111-8111-111111111111";
+    const tripB = "22222222-2222-4222-8222-222222222222";
+    const routeA = "33333333-3333-4333-8333-333333333333";
+    const planA = "55555555-5555-4555-8555-555555555555";
+    const budgetA = "66666666-6666-4666-8666-666666666666";
+
+    let routeApplyAttempts = 0;
+    let planApplyAttempts = 0;
+
+    const apiFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url, bodyText } = await readFetchCall(input, init);
+      if (url.pathname === "/api/v1/sync/changes") {
+        return jsonResponse(200, {
+          protocol_version: 2,
+          entitlement_events: [],
+          next_control_cursor: ZERO_CURSOR,
+          changes: [],
+          next_cursor: ZERO_CURSOR_V2,
+          has_more: false,
+          server_time: "2026-12-08T10:05:00Z",
+        } satisfies SyncChangesResponseDto);
+      }
+
+      if (url.pathname === "/api/v1/sync/commands") {
+        const req = JSON.parse(bodyText) as {
+          operation_id: string;
+          command_type: string;
+          entity_id: string;
+          base_version: number | null;
+          payload: Record<string, unknown>;
+        };
+
+        if (req.command_type === "route.structure.apply") {
+          routeApplyAttempts += 1;
+          if (routeApplyAttempts === 1) {
+            // Return 409 REPREVIEW_REQUIRED (stale revision 1 -> server is 2) with fresh server_bundle + impact_preview
+            const routeRev2 = makeWireRoute({
+              id: routeA,
+              trip_id: tripA,
+              version: 2,
+              notes: "Edited on another device",
+            });
+            const freshEval = evaluateOfflineCandidateRouteStructureChange({
+              wireRoute: routeRev2,
+              tripCurrency: "JPY",
+              wireCommand: req.payload.command as Record<string, unknown>,
+              wireDecisions: req.payload.decisions as Record<string, unknown>,
+              nowUtcIso: "2026-12-08T10:05:00Z",
+            });
+            return jsonResponse(
+              409,
+              problemBody(
+                409,
+                "REPREVIEW_REQUIRED",
+                "Candidate route revision changed on server.",
+                {
+                  rule_set_version: "route-rules/v1",
+                  current_route_revision: 2,
+                  conflict_entity_type: "candidate_route",
+                  conflict_entity_id: routeA,
+                  blocking_reasons: ["REPREVIEW_REQUIRED_STALE_REVISION"],
+                  server_bundle: {
+                    trip: makeTripDto({ id: tripA, version: 1, status: "EXPLORING" }),
+                    candidate_route: routeRev2,
+                    trip_plan: null,
+                    trip_budget: null,
+                  },
+                  impact_preview: freshEval.preview,
+                }
+              )
+            );
+          }
+
+          // Second attempt after explicit Re-apply succeeds at rev 2 -> commits rev 3!
+          expect(req.base_version).toBe(2);
+          const committedRoute = makeWireRoute({
+            id: routeA,
+            trip_id: tripA,
+            version: 3,
+            main_stops: [
+              ...(makeWireRoute().main_stops as unknown[]).slice(0, 1),
+              {
+                stop_key: "s3",
+                position: 1,
+                city_code: "KYT",
+                country_code: "JP",
+                timezone: "Asia/Tokyo",
+                nights: 0,
+                estimated_minor: "10000",
+                overlap_lodging_minor: "0",
+                spend_tier: null,
+                notes: "",
+              },
+              ...(makeWireRoute().main_stops as unknown[]).slice(1),
+            ],
+          });
+          return jsonResponse(200, {
+            operation_id: req.operation_id,
+            replayed: false,
+            entity_type: "candidate_route",
+            entity_id: routeA,
+            scope_id: tripScopeId(tripA),
+            version: 3,
+            change_seq: 30,
+            server_trip: makeTripDto({ id: tripA, version: 1, status: "EXPLORING" }),
+            affected_entities: [
+              {
+                entity_type: "candidate_route",
+                entity_id: routeA,
+                scope_id: tripScopeId(tripA),
+                committed_version: 3,
+                change_seq: 30,
+                deleted_at: null,
+                snapshot: committedRoute,
+              },
+            ],
+            applied_at: "2026-12-08T10:06:00Z",
+          } satisfies SyncCommandResponseDto);
+        }
+
+        if (req.command_type === "plan.structure.apply") {
+          planApplyAttempts += 1;
+          const planRev2 = makeWirePlan({
+            id: planA,
+            trip_id: tripA,
+            plan_revision: 2,
+            rule_set_version: "route-rules/v2",
+          });
+          return jsonResponse(
+            409,
+            problemBody(409, "REPREVIEW_REQUIRED", "Server upgraded structural rule set to v2.", {
+              rule_set_version: "route-rules/v2",
+              current_plan_revision: 2,
+              conflict_entity_type: "trip_plan",
+              conflict_entity_id: planA,
+              blocking_reasons: ["REPREVIEW_REQUIRED_RULE_SET_UPGRADED"],
+              server_bundle: {
+                trip: makeTripDto({ id: tripA, version: 2, status: "PLANNING" }),
+                candidate_route: null,
+                trip_plan: planRev2,
+                trip_budget: makeWireBudget({ id: budgetA, trip_id: tripA, version: 1 }),
+              },
+              impact_preview: {
+                command_type: "InsertTripLeg",
+                plan_id: planA,
+                base_plan_revision: 2,
+                rule_set_version: "route-rules/v2",
+                preview_input_hash: "a".repeat(64),
+                preview_token: "srv_signed_v2_token_xyz",
+                expires_at_utc: "2026-12-08T10:25:00Z",
+                can_proceed_with_decisions: true,
+              },
+            })
+          );
+        }
+
+        if (req.command_type === "trip.create" && req.entity_id === tripB) {
+          const tripBDto = makeTripDto({ id: tripB, title: "Independent Trip B", version: 1 });
+          return jsonResponse(201, {
+            operation_id: req.operation_id,
+            replayed: false,
+            entity_type: "trip",
+            entity_id: tripB,
+            scope_id: tripScopeId(tripB),
+            version: 1,
+            change_seq: 31,
+            server_trip: tripBDto,
+            applied_at: "2026-12-08T10:05:05Z",
+          } satisfies SyncCommandResponseDto);
+        }
+      }
+
+      throw new Error(`Unexpected call: ${url.toString()}`);
+    }) as unknown as typeof fetch;
+
+    const h = await createB5Harness({ apiFetch });
+    try {
+      // Seed Trip A + CandidateRoute rev 1 locally
+      await h.store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:10:2",
+        changes: [
+          {
+            change_seq: 1,
+            cursor: "v2:10:1",
+            scope_id: tripScopeId(tripA),
+            entity_type: "trip",
+            entity_id: tripA,
+            change_type: "UPSERT",
+            entity_version: 1,
+            origin_operation_id: "seed-1",
+            payload: makeTripDto({ id: tripA, status: "EXPLORING", version: 1 }),
+            occurred_at: "2026-12-08T09:00:00Z",
+          },
+          {
+            change_seq: 2,
+            cursor: "v2:10:2",
+            scope_id: tripScopeId(tripA),
+            entity_type: "candidate_route",
+            entity_id: routeA,
+            change_type: "UPSERT",
+            entity_version: 1,
+            origin_operation_id: "seed-2",
+            payload: makeWireRoute({ id: routeA, trip_id: tripA, version: 1 }),
+            occurred_at: "2026-12-08T09:00:00Z",
+          },
+        ],
+      });
+
+      // 1. Offline CandidateRoute structural edit -> optimistic overlay + pre-image saved!
+      const { operation: routeOp } = await h.store.queueOfflineCandidateRouteStructureChange({
+        operationId: "op-route-struct-1",
+        routeId: routeA,
+        command: {
+          type: "CandidateInsertStop",
+          insert_index: 1,
+          stop: {
+            stop_key: "s3",
+            city_code: "KYT",
+            country_code: "JP",
+            timezone: "Asia/Tokyo",
+            nights: 0,
+            estimated_minor: "10000",
+          },
+        },
+        decisions: {
+          transit_data_actions: [["ct-1", "KEEP_IN_NEEDS_REVIEW"]],
+          day_trip_actions: [],
+          confirm_adjacent_city_merge: false,
+        },
+        clientCreatedAtIso: "2026-12-08T10:00:00Z",
+      });
+      expect(routeOp.syncProtocolVersion).toBe(2);
+      expect(routeOp.baseVersion).toBe(1);
+
+      const optimisticRoute = await h.store.getCandidateRoute(routeA);
+      expect(optimisticRoute?.hasOptimisticStructuralOverlay).toBe(true);
+      expect(optimisticRoute?.syncBadge).toBe("Pending sync");
+      expect((optimisticRoute?.data.main_stops as unknown[]).length).toBe(3);
+      expect(await h.store.getStructurePreimage("op-route-struct-1")).not.toBeNull();
+
+      // Queue a downstream op on routeA AND an independent create on Trip B
+      await h.store.queueCommand({
+        operationId: "op-route-meta-downstream",
+        commandType: "route.update_meta",
+        entityType: "candidate_route",
+        entityId: routeA,
+        scopeId: tripScopeId(tripA),
+        payload: { title: "Updated Title" },
+        clientCreatedAtIso: "2026-12-08T10:01:00Z",
+      });
+      await h.store.queueCreateTrip({
+        operationId: "op-trip-b-create",
+        tripId: tripB,
+        title: "Independent Trip B",
+        destinationSummary: "Seoul",
+        clientCreatedAtIso: "2026-12-08T10:02:00Z",
+      });
+
+      // Sync #1: routeA hits 409 REPREVIEW_REQUIRED (blocking downstream op-route-meta-downstream),
+      // while independent Trip B pushes cleanly in the same cycle!
+      const sync1 = await h.coordinator.syncOnce();
+      expect(sync1.status).toBe("OK");
+      expect(sync1.conflictCount).toBe(1);
+      expect(sync1.pushedCount).toBe(1); // Trip B succeeded!
+      expect((await h.store.getVisibleTrip(tripB))?.syncBadge).toBe("Synced");
+      expect((await h.store.getVisibleTrip(tripA))?.syncBadge).toBe("Conflict");
+
+      const repreviewConflict = await h.store.getConflict("op-route-struct-1");
+      expect(repreviewConflict).toMatchObject({
+        conflictKind: "REPREVIEW_REQUIRED",
+        entityType: "candidate_route",
+        serverVersion: 2,
+        ruleSetVersion: "route-rules/v1",
+        blockingReasons: ["REPREVIEW_REQUIRED_STALE_REVISION"],
+        resolutionStatus: "OPEN",
+      });
+      // Draft command & decisions strictly preserved!
+      expect(repreviewConflict?.rawLocalDraft.command).toMatchObject({
+        type: "CandidateInsertStop",
+        insert_index: 1,
+      });
+
+      // Downstream op on routeA is strictly blocked behind conflicted structural op
+      expect(await h.store.getNextUploadableOperation()).toBeNull();
+
+      // 2. Explicit Re-apply against hydrated rev 2 -> updates in-place with fresh op_id & hash
+      const reapplied = await h.store.resolveRepreviewReapply({
+        operationId: "op-route-struct-1",
+        replacementOperationId: "op-route-struct-1-reapplied",
+        clientCreatedAtIso: "2026-12-08T10:05:30Z",
+      });
+      expect(reapplied.operationId).toBe("op-route-struct-1-reapplied");
+      expect(reapplied.baseVersion).toBe(2);
+      expect(reapplied.status).toBe("PENDING");
+
+      // Remove downstream op-route-meta-downstream before pushing so mock only sees reapplied op
+      await h.db.runAsync(
+        "DELETE FROM pending_operations WHERE operation_id = 'op-route-meta-downstream'"
+      );
+      const sync2 = await h.coordinator.syncOnce();
+      expect(sync2.status).toBe("OK");
+      expect(sync2.pushedCount).toBe(1);
+      expect(await h.store.getStructurePreimage("op-route-struct-1-reapplied")).toBeNull();
+      const syncedRoute = await h.store.getCandidateRoute(routeA);
+      expect(syncedRoute?.hasOptimisticStructuralOverlay).toBe(false);
+      expect(syncedRoute?.version).toBe(3);
+      expect(syncedRoute?.syncBadge).toBe("Synced");
+
+      // 3. Offline TripPlan structural edit -> 409 REPREVIEW_REQUIRED (rule-set upgraded to v2)
+      //    -> test rule-set-upgrade reapply guard AND explicit Discard rollback!
+      await h.store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:40:4",
+        changes: [
+          {
+            change_seq: 39,
+            cursor: "v2:40:3",
+            scope_id: tripScopeId(tripA),
+            entity_type: "trip",
+            entity_id: tripA,
+            change_type: "UPSERT",
+            entity_version: 2,
+            origin_operation_id: "fin-1",
+            payload: makeTripDto({ id: tripA, status: "PLANNING", version: 2 }),
+            occurred_at: "2026-12-08T10:07:00Z",
+          },
+          {
+            change_seq: 40,
+            cursor: "v2:40:4",
+            scope_id: tripScopeId(tripA),
+            entity_type: "trip_plan",
+            entity_id: planA,
+            change_type: "UPSERT",
+            entity_version: 1,
+            origin_operation_id: "fin-1",
+            payload: makeWirePlan({ id: planA, trip_id: tripA, plan_revision: 1 }),
+            occurred_at: "2026-12-08T10:07:00Z",
+          },
+        ],
+      });
+
+      await h.store.queueOfflineTripPlanStructureChange({
+        operationId: "op-plan-struct-1",
+        planId: planA,
+        command: {
+          type: "InsertTripLeg",
+          insert_index: 1,
+          duration_strategy: "EXTEND_TRIP",
+          added_days: 2,
+          new_leg: {
+            leg_key: "l3",
+            city_code: "KYT",
+            country_code: "JP",
+            timezone: "Asia/Tokyo",
+            start_day: 3,
+            end_day: 5,
+            nights: 2,
+            estimated_minor: "50000",
+          },
+        },
+        decisions: {
+          hard_booking_actions: [],
+          transit_data_actions: [["tr-1", "KEEP_IN_NEEDS_REVIEW"]],
+          day_trip_actions: [],
+          confirm_adjacent_city_merge: false,
+          confirm_pinned_swap: false,
+          confirm_apply_with_red_conflicts: false,
+        },
+        clientCreatedAtIso: "2026-12-08T10:08:00Z",
+      });
+
+      // Optimistic overlay immediately shows 3 legs & 7 days
+      const optPlan = await h.store.getTripPlan(planA);
+      expect(optPlan?.hasOptimisticStructuralOverlay).toBe(true);
+      expect((optPlan?.data.legs as unknown[]).length).toBe(3);
+      expect(optPlan?.data.total_days).toBe(7);
+
+      // Push -> server returns 409 REPREVIEW_REQUIRED (rule_set_version: route-rules/v2)
+      const sync3 = await h.coordinator.syncOnce();
+      expect(sync3.conflictCount).toBe(1);
+      expect(planApplyAttempts).toBe(1);
+
+      const planConflict = await h.store.getConflict("op-plan-struct-1");
+      expect(planConflict).toMatchObject({
+        conflictKind: "REPREVIEW_REQUIRED",
+        entityType: "trip_plan",
+        serverVersion: 2,
+        ruleSetVersion: "route-rules/v2",
+        blockingReasons: ["REPREVIEW_REQUIRED_RULE_SET_UPGRADED"],
+      });
+
+      // Under upgraded server rule-set v2, modifying the command without an authoritative server
+      // preview_input_hash fails closed!
+      await expect(
+        h.store.resolveRepreviewReapply({
+          operationId: "op-plan-struct-1",
+          replacementOperationId: "op-plan-bad-mut",
+          clientCreatedAtIso: "2026-12-08T10:09:00Z",
+          updatedCommand: { type: "RemoveTripLeg", leg_key: "l2" },
+        })
+      ).rejects.toThrow("route-rules/v2");
+
+      // Re-applying with unmodified command preserves server's authoritative v2 hash & token
+      // (then verify Discard cleanly rolls back overlay to authoritative server rev 2!)
+      await h.store.resolveRepreviewDiscard("op-plan-struct-1");
+      expect(await h.store.getPendingOperation("op-plan-struct-1")).toBeNull();
+      expect(await h.store.getStructurePreimage("op-plan-struct-1")).toBeNull();
+      expect((await h.store.getConflict("op-plan-struct-1"))?.resolutionStatus).toBe("DISCARDED");
+
+      const revertedPlan = await h.store.getTripPlan(planA);
+      expect(revertedPlan?.hasOptimisticStructuralOverlay).toBe(false);
+      expect(revertedPlan?.version).toBe(2);
+      expect((revertedPlan?.data.legs as unknown[]).length).toBe(2);
+      expect(revertedPlan?.syncBadge).toBe("Synced");
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("purges all trip-scoped v2 tables on scope revocation in cryptographic-erasure-first order, rejects corrupt v2 snapshots, and recovers OS SIGKILL mid-migration", async () => {
+    const tripRevoked = "11111111-1111-4111-8111-111111111111";
+    const routeRevoked = "33333333-3333-4333-8333-333333333333";
+    const planRevoked = "55555555-5555-4555-8555-555555555555";
+    const budgetRevoked = "66666666-6666-4666-8666-666666666666";
+    const events: string[] = [];
+
+    const apiFetch = jest.fn(async (input: RequestInfo | URL) => {
+      const { url } = await readFetchCall(input);
+      if (url.pathname === "/api/v1/sync/snapshot") {
+        return jsonResponse(200, {
+          protocol_version: 2,
+          snapshot_cursor: "v2:999:1",
+          latest_control_cursor: "999:1",
+          authorized_scopes: [],
+          items: [],
+          tombstones: [],
+          candidate_routes: [],
+          candidate_route_tombstones: [],
+          trip_plans: [],
+          trip_budgets: [],
+          places: [],
+          wishlist_items: [],
+          wishlist_item_tombstones: [],
+          checksum_sha256: "f".repeat(64), // Tampered!
+          generated_at: "2026-12-08T10:15:00Z",
+        });
+      }
+      if (url.pathname === "/api/v1/sync/changes") {
+        return jsonResponse(200, {
+          protocol_version: 2,
+          entitlement_events: [
+            {
+              control_seq: 5,
+              control_cursor: "800:5",
+              scope_id: tripScopeId(tripRevoked),
+              scope_version: 2,
+              key_epoch: 2,
+              status: "REVOKED",
+              occurred_at: "2026-12-08T10:12:00Z",
+            },
+          ],
+          next_control_cursor: "800:5",
+          changes: [],
+          next_cursor: "v2:800:5",
+          has_more: false,
+          server_time: "2026-12-08T10:12:01Z",
+        } satisfies SyncChangesResponseDto);
+      }
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    const h = await createB5Harness({
+      apiFetch,
+      onScopeRevokedHook: async (scopeId) => {
+        // Verify scope is ALREADY key_locked before cryptographic erasure runs
+        expect(await h.store.isScopeAccessible(scopeId)).toBe(false);
+        expect(await h.store.getVisibleTrip(tripRevoked)).toBeNull();
+        events.push(`erased:${scopeId}`);
+      },
+    });
+
+    try {
+      // Seed full v2 snapshot with all 6 entity types + optimistic pre-image on revoked trip
+      const seedSnapBase: Omit<SyncSnapshotResponseDto, "checksum_sha256"> = {
+        protocol_version: 2,
+        snapshot_cursor: "v2:100:1",
+        latest_control_cursor: "100:1",
+        authorized_scopes: [
+          { scope_id: tripScopeId(tripRevoked), scope_version: 1, key_epoch: 1 },
+        ],
+        items: [makeTripDto({ id: tripRevoked, status: "EXPLORING", version: 1 })],
+        tombstones: [],
+        candidate_routes: [makeWireRoute({ id: routeRevoked, trip_id: tripRevoked })],
+        candidate_route_tombstones: [],
+        trip_plans: [makeWirePlan({ id: planRevoked, trip_id: tripRevoked })],
+        trip_budgets: [makeWireBudget({ id: budgetRevoked, trip_id: tripRevoked })],
+        places: [makeWirePlace()],
+        wishlist_items: [makeWireWishlist({ trip_id: tripRevoked })],
+        wishlist_item_tombstones: [],
+        generated_at: "2026-12-08T10:00:00Z",
+      };
+      await h.store.applySnapshotResync({
+        ...seedSnapBase,
+        checksum_sha256: computeSnapshotChecksumV2(seedSnapBase),
+      });
+      await h.store.queueOfflineCandidateRouteStructureChange({
+        operationId: "op-revoked-struct",
+        routeId: routeRevoked,
+        command: {
+          type: "CandidateInsertStop",
+          insert_index: 1,
+          stop: {
+            stop_key: "s3",
+            city_code: "KYT",
+            country_code: "JP",
+            timezone: "Asia/Tokyo",
+            nights: 0,
+            estimated_minor: "10000",
+          },
+        },
+        decisions: {
+          transit_data_actions: [["ct-1", "KEEP_IN_NEEDS_REVIEW"]],
+          day_trip_actions: [],
+          confirm_adjacent_city_merge: false,
+        },
+        clientCreatedAtIso: "2026-12-08T10:05:00Z",
+      });
+
+      // 1. Corrupt v2 snapshot fails closed with SyncChecksumError without mutating live tables
+      await expect(h.coordinator.resyncFromSnapshot()).rejects.toThrow(SyncChecksumError);
+      expect(await h.store.getVisibleTrip(tripRevoked)).not.toBeNull();
+
+      // 2. Revocation event wipes all trip-scoped tables (keeping account-owned server_places)
+      const pullRes = await h.coordinator.pullOnce();
+      expect(pullRes.status).toBe("OK");
+      expect(events).toEqual([`erased:${tripScopeId(tripRevoked)}`]);
+
+      expect(await h.store.listRawServerTrips()).toHaveLength(0);
+      expect(
+        await h.db.getAllAsync("SELECT id FROM server_candidate_routes")
+      ).toHaveLength(0);
+      expect(await h.db.getAllAsync("SELECT id FROM server_trip_plans")).toHaveLength(0);
+      expect(await h.db.getAllAsync("SELECT id FROM server_trip_budgets")).toHaveLength(0);
+      expect(await h.db.getAllAsync("SELECT id FROM server_wishlist_items")).toHaveLength(0);
+      expect(
+        await h.db.getAllAsync("SELECT operation_id FROM local_structure_preimages")
+      ).toHaveLength(0);
+      expect(await h.store.listAllPendingOperations()).toHaveLength(0);
+      // Account-owned Place remains intact after single-trip scope revocation!
+      expect(await h.store.listPlaces()).toHaveLength(1);
+    } finally {
+      await h.cleanup();
+    }
+
+    // 3. Real OS SIGKILL WAL crash recovery during v1 -> v2 upgrade:
+    //    uncommitted write inside BEGIN IMMEDIATE rolls back cleanly, leaving user_version = 1
+    //    and pre-existing R1.0 pending_operations intact so restart migrates 1 -> 2 cleanly.
+    const crashDir = fs.mkdtempSync(path.join(os.tmpdir(), "tp-b5-sigkill-"));
+    const crashDbPath = path.join(crashDir, "crash.db");
+    let crashDb = await RealSqliteBridgeAdapter.open(crashDbPath);
+    try {
+      await initLegacyV1Database(crashDb);
+      await crashDb.runAsync(
+        "INSERT INTO pending_operations (operation_id, entity_id, scope_id, command_type, base_version, payload_json, client_created_at, status) " +
+          "VALUES ('op-v1-survives-sigkill', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'trip:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'trip.create', 0, ?, '2026-12-08T09:00:00Z', 'PENDING')",
+        JSON.stringify({ title: "Survives SIGKILL", destination_summary: "Hue" })
+      );
+
+      // Simulate hard OS crash mid-migration after uncommitted user_version bump
+      await crashDb.simulateHardCrashMidTransaction("PRAGMA user_version = 2");
+
+      crashDb = await RealSqliteBridgeAdapter.open(crashDbPath);
+      expect(await crashDb.integrityCheck()).toBe("ok");
+      const versionAfterCrash = await crashDb.getFirstAsync<{ user_version: number }>(
+        "PRAGMA user_version"
+      );
+      expect(versionAfterCrash?.user_version).toBe(1);
+
+      // Re-running initialize() completes atomic 1 -> 2 migration preserving op with protocol v1!
+      const recoveredStore = new SyncStore(crashDb);
+      expect(await recoveredStore.initialize()).toBe(LOCAL_ACCOUNT_SCHEMA_VERSION);
+      expect(await crashDb.integrityCheck()).toBe("ok");
+      const ops = await recoveredStore.listAllPendingOperations();
+      expect(ops).toHaveLength(1);
+      expect(ops[0]).toMatchObject({
+        operationId: "op-v1-survives-sigkill",
+        syncProtocolVersion: 1,
+        entityType: "trip",
+      });
+    } finally {
+      await crashDb.closeAsync();
+      fs.rmSync(crashDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves primary target version on multi-entity 409 VERSION_CONFLICT, handles expired preview tokens, overlays offline v2 drafts, and fails closed on future schema versions", async () => {
+    const tripId = "11111111-1111-4111-8111-111111111111";
+    const routeId = "33333333-3333-4333-8333-333333333333";
+    const offlineRouteId = "34343434-3434-4343-8343-343434343434";
+    const offlinePlaceId = "78787878-7878-4787-8787-787878787878";
+    const offlineWishlistId = "89898989-8989-4898-8898-898989898989";
+
+    let tokenAttempts = 0;
+    const apiFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url, bodyText } = await readFetchCall(input, init);
+      if (url.pathname === "/api/v1/sync/changes") {
+        return jsonResponse(200, {
+          protocol_version: 2,
+          entitlement_events: [],
+          next_control_cursor: ZERO_CURSOR,
+          changes: [],
+          next_cursor: ZERO_CURSOR_V2,
+          has_more: false,
+          server_time: "2026-12-08T10:30:00Z",
+        } satisfies SyncChangesResponseDto);
+      }
+      if (url.pathname === "/api/v1/sync/commands") {
+        const req = JSON.parse(bodyText) as {
+          operation_id: string;
+          command_type: string;
+          entity_id: string;
+          payload: Record<string, unknown>;
+        };
+        if (req.command_type === "trip.finalize_route") {
+          // Secondary entity (candidate_route v4) triggers multi-entity 409 while trip is at v2!
+          return jsonResponse(
+            409,
+            problemBody(409, "VERSION_CONFLICT", "Candidate route version drifted to 4.", {
+              conflict_entity_type: "candidate_route",
+              conflict_entity_id: routeId,
+              server_version: 4,
+              server_snapshot: makeWireRoute({ id: routeId, trip_id: tripId, version: 4 }),
+              server_bundle: {
+                trip: makeTripDto({ id: tripId, version: 2, status: "EXPLORING" }),
+                candidate_route: makeWireRoute({ id: routeId, trip_id: tripId, version: 4 }),
+                trip_plan: null,
+                trip_budget: null,
+              },
+            })
+          );
+        }
+        if (req.command_type === "route.structure.apply") {
+          tokenAttempts += 1;
+          if (tokenAttempts === 1) {
+            expect(req.payload.preview_token).toBe("expired_online_token_1");
+            return jsonResponse(
+              409,
+              problemBody(409, "REPREVIEW_REQUIRED", "Online preview token expired.", {
+                rule_set_version: "route-rules/v1",
+                current_route_revision: 4,
+                conflict_entity_type: "candidate_route",
+                conflict_entity_id: routeId,
+                blocking_reasons: ["REPREVIEW_REQUIRED_TOKEN_EXPIRED"],
+                server_bundle: {
+                  trip: makeTripDto({ id: tripId, version: 2, status: "EXPLORING" }),
+                  candidate_route: makeWireRoute({ id: routeId, trip_id: tripId, version: 4 }),
+                  trip_plan: null,
+                  trip_budget: null,
+                },
+                impact_preview: {
+                  command_type: "CandidateInsertStop",
+                  route_id: routeId,
+                  base_route_revision: 4,
+                  rule_set_version: "route-rules/v1",
+                  preview_input_hash: req.payload.preview_input_hash,
+                  preview_token: "fresh_online_token_2",
+                  expires_at_utc: "2026-12-08T10:45:00Z",
+                  can_proceed_with_decisions: true,
+                },
+              })
+            );
+          }
+          expect(req.payload.preview_token).toBe("fresh_online_token_2");
+          return jsonResponse(200, {
+            operation_id: req.operation_id,
+            replayed: false,
+            entity_type: "candidate_route",
+            entity_id: routeId,
+            scope_id: tripScopeId(tripId),
+            version: 5,
+            change_seq: 55,
+            server_trip: makeTripDto({ id: tripId, version: 2, status: "EXPLORING" }),
+            affected_entities: [
+              {
+                entity_type: "candidate_route",
+                entity_id: routeId,
+                scope_id: tripScopeId(tripId),
+                committed_version: 5,
+                change_seq: 55,
+                deleted_at: null,
+                snapshot: makeWireRoute({ id: routeId, trip_id: tripId, version: 5 }),
+              },
+            ],
+            applied_at: "2026-12-08T10:31:00Z",
+          } satisfies SyncCommandResponseDto);
+        }
+      }
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    const h = await createB5Harness({ apiFetch });
+    try {
+      await h.store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:10:2",
+        changes: [
+          {
+            change_seq: 1,
+            cursor: "v2:10:1",
+            scope_id: tripScopeId(tripId),
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: 1,
+            origin_operation_id: "seed-1",
+            payload: makeTripDto({ id: tripId, version: 1, status: "EXPLORING" }),
+            occurred_at: "2026-12-08T09:00:00Z",
+          },
+          {
+            change_seq: 2,
+            cursor: "v2:10:2",
+            scope_id: tripScopeId(tripId),
+            entity_type: "candidate_route",
+            entity_id: routeId,
+            change_type: "UPSERT",
+            entity_version: 1,
+            origin_operation_id: "seed-2",
+            payload: makeWireRoute({ id: routeId, trip_id: tripId, version: 1 }),
+            occurred_at: "2026-12-08T09:00:00Z",
+          },
+        ],
+      });
+
+      // 1. Multi-entity 409 VERSION_CONFLICT where secondary entity (candidate_route v4) conflicts
+      //    while primary entity (trip) is v2: server_bundle hydrates BOTH, and conflict records
+      //    primary entity_type='trip' + serverVersion=2 (NEVER route's 4!).
+      await h.store.queueCommand({
+        operationId: "op-fin-secondary-conflict",
+        commandType: "trip.finalize_route",
+        entityType: "trip",
+        entityId: tripId,
+        scopeId: tripScopeId(tripId),
+        baseVersion: 1,
+        payload: { candidate_route_id: routeId, expected_versions: { candidate_route_version: 1 } },
+        clientCreatedAtIso: "2026-12-08T10:00:00Z",
+      });
+      await h.store.queueUpdateTrip({
+        operationId: "op-after-fin-trip-update",
+        tripId,
+        patch: { notes: "Downstream note" },
+        clientCreatedAtIso: "2026-12-08T10:01:00Z",
+      });
+
+      const cycle1 = await h.coordinator.syncOnce();
+      expect(cycle1.conflictCount).toBe(1);
+      expect((await h.store.getCandidateRoute(routeId))?.version).toBe(4);
+      const finConflict = await h.store.getConflict("op-fin-secondary-conflict");
+      expect(finConflict).toMatchObject({
+        conflictKind: "VERSION_CONFLICT",
+        entityType: "trip",
+        entityId: tripId,
+        serverVersion: 2,
+      });
+
+      // Discarding finalize conflict rebases downstream trip.update strictly to trip's v2 (NOT 4!)
+      await h.store.resolveConflictKeepServer("op-fin-secondary-conflict");
+      expect((await h.store.getPendingOperation("op-after-fin-trip-update"))?.baseVersion).toBe(2);
+      await h.db.runAsync(
+        "DELETE FROM pending_operations WHERE operation_id = 'op-after-fin-trip-update'"
+      );
+
+      // 2. Expired online preview token -> 409 REPREVIEW_REQUIRED_TOKEN_EXPIRED -> reapply with fresh token
+      await h.store.queueOfflineCandidateRouteStructureChange({
+        operationId: "op-route-expired-token",
+        routeId,
+        command: {
+          type: "CandidateInsertStop",
+          insert_index: 1,
+          stop: {
+            stop_key: "s3",
+            city_code: "KYT",
+            country_code: "JP",
+            timezone: "Asia/Tokyo",
+            nights: 0,
+            estimated_minor: "10000",
+          },
+        },
+        decisions: {
+          transit_data_actions: [["ct-1", "KEEP_IN_NEEDS_REVIEW"]],
+          day_trip_actions: [],
+          confirm_adjacent_city_merge: false,
+        },
+        onlinePreviewToken: "expired_online_token_1",
+        clientCreatedAtIso: "2026-12-08T10:05:00Z",
+      });
+
+      const cycle2 = await h.coordinator.syncOnce();
+      expect(cycle2.conflictCount).toBe(1);
+      const tokenConflict = await h.store.getConflict("op-route-expired-token");
+      expect(tokenConflict).toMatchObject({
+        conflictKind: "REPREVIEW_REQUIRED",
+        blockingReasons: ["REPREVIEW_REQUIRED_TOKEN_EXPIRED"],
+      });
+      await h.store.resolveRepreviewReapply({
+        operationId: "op-route-expired-token",
+        replacementOperationId: "op-route-fresh-token",
+        clientCreatedAtIso: "2026-12-08T10:30:30Z",
+        updatedPreviewToken: "fresh_online_token_2",
+      });
+      const cycle3 = await h.coordinator.syncOnce();
+      expect(cycle3.pushedCount).toBe(1);
+      expect((await h.store.getCandidateRoute(routeId))?.version).toBe(5);
+
+      // 3. Offline local-first overlays for route.create, place.create_manual, wishlist.upsert +
+      //    causal FIFO ordering between place.create_manual and dependent wishlist.upsert
+      await h.store.queueCommand({
+        operationId: "op-offline-route",
+        commandType: "route.create",
+        entityId: offlineRouteId,
+        scopeId: tripScopeId(tripId),
+        baseVersion: 0,
+        payload: { trip_id: tripId, title: "Offline Alt Route" },
+        clientCreatedAtIso: "2026-12-08T10:32:00Z",
+      });
+      await h.store.queueCommand({
+        operationId: "op-offline-place",
+        commandType: "place.create_manual",
+        entityId: offlinePlaceId,
+        scopeId: tripScopeId(tripId),
+        baseVersion: 0,
+        payload: { trip_id: tripId, display_name: "Bún Chả Offline", city: "Hanoi" },
+        clientCreatedAtIso: "2026-12-08T10:33:00Z",
+      });
+      await h.store.queueCommand({
+        operationId: "op-offline-wishlist",
+        commandType: "wishlist.upsert",
+        entityId: offlineWishlistId,
+        scopeId: tripScopeId(tripId),
+        baseVersion: 0,
+        payload: { trip_id: tripId, place_id: offlinePlaceId, priority: "MUST_GO" },
+        clientCreatedAtIso: "2026-12-08T10:34:00Z",
+      });
+
+      const routes = await h.store.listCandidateRoutesForTrip(tripId);
+      expect(routes.find((r) => r.id === offlineRouteId)?.syncBadge).toBe("Pending sync");
+      const places = await h.store.listPlaces();
+      expect(places.find((p) => p.id === offlinePlaceId)).toMatchObject({
+        syncBadge: "Pending sync",
+        data: expect.objectContaining({ source_type: "MANUAL_USER", is_verified: false }),
+      });
+      const wishlist = await h.store.listWishlistItemsForTrip(tripId);
+      expect(wishlist.find((w) => w.id === offlineWishlistId)?.syncBadge).toBe("Pending sync");
+
+      // If place.create_manual fails terminally, dependent wishlist.upsert MUST NOT upload!
+      await h.store.markOperationFailedTerminal({
+        operationId: "op-offline-place",
+        errorCode: "VALIDATION_ERROR",
+        errorDetail: "Rejected",
+      });
+      // First uploadable is op-offline-route; delete it to prove op-offline-wishlist stays blocked!
+      await h.db.runAsync("DELETE FROM pending_operations WHERE operation_id = 'op-offline-route'");
+      expect(await h.store.getNextUploadableOperation()).toBeNull();
+
+      // 4. Future schema downgrade attempt fails closed
+      await h.db.runAsync("PRAGMA user_version = 99");
+      await expect(h.store.initialize()).rejects.toThrow("Unsupported local account schema version 99");
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("enforces zero node:* built-in imports and zero Buffer usages across apps/mobile/src (Hermes-safe)", () => {
+    const srcRoot = path.resolve(__dirname, "../src");
+    const violations: string[] = [];
+
+    const walk = (dir: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) {
+          const content = fs.readFileSync(full, "utf-8");
+          if (/from\s+["']node:|require\(["']node:/.test(content)) {
+            violations.push(`node: import in ${path.relative(srcRoot, full)}`);
+          }
+          if (/\bBuffer\./.test(content)) {
+            violations.push(`Buffer. usage in ${path.relative(srcRoot, full)}`);
+          }
+        }
+      }
+    };
+
+    walk(srcRoot);
+    expect(violations).toEqual([]);
+  });
+});

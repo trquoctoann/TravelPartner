@@ -19,15 +19,17 @@ import {
   ApiTransportError,
   type EntitlementEventResponseDto,
   isTripPayload,
-  type SyncTripCommandPayloadDto,
+  type SyncCommandPayloadDto,
 } from "../api/errors";
 import type { AuthSessionManager, LockedSessionResolution } from "../auth/sessionManager";
 import type { ConnectivityMonitor } from "../network/connectivity";
 import {
   compareCursor,
   computeBackoffDelayMs,
-  computeSnapshotChecksum,
+  computeSnapshotChecksumForSnapshot,
   SyncChecksumError,
+  ZERO_CURSOR,
+  ZERO_CURSOR_V2,
 } from "./cursor";
 import type { SyncStore } from "./syncStore";
 
@@ -116,7 +118,7 @@ export interface SyncCoordinatorOptions {
   readonly onScopeRevoked?: (scopeId: string) => Promise<void>;
 }
 
-const DEFAULT_PROTOCOL_VERSION = 1;
+const DEFAULT_PROTOCOL_VERSION = 2;
 const DEFAULT_PULL_PAGE_LIMIT = 50;
 const DEFAULT_MAX_PULL_PAGES = 200;
 const DEFAULT_MAX_PUSH_BATCH = 100;
@@ -405,7 +407,34 @@ export class SyncCoordinator {
         };
       }
 
-      const cursor = await this.options.store.getCursor();
+      if (
+        !resyncedFromSnapshot &&
+        (await this.options.store.requiresProtocolUpgradeResync(this.protocolVersion))
+      ) {
+        // Mandatory v1 -> v2 upgrade snapshot resync: never poll changes?protocol_version=2
+        // with a stale bare v1 cursor (prevents silent skipping of R1.1 entities).
+        const snapOutcome = await this.resyncFromSnapshot();
+        revokedScopes.push(...snapOutcome.revokedScopes);
+        if (snapOutcome.status !== "OK") {
+          return {
+            status: snapOutcome.status,
+            pulledChanges,
+            pagesFetched,
+            resyncedFromSnapshot,
+            revokedScopes: uniqueStrings(revokedScopes),
+            hasMore: false,
+            ...(snapOutcome.retryAfterSeconds !== undefined
+              ? { retryAfterSeconds: snapOutcome.retryAfterSeconds }
+              : {}),
+          };
+        }
+        resyncedFromSnapshot = true;
+        continue;
+      }
+
+      const rawCursor = await this.options.store.getCursor();
+      const cursor =
+        this.protocolVersion >= 2 && rawCursor === ZERO_CURSOR ? ZERO_CURSOR_V2 : rawCursor;
       const controlCursor = await this.options.store.getControlCursor();
 
       try {
@@ -612,8 +641,22 @@ export class SyncCoordinator {
       }
 
       const snapshot = authOutcome.data;
+      if (snapshot.protocol_version !== this.protocolVersion) {
+        throw new SyncChecksumError(
+          `Snapshot protocol_version mismatch: requested ${this.protocolVersion}, received ${snapshot.protocol_version}.`
+        );
+      }
       // Verify RFC 8785 JCS checksum BEFORE locking/erasing any scopes or touching SQLite tables!
-      const computed = computeSnapshotChecksum(snapshot);
+      let computed: string;
+      try {
+        computed = computeSnapshotChecksumForSnapshot(snapshot);
+      } catch (canonError) {
+        throw new SyncChecksumError(
+          `Snapshot canonicalization failed: ${
+            canonError instanceof Error ? canonError.message : String(canonError)
+          }`
+        );
+      }
       if (computed !== snapshot.checksum_sha256) {
         throw new SyncChecksumError(
           `Snapshot checksum mismatch: expected ${snapshot.checksum_sha256}, computed ${computed}`
@@ -716,7 +759,7 @@ export class SyncCoordinator {
         break;
       }
 
-      const parsedPayload = JSON.parse(nextOp.payloadJson) as SyncTripCommandPayloadDto;
+      const parsedPayload = JSON.parse(nextOp.payloadJson) as SyncCommandPayloadDto;
 
       try {
         const authOutcome = await this.options.authSessionManager.executeAuthorizedApiCall(
@@ -730,7 +773,9 @@ export class SyncCoordinator {
                 payload: parsedPayload,
                 client_created_at: nextOp.clientCreatedAt,
                 device_id: deviceId,
-                sync_protocol_version: this.protocolVersion,
+                // Always dispatch each queued op with its own stored protocol version so
+                // pre-upgrade R1.0 ops replay verbatim at v1 with zero IDEMPOTENCY_MISMATCH.
+                sync_protocol_version: nextOp.syncProtocolVersion,
               },
               accessToken
             )
@@ -761,8 +806,11 @@ export class SyncCoordinator {
         const ack = authOutcome.data;
         await this.options.store.applyCommandAck({
           operationId: ack.operation_id,
+          entityType: ack.entity_type,
+          entityId: ack.entity_id,
           committedVersion: ack.version,
           serverTrip: ack.server_trip,
+          affectedEntities: ack.affected_entities,
         });
         pushedCount += 1;
         if (ack.replayed) {
@@ -827,14 +875,39 @@ export class SyncCoordinator {
               };
             }
 
-            if (error.code === "VERSION_CONFLICT" || error.code === "REPREVIEW_REQUIRED") {
-              const serverSnapshot = isTripPayload(error.serverSnapshot)
-                ? error.serverSnapshot
-                : null;
+            if (error.code === "REPREVIEW_REQUIRED") {
+              const serverVersion =
+                error.currentPlanRevision ??
+                error.currentRouteRevision ??
+                error.serverVersion ??
+                null;
               await this.options.store.recordConflict({
                 operationId: nextOp.operationId,
-                serverVersion: error.serverVersion ?? serverSnapshot?.version ?? null,
+                conflictKind: "REPREVIEW_REQUIRED",
+                entityType: error.conflictEntityType ?? nextOp.entityType,
+                serverVersion,
+                serverSnapshot: error.serverSnapshot ?? null,
+                serverBundle: error.serverBundle ?? null,
+                impactPreview: error.impactPreview ?? null,
+                ruleSetVersion: error.ruleSetVersion ?? null,
+                blockingReasons: error.blockingReasons ?? null,
+                detail: error.detail,
+                recordedAtIso: this.nowIso(),
+              });
+              conflictCount += 1;
+              continue;
+            }
+
+            if (error.code === "VERSION_CONFLICT") {
+              const serverSnapshot = error.serverSnapshot ?? null;
+              const tripSnap = isTripPayload(serverSnapshot) ? serverSnapshot : null;
+              await this.options.store.recordConflict({
+                operationId: nextOp.operationId,
+                conflictKind: "VERSION_CONFLICT",
+                entityType: error.conflictEntityType ?? nextOp.entityType,
+                serverVersion: error.serverVersion ?? tripSnap?.version ?? null,
                 serverSnapshot,
+                serverBundle: error.serverBundle ?? null,
                 detail: error.detail,
                 recordedAtIso: this.nowIso(),
               });

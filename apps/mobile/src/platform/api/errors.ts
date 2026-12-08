@@ -21,12 +21,47 @@ export type TripListResponseDto = components["schemas"]["TripListResponse"];
 export type TripTombstoneResponseDto = components["schemas"]["TripTombstoneResponse"];
 export type AuthorizedScopeResponseDto = components["schemas"]["AuthorizedScopeResponse"];
 export type EntitlementEventResponseDto = components["schemas"]["EntitlementEventResponse"];
+export type SyncEntityType =
+  | "trip"
+  | "candidate_route"
+  | "trip_plan"
+  | "trip_budget"
+  | "place"
+  | "wishlist_item";
+export type AffectedEntityAckResponseDto = components["schemas"]["AffectedEntityAckResponse"];
 export type ExecuteSyncCommandRequestDto = components["schemas"]["ExecuteSyncCommandRequest"];
+export type SyncCommandPayloadDto = components["schemas"]["SyncCommandPayload"];
 export type SyncTripCommandPayloadDto = components["schemas"]["SyncTripCommandPayload"];
 export type SyncCommandResponseDto = components["schemas"]["SyncCommandResponse"];
 export type SyncChangeResponseDto = components["schemas"]["SyncChangeResponse"];
 export type SyncChangesResponseDto = components["schemas"]["SyncChangesResponse"];
 export type SyncSnapshotResponseDto = components["schemas"]["SyncSnapshotResponse"];
+export type CandidateRouteImpactPreviewResponseDto =
+  components["schemas"]["CandidateRouteImpactPreviewResponse"];
+export type StructureImpactPreviewResponseDto =
+  components["schemas"]["StructureImpactPreviewResponse"];
+export type MaterializationPreviewResponseDto =
+  components["schemas"]["MaterializationPreviewResponse"];
+
+export interface ServerBundleDto {
+  readonly trip?: TripResponseDto | null;
+  readonly candidate_route?: Record<string, unknown> | null;
+  readonly trip_plan?: Record<string, unknown> | null;
+  readonly trip_budget?: Record<string, unknown> | null;
+}
+
+const VALID_SYNC_ENTITY_TYPES: ReadonlySet<string> = new Set<SyncEntityType>([
+  "trip",
+  "candidate_route",
+  "trip_plan",
+  "trip_budget",
+  "place",
+  "wishlist_item",
+]);
+
+export function isSyncEntityType(value: unknown): value is SyncEntityType {
+  return typeof value === "string" && VALID_SYNC_ENTITY_TYPES.has(value);
+}
 
 export interface ApiProblemErrorOptions {
   readonly retryAfterSeconds?: number;
@@ -71,6 +106,17 @@ export class ApiProblemError extends Error {
   readonly nextControlCursor?: string;
   readonly supportedVersions?: readonly number[];
   readonly retryAfterSeconds?: number;
+  readonly ruleSetVersion?: string;
+  readonly currentPlanRevision?: number;
+  readonly currentRouteRevision?: number;
+  readonly conflictEntityType?: SyncEntityType | string;
+  readonly conflictEntityId?: string;
+  readonly serverBundle?: ServerBundleDto;
+  readonly impactPreview?: Readonly<Record<string, unknown>>;
+  readonly blockingReasons?: readonly string[];
+  readonly requiredDecisions?: readonly string[];
+  readonly duplicateCandidates?: readonly Readonly<Record<string, unknown>>[];
+  readonly providerStatus?: string;
 
   constructor(problem: ProblemDetailsDto, options?: ApiProblemErrorOptions) {
     super(`${problem.code} (${problem.status}): ${problem.detail}`);
@@ -119,6 +165,49 @@ export class ApiProblemError extends Error {
       options.retryAfterSeconds >= 0
     ) {
       this.retryAfterSeconds = options.retryAfterSeconds;
+    } else if (
+      typeof problem.retry_after_seconds === "number" &&
+      Number.isFinite(problem.retry_after_seconds) &&
+      problem.retry_after_seconds >= 0
+    ) {
+      this.retryAfterSeconds = problem.retry_after_seconds;
+    }
+    if (typeof problem.rule_set_version === "string") {
+      this.ruleSetVersion = problem.rule_set_version;
+    }
+    if (typeof problem.current_plan_revision === "number") {
+      this.currentPlanRevision = problem.current_plan_revision;
+    }
+    if (typeof problem.current_route_revision === "number") {
+      this.currentRouteRevision = problem.current_route_revision;
+    }
+    if (typeof problem.conflict_entity_type === "string") {
+      this.conflictEntityType = problem.conflict_entity_type;
+    }
+    if (typeof problem.conflict_entity_id === "string") {
+      this.conflictEntityId = problem.conflict_entity_id;
+    }
+    if (isPlainRecord(problem.server_bundle)) {
+      this.serverBundle = problem.server_bundle as ServerBundleDto;
+    }
+    if (isPlainRecord(problem.impact_preview)) {
+      this.impactPreview = problem.impact_preview;
+    }
+    if (Array.isArray(problem.blocking_reasons)) {
+      this.blockingReasons = problem.blocking_reasons.filter(
+        (v): v is string => typeof v === "string"
+      );
+    }
+    if (Array.isArray(problem.required_decisions)) {
+      this.requiredDecisions = problem.required_decisions.filter(
+        (v): v is string => typeof v === "string"
+      );
+    }
+    if (Array.isArray(problem.duplicate_candidates)) {
+      this.duplicateCandidates = problem.duplicate_candidates.filter(isPlainRecord);
+    }
+    if (typeof problem.provider_status === "string") {
+      this.providerStatus = problem.provider_status;
     }
   }
 }
@@ -282,6 +371,25 @@ export function isTripListPayload(value: unknown): value is TripListResponseDto 
   );
 }
 
+export function isAffectedEntityAckPayload(
+  value: unknown
+): value is AffectedEntityAckResponseDto {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    isSyncEntityType(value.entity_type) &&
+    typeof value.entity_id === "string" &&
+    typeof value.scope_id === "string" &&
+    typeof value.committed_version === "number" &&
+    typeof value.change_seq === "number" &&
+    (value.deleted_at === undefined ||
+      value.deleted_at === null ||
+      typeof value.deleted_at === "string") &&
+    isPlainRecord(value.snapshot)
+  );
+}
+
 export function isSyncCommandPayload(value: unknown): value is SyncCommandResponseDto {
   if (!isPlainRecord(value)) {
     return false;
@@ -293,6 +401,16 @@ export function isSyncCommandPayload(value: unknown): value is SyncCommandRespon
     typeof value.scope_id === "string" &&
     typeof value.version === "number" &&
     typeof value.change_seq === "number" &&
+    (value.deleted_at === undefined ||
+      value.deleted_at === null ||
+      typeof value.deleted_at === "string") &&
+    (value.entity_type === undefined ||
+      value.entity_type === null ||
+      isSyncEntityType(value.entity_type)) &&
+    (value.affected_entities === undefined ||
+      value.affected_entities === null ||
+      (Array.isArray(value.affected_entities) &&
+        value.affected_entities.every(isAffectedEntityAckPayload))) &&
     isTripPayload(value.server_trip) &&
     typeof value.applied_at === "string"
   );
@@ -306,7 +424,7 @@ export function isSyncChangePayload(value: unknown): value is SyncChangeResponse
     typeof value.change_seq === "number" &&
     typeof value.cursor === "string" &&
     typeof value.scope_id === "string" &&
-    value.entity_type === "trip" &&
+    isSyncEntityType(value.entity_type) &&
     typeof value.entity_id === "string" &&
     (value.change_type === "UPSERT" || value.change_type === "TOMBSTONE") &&
     typeof value.entity_version === "number" &&
@@ -353,6 +471,22 @@ function isTripTombstonePayload(value: unknown): value is TripTombstoneResponseD
   );
 }
 
+function isOptionalRecordArray(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    (Array.isArray(value) && value.every((item) => isPlainRecord(item)))
+  );
+}
+
+function isOptionalTombstoneArray(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    (Array.isArray(value) && value.every(isTripTombstonePayload))
+  );
+}
+
 export function isSyncSnapshotPayload(value: unknown): value is SyncSnapshotResponseDto {
   if (!isPlainRecord(value)) {
     return false;
@@ -367,6 +501,13 @@ export function isSyncSnapshotPayload(value: unknown): value is SyncSnapshotResp
     value.items.every(isTripPayload) &&
     Array.isArray(value.tombstones) &&
     value.tombstones.every(isTripTombstonePayload) &&
+    isOptionalRecordArray(value.candidate_routes) &&
+    isOptionalTombstoneArray(value.candidate_route_tombstones) &&
+    isOptionalRecordArray(value.trip_plans) &&
+    isOptionalRecordArray(value.trip_budgets) &&
+    isOptionalRecordArray(value.places) &&
+    isOptionalRecordArray(value.wishlist_items) &&
+    isOptionalTombstoneArray(value.wishlist_item_tombstones) &&
     typeof value.checksum_sha256 === "string" &&
     typeof value.generated_at === "string"
   );

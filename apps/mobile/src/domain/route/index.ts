@@ -292,6 +292,50 @@ export interface ScheduleItemRecordDto {
   readonly status: ScheduleItemStatus;
 }
 
+export type CandidateTransitDataAction = "REUSE" | "KEEP_IN_NEEDS_REVIEW" | "DISCARD_WITH_CONFIRMATION";
+export type CandidateDayTripAction = "REASSIGN_STOP" | "REMOVE";
+export type HardBookingAction = "REATTACH_IF_VALID" | "MOVE_TO_NEEDS_REVIEW" | "CANCEL_OPERATION";
+export type PlanDayTripAction =
+  | "REASSIGN_LEG"
+  | "PROMOTE_TO_LEG"
+  | "MOVE_PLACES_TO_WISHLIST"
+  | "REMOVE";
+
+export interface CandidateDayTripDecisionDto {
+  readonly action: CandidateDayTripAction;
+  readonly target_stop_id?: string | null;
+}
+
+export interface CandidateStructureDecisionsDto {
+  readonly transit_data_actions?: readonly (readonly [string, CandidateTransitDataAction])[];
+  readonly day_trip_actions?: readonly (readonly [string, CandidateDayTripDecisionDto])[];
+  readonly confirm_adjacent_city_merge?: boolean;
+}
+
+export interface PlanDayTripDecisionDto {
+  readonly action: PlanDayTripAction;
+  readonly target_leg_id?: string | null;
+  readonly promoted_leg_id?: string | null;
+  readonly promoted_timezone?: string;
+}
+
+export interface StructureChangeDecisionsDto {
+  readonly hard_booking_actions?: readonly (readonly [string, HardBookingAction])[];
+  readonly transit_data_actions?: readonly (readonly [string, CandidateTransitDataAction])[];
+  readonly day_trip_actions?: readonly (readonly [string, PlanDayTripDecisionDto])[];
+  readonly confirm_adjacent_city_merge?: boolean;
+  readonly confirm_pinned_swap?: boolean;
+  readonly confirm_apply_with_red_conflicts?: boolean;
+}
+
+export interface NeedsReviewEntryDto {
+  readonly entry_id: string;
+  readonly source_kind: string;
+  readonly source_id: string;
+  readonly reason: string;
+  readonly original_target_id: string;
+}
+
 export interface TripPlanDto {
   readonly plan_id: string;
   readonly plan_revision: number;
@@ -304,6 +348,8 @@ export interface TripPlanDto {
   readonly day_trips?: readonly DayTripDestinationDto[];
   readonly bookings?: readonly BookingRecordDto[];
   readonly schedule_items?: readonly ScheduleItemRecordDto[];
+  readonly needs_review?: readonly NeedsReviewEntryDto[];
+  readonly wishlist_place_ids?: readonly string[];
   readonly start_boundary?: BoundaryPointDto | null;
   readonly end_boundary?: BoundaryPointDto | null;
 }
@@ -2565,5 +2611,886 @@ export function previewStructureChangeTs(
     budget_forecast_revision_needed: budgetRevisionNeeded,
     affected_hard_booking_item_ids: affectedHardItems,
     can_proceed_with_decisions: blockingSorted.length === 0,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Pure-TS Optimistic Phase-2 Structural Apply Mirrors (ADR-005 Offline Apply)
+// ---------------------------------------------------------------------------
+
+function lookupPairDecision<T>(
+  pairs: readonly (readonly [string, T])[] | undefined,
+  key: string
+): T | undefined {
+  if (!pairs) {
+    return undefined;
+  }
+  for (const [k, v] of pairs) {
+    if (k === key) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+function buildBoundaryTransitsTs(
+  legs: readonly TripLegDto[],
+  startBoundary: BoundaryPointDto | null | undefined,
+  endBoundary: BoundaryPointDto | null | undefined,
+  existing: readonly TripBoundaryTransitDto[] | undefined
+): readonly TripBoundaryTransitDto[] {
+  if (legs.length === 0) {
+    return [];
+  }
+  const existingByKind = new Map((existing ?? []).map((bt) => [bt.boundary_kind, bt]));
+  const result: TripBoundaryTransitDto[] = [];
+  const firstLeg = legs[0]!;
+  const lastLeg = legs[legs.length - 1]!;
+
+  if (
+    startBoundary &&
+    normCode(startBoundary.location_code) &&
+    normCode(startBoundary.location_code) !== normCode(firstLeg.city_code)
+  ) {
+    const prev = existingByKind.get("START");
+    const sameTarget =
+      prev &&
+      prev.leg_id === firstLeg.leg_id &&
+      normCode(prev.from_location_code) === normCode(startBoundary.location_code) &&
+      normCode(prev.to_location_code) === normCode(firstLeg.city_code);
+    result.push({
+      boundary_transit_id: sameTarget ? prev.boundary_transit_id : `bt-start-${firstLeg.leg_id}`,
+      boundary_kind: "START",
+      from_location_code: normCode(startBoundary.location_code),
+      to_location_code: normCode(firstLeg.city_code),
+      leg_id: firstLeg.leg_id,
+      status: sameTarget ? (prev.status ?? "UNSPECIFIED") : "UNSPECIFIED",
+      departure_day: firstLeg.start_day,
+    });
+  }
+
+  if (
+    endBoundary &&
+    normCode(endBoundary.location_code) &&
+    normCode(endBoundary.location_code) !== normCode(lastLeg.city_code)
+  ) {
+    const prev = existingByKind.get("END");
+    const sameTarget =
+      prev &&
+      prev.leg_id === lastLeg.leg_id &&
+      normCode(prev.from_location_code) === normCode(lastLeg.city_code) &&
+      normCode(prev.to_location_code) === normCode(endBoundary.location_code);
+    result.push({
+      boundary_transit_id: sameTarget ? prev.boundary_transit_id : `bt-end-${lastLeg.leg_id}`,
+      boundary_kind: "END",
+      from_location_code: normCode(lastLeg.city_code),
+      to_location_code: normCode(endBoundary.location_code),
+      leg_id: lastLeg.leg_id,
+      status: sameTarget ? (prev.status ?? "UNSPECIFIED") : "UNSPECIFIED",
+      departure_day: lastLeg.end_day,
+    });
+  }
+  return result;
+}
+
+/**
+ * Pure-TS Phase-2 optimistic structural apply for `CandidateRoute` (mirrors
+ * `apply_candidate_route_structure_change` in backend `exploration/domain/structure.py`).
+ */
+export function applyCandidateRouteStructureChangeTs(
+  route: CandidateRouteDto,
+  command: CandidateStructureCommandDto,
+  preview: CandidateRouteImpactPreviewDto,
+  options: {
+    readonly decisions?: CandidateStructureDecisionsDto;
+    readonly now_utc: string;
+    readonly current_rule_set_version?: string;
+  }
+): CandidateRouteDto {
+  const currentRsv = options.current_rule_set_version ?? ROUTE_RULE_SET_VERSION;
+  const decisions = options.decisions ?? {};
+
+  if (preview.route_id !== route.route_id || preview.base_route_revision !== route.route_revision) {
+    throw new RouteDomainErrorTs(
+      "REPREVIEW_REQUIRED_STALE_REVISION",
+      `Preview (${preview.route_id}@${preview.base_route_revision}) does not match route (${route.route_id}@${route.route_revision}).`
+    );
+  }
+  if (preview.rule_set_version !== currentRsv) {
+    throw new RouteDomainErrorTs(
+      "REPREVIEW_REQUIRED_RULE_SET_UPGRADED",
+      `Rule set changed from ${preview.rule_set_version} to ${currentRsv}.`
+    );
+  }
+  if (Date.parse(options.now_utc) > Date.parse(preview.expires_at_utc)) {
+    throw new RouteDomainErrorTs(
+      "REPREVIEW_REQUIRED_TOKEN_EXPIRED",
+      "Candidate route structure preview token has expired."
+    );
+  }
+
+  const fresh = previewCandidateRouteStructureChangeTs(route, command, {
+    now_utc: options.now_utc,
+    rule_set_version: currentRsv,
+  });
+  if (
+    fresh.preview_input_hash !== preview.preview_input_hash ||
+    fresh.preview_token !== preview.preview_token
+  ) {
+    throw new RouteDomainErrorTs(
+      "REPREVIEW_REQUIRED_IMPACT_DRIFT",
+      "Recomputed candidate route preview hash/impact no longer matches supplied preview."
+    );
+  }
+  if (!fresh.can_proceed_with_decisions) {
+    throw new RouteDomainErrorTs(
+      fresh.blocking_reasons[0] ?? "STRUCTURE_CHANGE_BLOCKED",
+      `Candidate route command blocked: ${fresh.blocking_reasons.join(", ")}`
+    );
+  }
+  if (fresh.adjacent_merge_pairs.length > 0 && !decisions.confirm_adjacent_city_merge) {
+    throw new RouteDomainErrorTs(
+      "ADJACENT_CITY_MERGE_CONFIRMATION_REQUIRED",
+      "Operation produces adjacent same-city stops; explicit merge confirmation is required."
+    );
+  }
+
+  let rawStops: readonly CandidateMainStopDto[] = route.main_stops;
+  const removedStopIds = new Set<string>();
+  if (command.type === "CandidateInsertStop") {
+    rawStops = [
+      ...route.main_stops.slice(0, command.insert_index),
+      command.stop,
+      ...route.main_stops.slice(command.insert_index),
+    ];
+  } else if (command.type === "CandidateRemoveStop") {
+    removedStopIds.add(command.stop_id);
+    rawStops = route.main_stops.filter((s) => s.stop_id !== command.stop_id);
+  } else if (command.type === "CandidateReorderStops") {
+    const byId = new Map(route.main_stops.map((s) => [s.stop_id, s]));
+    rawStops = command.ordered_stop_ids.map((sid) => byId.get(sid)!);
+  }
+
+  const resultingStops: CandidateMainStopDto[] = [];
+  const mergedFromTo = new Map<string, string>();
+  for (const stop of rawStops) {
+    const prev = resultingStops[resultingStops.length - 1];
+    if (prev && normCode(prev.city_code) === normCode(stop.city_code)) {
+      const combinedEst =
+        prev.estimated_minor !== null && stop.estimated_minor !== null
+          ? (
+              parseExactMinorUnits(prev.estimated_minor) +
+              parseExactMinorUnits(stop.estimated_minor)
+            ).toString()
+          : null;
+      const combinedOverlap = (
+        (prev.overlap_lodging_minor !== undefined
+          ? parseExactMinorUnits(prev.overlap_lodging_minor, "overlap_lodging_minor")
+          : 0n) +
+        (stop.overlap_lodging_minor !== undefined
+          ? parseExactMinorUnits(stop.overlap_lodging_minor, "overlap_lodging_minor")
+          : 0n)
+      ).toString();
+      const combinedNote = [prev.purpose_note ?? "", stop.purpose_note ?? ""]
+        .filter((p) => p.length > 0)
+        .join(" | ");
+      resultingStops[resultingStops.length - 1] = {
+        ...prev,
+        nights: prev.nights + stop.nights,
+        estimated_minor: combinedEst,
+        purpose_note: combinedNote,
+        overlap_lodging_minor: combinedOverlap,
+      };
+      mergedFromTo.set(stop.stop_id, prev.stop_id);
+    } else {
+      resultingStops.push(stop);
+    }
+  }
+
+  const pairKey = (a: string, b: string): string => `${a}\u0000${b}`;
+  const oldCity = new Map(route.main_stops.map((s) => [s.stop_id, normCode(s.city_code)]));
+  const newCity = new Map(resultingStops.map((s) => [s.stop_id, normCode(s.city_code)]));
+  const oldByPair = new Map(route.transits.map((t) => [pairKey(t.from_stop_id, t.to_stop_id), t]));
+  const oldById = new Map(route.transits.map((t) => [t.transit_id, t]));
+  const newPairs: [string, string][] = [];
+  const newPairSet = new Set<string>();
+  for (let i = 0; i < resultingStops.length - 1; i += 1) {
+    const pair: [string, string] = [resultingStops[i]!.stop_id, resultingStops[i + 1]!.stop_id];
+    newPairs.push(pair);
+    newPairSet.add(pairKey(pair[0], pair[1]));
+  }
+
+  const brokenWithData = route.transits
+    .filter((t) => !newPairSet.has(pairKey(t.from_stop_id, t.to_stop_id)) && transitHasUserData(t))
+    .sort((a, b) => (a.transit_id < b.transit_id ? -1 : a.transit_id > b.transit_id ? 1 : 0));
+  const emptySlots = newPairs.filter(([a, b]) => !oldByPair.has(pairKey(a, b)));
+  const claimedSlots = new Set<string>();
+  const reuseSlotByTid = new Map<string, [string, string]>();
+
+  for (const tr of brokenWithData) {
+    const oldFromCity = oldCity.get(tr.from_stop_id) ?? "";
+    const oldToCity = oldCity.get(tr.to_stop_id) ?? "";
+    if (!oldFromCity || !oldToCity) continue;
+    for (const slot of emptySlots) {
+      const skey = pairKey(slot[0], slot[1]);
+      if (claimedSlots.has(skey)) continue;
+      const slotFromCity = newCity.get(slot[0]) ?? "";
+      const slotToCity = newCity.get(slot[1]) ?? "";
+      if (
+        slotFromCity === oldFromCity &&
+        slotToCity === oldToCity &&
+        optionsSegmentsCompatible(tr.options, slotFromCity, slotToCity)
+      ) {
+        claimedSlots.add(skey);
+        reuseSlotByTid.set(tr.transit_id, slot);
+        break;
+      }
+    }
+  }
+
+  const reusedBySlot = new Map<string, CandidateTransitDto>();
+  const retainedDisplaced: DisplacedCandidateTransitDto[] = [
+    ...(route.displaced_transits_needs_review ?? []),
+  ];
+  const retainedEntryIds = new Set(retainedDisplaced.map((entry) => entry.entry_id));
+
+  for (const tr of brokenWithData) {
+    const action = lookupPairDecision(decisions.transit_data_actions, tr.transit_id);
+    if (!action) {
+      throw new RouteDomainErrorTs(
+        "BROKEN_TRANSIT_DECISION_REQUIRED",
+        `Broken CandidateTransit ${tr.transit_id} carries user data and requires a decision.`
+      );
+    }
+    if (action === "REUSE") {
+      const slot = reuseSlotByTid.get(tr.transit_id);
+      if (!slot) {
+        throw new RouteDomainErrorTs(
+          "TRANSIT_REUSE_INCOMPATIBLE",
+          `CandidateTransit ${tr.transit_id} has no compatible 1-to-1 destination slot to reuse.`
+        );
+      }
+      reusedBySlot.set(pairKey(slot[0], slot[1]), oldById.get(tr.transit_id)!);
+    } else if (action === "KEEP_IN_NEEDS_REVIEW") {
+      const baseEntryId = `cnr-${tr.transit_id}-rev-${route.route_revision + 1}`;
+      let entryId = baseEntryId;
+      let suffix = 1;
+      while (retainedEntryIds.has(entryId)) {
+        suffix += 1;
+        entryId = `${baseEntryId}-${suffix}`;
+      }
+      retainedEntryIds.add(entryId);
+      retainedDisplaced.push({
+        entry_id: entryId,
+        original_transit: tr,
+        original_from_city_code: oldCity.get(tr.from_stop_id) ?? "",
+        original_to_city_code: oldCity.get(tr.to_stop_id) ?? "",
+        reason: "BROKEN_BY_CANDIDATE_STRUCTURE_CHANGE",
+      });
+    }
+  }
+
+  const survivingStopIds = new Set(resultingStops.map((s) => s.stop_id));
+  const orphanedSet = new Set(fresh.orphaned_day_trip_ids);
+  const newDayTrips: CandidateDayTripDto[] = [];
+  for (const dt of route.day_trips) {
+    if (command.type === "CandidateRemoveDayTrip" && dt.day_trip_id === command.day_trip_id) {
+      continue;
+    }
+    if (orphanedSet.has(dt.day_trip_id)) {
+      const dtDecision = lookupPairDecision(decisions.day_trip_actions, dt.day_trip_id);
+      if (!dtDecision) {
+        throw new RouteDomainErrorTs(
+          "ORPHAN_DAY_TRIP_DECISION_REQUIRED",
+          `Orphaned CandidateDayTrip ${dt.day_trip_id} requires REASSIGN_STOP or REMOVE.`
+        );
+      }
+      if (dtDecision.action === "REMOVE") {
+        continue;
+      }
+      if (!dtDecision.target_stop_id || !survivingStopIds.has(dtDecision.target_stop_id)) {
+        throw new RouteDomainErrorTs(
+          "INVALID_DAY_TRIP_REASSIGN_TARGET",
+          `Invalid target_stop_id for ${dt.day_trip_id}.`
+        );
+      }
+      newDayTrips.push({ ...dt, base_stop_id: dtDecision.target_stop_id });
+      continue;
+    }
+    if (removedStopIds.has(dt.base_stop_id)) {
+      continue;
+    }
+    newDayTrips.push({
+      ...dt,
+      base_stop_id: mergedFromTo.get(dt.base_stop_id) ?? dt.base_stop_id,
+    });
+  }
+
+  const usedTransitIds = new Set(route.transits.map((t) => t.transit_id));
+  const rebuiltTransits: CandidateTransitDto[] = newPairs.map(([fromId, toId]) => {
+    const existing = oldByPair.get(pairKey(fromId, toId));
+    if (existing) {
+      return existing;
+    }
+    const reused = reusedBySlot.get(pairKey(fromId, toId));
+    if (reused) {
+      return {
+        ...reused,
+        from_stop_id: fromId,
+        to_stop_id: toId,
+      };
+    }
+    let cid = `ct-${fromId}-to-${toId}`;
+    let suffix = 1;
+    while (usedTransitIds.has(cid)) {
+      suffix += 1;
+      cid = `ct-${fromId}-to-${toId}-${suffix}`;
+    }
+    usedTransitIds.add(cid);
+    return {
+      transit_id: cid,
+      from_stop_id: fromId,
+      to_stop_id: toId,
+      status: "UNSPECIFIED",
+      estimated_minor: null,
+      estimated_duration_minutes: null,
+      overnight_kind: "NONE",
+      overnight_nights: 0,
+      included_in_main_ticket: false,
+    };
+  });
+
+  const rebuiltContexts: [number, string][] = [];
+  for (const [dayIdx, sid] of route.day_budget_contexts) {
+    const resolved = mergedFromTo.get(sid) ?? sid;
+    if (survivingStopIds.has(resolved)) {
+      rebuiltContexts.push([dayIdx, resolved]);
+    }
+  }
+
+  const updated: CandidateRouteDto = {
+    ...route,
+    route_revision: route.route_revision + 1,
+    main_stops: resultingStops,
+    transits: rebuiltTransits,
+    day_trips: newDayTrips,
+    day_budget_contexts: rebuiltContexts,
+    displaced_transits_needs_review: retainedDisplaced,
+  };
+  const postValidation = validateCandidateRouteTs(updated);
+  if (!postValidation.is_structurally_valid) {
+    throw new RouteDomainErrorTs(
+      postValidation.structural_errors[0] ?? "ROUTE_INVARIANT_VIOLATION",
+      `Post-apply invariant violation: ${postValidation.structural_errors.join(", ")}`
+    );
+  }
+  return updated;
+}
+
+/**
+ * Pure-TS Phase-2 optimistic structural apply for `TripPlan` (mirrors `apply_structure_change`
+ * in backend `itinerary/domain/structure.py` for offline optimistic SQLCipher overlay).
+ */
+export function applyStructureChangeTs(
+  plan: TripPlanDto,
+  command: StructureCommandDto,
+  preview: StructureImpactPreviewDto,
+  options: {
+    readonly decisions?: StructureChangeDecisionsDto;
+    readonly now_utc: string;
+    readonly current_rule_set_version?: string;
+  }
+): TripPlanDto {
+  const currentRsv = options.current_rule_set_version ?? ROUTE_RULE_SET_VERSION;
+  const decisions = options.decisions ?? {};
+
+  if (preview.base_plan_revision !== plan.plan_revision) {
+    throw new RouteDomainErrorTs(
+      "REPREVIEW_REQUIRED_STALE_REVISION",
+      `Preview revision ${preview.base_plan_revision} does not match plan revision ${plan.plan_revision}.`
+    );
+  }
+  if (preview.rule_set_version !== currentRsv) {
+    throw new RouteDomainErrorTs(
+      "REPREVIEW_REQUIRED_RULE_SET_UPGRADED",
+      `Rule set changed from ${preview.rule_set_version} to ${currentRsv}.`
+    );
+  }
+  if (Date.parse(options.now_utc) > Date.parse(preview.expires_at_utc)) {
+    throw new RouteDomainErrorTs(
+      "REPREVIEW_REQUIRED_TOKEN_EXPIRED",
+      "Trip plan structure preview token has expired."
+    );
+  }
+
+  const fresh = previewStructureChangeTs(plan, command, {
+    now_utc: options.now_utc,
+    rule_set_version: currentRsv,
+  });
+  if (
+    fresh.preview_input_hash !== preview.preview_input_hash ||
+    fresh.preview_token !== preview.preview_token
+  ) {
+    throw new RouteDomainErrorTs(
+      "REPREVIEW_REQUIRED_IMPACT_DRIFT",
+      "Recomputed plan preview hash/impact no longer matches supplied preview."
+    );
+  }
+  if (!fresh.can_proceed_with_decisions) {
+    throw new RouteDomainErrorTs(
+      fresh.blocking_reasons[0] ?? "STRUCTURE_CHANGE_BLOCKED",
+      `Trip plan structural command blocked: ${fresh.blocking_reasons.join(", ")}`
+    );
+  }
+  if (fresh.adjacent_merge_pairs.length > 0 && !decisions.confirm_adjacent_city_merge) {
+    throw new RouteDomainErrorTs(
+      "ADJACENT_CITY_MERGE_CONFIRMATION_REQUIRED",
+      "Operation produces adjacent same-city legs; explicit merge confirmation is required."
+    );
+  }
+  if (fresh.red_conflict_item_ids.length > 0 && !decisions.confirm_apply_with_red_conflicts) {
+    throw new RouteDomainErrorTs(
+      "RED_CONFLICT_CONFIRMATION_REQUIRED",
+      "Schedule proposal creates overlap with a HardBooking; explicit confirmation is required."
+    );
+  }
+
+  for (const hbId of [...fresh.affected_hard_booking_ids, ...fresh.affected_hard_booking_item_ids]) {
+    const act = lookupPairDecision(decisions.hard_booking_actions, hbId);
+    if (!act) {
+      throw new RouteDomainErrorTs(
+        "HARD_BOOKING_DECISION_REQUIRED",
+        `Affected HardBooking ${hbId} requires explicit disposition.`
+      );
+    }
+    if (act === "CANCEL_OPERATION") {
+      throw new RouteDomainErrorTs(
+        "OPERATION_CANCELLED_BY_USER",
+        `User cancelled structural change for HardBooking ${hbId}.`
+      );
+    }
+  }
+
+  const pairKey = (a: string, b: string): string => `${a}\u0000${b}`;
+  const reviewEntries: NeedsReviewEntryDto[] = [...(plan.needs_review ?? [])];
+  const wishlistPlaceIds: string[] = [...(plan.wishlist_place_ids ?? [])];
+  let newLegs: readonly TripLegDto[] = plan.legs;
+  let newTotalDays = plan.total_days;
+  let newDayTrips: readonly DayTripDestinationDto[] = plan.day_trips ?? [];
+  let newScheduleItems: readonly ScheduleItemRecordDto[] = plan.schedule_items ?? [];
+  let newBookings: readonly BookingRecordDto[] = plan.bookings ?? [];
+  let mergedFromTo = new Map<string, string>();
+  const removedLegIds = new Set<string>();
+
+  if (command.type === "InsertTripLeg") {
+    const strategy = command.duration_strategy ?? "EXTEND_TRIP";
+    const addedDays = command.added_days ?? 0;
+    const redistributed = command.redistributed_leg_nights ?? [];
+    newTotalDays = plan.total_days + (strategy === "EXTEND_TRIP" ? Math.max(0, addedDays) : 0);
+    const rawLegs = [
+      ...plan.legs.slice(0, command.insert_index),
+      command.new_leg,
+      ...plan.legs.slice(command.insert_index),
+    ];
+    newLegs = applyRedistributedNights(plan, rawLegs, strategy, redistributed).legs;
+  } else if (command.type === "RemoveTripLeg") {
+    removedLegIds.add(command.leg_id);
+    const remaining = plan.legs.filter((l) => l.leg_id !== command.leg_id);
+    const mergePlan = computeAdjacentLegMergePlan(remaining);
+    newLegs = mergePlan.merged;
+    mergedFromTo = new Map(mergePlan.mergedFromTo);
+    const survivingIds = new Set(newLegs.map((l) => l.leg_id));
+
+    const updatedDts: DayTripDestinationDto[] = [];
+    const promotedLegs: TripLegDto[] = [];
+    for (const dt of newDayTrips) {
+      if (dt.base_leg_id === command.leg_id) {
+        const dtDec = lookupPairDecision(decisions.day_trip_actions, dt.day_trip_id);
+        if (!dtDec) {
+          throw new RouteDomainErrorTs(
+            "ORPHAN_DAY_TRIP_DECISION_REQUIRED",
+            `Orphaned DayTrip ${dt.day_trip_id} requires an explicit decision.`
+          );
+        }
+        if (dtDec.action === "REASSIGN_LEG") {
+          if (!dtDec.target_leg_id || !survivingIds.has(dtDec.target_leg_id)) {
+            throw new RouteDomainErrorTs(
+              "INVALID_DAY_TRIP_REASSIGN_TARGET",
+              `Invalid target_leg_id for ${dt.day_trip_id}.`
+            );
+          }
+          updatedDts.push({ ...dt, base_leg_id: dtDec.target_leg_id, scheduled_day: null });
+        } else if (dtDec.action === "PROMOTE_TO_LEG") {
+          const newLegId = dtDec.promoted_leg_id ?? `leg-from-${dt.day_trip_id}`;
+          promotedLegs.push({
+            leg_id: newLegId,
+            city_code: dt.city_code,
+            country_code: dt.country_code,
+            timezone: dtDec.promoted_timezone ?? "UTC",
+            start_day: 1,
+            end_day: 1,
+            nights: 0,
+            estimated_minor: dt.estimated_minor ?? null,
+          });
+        } else if (dtDec.action === "MOVE_PLACES_TO_WISHLIST") {
+          wishlistPlaceIds.push(dt.day_trip_id);
+        }
+      } else {
+        updatedDts.push({
+          ...dt,
+          base_leg_id: mergedFromTo.get(dt.base_leg_id) ?? dt.base_leg_id,
+        });
+      }
+    }
+    if (promotedLegs.length > 0) {
+      newLegs = [...newLegs, ...promotedLegs];
+    }
+    newDayTrips = updatedDts;
+  } else if (command.type === "MoveTripLeg") {
+    const byId = new Map(plan.legs.map((l) => [l.leg_id, l]));
+    const reordered = command.new_leg_order.map((lid) => byId.get(lid)!);
+    const mergePlan = computeAdjacentLegMergePlan(reordered);
+    newLegs = mergePlan.merged;
+    mergedFromTo = new Map(mergePlan.mergedFromTo);
+    newDayTrips = newDayTrips.map((dt) => ({
+      ...dt,
+      base_leg_id: mergedFromTo.get(dt.base_leg_id) ?? dt.base_leg_id,
+    }));
+  } else if (command.type === "AddDayTrip") {
+    newDayTrips = [...newDayTrips, command.day_trip];
+  } else if (command.type === "ScheduleDayTrip") {
+    newDayTrips = newDayTrips.map((dt) =>
+      dt.day_trip_id === command.day_trip_id
+        ? {
+            ...dt,
+            scheduled_day: command.scheduled_day,
+            return_minute_of_day: command.return_minute_of_day,
+          }
+        : dt
+    );
+  } else if (command.type === "RemoveDayTrip") {
+    newDayTrips = newDayTrips.filter((dt) => dt.day_trip_id !== command.day_trip_id);
+    newScheduleItems = newScheduleItems.map((it) => {
+      if (it.day_trip_id !== command.day_trip_id) return it;
+      if (it.fixity === "HARD_BOOKING") {
+        reviewEntries.push({
+          entry_id: `nr-item-${it.item_id}`,
+          source_kind: "SCHEDULE_ITEM",
+          source_id: it.item_id,
+          reason: "DAY_TRIP_REMOVED",
+          original_target_id: command.day_trip_id,
+        });
+        return { ...it, status: "NEEDS_REVIEW" as const };
+      }
+      return { ...it, day_trip_id: null, day_index: null, status: "UNSCHEDULED" as const };
+    });
+  } else if (command.type === "PromoteDayTripToTripLeg") {
+    const dt = newDayTrips.find((d) => d.day_trip_id === command.day_trip_id)!;
+    const splitBaseLeg = command.split_base_leg ?? true;
+    const strategy = command.duration_strategy ?? "EXTEND_TRIP";
+    const addedDays = command.added_days ?? 0;
+    const redistributed = command.redistributed_leg_nights ?? [];
+    const added = strategy === "EXTEND_TRIP" ? Math.max(0, addedDays) : 0;
+    newTotalDays = plan.total_days + added;
+    const baseIdx = plan.legs.findIndex((l) => l.leg_id === dt.base_leg_id);
+    const baseLeg = plan.legs[baseIdx]!;
+    const retId = command.return_leg_id ?? `${baseLeg.leg_id}-return`;
+    const splitDay = dt.scheduled_day ?? baseLeg.start_day;
+    let rawPromoted: TripLegDto[];
+    if (splitBaseLeg) {
+      const firstNights = Math.min(baseLeg.nights, Math.max(0, splitDay - baseLeg.start_day));
+      const remAfter = baseLeg.nights - firstNights;
+      const secondNights = Math.min(
+        remAfter,
+        Math.max(0, remAfter - Math.max(0, command.nights) + added)
+      );
+      const firstPart: TripLegDto = { ...baseLeg, end_day: splitDay, nights: firstNights };
+      const promoLeg: TripLegDto = {
+        leg_id: command.new_leg_id,
+        city_code: dt.city_code,
+        country_code: dt.country_code,
+        timezone: command.new_leg_timezone,
+        start_day: splitDay,
+        end_day: splitDay + Math.max(0, command.nights),
+        nights: command.nights,
+        estimated_minor: dt.estimated_minor ?? null,
+      };
+      const secondPart: TripLegDto = {
+        ...baseLeg,
+        leg_id: retId,
+        start_day: promoLeg.end_day,
+        end_day: promoLeg.end_day + secondNights,
+        nights: secondNights,
+      };
+      rawPromoted = [
+        ...plan.legs.slice(0, baseIdx),
+        firstPart,
+        promoLeg,
+        secondPart,
+        ...plan.legs.slice(baseIdx + 1),
+      ];
+    } else {
+      const promoLeg: TripLegDto = {
+        leg_id: command.new_leg_id,
+        city_code: dt.city_code,
+        country_code: dt.country_code,
+        timezone: command.new_leg_timezone,
+        start_day: baseLeg.end_day,
+        end_day: baseLeg.end_day + Math.max(0, command.nights),
+        nights: command.nights,
+        estimated_minor: dt.estimated_minor ?? null,
+      };
+      rawPromoted = [
+        ...plan.legs.slice(0, baseIdx + 1),
+        promoLeg,
+        ...plan.legs.slice(baseIdx + 1),
+      ];
+    }
+    newLegs = applyRedistributedNights(plan, rawPromoted, strategy, redistributed).legs;
+    newDayTrips = newDayTrips.filter((d) => d.day_trip_id !== command.day_trip_id);
+    newScheduleItems = newScheduleItems.map((it) =>
+      it.day_trip_id === command.day_trip_id
+        ? { ...it, leg_id: command.new_leg_id, day_trip_id: null }
+        : it
+    );
+  } else if (command.type === "ApplyScheduleProposal") {
+    const byItemId = new Map(command.proposals.map((p) => [p.item_id, p]));
+    newScheduleItems = newScheduleItems.map((it) => {
+      const prop = byItemId.get(it.item_id);
+      if (!prop) return it;
+      return {
+        ...it,
+        day_index: prop.new_day_index,
+        start_minute: prop.new_start_minute,
+        end_minute: prop.new_end_minute,
+        status: "SCHEDULED" as const,
+      };
+    });
+  } else if (command.type === "FullDaySwap") {
+    const hasPinned = newScheduleItems.some(
+      (it) =>
+        it.leg_id === command.leg_id &&
+        it.fixity === "PINNED" &&
+        (it.day_index === command.day_a || it.day_index === command.day_b)
+    );
+    if (hasPinned && !decisions.confirm_pinned_swap) {
+      throw new RouteDomainErrorTs(
+        "PINNED_SWAP_CONFIRMATION_REQUIRED",
+        "FullDaySwap moves PINNED items; explicit confirmation is required."
+      );
+    }
+    newScheduleItems = newScheduleItems.map((it) => {
+      if (it.leg_id !== command.leg_id || it.fixity === "HARD_BOOKING") {
+        return it;
+      }
+      if (it.day_index === command.day_a) return { ...it, day_index: command.day_b };
+      if (it.day_index === command.day_b) return { ...it, day_index: command.day_a };
+      return it;
+    });
+  }
+
+  // Rebuild N-1 InterLegTransits honoring broken transit decisions (REUSE / KEEP_IN_NEEDS_REVIEW / DISCARD)
+  const oldByPair = new Map(
+    plan.inter_leg_transits.map((t) => [pairKey(t.from_leg_id, t.to_leg_id), t])
+  );
+  const oldLegById = new Map(plan.legs.map((l) => [l.leg_id, l]));
+  const usedTransitIds = new Set<string>();
+  const existingTransitIds = new Set(plan.inter_leg_transits.map((t) => t.transit_id));
+  const newlyCreatedIndices = new Set<number>();
+  const rebuiltTransits: InterLegTransitDto[] = [];
+
+  for (let i = 0; i < newLegs.length - 1; i += 1) {
+    const f = newLegs[i]!.leg_id;
+    const t = newLegs[i + 1]!.leg_id;
+    const existing = oldByPair.get(pairKey(f, t));
+    if (existing) {
+      rebuiltTransits.push(existing);
+      usedTransitIds.add(existing.transit_id);
+    } else {
+      let tid = `ilt-${f}-to-${t}`;
+      let counter = 1;
+      while (existingTransitIds.has(tid)) {
+        counter += 1;
+        tid = `ilt-${f}-to-${t}-${counter}`;
+      }
+      existingTransitIds.add(tid);
+      newlyCreatedIndices.add(i);
+      rebuiltTransits.push({
+        transit_id: tid,
+        from_leg_id: f,
+        to_leg_id: t,
+        status: "UNSPECIFIED",
+        overnight_kind: "NONE",
+        overnight_nights: 0,
+        departure_day: null,
+      });
+    }
+  }
+
+  const claimedReuseIndices = new Set<number>();
+  for (const oldTr of plan.inter_leg_transits) {
+    if (!usedTransitIds.has(oldTr.transit_id) && transitHasUserData(oldTr)) {
+      const act = lookupPairDecision(decisions.transit_data_actions, oldTr.transit_id);
+      if (!act) {
+        throw new RouteDomainErrorTs(
+          "TRANSIT_DECISION_REQUIRED",
+          `Broken transit ${oldTr.transit_id} with user data requires a decision.`
+        );
+      }
+      if (act === "KEEP_IN_NEEDS_REVIEW") {
+        reviewEntries.push({
+          entry_id: `nr-transit-${oldTr.transit_id}`,
+          source_kind: "TRANSIT",
+          source_id: oldTr.transit_id,
+          reason: "STRUCTURAL_ROUTE_CHANGE",
+          original_target_id: `${oldTr.from_leg_id}->${oldTr.to_leg_id}`,
+        });
+      } else if (act === "REUSE") {
+        const oldFrom = oldLegById.get(oldTr.from_leg_id);
+        const oldTo = oldLegById.get(oldTr.to_leg_id);
+        let matchedIdx: number | null = null;
+        if (oldFrom && oldTo) {
+          for (const idx of Array.from(newlyCreatedIndices).sort((a, b) => a - b)) {
+            if (claimedReuseIndices.has(idx)) continue;
+            const nf = newLegs[idx]!;
+            const nt = newLegs[idx + 1]!;
+            if (
+              normCode(oldFrom.city_code) === normCode(nf.city_code) &&
+              normCode(oldTo.city_code) === normCode(nt.city_code) &&
+              optionsSegmentsCompatible(oldTr.options, normCode(nf.city_code), normCode(nt.city_code))
+            ) {
+              matchedIdx = idx;
+              break;
+            }
+          }
+        }
+        if (matchedIdx === null) {
+          throw new RouteDomainErrorTs(
+            "INCOMPATIBLE_TRANSIT_REUSE",
+            `Broken transit ${oldTr.transit_id} has no compatible reuse slot.`
+          );
+        }
+        claimedReuseIndices.add(matchedIdx);
+        const slot = rebuiltTransits[matchedIdx]!;
+        rebuiltTransits[matchedIdx] = {
+          ...slot,
+          status: oldTr.status,
+          options: oldTr.options,
+          selected_option_id: oldTr.selected_option_id,
+          overnight_kind: oldTr.overnight_kind,
+          overnight_nights: oldTr.overnight_nights,
+          estimated_minor: oldTr.estimated_minor,
+          estimated_duration_minutes: oldTr.estimated_duration_minutes,
+          included_in_main_ticket: oldTr.included_in_main_ticket,
+        };
+      }
+    }
+  }
+
+  // Recalculate leg timeline dates monotonically
+  const timeline = tryRecalculateLegTimeline(
+    newLegs,
+    newTotalDays,
+    rebuiltTransits,
+    newLegs[0]?.start_day ?? 1
+  );
+  if (timeline.error !== null || timeline.legs === null) {
+    throw new RouteDomainErrorTs(
+      timeline.error ?? "INSUFFICIENT_TRIP_DURATION",
+      `Unable to allocate leg timeline: ${timeline.error ?? "unknown"}`
+    );
+  }
+  const finalLegs = timeline.legs;
+  const finalLegById = new Map(finalLegs.map((l) => [l.leg_id, l]));
+
+  // Synchronize transit departure days
+  const finalTransits: InterLegTransitDto[] = rebuiltTransits.map((tr, idx) => {
+    const fLeg = finalLegs[idx]!;
+    const tLeg = finalLegs[idx + 1]!;
+    if (Boolean(tr.started)) return tr;
+    if (newlyCreatedIndices.has(idx)) {
+      const maxDep = Math.min(fLeg.end_day, tLeg.start_day - tr.overnight_nights);
+      return { ...tr, departure_day: maxDep };
+    }
+    const syncedDep = computePreservedTransitDepartureDay(
+      tr,
+      oldLegById.get(tr.from_leg_id),
+      fLeg,
+      tLeg
+    );
+    return syncedDep !== tr.departure_day ? { ...tr, departure_day: syncedDep } : tr;
+  });
+
+  // Update schedule items & bookings for removed/merged/out-of-window legs
+  const affectedHardSet = new Set(fresh.affected_hard_booking_ids);
+  newBookings = newBookings.map((bk) => {
+    if (!affectedHardSet.has(bk.booking_id)) {
+      return bk;
+    }
+    const act = lookupPairDecision(decisions.hard_booking_actions, bk.booking_id);
+    if (act === "MOVE_TO_NEEDS_REVIEW") {
+      reviewEntries.push({
+        entry_id: `nr-booking-${bk.booking_id}`,
+        source_kind: "BOOKING",
+        source_id: bk.booking_id,
+        reason: "STRUCTURAL_ROUTE_CHANGE",
+        original_target_id: bk.target_id,
+      });
+      return { ...bk, status: "NEEDS_REVIEW" as const };
+    }
+    return bk;
+  });
+
+  newScheduleItems = newScheduleItems.map((it) => {
+    if (it.leg_id !== null && removedLegIds.has(it.leg_id)) {
+      if (it.fixity === "HARD_BOOKING") {
+        reviewEntries.push({
+          entry_id: `nr-item-${it.item_id}`,
+          source_kind: "SCHEDULE_ITEM",
+          source_id: it.item_id,
+          reason: "LEG_REMOVED",
+          original_target_id: it.leg_id,
+        });
+        return { ...it, status: "NEEDS_REVIEW" as const };
+      }
+      return { ...it, leg_id: null, day_index: null, status: "UNSCHEDULED" as const };
+    }
+    if (it.leg_id !== null && mergedFromTo.has(it.leg_id)) {
+      const mergedLegId = mergedFromTo.get(it.leg_id)!;
+      const targetLeg = finalLegById.get(mergedLegId);
+      if (
+        targetLeg &&
+        it.day_index !== null &&
+        !(targetLeg.start_day <= it.day_index && it.day_index <= targetLeg.end_day)
+      ) {
+        if (it.fixity === "HARD_BOOKING") {
+          return { ...it, leg_id: mergedLegId, status: "NEEDS_REVIEW" as const };
+        }
+        return { ...it, leg_id: mergedLegId, day_index: null, status: "UNSCHEDULED" as const };
+      }
+      return { ...it, leg_id: mergedLegId };
+    }
+    return it;
+  });
+
+  const finalBoundaries = buildBoundaryTransitsTs(
+    finalLegs,
+    plan.start_boundary,
+    plan.end_boundary,
+    plan.boundary_transits
+  );
+
+  return {
+    ...plan,
+    plan_revision: plan.plan_revision + 1,
+    total_days: newTotalDays,
+    legs: finalLegs,
+    inter_leg_transits: finalTransits,
+    boundary_transits: finalBoundaries,
+    day_trips: newDayTrips,
+    bookings: newBookings,
+    schedule_items: newScheduleItems,
+    needs_review: reviewEntries,
+    wishlist_place_ids: sortedUnique(wishlistPlaceIds),
   };
 }

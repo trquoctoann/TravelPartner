@@ -368,6 +368,7 @@ interface HarnessOptions {
   readonly authFetch?: typeof fetch;
   readonly maxPullPages?: number;
   readonly pullPageLimit?: number;
+  readonly protocolVersion?: number;
   readonly onScopeRevokedHook?: (scopeId: string) => Promise<void> | void;
 }
 
@@ -498,6 +499,7 @@ async function createB4Harness(opts: HarnessOptions) {
     authSessionManager,
     store,
     deviceId: async () => (await tokenStore.getDeviceId()) ?? "device-alpha-2",
+    protocolVersion: opts.protocolVersion ?? 1,
     maxPullPages: opts.maxPullPages,
     pullPageLimit: opts.pullPageLimit,
     nowMs: () => nowMs,
@@ -1451,6 +1453,7 @@ describe("R1.0-B4 SyncCoordinator & AuthSessionManager integration/fault suite",
         authSessionManager: hA.authSessionManager,
         store: hA.getStore(),
         deviceId: "device-alpha-2",
+        protocolVersion: 1,
         nowMs: () => nowMs,
       });
       const synced = await freshCoordinator.syncOnce();

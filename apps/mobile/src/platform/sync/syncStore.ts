@@ -1,47 +1,122 @@
 /**
- * Production encrypted per-account local SQLite sync store (plan v1.5 §5.2–§5.3).
+ * Production encrypted per-account local SQLite sync store (R1.0 + R1.1-B5 Sync v2).
  *
- * Separates authoritative server state (`server_trips`, `account_profile`, `entitlement_scopes`)
- * from device-local `pending_operations` and non-lossy `sync_conflicts`, enforcing:
- * - Atomic `ACK-before-pull` and `pull-before-ACK` (`origin_operation_id`) reconciliation
- * - Dependent per-entity `base_version` rebasing
- * - Cryptographic-erasure-ready scope lock & purge (`entitlement_scopes.key_locked = 1`)
- * - Staging-table snapshot swap after RFC 8785 JCS SHA-256 checksum verification
+ * Separates authoritative server state (`server_trips`, `server_candidate_routes`,
+ * `server_trip_plans`, `server_trip_budgets`, `server_places`, `server_wishlist_items`,
+ * `account_profile`, `entitlement_scopes`) from device-local `pending_operations`,
+ * `local_structure_preimages`, and non-lossy `sync_conflicts`, enforcing:
+ * - Atomic, crash-safe `LOCAL_ACCOUNT_SCHEMA_VERSION` `1 -> 2` migration preserving all pre-existing
+ *   R1.0 `pending_operations` with `sync_protocol_version = 1` and flagging mandatory `v2` snapshot
+ *   resync (`protocol_upgrade_resync_required = "1"`)
+ * - Multi-entity `affected_entities` ACK-before-pull & pull-before-ACK (`origin_operation_id`)
+ *   reconciliation with exact per-`(entity_type, entity_id)` `committed_version` rebasing
+ * - Per-trip FIFO barriers for multi-entity/structural commands alongside per-entity FIFO ordering
+ * - Cryptographic-erasure-ready scope lock & purge across all trip-scoped tables
+ * - Staging-table atomic snapshot swap after RFC 8785 JCS SHA-256 verification (v1 & v2)
+ * - Offline structural preview, optimistic local apply with pre-images, and `409 REPREVIEW_REQUIRED`
+ *   draft preservation with explicit Re-apply and Discard resolution
  * - Blocking badge precedence (`Conflict` > `Sync failed` > `Pending sync` > `Synced`)
  */
 
+import { ROUTE_RULE_SET_VERSION, type TripState } from "../../domain/route";
 import type {
   AccountProfileResponseDto,
+  AffectedEntityAckResponseDto,
   BootstrapAccountResponseDto,
   EntitlementEventResponseDto,
+  ServerBundleDto,
   SyncChangeResponseDto,
+  SyncCommandPayloadDto,
+  SyncEntityType,
   SyncSnapshotResponseDto,
   SyncTripCommandPayloadDto,
   TripResponseDto,
 } from "../api/errors";
+import { isSyncEntityType, isTripPayload } from "../api/errors";
 import type { EncryptedSqliteAdapter } from "../database/sqlite";
 import {
   compareCursor,
-  computeSnapshotChecksum,
+  computeSnapshotChecksumForSnapshot,
+  extractTripIdFromScopeId,
+  isNonZeroBareV1Cursor,
+  isValidBareCursor,
   isValidCursor,
   SyncChecksumError,
   tripScopeId,
   ZERO_CURSOR,
+  ZERO_CURSOR_V2,
 } from "./cursor";
+import {
+  evaluateOfflineCandidateRouteStructureChange,
+  evaluateOfflineTripPlanStructureChange,
+  type OfflineCandidateStructureResult,
+  type OfflineTripPlanStructureResult,
+} from "./offlineStructure";
 
-export const LOCAL_ACCOUNT_SCHEMA_VERSION = 1;
+export const LOCAL_ACCOUNT_SCHEMA_VERSION = 2;
 export const DEFAULT_CURRENCY_REGISTRY_VERSION = "iso4217-subset/v1";
 
+export const ALL_SYNC_COMMAND_TYPES = [
+  "trip.create",
+  "trip.update",
+  "trip.delete",
+  "route.create",
+  "route.update_meta",
+  "route.set_anchor",
+  "route.stop.update_details",
+  "route.transit.upsert",
+  "route.day_trip.upsert",
+  "route.cost_line.upsert",
+  "route.cost_line.remove",
+  "route.structure.apply",
+  "route.delete",
+  "trip.finalize_route",
+  "trip.start_known_route",
+  "trip.return_to_exploring",
+  "plan.structure.apply",
+  "plan.dates.materialize",
+  "plan.transit.select_option",
+  "plan.boundary_transit.set",
+  "budget.confirm_initial_baseline",
+  "budget.estimate.upsert",
+  "place.create_manual",
+  "wishlist.upsert",
+  "wishlist.remove",
+  "wishlist.override_hours",
+] as const;
+
 export type SyncBadge = "Pending sync" | "Synced" | "Conflict" | "Sync failed";
-export type SyncCommandType = "trip.create" | "trip.update" | "trip.delete";
+export type SyncCommandType = (typeof ALL_SYNC_COMMAND_TYPES)[number];
 export type PendingOpStatus = "PENDING" | "CONFLICT" | "FAILED_TERMINAL";
 export type ConflictResolutionStatus = "OPEN" | "RESOLVED" | "DISCARDED";
+export type ConflictKind = "VERSION_CONFLICT" | "REPREVIEW_REQUIRED";
 export type SyncAuthState =
   | "AUTHENTICATED"
   | "REAUTH_REQUIRED"
   | "LOCKED_REAUTH_REQUIRED"
   | "OFFLINE";
 export type SyncProtocolState = "OK" | "UPGRADE_REQUIRED";
+
+const TRIP_FIFO_BARRIER_COMMANDS: ReadonlySet<SyncCommandType> = new Set<SyncCommandType>([
+  "trip.create",
+  "trip.delete",
+  "trip.finalize_route",
+  "trip.start_known_route",
+  "trip.return_to_exploring",
+  "plan.structure.apply",
+  "plan.dates.materialize",
+  "plan.transit.select_option",
+]);
+
+const STRUCTURAL_HASH_BOUND_COMMANDS: ReadonlySet<SyncCommandType> = new Set<SyncCommandType>([
+  "route.structure.apply",
+  "plan.structure.apply",
+  "plan.dates.materialize",
+]);
+
+const COMMAND_TYPE_CHECK_SQL = ALL_SYNC_COMMAND_TYPES.map((c) => `'${c}'`).join(", ");
+const ENTITY_TYPE_CHECK_SQL =
+  "'trip', 'candidate_route', 'trip_plan', 'trip_budget', 'place', 'wishlist_item'";
 
 export interface LocalAccountProfile {
   readonly accountId: string;
@@ -79,12 +154,27 @@ export interface VisibleTripView {
   readonly pendingCount: number;
 }
 
+export interface VisibleEntityOverlay<T = Record<string, unknown>> {
+  readonly id: string;
+  readonly scopeId: string | null;
+  readonly entityType: SyncEntityType;
+  readonly version: number;
+  readonly data: T;
+  readonly hasOptimisticStructuralOverlay: boolean;
+  readonly syncBadge: SyncBadge;
+  readonly hasConflict: boolean;
+  readonly hasTerminalFailure: boolean;
+  readonly pendingCount: number;
+}
+
 export interface PendingOperationRecord {
   readonly seq: number;
   readonly operationId: string;
+  readonly entityType: SyncEntityType;
   readonly entityId: string;
   readonly scopeId: string;
   readonly commandType: SyncCommandType;
+  readonly syncProtocolVersion: number;
   readonly baseVersion: number | null;
   readonly payloadJson: string;
   readonly clientCreatedAt: string;
@@ -97,12 +187,33 @@ export interface PendingOperationRecord {
 export interface SyncConflictRecord {
   readonly id: number;
   readonly operationId: string;
+  readonly conflictKind: ConflictKind;
+  readonly entityType: SyncEntityType;
   readonly entityId: string;
   readonly scopeId: string;
-  readonly localDraft: SyncTripCommandPayloadDto;
+  readonly localDraft: SyncCommandPayloadDto;
+  readonly rawLocalDraft: Readonly<Record<string, unknown>>;
   readonly serverSnapshot: TripResponseDto | null;
+  readonly rawServerSnapshot: Readonly<Record<string, unknown>> | null;
+  readonly serverBundle: ServerBundleDto | null;
+  readonly impactPreview: Readonly<Record<string, unknown>> | null;
+  readonly ruleSetVersion: string | null;
+  readonly blockingReasons: readonly string[];
   readonly serverVersion: number | null;
   readonly resolutionStatus: ConflictResolutionStatus;
+  readonly createdAt: string;
+}
+
+export interface StructurePreimageRecord {
+  readonly operationId: string;
+  readonly entityType: "candidate_route" | "trip_plan";
+  readonly entityId: string;
+  readonly scopeId: string;
+  readonly baseRevision: number;
+  readonly ruleSetVersion: string;
+  readonly previewInputHash: string;
+  readonly preImage: Readonly<Record<string, unknown>>;
+  readonly optimisticImage: Readonly<Record<string, unknown>>;
   readonly createdAt: string;
 }
 
@@ -120,7 +231,179 @@ export interface SyncBackoffState {
   readonly nextRetryAtMs: number | null;
 }
 
-const LOCAL_SYNC_SCHEMA_DDL = `
+export interface SyncProtocolMetadata {
+  readonly syncedProtocolVersion: number;
+  readonly protocolUpgradeResyncRequired: boolean;
+  readonly cursor: string;
+  readonly controlCursor: string;
+}
+
+const R1_1_CACHE_AND_PREIMAGE_DDL = `
+CREATE TABLE IF NOT EXISTS server_candidate_routes (
+  id TEXT PRIMARY KEY NOT NULL,
+  trip_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  is_anchor INTEGER NOT NULL DEFAULT 0 CHECK (is_anchor IN (0, 1)),
+  version INTEGER NOT NULL CHECK (version >= 1),
+  deleted_at TEXT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_server_candidate_routes_trip
+  ON server_candidate_routes (trip_id, id);
+
+CREATE TABLE IF NOT EXISTS staging_snapshot_candidate_routes (
+  id TEXT PRIMARY KEY NOT NULL,
+  trip_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  title TEXT NOT NULL DEFAULT '',
+  is_anchor INTEGER NOT NULL DEFAULT 0 CHECK (is_anchor IN (0, 1)),
+  version INTEGER NOT NULL CHECK (version >= 1),
+  deleted_at TEXT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS server_trip_plans (
+  id TEXT PRIMARY KEY NOT NULL,
+  trip_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  plan_revision INTEGER NOT NULL CHECK (plan_revision >= 1),
+  rule_set_version TEXT NOT NULL DEFAULT 'route-rules/v1',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_server_trip_plans_trip
+  ON server_trip_plans (trip_id);
+
+CREATE TABLE IF NOT EXISTS staging_snapshot_trip_plans (
+  id TEXT PRIMARY KEY NOT NULL,
+  trip_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  plan_revision INTEGER NOT NULL CHECK (plan_revision >= 1),
+  rule_set_version TEXT NOT NULL DEFAULT 'route-rules/v1',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS server_trip_budgets (
+  id TEXT PRIMARY KEY NOT NULL,
+  trip_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  initial_target_budget_status TEXT NOT NULL DEFAULT 'UNSET',
+  forecast_revision INTEGER NOT NULL DEFAULT 1,
+  version INTEGER NOT NULL CHECK (version >= 1),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_server_trip_budgets_trip
+  ON server_trip_budgets (trip_id);
+
+CREATE TABLE IF NOT EXISTS staging_snapshot_trip_budgets (
+  id TEXT PRIMARY KEY NOT NULL,
+  trip_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  initial_target_budget_status TEXT NOT NULL DEFAULT 'UNSET',
+  forecast_revision INTEGER NOT NULL DEFAULT 1,
+  version INTEGER NOT NULL CHECK (version >= 1),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS server_places (
+  id TEXT PRIMARY KEY NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '',
+  normalized_name TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  city_key TEXT NOT NULL DEFAULT '',
+  country_code TEXT NOT NULL DEFAULT '',
+  source_type TEXT NOT NULL DEFAULT 'MANUAL_USER',
+  is_verified INTEGER NOT NULL DEFAULT 0 CHECK (is_verified IN (0, 1)),
+  version INTEGER NOT NULL CHECK (version >= 1),
+  deleted_at TEXT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_server_places_city_key
+  ON server_places (city_key, id);
+
+CREATE TABLE IF NOT EXISTS staging_snapshot_places (
+  id TEXT PRIMARY KEY NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '',
+  normalized_name TEXT NOT NULL DEFAULT '',
+  city TEXT NOT NULL DEFAULT '',
+  city_key TEXT NOT NULL DEFAULT '',
+  country_code TEXT NOT NULL DEFAULT '',
+  source_type TEXT NOT NULL DEFAULT 'MANUAL_USER',
+  is_verified INTEGER NOT NULL DEFAULT 0 CHECK (is_verified IN (0, 1)),
+  version INTEGER NOT NULL CHECK (version >= 1),
+  deleted_at TEXT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS server_wishlist_items (
+  id TEXT PRIMARY KEY NOT NULL,
+  trip_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  place_id TEXT NULL,
+  city_key TEXT NOT NULL DEFAULT '',
+  priority TEXT NOT NULL DEFAULT 'BACKUP',
+  version INTEGER NOT NULL CHECK (version >= 1),
+  deleted_at TEXT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_server_wishlist_trip_city
+  ON server_wishlist_items (trip_id, city_key, id);
+
+CREATE TABLE IF NOT EXISTS staging_snapshot_wishlist_items (
+  id TEXT PRIMARY KEY NOT NULL,
+  trip_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  place_id TEXT NULL,
+  city_key TEXT NOT NULL DEFAULT '',
+  priority TEXT NOT NULL DEFAULT 'BACKUP',
+  version INTEGER NOT NULL CHECK (version >= 1),
+  deleted_at TEXT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS local_structure_preimages (
+  operation_id TEXT PRIMARY KEY NOT NULL,
+  entity_type TEXT NOT NULL CHECK (entity_type IN ('candidate_route', 'trip_plan')),
+  entity_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  base_revision INTEGER NOT NULL CHECK (base_revision >= 1),
+  rule_set_version TEXT NOT NULL,
+  preview_input_hash TEXT NOT NULL,
+  pre_image_json TEXT NOT NULL,
+  optimistic_image_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_local_preimages_entity
+  ON local_structure_preimages (entity_type, entity_id);
+`;
+
+const LOCAL_SYNC_SCHEMA_V2_DDL = `
 CREATE TABLE IF NOT EXISTS account_profile (
   account_id TEXT PRIMARY KEY NOT NULL,
   display_name TEXT NOT NULL,
@@ -168,37 +451,10 @@ CREATE TABLE IF NOT EXISTS server_trips (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS pending_operations (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  operation_id TEXT NOT NULL UNIQUE,
-  entity_id TEXT NOT NULL,
-  scope_id TEXT NOT NULL,
-  command_type TEXT NOT NULL CHECK (command_type IN ('trip.create', 'trip.update', 'trip.delete')),
-  base_version INTEGER NULL,
-  payload_json TEXT NOT NULL,
-  client_created_at TEXT NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('PENDING', 'CONFLICT', 'FAILED_TERMINAL')),
-  error_code TEXT NULL,
-  error_detail TEXT NULL,
-  retry_count INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS sync_conflicts (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  operation_id TEXT NOT NULL UNIQUE,
-  entity_id TEXT NOT NULL,
-  scope_id TEXT NOT NULL,
-  local_draft_json TEXT NOT NULL,
-  server_snapshot_json TEXT NULL,
-  server_version INTEGER NULL,
-  resolution_status TEXT NOT NULL DEFAULT 'OPEN' CHECK (resolution_status IN ('OPEN', 'RESOLVED', 'DISCARDED')),
-  created_at TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS staging_snapshot_trips (
   id TEXT PRIMARY KEY NOT NULL,
   scope_id TEXT NOT NULL,
-  mode TEXT NOT NULL DEFAULT 'SOLO',
+  mode TEXT NOT NULL DEFAULT 'SOLO' CHECK (mode = 'SOLO'),
   status TEXT NOT NULL DEFAULT 'EXPLORING',
   title TEXT NOT NULL,
   destination_summary TEXT NOT NULL,
@@ -216,76 +472,259 @@ CREATE TABLE IF NOT EXISTS staging_snapshot_trips (
   updated_at TEXT NOT NULL
 );
 
-PRAGMA user_version = ${LOCAL_ACCOUNT_SCHEMA_VERSION};
+CREATE TABLE IF NOT EXISTS pending_operations (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  operation_id TEXT NOT NULL UNIQUE,
+  entity_type TEXT NOT NULL DEFAULT 'trip' CHECK (entity_type IN (${ENTITY_TYPE_CHECK_SQL})),
+  entity_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  command_type TEXT NOT NULL CHECK (command_type IN (${COMMAND_TYPE_CHECK_SQL})),
+  sync_protocol_version INTEGER NOT NULL DEFAULT 1 CHECK (sync_protocol_version IN (1, 2)),
+  base_version INTEGER NULL,
+  payload_json TEXT NOT NULL,
+  client_created_at TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('PENDING', 'CONFLICT', 'FAILED_TERMINAL')),
+  error_code TEXT NULL,
+  error_detail TEXT NULL,
+  retry_count INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_pending_ops_entity_seq
+  ON pending_operations (entity_type, entity_id, seq);
+
+CREATE INDEX IF NOT EXISTS idx_pending_ops_scope_seq
+  ON pending_operations (scope_id, seq);
+
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  operation_id TEXT NOT NULL UNIQUE,
+  conflict_kind TEXT NOT NULL DEFAULT 'VERSION_CONFLICT' CHECK (conflict_kind IN ('VERSION_CONFLICT', 'REPREVIEW_REQUIRED')),
+  entity_type TEXT NOT NULL DEFAULT 'trip' CHECK (entity_type IN (${ENTITY_TYPE_CHECK_SQL})),
+  entity_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  local_draft_json TEXT NOT NULL,
+  server_snapshot_json TEXT NULL,
+  server_bundle_json TEXT NULL,
+  impact_preview_json TEXT NULL,
+  rule_set_version TEXT NULL,
+  blocking_reasons_json TEXT NULL,
+  server_version INTEGER NULL,
+  resolution_status TEXT NOT NULL DEFAULT 'OPEN' CHECK (resolution_status IN ('OPEN', 'RESOLVED', 'DISCARDED')),
+  created_at TEXT NOT NULL
+);
+
+${R1_1_CACHE_AND_PREIMAGE_DDL}
 `;
 
-interface RawAccountProfileRow {
-  account_id: string;
-  display_name: string;
-  preferred_locale: string;
-  preferred_currency: string;
-  home_timezone: string;
-  session_epoch: number;
-  current_session_id: string;
-  version: number;
-  updated_at: string;
+const MIGRATE_V1_TO_V2_DDL = `
+CREATE TABLE pending_operations_v2 (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  operation_id TEXT NOT NULL UNIQUE,
+  entity_type TEXT NOT NULL DEFAULT 'trip' CHECK (entity_type IN (${ENTITY_TYPE_CHECK_SQL})),
+  entity_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  command_type TEXT NOT NULL CHECK (command_type IN (${COMMAND_TYPE_CHECK_SQL})),
+  sync_protocol_version INTEGER NOT NULL DEFAULT 1 CHECK (sync_protocol_version IN (1, 2)),
+  base_version INTEGER NULL,
+  payload_json TEXT NOT NULL,
+  client_created_at TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('PENDING', 'CONFLICT', 'FAILED_TERMINAL')),
+  error_code TEXT NULL,
+  error_detail TEXT NULL,
+  retry_count INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT INTO pending_operations_v2 (
+  seq, operation_id, entity_type, entity_id, scope_id, command_type,
+  sync_protocol_version, base_version, payload_json, client_created_at,
+  status, error_code, error_detail, retry_count
+)
+SELECT
+  seq, operation_id, 'trip', entity_id, scope_id, command_type,
+  1, base_version, payload_json, client_created_at,
+  status, error_code, error_detail, retry_count
+FROM pending_operations;
+
+DROP TABLE pending_operations;
+ALTER TABLE pending_operations_v2 RENAME TO pending_operations;
+
+CREATE INDEX IF NOT EXISTS idx_pending_ops_entity_seq
+  ON pending_operations (entity_type, entity_id, seq);
+
+CREATE INDEX IF NOT EXISTS idx_pending_ops_scope_seq
+  ON pending_operations (scope_id, seq);
+
+CREATE TABLE sync_conflicts_v2 (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  operation_id TEXT NOT NULL UNIQUE,
+  conflict_kind TEXT NOT NULL DEFAULT 'VERSION_CONFLICT' CHECK (conflict_kind IN ('VERSION_CONFLICT', 'REPREVIEW_REQUIRED')),
+  entity_type TEXT NOT NULL DEFAULT 'trip' CHECK (entity_type IN (${ENTITY_TYPE_CHECK_SQL})),
+  entity_id TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  local_draft_json TEXT NOT NULL,
+  server_snapshot_json TEXT NULL,
+  server_bundle_json TEXT NULL,
+  impact_preview_json TEXT NULL,
+  rule_set_version TEXT NULL,
+  blocking_reasons_json TEXT NULL,
+  server_version INTEGER NULL,
+  resolution_status TEXT NOT NULL DEFAULT 'OPEN' CHECK (resolution_status IN ('OPEN', 'RESOLVED', 'DISCARDED')),
+  created_at TEXT NOT NULL
+);
+
+INSERT INTO sync_conflicts_v2 (
+  id, operation_id, conflict_kind, entity_type, entity_id, scope_id,
+  local_draft_json, server_snapshot_json, server_bundle_json, impact_preview_json,
+  rule_set_version, blocking_reasons_json, server_version, resolution_status, created_at
+)
+SELECT
+  id, operation_id, 'VERSION_CONFLICT', 'trip', entity_id, scope_id,
+  local_draft_json, server_snapshot_json, NULL, NULL,
+  NULL, NULL, server_version, resolution_status, created_at
+FROM sync_conflicts;
+
+DROP TABLE sync_conflicts;
+ALTER TABLE sync_conflicts_v2 RENAME TO sync_conflicts;
+
+${R1_1_CACHE_AND_PREIMAGE_DDL}
+`;
+
+function splitSqlStatements(script: string): string[] {
+  return script
+    .split(";")
+    .map((stmt) => stmt.trim())
+    .filter((stmt) => stmt.length > 0);
 }
 
-interface RawServerTripRow {
-  id: string;
-  scope_id: string;
-  mode: "SOLO";
-  status: TripResponseDto["status"];
-  title: string;
-  destination_summary: string;
-  notes: string;
-  base_currency: string;
-  currency_registry_version: string;
-  expected_travelers: number;
-  start_timezone: string | null;
-  end_timezone: string | null;
-  start_at_utc: string | null;
-  end_at_utc: string | null;
-  version: number;
-  deleted_at: string | null;
-  created_at: string;
-  updated_at: string;
-}
+const LOCAL_SYNC_SCHEMA_V2_STATEMENTS = splitSqlStatements(LOCAL_SYNC_SCHEMA_V2_DDL);
+const MIGRATE_V1_TO_V2_STATEMENTS = splitSqlStatements(MIGRATE_V1_TO_V2_DDL);
 
 interface RawPendingRow {
-  seq: number;
-  operation_id: string;
-  entity_id: string;
-  scope_id: string;
-  command_type: SyncCommandType;
-  base_version: number | null;
-  payload_json: string;
-  client_created_at: string;
-  status: PendingOpStatus;
-  error_code: string | null;
-  error_detail: string | null;
-  retry_count: number;
+  readonly seq: number;
+  readonly operation_id: string;
+  readonly entity_type: SyncEntityType;
+  readonly entity_id: string;
+  readonly scope_id: string;
+  readonly command_type: SyncCommandType;
+  readonly sync_protocol_version: number;
+  readonly base_version: number | null;
+  readonly payload_json: string;
+  readonly client_created_at: string;
+  readonly status: PendingOpStatus;
+  readonly error_code: string | null;
+  readonly error_detail: string | null;
+  readonly retry_count: number;
 }
 
 interface RawConflictRow {
-  id: number;
-  operation_id: string;
-  entity_id: string;
-  scope_id: string;
-  local_draft_json: string;
-  server_snapshot_json: string | null;
-  server_version: number | null;
-  resolution_status: ConflictResolutionStatus;
-  created_at: string;
+  readonly id: number;
+  readonly operation_id: string;
+  readonly conflict_kind: ConflictKind;
+  readonly entity_type: SyncEntityType;
+  readonly entity_id: string;
+  readonly scope_id: string;
+  readonly local_draft_json: string;
+  readonly server_snapshot_json: string | null;
+  readonly server_bundle_json: string | null;
+  readonly impact_preview_json: string | null;
+  readonly rule_set_version: string | null;
+  readonly blocking_reasons_json: string | null;
+  readonly server_version: number | null;
+  readonly resolution_status: ConflictResolutionStatus;
+  readonly created_at: string;
+}
+
+interface RawServerTripRow {
+  readonly id: string;
+  readonly scope_id: string;
+  readonly mode: "SOLO";
+  readonly status: TripResponseDto["status"];
+  readonly title: string;
+  readonly destination_summary: string;
+  readonly notes: string;
+  readonly base_currency: string;
+  readonly currency_registry_version: string;
+  readonly expected_travelers: number;
+  readonly start_timezone: string | null;
+  readonly end_timezone: string | null;
+  readonly start_at_utc: string | null;
+  readonly end_at_utc: string | null;
+  readonly version: number;
+  readonly deleted_at: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
+interface RawAccountProfileRow {
+  readonly account_id: string;
+  readonly display_name: string;
+  readonly preferred_locale: string;
+  readonly preferred_currency: string;
+  readonly home_timezone: string;
+  readonly session_epoch: number;
+  readonly current_session_id: string;
+  readonly version: number;
+  readonly updated_at: string;
+}
+
+interface RawPreimageRow {
+  readonly operation_id: string;
+  readonly entity_type: "candidate_route" | "trip_plan";
+  readonly entity_id: string;
+  readonly scope_id: string;
+  readonly base_revision: number;
+  readonly rule_set_version: string;
+  readonly preview_input_hash: string;
+  readonly pre_image_json: string;
+  readonly optimistic_image_json: string;
+  readonly created_at: string;
+}
+
+interface RawPayloadCacheRow {
+  readonly id: string;
+  readonly scope_id?: string;
+  readonly version: number;
+  readonly deleted_at?: string | null;
+  readonly payload_json: string;
+}
+
+const PENDING_SELECT_COLUMNS =
+  "seq, operation_id, entity_type, entity_id, scope_id, command_type, sync_protocol_version, " +
+  "base_version, payload_json, client_created_at, status, error_code, error_detail, retry_count";
+
+const CONFLICT_SELECT_COLUMNS =
+  "id, operation_id, conflict_kind, entity_type, entity_id, scope_id, local_draft_json, " +
+  "server_snapshot_json, server_bundle_json, impact_preview_json, rule_set_version, " +
+  "blocking_reasons_json, server_version, resolution_status, created_at";
+
+function parseJsonRecord(raw: string | null): Record<string, unknown> | null {
+  if (!raw) {
+    return null;
+  }
+  const parsed: unknown = JSON.parse(raw);
+  if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
+  }
+  return null;
+}
+
+function parseJsonStringArray(raw: string | null): string[] {
+  if (!raw) {
+    return [];
+  }
+  const parsed: unknown = JSON.parse(raw);
+  return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
 }
 
 function mapPendingRow(row: RawPendingRow): PendingOperationRecord {
   return {
     seq: row.seq,
     operationId: row.operation_id,
+    entityType: row.entity_type,
     entityId: row.entity_id,
     scopeId: row.scope_id,
     commandType: row.command_type,
+    syncProtocolVersion: row.sync_protocol_version,
     baseVersion: row.base_version,
     payloadJson: row.payload_json,
     clientCreatedAt: row.client_created_at,
@@ -293,6 +732,49 @@ function mapPendingRow(row: RawPendingRow): PendingOperationRecord {
     errorCode: row.error_code,
     errorDetail: row.error_detail,
     retryCount: row.retry_count,
+  };
+}
+
+function mapConflictRow(row: RawConflictRow): SyncConflictRecord {
+  const rawLocalDraft = parseJsonRecord(row.local_draft_json) ?? {};
+  const rawServerSnapshot = parseJsonRecord(row.server_snapshot_json);
+  const serverBundle = parseJsonRecord(row.server_bundle_json) as ServerBundleDto | null;
+  const impactPreview = parseJsonRecord(row.impact_preview_json);
+  const blockingReasons = parseJsonStringArray(row.blocking_reasons_json);
+
+  return {
+    id: row.id,
+    operationId: row.operation_id,
+    conflictKind: row.conflict_kind,
+    entityType: row.entity_type,
+    entityId: row.entity_id,
+    scopeId: row.scope_id,
+    localDraft: rawLocalDraft as SyncCommandPayloadDto,
+    rawLocalDraft,
+    serverSnapshot: isTripPayload(rawServerSnapshot) ? rawServerSnapshot : null,
+    rawServerSnapshot,
+    serverBundle,
+    impactPreview,
+    ruleSetVersion: row.rule_set_version,
+    blockingReasons,
+    serverVersion: row.server_version,
+    resolutionStatus: row.resolution_status,
+    createdAt: row.created_at,
+  };
+}
+
+function mapPreimageRow(row: RawPreimageRow): StructurePreimageRecord {
+  return {
+    operationId: row.operation_id,
+    entityType: row.entity_type,
+    entityId: row.entity_id,
+    scopeId: row.scope_id,
+    baseRevision: row.base_revision,
+    ruleSetVersion: row.rule_set_version,
+    previewInputHash: row.preview_input_hash,
+    preImage: parseJsonRecord(row.pre_image_json) ?? {},
+    optimisticImage: parseJsonRecord(row.optimistic_image_json) ?? {},
+    createdAt: row.created_at,
   };
 }
 
@@ -304,9 +786,9 @@ function normalizeServerTrip(dto: TripResponseDto): RawServerTripRow {
     status: dto.status,
     title: dto.title,
     destination_summary: dto.destination_summary,
-    notes: dto.notes,
+    notes: dto.notes ?? "",
     base_currency: dto.base_currency,
-    currency_registry_version: dto.currency_registry_version,
+    currency_registry_version: dto.currency_registry_version ?? DEFAULT_CURRENCY_REGISTRY_VERSION,
     expected_travelers: dto.expected_travelers,
     start_timezone: dto.start_timezone ?? null,
     end_timezone: dto.end_timezone ?? null,
@@ -319,20 +801,17 @@ function normalizeServerTrip(dto: TripResponseDto): RawServerTripRow {
   };
 }
 
-function coerceChangePayloadToTrip(change: SyncChangeResponseDto): RawServerTripRow {
-  const p = change.payload;
-  const optStr = (key: string): string | null => {
-    const val = p[key];
-    return typeof val === "string" ? val : null;
-  };
+function coerceChangePayloadToTrip(ch: SyncChangeResponseDto): RawServerTripRow {
+  const p = ch.payload as Record<string, unknown>;
+  const nowIso = ch.occurred_at;
   return {
-    id: typeof p.id === "string" ? p.id : change.entity_id,
-    scope_id: typeof p.scope_id === "string" ? p.scope_id : change.scope_id,
+    id: typeof p.id === "string" ? p.id : ch.entity_id,
+    scope_id: typeof p.scope_id === "string" ? p.scope_id : ch.scope_id,
     mode: "SOLO",
-    status: (typeof p.status === "string" ? p.status : "EXPLORING") as TripResponseDto["status"],
+    status:
+      typeof p.status === "string" ? (p.status as TripResponseDto["status"]) : "EXPLORING",
     title: typeof p.title === "string" ? p.title : "",
-    destination_summary:
-      typeof p.destination_summary === "string" ? p.destination_summary : "",
+    destination_summary: typeof p.destination_summary === "string" ? p.destination_summary : "",
     notes: typeof p.notes === "string" ? p.notes : "",
     base_currency: typeof p.base_currency === "string" ? p.base_currency : "USD",
     currency_registry_version:
@@ -340,40 +819,284 @@ function coerceChangePayloadToTrip(change: SyncChangeResponseDto): RawServerTrip
         ? p.currency_registry_version
         : DEFAULT_CURRENCY_REGISTRY_VERSION,
     expected_travelers: typeof p.expected_travelers === "number" ? p.expected_travelers : 1,
-    start_timezone: optStr("start_timezone"),
-    end_timezone: optStr("end_timezone"),
-    start_at_utc: optStr("start_at_utc"),
-    end_at_utc: optStr("end_at_utc"),
-    version: typeof p.version === "number" ? p.version : change.entity_version,
-    deleted_at: optStr("deleted_at"),
-    created_at: typeof p.created_at === "string" ? p.created_at : change.occurred_at,
-    updated_at: typeof p.updated_at === "string" ? p.updated_at : change.occurred_at,
+    start_timezone: typeof p.start_timezone === "string" ? p.start_timezone : null,
+    end_timezone: typeof p.end_timezone === "string" ? p.end_timezone : null,
+    start_at_utc: typeof p.start_at_utc === "string" ? p.start_at_utc : null,
+    end_at_utc: typeof p.end_at_utc === "string" ? p.end_at_utc : null,
+    version: typeof p.version === "number" ? p.version : ch.entity_version,
+    deleted_at: typeof p.deleted_at === "string" ? p.deleted_at : null,
+    created_at: typeof p.created_at === "string" ? p.created_at : nowIso,
+    updated_at: typeof p.updated_at === "string" ? p.updated_at : nowIso,
   };
 }
 
-function stripUndefinedFields(
-  input: SyncTripCommandPayloadDto
-): Record<string, string | number | null> {
-  const out: Record<string, string | number | null> = {};
-  for (const [key, value] of Object.entries(input)) {
-    if (value !== undefined) {
-      out[key] = value as string | number | null;
+function readEntityVersionFromSnapshot(
+  entityType: SyncEntityType,
+  snapshot: Readonly<Record<string, unknown>>
+): number | null {
+  if (entityType === "trip_plan") {
+    if (typeof snapshot.plan_revision === "number" && Number.isInteger(snapshot.plan_revision)) {
+      return snapshot.plan_revision;
     }
   }
-  return out;
+  if (typeof snapshot.version === "number" && Number.isInteger(snapshot.version)) {
+    return snapshot.version;
+  }
+  return null;
+}
+
+function defaultEntityTypeForCommand(commandType: SyncCommandType): SyncEntityType {
+  if (
+    commandType === "trip.create" ||
+    commandType === "trip.update" ||
+    commandType === "trip.delete" ||
+    commandType === "trip.finalize_route" ||
+    commandType === "trip.start_known_route" ||
+    commandType === "trip.return_to_exploring"
+  ) {
+    return "trip";
+  }
+  if (commandType.startsWith("route.")) {
+    return "candidate_route";
+  }
+  if (commandType.startsWith("plan.")) {
+    return "trip_plan";
+  }
+  if (commandType.startsWith("budget.")) {
+    return "trip_budget";
+  }
+  if (commandType.startsWith("place.")) {
+    return "place";
+  }
+  return "wishlist_item";
+}
+
+function computeEntitySyncBadge(
+  ops: readonly PendingOperationRecord[]
+): {
+  readonly syncBadge: SyncBadge;
+  readonly hasConflict: boolean;
+  readonly hasTerminalFailure: boolean;
+  readonly pendingCount: number;
+} {
+  let hasConflict = false;
+  let hasTerminalFailure = false;
+  for (const op of ops) {
+    if (op.status === "CONFLICT") {
+      hasConflict = true;
+    } else if (op.status === "FAILED_TERMINAL") {
+      hasTerminalFailure = true;
+    }
+  }
+  const syncBadge: SyncBadge = hasConflict
+    ? "Conflict"
+    : hasTerminalFailure
+      ? "Sync failed"
+      : ops.length > 0
+        ? "Pending sync"
+        : "Synced";
+  return {
+    syncBadge,
+    hasConflict,
+    hasTerminalFailure,
+    pendingCount: ops.length,
+  };
 }
 
 export class SyncStore {
   constructor(private readonly db: EncryptedSqliteAdapter) {}
 
+  /**
+   * Initializes a fresh local SQLCipher database at schema version 2, or atomically migrates an
+   * existing R1.0 (`user_version == 1`) database to version 2 inside a single `BEGIN IMMEDIATE`
+   * transaction without losing any pre-existing `pending_operations` or `sync_conflicts`.
+   */
   async initialize(): Promise<number> {
-    await this.db.execAsync(LOCAL_SYNC_SCHEMA_DDL);
+    return this.db.withTransactionAsync(async (tx) => {
+      const row = await tx.getFirstAsync<{ user_version: number }>("PRAGMA user_version");
+      const currentVersion = row?.user_version ?? 0;
+
+      if (currentVersion === LOCAL_ACCOUNT_SCHEMA_VERSION) {
+        return LOCAL_ACCOUNT_SCHEMA_VERSION;
+      }
+
+      if (currentVersion > LOCAL_ACCOUNT_SCHEMA_VERSION) {
+        throw new Error(
+          `Unsupported local account schema version ${currentVersion}; upgrade app to open this database.`
+        );
+      }
+
+      if (currentVersion === 0) {
+        for (const stmt of LOCAL_SYNC_SCHEMA_V2_STATEMENTS) {
+          await tx.runAsync(stmt);
+        }
+        await tx.runAsync(
+          "INSERT OR IGNORE INTO sync_meta (key, value) VALUES ('synced_protocol_version', '2')"
+        );
+        await tx.runAsync(
+          "INSERT OR IGNORE INTO sync_meta (key, value) VALUES ('protocol_upgrade_resync_required', '0')"
+        );
+        await tx.runAsync(`PRAGMA user_version = ${LOCAL_ACCOUNT_SCHEMA_VERSION}`);
+        return LOCAL_ACCOUNT_SCHEMA_VERSION;
+      }
+
+      if (currentVersion === 1) {
+        // Atomic non-destructive R1.0 (v1) -> R1.1 (v2) migration:
+        // - Preserves all pre-existing R1.0 pending_operations with sync_protocol_version = 1
+        // - Preserves all pre-existing sync_conflicts as VERSION_CONFLICT / trip
+        // - Flags protocol_upgrade_resync_required = "1" so first R1.1 sync performs a consistent
+        //   v2 snapshot resync instead of reusing a stale bare v1 cursor on protocol_version = 2.
+        for (const stmt of MIGRATE_V1_TO_V2_STATEMENTS) {
+          await tx.runAsync(stmt);
+        }
+        await this.setMeta("synced_protocol_version", "1", tx);
+        await this.setMeta("protocol_upgrade_resync_required", "1", tx);
+        await tx.runAsync(`PRAGMA user_version = ${LOCAL_ACCOUNT_SCHEMA_VERSION}`);
+        return LOCAL_ACCOUNT_SCHEMA_VERSION;
+      }
+
+      throw new Error(`Unexpected local account schema version: ${currentVersion}`);
+    });
+  }
+
+  async getSchemaVersion(): Promise<number> {
     const row = await this.db.getFirstAsync<{ user_version: number }>("PRAGMA user_version");
-    return row?.user_version ?? LOCAL_ACCOUNT_SCHEMA_VERSION;
+    return row?.user_version ?? 0;
+  }
+
+  async getMeta(key: string, tx: EncryptedSqliteAdapter = this.db): Promise<string | null> {
+    const row = await tx.getFirstAsync<{ value: string }>(
+      "SELECT value FROM sync_meta WHERE key = ?",
+      key
+    );
+    return row?.value ?? null;
+  }
+
+  async setMeta(key: string, value: string, tx: EncryptedSqliteAdapter = this.db): Promise<void> {
+    await tx.runAsync(
+      "INSERT INTO sync_meta (key, value) VALUES (?, ?) " +
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      key,
+      value
+    );
+  }
+
+  async deleteMeta(key: string, tx: EncryptedSqliteAdapter = this.db): Promise<void> {
+    await tx.runAsync("DELETE FROM sync_meta WHERE key = ?", key);
+  }
+
+  async getCursor(tx: EncryptedSqliteAdapter = this.db): Promise<string> {
+    return (await this.getMeta("cursor", tx)) ?? ZERO_CURSOR;
+  }
+
+  async getControlCursor(tx: EncryptedSqliteAdapter = this.db): Promise<string> {
+    return (await this.getMeta("control_cursor", tx)) ?? ZERO_CURSOR;
+  }
+
+  async getSyncedProtocolVersion(tx: EncryptedSqliteAdapter = this.db): Promise<number> {
+    const raw = await this.getMeta("synced_protocol_version", tx);
+    const parsed = raw ? Number.parseInt(raw, 10) : 2;
+    return Number.isInteger(parsed) && parsed >= 1 ? parsed : 2;
+  }
+
+  async isProtocolUpgradeResyncRequired(tx: EncryptedSqliteAdapter = this.db): Promise<boolean> {
+    return (await this.getMeta("protocol_upgrade_resync_required", tx)) === "1";
+  }
+
+  async getSyncProtocolMetadata(): Promise<SyncProtocolMetadata> {
+    const [syncedProtocolVersion, protocolUpgradeResyncRequired, cursor, controlCursor] =
+      await Promise.all([
+        this.getSyncedProtocolVersion(),
+        this.isProtocolUpgradeResyncRequired(),
+        this.getCursor(),
+        this.getControlCursor(),
+      ]);
+    return {
+      syncedProtocolVersion,
+      protocolUpgradeResyncRequired,
+      cursor,
+      controlCursor,
+    };
+  }
+
+  /**
+   * Determines whether `SyncCoordinator` MUST run a consistent `v2` snapshot resync before
+   * polling `GET /api/v1/sync/changes?protocol_version=2` (preventing silent R1.1 entity skips).
+   */
+  async requiresProtocolUpgradeResync(targetProtocolVersion: number): Promise<boolean> {
+    if (targetProtocolVersion < 2) {
+      return false;
+    }
+    const [flag, syncedVer, cursor] = await Promise.all([
+      this.isProtocolUpgradeResyncRequired(),
+      this.getSyncedProtocolVersion(),
+      this.getCursor(),
+    ]);
+    return flag || syncedVer < targetProtocolVersion || isNonZeroBareV1Cursor(cursor);
+  }
+
+  async getAuthState(): Promise<SyncAuthState | null> {
+    const raw = await this.getMeta("auth_state");
+    if (
+      raw === "AUTHENTICATED" ||
+      raw === "REAUTH_REQUIRED" ||
+      raw === "LOCKED_REAUTH_REQUIRED" ||
+      raw === "OFFLINE"
+    ) {
+      return raw;
+    }
+    return null;
+  }
+
+  async setAuthState(state: SyncAuthState): Promise<void> {
+    await this.setMeta("auth_state", state);
+  }
+
+  async getProtocolState(): Promise<SyncProtocolState> {
+    const raw = await this.getMeta("protocol_state");
+    return raw === "UPGRADE_REQUIRED" ? "UPGRADE_REQUIRED" : "OK";
+  }
+
+  async setProtocolState(state: SyncProtocolState): Promise<void> {
+    await this.setMeta("protocol_state", state);
+  }
+
+  async getLastSyncedAt(): Promise<string | null> {
+    return this.getMeta("last_synced_at");
+  }
+
+  async setLastSyncedAt(isoUtc: string): Promise<void> {
+    await this.setMeta("last_synced_at", isoUtc);
+  }
+
+  async getBackoffState(): Promise<SyncBackoffState> {
+    const failuresRaw = await this.getMeta("consecutive_failures");
+    const nextRetryRaw = await this.getMeta("next_retry_at_ms");
+    const consecutiveFailures = failuresRaw ? Math.max(0, Number.parseInt(failuresRaw, 10) || 0) : 0;
+    const nextRetryAtMs =
+      nextRetryRaw && /^\d+$/.test(nextRetryRaw) ? Number.parseInt(nextRetryRaw, 10) : null;
+    return { consecutiveFailures, nextRetryAtMs };
+  }
+
+  async recordBackoff(params: {
+    readonly consecutiveFailures: number;
+    readonly nextRetryAtMs: number;
+  }): Promise<void> {
+    await this.db.withTransactionAsync(async (tx) => {
+      await this.setMeta("consecutive_failures", String(Math.max(0, params.consecutiveFailures)), tx);
+      await this.setMeta("next_retry_at_ms", String(Math.max(0, Math.floor(params.nextRetryAtMs))), tx);
+    });
+  }
+
+  async resetBackoff(): Promise<void> {
+    await this.db.withTransactionAsync(async (tx) => {
+      await this.setMeta("consecutive_failures", "0", tx);
+      await this.deleteMeta("next_retry_at_ms", tx);
+    });
   }
 
   async saveAccountProfile(
-    profile: AccountProfileResponseDto | BootstrapAccountResponseDto
+    profile: BootstrapAccountResponseDto | AccountProfileResponseDto
   ): Promise<void> {
     await this.db.withTransactionAsync(async (tx) => {
       await tx.runAsync(
@@ -425,91 +1148,113 @@ export class SyncStore {
     };
   }
 
-  async getMeta(key: string, db: EncryptedSqliteAdapter = this.db): Promise<string | null> {
-    const row = await db.getFirstAsync<{ value: string }>(
-      "SELECT value FROM sync_meta WHERE key = ?",
-      key
-    );
-    return row?.value ?? null;
-  }
-
-  async setMeta(key: string, value: string, db: EncryptedSqliteAdapter = this.db): Promise<void> {
-    await db.runAsync(
-      "INSERT INTO sync_meta (key, value) VALUES (?, ?) " +
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-      key,
-      value
-    );
-  }
-
-  async getCursor(db: EncryptedSqliteAdapter = this.db): Promise<string> {
-    const raw = await this.getMeta("cursor", db);
-    return raw && isValidCursor(raw) ? raw : ZERO_CURSOR;
-  }
-
-  async getControlCursor(db: EncryptedSqliteAdapter = this.db): Promise<string> {
-    const raw = await this.getMeta("control_cursor", db);
-    return raw && isValidCursor(raw) ? raw : ZERO_CURSOR;
-  }
-
-  async getAuthState(): Promise<SyncAuthState | null> {
-    const raw = await this.getMeta("auth_state");
-    if (
-      raw === "AUTHENTICATED" ||
-      raw === "REAUTH_REQUIRED" ||
-      raw === "LOCKED_REAUTH_REQUIRED" ||
-      raw === "OFFLINE"
-    ) {
-      return raw;
-    }
-    return null;
-  }
-
-  async setAuthState(state: SyncAuthState): Promise<void> {
-    await this.setMeta("auth_state", state);
-  }
-
-  async getProtocolState(): Promise<SyncProtocolState> {
-    const raw = await this.getMeta("protocol_state");
-    return raw === "UPGRADE_REQUIRED" ? "UPGRADE_REQUIRED" : "OK";
-  }
-
-  async setProtocolState(state: SyncProtocolState): Promise<void> {
-    await this.setMeta("protocol_state", state);
-  }
-
-  async setLastSyncedAt(isoUtc: string): Promise<void> {
-    await this.setMeta("last_synced_at", isoUtc);
-  }
-
-  async getLastSyncedAt(): Promise<string | null> {
-    return this.getMeta("last_synced_at");
-  }
-
-  async getBackoffState(): Promise<SyncBackoffState> {
-    const rawFailures = await this.getMeta("consecutive_failures");
-    const rawNextRetry = await this.getMeta("next_retry_at");
-    const failures = rawFailures ? Number.parseInt(rawFailures, 10) : 0;
-    const nextRetryMs = rawNextRetry ? Number.parseInt(rawNextRetry, 10) : Number.NaN;
-    return {
-      consecutiveFailures: Number.isFinite(failures) && failures > 0 ? failures : 0,
-      nextRetryAtMs: Number.isFinite(nextRetryMs) && nextRetryMs > 0 ? nextRetryMs : null,
-    };
-  }
-
-  async recordBackoff(state: SyncBackoffState): Promise<void> {
-    await this.db.withTransactionAsync(async (tx) => {
-      await this.setMeta("consecutive_failures", String(Math.max(0, state.consecutiveFailures)), tx);
-      await this.setMeta(
-        "next_retry_at",
-        state.nextRetryAtMs !== null ? String(Math.floor(state.nextRetryAtMs)) : "",
-        tx
+  private async resolveCurrentServerVersionInTx(
+    tx: EncryptedSqliteAdapter,
+    entityType: SyncEntityType,
+    entityId: string
+  ): Promise<number | null> {
+    if (entityType === "trip") {
+      const r = await tx.getFirstAsync<{ version: number }>(
+        "SELECT version FROM server_trips WHERE id = ?",
+        entityId
       );
-    });
+      return r?.version ?? null;
+    }
+    if (entityType === "candidate_route") {
+      const r = await tx.getFirstAsync<{ version: number }>(
+        "SELECT version FROM server_candidate_routes WHERE id = ?",
+        entityId
+      );
+      return r?.version ?? null;
+    }
+    if (entityType === "trip_plan") {
+      const r = await tx.getFirstAsync<{ plan_revision: number }>(
+        "SELECT plan_revision FROM server_trip_plans WHERE id = ?",
+        entityId
+      );
+      return r?.plan_revision ?? null;
+    }
+    if (entityType === "trip_budget") {
+      const r = await tx.getFirstAsync<{ version: number }>(
+        "SELECT version FROM server_trip_budgets WHERE id = ?",
+        entityId
+      );
+      return r?.version ?? null;
+    }
+    if (entityType === "place") {
+      const r = await tx.getFirstAsync<{ version: number }>(
+        "SELECT version FROM server_places WHERE id = ?",
+        entityId
+      );
+      return r?.version ?? null;
+    }
+    const r = await tx.getFirstAsync<{ version: number }>(
+      "SELECT version FROM server_wishlist_items WHERE id = ?",
+      entityId
+    );
+    return r?.version ?? null;
   }
 
-  async resetBackoff(): Promise<void> {
-    await this.recordBackoff({ consecutiveFailures: 0, nextRetryAtMs: null });
+  /**
+   * Generic local-first command queue helper for any R1.0 or R1.1 sync command.
+   * Writes `sync_protocol_version = 2` by default (while preserving `1` on migrated R1.0 rows).
+   */
+  async queueCommand(params: {
+    readonly operationId: string;
+    readonly commandType: SyncCommandType;
+    readonly entityType?: SyncEntityType;
+    readonly entityId: string;
+    readonly scopeId: string;
+    readonly baseVersion?: number | null;
+    readonly payload: Record<string, unknown>;
+    readonly clientCreatedAtIso: string;
+    readonly syncProtocolVersion?: 1 | 2;
+  }): Promise<PendingOperationRecord> {
+    const entityType = params.entityType ?? defaultEntityTypeForCommand(params.commandType);
+    const protocolVer = params.syncProtocolVersion ?? 2;
+
+    return this.db.withTransactionAsync(async (tx) => {
+      let baseVersion: number | null;
+      if (params.baseVersion !== undefined) {
+        baseVersion = params.baseVersion;
+      } else {
+        const priorCount = await tx.getFirstAsync<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM pending_operations WHERE entity_type = ? AND entity_id = ?",
+          entityType,
+          params.entityId
+        );
+        if ((priorCount?.cnt ?? 0) === 0) {
+          baseVersion = await this.resolveCurrentServerVersionInTx(tx, entityType, params.entityId);
+        } else {
+          baseVersion = null;
+        }
+      }
+
+      await tx.runAsync(
+        "INSERT INTO pending_operations " +
+          "(operation_id, entity_type, entity_id, scope_id, command_type, sync_protocol_version, " +
+          "base_version, payload_json, client_created_at, status) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')",
+        params.operationId,
+        entityType,
+        params.entityId,
+        params.scopeId,
+        params.commandType,
+        protocolVer,
+        baseVersion,
+        JSON.stringify(params.payload),
+        params.clientCreatedAtIso
+      );
+
+      const inserted = await tx.getFirstAsync<RawPendingRow>(
+        `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations WHERE operation_id = ?`,
+        params.operationId
+      );
+      if (!inserted) {
+        throw new Error(`Failed to persist ${params.commandType} pending operation.`);
+      }
+      return mapPendingRow(inserted);
+    });
   }
 
   async queueCreateTrip(params: {
@@ -525,30 +1270,32 @@ export class SyncStore {
     readonly startAtUtc?: string | null;
     readonly endAtUtc?: string | null;
     readonly clientCreatedAtIso: string;
-  }): Promise<void> {
-    const scopeId = tripScopeId(params.tripId);
-    const payload = stripUndefinedFields({
+    readonly syncProtocolVersion?: 1 | 2;
+  }): Promise<PendingOperationRecord> {
+    const payload: SyncTripCommandPayloadDto = {
       title: params.title,
       destination_summary: params.destinationSummary,
-      notes: params.notes ?? "",
-      base_currency: params.baseCurrency,
-      expected_travelers: params.expectedTravelers,
-      start_timezone: params.startTimezone,
-      end_timezone: params.endTimezone,
-      start_at_utc: params.startAtUtc,
-      end_at_utc: params.endAtUtc,
-    });
-    await this.db.withTransactionAsync(async (tx) => {
-      await tx.runAsync(
-        "INSERT INTO pending_operations " +
-          "(operation_id, entity_id, scope_id, command_type, base_version, payload_json, client_created_at, status) " +
-          "VALUES (?, ?, ?, 'trip.create', 0, ?, ?, 'PENDING')",
-        params.operationId,
-        params.tripId,
-        scopeId,
-        JSON.stringify(payload),
-        params.clientCreatedAtIso
-      );
+      ...(params.notes !== undefined ? { notes: params.notes } : {}),
+      ...(params.baseCurrency !== undefined ? { base_currency: params.baseCurrency } : {}),
+      ...(params.expectedTravelers !== undefined
+        ? { expected_travelers: params.expectedTravelers }
+        : {}),
+      ...(params.startTimezone !== undefined ? { start_timezone: params.startTimezone } : {}),
+      ...(params.endTimezone !== undefined ? { end_timezone: params.endTimezone } : {}),
+      ...(params.startAtUtc !== undefined ? { start_at_utc: params.startAtUtc } : {}),
+      ...(params.endAtUtc !== undefined ? { end_at_utc: params.endAtUtc } : {}),
+    };
+
+    return this.queueCommand({
+      operationId: params.operationId,
+      commandType: "trip.create",
+      entityType: "trip",
+      entityId: params.tripId,
+      scopeId: tripScopeId(params.tripId),
+      baseVersion: 0,
+      payload: payload as Record<string, unknown>,
+      clientCreatedAtIso: params.clientCreatedAtIso,
+      syncProtocolVersion: params.syncProtocolVersion ?? 2,
     });
   }
 
@@ -557,44 +1304,17 @@ export class SyncStore {
     readonly tripId: string;
     readonly patch: SyncTripCommandPayloadDto;
     readonly clientCreatedAtIso: string;
-    readonly overrideBaseVersion?: number | null;
-  }): Promise<void> {
-    const scopeId = tripScopeId(params.tripId);
-    const payload = stripUndefinedFields(params.patch);
-    if (Object.keys(payload).length === 0) {
-      throw new Error("queueUpdateTrip requires at least one updatable trip field.");
-    }
-    await this.db.withTransactionAsync(async (tx) => {
-      let baseVersion: number | null;
-      if (params.overrideBaseVersion !== undefined) {
-        baseVersion = params.overrideBaseVersion;
-      } else {
-        const priorPending = await tx.getFirstAsync<{ cnt: number }>(
-          "SELECT COUNT(*) AS cnt FROM pending_operations WHERE entity_id = ?",
-          params.tripId
-        );
-        if ((priorPending?.cnt ?? 0) > 0) {
-          // Dependent operation: rebased atomically when the earlier operation commits.
-          baseVersion = null;
-        } else {
-          const existing = await tx.getFirstAsync<{ version: number }>(
-            "SELECT version FROM server_trips WHERE id = ?",
-            params.tripId
-          );
-          baseVersion = existing?.version ?? null;
-        }
-      }
-      await tx.runAsync(
-        "INSERT INTO pending_operations " +
-          "(operation_id, entity_id, scope_id, command_type, base_version, payload_json, client_created_at, status) " +
-          "VALUES (?, ?, ?, 'trip.update', ?, ?, ?, 'PENDING')",
-        params.operationId,
-        params.tripId,
-        scopeId,
-        baseVersion,
-        JSON.stringify(payload),
-        params.clientCreatedAtIso
-      );
+    readonly syncProtocolVersion?: 1 | 2;
+  }): Promise<PendingOperationRecord> {
+    return this.queueCommand({
+      operationId: params.operationId,
+      commandType: "trip.update",
+      entityType: "trip",
+      entityId: params.tripId,
+      scopeId: tripScopeId(params.tripId),
+      payload: params.patch as Record<string, unknown>,
+      clientCreatedAtIso: params.clientCreatedAtIso,
+      syncProtocolVersion: params.syncProtocolVersion ?? 2,
     });
   }
 
@@ -602,78 +1322,327 @@ export class SyncStore {
     readonly operationId: string;
     readonly tripId: string;
     readonly clientCreatedAtIso: string;
-    readonly overrideBaseVersion?: number | null;
-  }): Promise<void> {
-    const scopeId = tripScopeId(params.tripId);
-    await this.db.withTransactionAsync(async (tx) => {
-      let baseVersion: number | null;
-      if (params.overrideBaseVersion !== undefined) {
-        baseVersion = params.overrideBaseVersion;
-      } else {
-        const priorPending = await tx.getFirstAsync<{ cnt: number }>(
-          "SELECT COUNT(*) AS cnt FROM pending_operations WHERE entity_id = ?",
-          params.tripId
-        );
-        if ((priorPending?.cnt ?? 0) > 0) {
-          baseVersion = null;
-        } else {
-          const existing = await tx.getFirstAsync<{ version: number }>(
-            "SELECT version FROM server_trips WHERE id = ?",
-            params.tripId
-          );
-          baseVersion = existing?.version ?? null;
-        }
+    readonly syncProtocolVersion?: 1 | 2;
+  }): Promise<PendingOperationRecord> {
+    return this.queueCommand({
+      operationId: params.operationId,
+      commandType: "trip.delete",
+      entityType: "trip",
+      entityId: params.tripId,
+      scopeId: tripScopeId(params.tripId),
+      payload: {},
+      clientCreatedAtIso: params.clientCreatedAtIso,
+      syncProtocolVersion: params.syncProtocolVersion ?? 2,
+    });
+  }
+
+  private async getEffectiveCandidateRouteWireInTx(
+    tx: EncryptedSqliteAdapter,
+    routeId: string
+  ): Promise<{ readonly scopeId: string; readonly wire: Record<string, unknown> } | null> {
+    const serverRow = await tx.getFirstAsync<{
+      scope_id: string;
+      deleted_at: string | null;
+      payload_json: string;
+    }>(
+      "SELECT scope_id, deleted_at, payload_json FROM server_candidate_routes WHERE id = ?",
+      routeId
+    );
+    if (!serverRow || serverRow.deleted_at !== null) {
+      return null;
+    }
+    const latestPreimage = await tx.getFirstAsync<{ optimistic_image_json: string }>(
+      "SELECT p.optimistic_image_json FROM local_structure_preimages p " +
+        "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
+        "WHERE p.entity_type = 'candidate_route' AND p.entity_id = ? " +
+        "ORDER BY o.seq DESC LIMIT 1",
+      routeId
+    );
+    const wire =
+      parseJsonRecord(latestPreimage?.optimistic_image_json ?? serverRow.payload_json) ?? {};
+    return { scopeId: serverRow.scope_id, wire };
+  }
+
+  private async getEffectiveTripPlanWireInTx(
+    tx: EncryptedSqliteAdapter,
+    planId: string
+  ): Promise<{
+    readonly scopeId: string;
+    readonly tripId: string;
+    readonly wire: Record<string, unknown>;
+  } | null> {
+    const serverRow = await tx.getFirstAsync<{
+      trip_id: string;
+      scope_id: string;
+      payload_json: string;
+    }>("SELECT trip_id, scope_id, payload_json FROM server_trip_plans WHERE id = ?", planId);
+    if (!serverRow) {
+      return null;
+    }
+    const latestPreimage = await tx.getFirstAsync<{ optimistic_image_json: string }>(
+      "SELECT p.optimistic_image_json FROM local_structure_preimages p " +
+        "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
+        "WHERE p.entity_type = 'trip_plan' AND p.entity_id = ? " +
+        "ORDER BY o.seq DESC LIMIT 1",
+      planId
+    );
+    const wire =
+      parseJsonRecord(latestPreimage?.optimistic_image_json ?? serverRow.payload_json) ?? {};
+    return { scopeId: serverRow.scope_id, tripId: serverRow.trip_id, wire };
+  }
+
+  /**
+   * Computes pure-TS Phase-1 preview + Phase-2 optimistic local apply on a `CandidateRoute`,
+   * stores the exact pre-image and optimistic image in `local_structure_preimages`, and queues
+   * `route.structure.apply` (`sync_protocol_version = 2`) inside ONE atomic SQLite transaction.
+   *
+   * Fails closed without modifying SQLite if preview reports blocking reasons or missing decisions.
+   */
+  async queueOfflineCandidateRouteStructureChange(params: {
+    readonly operationId: string;
+    readonly routeId: string;
+    readonly command: Readonly<Record<string, unknown>>;
+    readonly decisions?: Readonly<Record<string, unknown>>;
+    readonly clientCreatedAtIso: string;
+    readonly ruleSetVersion?: string;
+    readonly onlinePreviewToken?: string | null;
+  }): Promise<{
+    readonly operation: PendingOperationRecord;
+    readonly evaluation: OfflineCandidateStructureResult;
+  }> {
+    return this.db.withTransactionAsync(async (tx) => {
+      const effective = await this.getEffectiveCandidateRouteWireInTx(tx, params.routeId);
+      if (!effective) {
+        throw new Error(`Candidate route not found locally: ${params.routeId}`);
       }
+      const tripId =
+        typeof effective.wire.trip_id === "string"
+          ? effective.wire.trip_id
+          : extractTripIdFromScopeId(effective.scopeId);
+      const tripRow = tripId
+        ? await tx.getFirstAsync<{ base_currency: string }>(
+            "SELECT base_currency FROM server_trips WHERE id = ?",
+            tripId
+          )
+        : null;
+
+      const evaluation = evaluateOfflineCandidateRouteStructureChange({
+        wireRoute: effective.wire,
+        tripCurrency: tripRow?.base_currency ?? null,
+        wireCommand: params.command,
+        wireDecisions: params.decisions,
+        nowUtcIso: params.clientCreatedAtIso,
+        ruleSetVersion: params.ruleSetVersion,
+        onlinePreviewToken: params.onlinePreviewToken,
+      });
+
+      const baseRevision = evaluation.preview.base_route_revision;
       await tx.runAsync(
-        "INSERT INTO pending_operations " +
-          "(operation_id, entity_id, scope_id, command_type, base_version, payload_json, client_created_at, status) " +
-          "VALUES (?, ?, ?, 'trip.delete', ?, '{}', ?, 'PENDING')",
+        "INSERT INTO local_structure_preimages " +
+          "(operation_id, entity_type, entity_id, scope_id, base_revision, rule_set_version, " +
+          "preview_input_hash, pre_image_json, optimistic_image_json, created_at) " +
+          "VALUES (?, 'candidate_route', ?, ?, ?, ?, ?, ?, ?, ?)",
         params.operationId,
-        params.tripId,
-        scopeId,
-        baseVersion,
+        params.routeId,
+        effective.scopeId,
+        baseRevision,
+        evaluation.preview.rule_set_version,
+        evaluation.preview.preview_input_hash,
+        JSON.stringify(effective.wire),
+        JSON.stringify(evaluation.optimisticWireRoute),
         params.clientCreatedAtIso
       );
+
+      await tx.runAsync(
+        "INSERT INTO pending_operations " +
+          "(operation_id, entity_type, entity_id, scope_id, command_type, sync_protocol_version, " +
+          "base_version, payload_json, client_created_at, status) " +
+          "VALUES (?, 'candidate_route', ?, ?, 'route.structure.apply', 2, ?, ?, ?, 'PENDING')",
+        params.operationId,
+        params.routeId,
+        effective.scopeId,
+        baseRevision,
+        JSON.stringify(evaluation.commandPayload),
+        params.clientCreatedAtIso
+      );
+
+      const inserted = await tx.getFirstAsync<RawPendingRow>(
+        `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations WHERE operation_id = ?`,
+        params.operationId
+      );
+      if (!inserted) {
+        throw new Error("Failed to persist offline route.structure.apply operation.");
+      }
+      return { operation: mapPendingRow(inserted), evaluation };
     });
+  }
+
+  /**
+   * Computes pure-TS Phase-1 preview + Phase-2 optimistic local apply on a `TripPlan`, stores the
+   * exact pre-image and optimistic image in `local_structure_preimages`, and queues
+   * `plan.structure.apply` (`sync_protocol_version = 2`) inside ONE atomic SQLite transaction.
+   *
+   * Fails closed without modifying SQLite if preview reports blocking reasons or missing decisions.
+   */
+  async queueOfflineTripPlanStructureChange(params: {
+    readonly operationId: string;
+    readonly planId: string;
+    readonly command: Readonly<Record<string, unknown>>;
+    readonly decisions?: Readonly<Record<string, unknown>>;
+    readonly clientCreatedAtIso: string;
+    readonly ruleSetVersion?: string;
+    readonly onlinePreviewToken?: string | null;
+    readonly expectedVersions?: Readonly<Record<string, number>>;
+  }): Promise<{
+    readonly operation: PendingOperationRecord;
+    readonly evaluation: OfflineTripPlanStructureResult;
+  }> {
+    return this.db.withTransactionAsync(async (tx) => {
+      const effective = await this.getEffectiveTripPlanWireInTx(tx, params.planId);
+      if (!effective) {
+        throw new Error(`Trip plan not found locally: ${params.planId}`);
+      }
+      const tripRow = await tx.getFirstAsync<{ status: TripState }>(
+        "SELECT status FROM server_trips WHERE id = ?",
+        effective.tripId
+      );
+      const tripState: TripState = tripRow?.status ?? "PLANNING";
+
+      const evaluation = evaluateOfflineTripPlanStructureChange({
+        wirePlan: effective.wire,
+        tripState,
+        wireCommand: params.command,
+        wireDecisions: params.decisions,
+        nowUtcIso: params.clientCreatedAtIso,
+        ruleSetVersion: params.ruleSetVersion,
+        onlinePreviewToken: params.onlinePreviewToken,
+        expectedVersions: params.expectedVersions,
+      });
+
+      const baseRevision = evaluation.preview.base_plan_revision;
+      await tx.runAsync(
+        "INSERT INTO local_structure_preimages " +
+          "(operation_id, entity_type, entity_id, scope_id, base_revision, rule_set_version, " +
+          "preview_input_hash, pre_image_json, optimistic_image_json, created_at) " +
+          "VALUES (?, 'trip_plan', ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.operationId,
+        params.planId,
+        effective.scopeId,
+        baseRevision,
+        evaluation.preview.rule_set_version,
+        evaluation.preview.preview_input_hash,
+        JSON.stringify(effective.wire),
+        JSON.stringify(evaluation.optimisticWirePlan),
+        params.clientCreatedAtIso
+      );
+
+      await tx.runAsync(
+        "INSERT INTO pending_operations " +
+          "(operation_id, entity_type, entity_id, scope_id, command_type, sync_protocol_version, " +
+          "base_version, payload_json, client_created_at, status) " +
+          "VALUES (?, 'trip_plan', ?, ?, 'plan.structure.apply', 2, ?, ?, ?, 'PENDING')",
+        params.operationId,
+        params.planId,
+        effective.scopeId,
+        baseRevision,
+        JSON.stringify(evaluation.commandPayload),
+        params.clientCreatedAtIso
+      );
+
+      const inserted = await tx.getFirstAsync<RawPendingRow>(
+        `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations WHERE operation_id = ?`,
+        params.operationId
+      );
+      if (!inserted) {
+        throw new Error("Failed to persist offline plan.structure.apply operation.");
+      }
+      return { operation: mapPendingRow(inserted), evaluation };
+    });
+  }
+
+  async getStructurePreimage(operationId: string): Promise<StructurePreimageRecord | null> {
+    const row = await this.db.getFirstAsync<RawPreimageRow>(
+      "SELECT operation_id, entity_type, entity_id, scope_id, base_revision, rule_set_version, " +
+        "preview_input_hash, pre_image_json, optimistic_image_json, created_at " +
+        "FROM local_structure_preimages WHERE operation_id = ?",
+      operationId
+    );
+    return row ? mapPreimageRow(row) : null;
+  }
+
+  async listAllPendingOperations(): Promise<PendingOperationRecord[]> {
+    const rows = await this.db.getAllAsync<RawPendingRow>(
+      `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations ORDER BY seq ASC`
+    );
+    return rows.map(mapPendingRow);
   }
 
   async getPendingOperation(operationId: string): Promise<PendingOperationRecord | null> {
     const row = await this.db.getFirstAsync<RawPendingRow>(
-      "SELECT seq, operation_id, entity_id, scope_id, command_type, base_version, payload_json, " +
-        "client_created_at, status, error_code, error_detail, retry_count " +
-        "FROM pending_operations WHERE operation_id = ?",
+      `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations WHERE operation_id = ?`,
       operationId
     );
     return row ? mapPendingRow(row) : null;
   }
 
-  async listAllPendingOperations(): Promise<PendingOperationRecord[]> {
-    const rows = await this.db.getAllAsync<RawPendingRow>(
-      "SELECT seq, operation_id, entity_id, scope_id, command_type, base_version, payload_json, " +
-        "client_created_at, status, error_code, error_detail, retry_count " +
-        "FROM pending_operations ORDER BY seq ASC"
-    );
-    return rows.map(mapPendingRow);
-  }
-
   /**
-   * Returns the next uploadable PENDING operation respecting per-entity FIFO ordering:
-   * a head CONFLICT or FAILED_TERMINAL op blocks downstream ops on that entity while
-   * unrelated trips sync normally.
+   * Returns the earliest `PENDING` operation whose causal ordering & barrier prerequisites are
+   * clear:
+   * 1. No earlier operation (`seq < candidate.seq`) on the SAME `(entity_type, entity_id)` in any
+   *    status (`PENDING`, `CONFLICT`, `FAILED_TERMINAL`) — strict per-entity FIFO.
+   * 2. No earlier **trip-level FIFO barrier** (`trip.create`, `trip.delete`, `trip.finalize_route`,
+   *    `trip.start_known_route`, `trip.return_to_exploring`, `plan.structure.apply`,
+   *    `plan.dates.materialize`, `plan.transit.select_option`) on the SAME `scope_id`.
+   * 3. If the candidate itself is a trip-level FIFO barrier, no earlier operation of ANY kind on
+   *    the SAME `scope_id` may still be queued/blocked.
+   * 4. If the candidate is `wishlist.upsert` referencing a `place_id` whose `place.create_manual`
+   *    is still earlier in the queue, wait until that place creation completes.
+   *
+   * Operations on unrelated trips (`scope_id`) are never blocked by conflicts on another trip.
    */
   async getNextUploadableOperation(): Promise<PendingOperationRecord | null> {
-    const all = await this.listAllPendingOperations();
+    const allOps = await this.listAllPendingOperations();
     const blockedEntities = new Set<string>();
-    for (const op of all) {
-      if (blockedEntities.has(op.entityId)) {
-        continue;
+    const scopesWithAnyPriorOp = new Set<string>();
+    const scopesWithPriorBarrier = new Set<string>();
+    const pendingPlaceIds = new Set<string>();
+
+    for (const op of allOps) {
+      const entityKey = `${op.entityType}:${op.entityId}`;
+      const isTripBarrier = TRIP_FIFO_BARRIER_COMMANDS.has(op.commandType);
+      const alreadyBlockedEntity = blockedEntities.has(entityKey);
+      const alreadyBlockedByScopeBarrier = scopesWithPriorBarrier.has(op.scopeId);
+      const barrierBlockedByPriorScopeOp = isTripBarrier && scopesWithAnyPriorOp.has(op.scopeId);
+
+      let blockedByPendingPlace = false;
+      if (op.commandType === "wishlist.upsert" && pendingPlaceIds.size > 0) {
+        const parsed = parseJsonRecord(op.payloadJson);
+        const placeId = parsed && typeof parsed.place_id === "string" ? parsed.place_id : null;
+        if (placeId && pendingPlaceIds.has(placeId)) {
+          blockedByPendingPlace = true;
+        }
       }
-      if (op.status !== "PENDING") {
-        blockedEntities.add(op.entityId);
-        continue;
+
+      if (
+        op.status === "PENDING" &&
+        !alreadyBlockedEntity &&
+        !alreadyBlockedByScopeBarrier &&
+        !barrierBlockedByPriorScopeOp &&
+        !blockedByPendingPlace
+      ) {
+        return op;
       }
-      return op;
+
+      blockedEntities.add(entityKey);
+      scopesWithAnyPriorOp.add(op.scopeId);
+      if (isTripBarrier) {
+        scopesWithPriorBarrier.add(op.scopeId);
+      }
+      if (op.commandType === "place.create_manual") {
+        pendingPlaceIds.add(op.entityId);
+      }
     }
+
     return null;
   }
 
@@ -684,50 +1653,77 @@ export class SyncStore {
     );
   }
 
-  async listConflicts(options?: { readonly includeResolved?: boolean }): Promise<SyncConflictRecord[]> {
-    const includeResolved = options?.includeResolved ?? false;
+  async listConflicts(options?: {
+    readonly includeResolved?: boolean;
+    readonly conflictKind?: ConflictKind;
+  }): Promise<SyncConflictRecord[]> {
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (!options?.includeResolved) {
+      clauses.push("resolution_status = 'OPEN'");
+    }
+    if (options?.conflictKind) {
+      clauses.push("conflict_kind = ?");
+      params.push(options.conflictKind);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = await this.db.getAllAsync<RawConflictRow>(
-      includeResolved
-        ? "SELECT id, operation_id, entity_id, scope_id, local_draft_json, server_snapshot_json, " +
-            "server_version, resolution_status, created_at FROM sync_conflicts ORDER BY id ASC"
-        : "SELECT id, operation_id, entity_id, scope_id, local_draft_json, server_snapshot_json, " +
-            "server_version, resolution_status, created_at FROM sync_conflicts " +
-            "WHERE resolution_status = 'OPEN' ORDER BY id ASC"
+      `SELECT ${CONFLICT_SELECT_COLUMNS} FROM sync_conflicts ${whereSql} ORDER BY id ASC`,
+      ...params
     );
-    return rows.map((row) => ({
-      id: row.id,
-      operationId: row.operation_id,
-      entityId: row.entity_id,
-      scopeId: row.scope_id,
-      localDraft: JSON.parse(row.local_draft_json) as SyncTripCommandPayloadDto,
-      serverSnapshot: row.server_snapshot_json
-        ? (JSON.parse(row.server_snapshot_json) as TripResponseDto)
-        : null,
-      serverVersion: row.server_version,
-      resolutionStatus: row.resolution_status,
-      createdAt: row.created_at,
-    }));
+    return rows.map(mapConflictRow);
+  }
+
+  async getConflict(operationId: string): Promise<SyncConflictRecord | null> {
+    const row = await this.db.getFirstAsync<RawConflictRow>(
+      `SELECT ${CONFLICT_SELECT_COLUMNS} FROM sync_conflicts WHERE operation_id = ?`,
+      operationId
+    );
+    return row ? mapConflictRow(row) : null;
   }
 
   async resolveConflictKeepServer(operationId: string): Promise<void> {
+    await this.resolveRepreviewDiscard(operationId);
+  }
+
+  /**
+   * Discards a conflicted draft (either `REPREVIEW_REQUIRED` or `VERSION_CONFLICT`), clears any
+   * associated `local_structure_preimages` overlay so reads immediately reflect authoritative
+   * server state, marks the conflict `DISCARDED`, removes the pending op, and rebases any
+   * downstream non-structural `PENDING` op on the same `(entity_type, entity_id)`.
+   */
+  async resolveRepreviewDiscard(operationId: string): Promise<void> {
     await this.db.withTransactionAsync(async (tx) => {
-      const op = await tx.getFirstAsync<{ entity_id: string }>(
-        "SELECT entity_id FROM pending_operations WHERE operation_id = ?",
+      const conflict = await tx.getFirstAsync<RawConflictRow>(
+        `SELECT ${CONFLICT_SELECT_COLUMNS} FROM sync_conflicts WHERE operation_id = ?`,
+        operationId
+      );
+      if (!conflict) {
+        return;
+      }
+      await tx.runAsync(
+        "UPDATE sync_conflicts SET resolution_status = 'DISCARDED' WHERE operation_id = ?",
         operationId
       );
       await tx.runAsync(
-        "UPDATE sync_conflicts SET resolution_status = 'RESOLVED' WHERE operation_id = ?",
+        "DELETE FROM local_structure_preimages WHERE operation_id = ?",
         operationId
       );
-      await tx.runAsync("DELETE FROM pending_operations WHERE operation_id = ?", operationId);
-      if (op) {
-        const srv = await tx.getFirstAsync<{ version: number }>(
-          "SELECT version FROM server_trips WHERE id = ?",
-          op.entity_id
+      await tx.runAsync(
+        "DELETE FROM pending_operations WHERE operation_id = ?",
+        operationId
+      );
+
+      const serverVersion =
+        conflict.server_version ??
+        (await this.resolveCurrentServerVersionInTx(tx, conflict.entity_type, conflict.entity_id));
+      if (serverVersion !== null) {
+        await this.rebaseNextPendingOpInTx(
+          tx,
+          conflict.entity_type,
+          conflict.entity_id,
+          serverVersion
         );
-        if (srv) {
-          await this.rebaseNextPendingOpInTx(tx, op.entity_id, srv.version);
-        }
       }
     });
   }
@@ -736,68 +1732,413 @@ export class SyncStore {
     readonly operationId: string;
     readonly replacementOperationId: string;
     readonly clientCreatedAtIso: string;
-    readonly updatedPayload?: SyncTripCommandPayloadDto;
+    readonly updatedPayload?: SyncCommandPayloadDto;
   }): Promise<void> {
     await this.db.withTransactionAsync(async (tx) => {
-      const op = await tx.getFirstAsync<RawPendingRow>(
-        "SELECT seq, operation_id, entity_id, scope_id, command_type, base_version, payload_json, " +
-          "client_created_at, status, error_code, error_detail, retry_count " +
-          "FROM pending_operations WHERE operation_id = ?",
+      const conflict = await tx.getFirstAsync<RawConflictRow>(
+        `SELECT ${CONFLICT_SELECT_COLUMNS} FROM sync_conflicts WHERE operation_id = ?`,
         params.operationId
       );
-      if (!op) {
-        return;
+      if (!conflict) {
+        throw new Error(`Sync conflict not found for operation ${params.operationId}.`);
       }
-      const srv = await tx.getFirstAsync<{ version: number }>(
-        "SELECT version FROM server_trips WHERE id = ?",
-        op.entity_id
-      );
-      const conflictRow = await tx.getFirstAsync<{ server_version: number | null }>(
-        "SELECT server_version FROM sync_conflicts WHERE operation_id = ?",
+      const existingOp = await tx.getFirstAsync<RawPendingRow>(
+        `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations WHERE operation_id = ?`,
         params.operationId
       );
-      const nextBaseVersion = srv?.version ?? conflictRow?.server_version ?? op.base_version ?? 1;
-      const nextPayloadJson = params.updatedPayload
-        ? JSON.stringify(stripUndefinedFields(params.updatedPayload))
-        : op.payload_json;
+      if (!existingOp) {
+        throw new Error(`Conflicted pending operation missing: ${params.operationId}.`);
+      }
+
+      const currentServerVersion =
+        conflict.server_version ??
+        (await this.resolveCurrentServerVersionInTx(
+          tx,
+          existingOp.entity_type,
+          existingOp.entity_id
+        )) ??
+        1;
+      const nextPayloadJson =
+        params.updatedPayload !== undefined
+          ? JSON.stringify(params.updatedPayload)
+          : existingOp.payload_json;
 
       await tx.runAsync(
         "UPDATE sync_conflicts SET resolution_status = 'RESOLVED' WHERE operation_id = ?",
         params.operationId
       );
-      // Replace the conflicted row in-place so seq ordering ahead of any downstream pending ops stays intact!
+      await tx.runAsync(
+        "UPDATE local_structure_preimages SET operation_id = ? WHERE operation_id = ?",
+        params.replacementOperationId,
+        params.operationId
+      );
+      // Replace the conflicted head operation IN-PLACE at its original `seq` so downstream
+      // queued edits remain strictly ordered behind it.
       await tx.runAsync(
         "UPDATE pending_operations " +
           "SET operation_id = ?, base_version = ?, payload_json = ?, client_created_at = ?, " +
           "status = 'PENDING', error_code = NULL, error_detail = NULL, retry_count = 0 " +
           "WHERE seq = ?",
         params.replacementOperationId,
-        nextBaseVersion,
+        currentServerVersion,
         nextPayloadJson,
         params.clientCreatedAtIso,
-        op.seq
+        existingOp.seq
       );
     });
   }
 
-  async listScopes(db: EncryptedSqliteAdapter = this.db): Promise<EntitlementScopeRecord[]> {
-    return db.getAllAsync<EntitlementScopeRecord>(
+  /**
+   * Resolves an open `409 REPREVIEW_REQUIRED` conflict by updating the conflicted structural
+   * operation IN-PLACE at its original `seq` with a fresh `replacementOperationId`, updated
+   * authoritative revision / `rule_set_version` / `preview_input_hash` / `decisions`, refreshed
+   * pre-image & optimistic overlay, and resetting status back to `PENDING`.
+   */
+  async resolveRepreviewReapply(params: {
+    readonly operationId: string;
+    readonly replacementOperationId: string;
+    readonly clientCreatedAtIso: string;
+    readonly updatedCommand?: Readonly<Record<string, unknown>>;
+    readonly updatedDecisions?: Readonly<Record<string, unknown>>;
+    readonly updatedResolutions?: Readonly<Record<string, unknown>>;
+    readonly confirmHardBookingNeedsReview?: boolean;
+    readonly updatedPreviewInputHash?: string;
+    readonly updatedPreviewToken?: string | null;
+    readonly updatedRuleSetVersion?: string;
+    readonly updatedBaseVersion?: number;
+    readonly updatedExpectedVersions?: Readonly<Record<string, number>>;
+  }): Promise<PendingOperationRecord> {
+    return this.db.withTransactionAsync(async (tx) => {
+      const conflict = await tx.getFirstAsync<RawConflictRow>(
+        `SELECT ${CONFLICT_SELECT_COLUMNS} FROM sync_conflicts WHERE operation_id = ?`,
+        params.operationId
+      );
+      if (!conflict) {
+        throw new Error(`Sync conflict not found for operation ${params.operationId}.`);
+      }
+      const existingOp = await tx.getFirstAsync<RawPendingRow>(
+        `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations WHERE operation_id = ?`,
+        params.operationId
+      );
+      if (!existingOp) {
+        throw new Error(`Conflicted pending operation missing: ${params.operationId}.`);
+      }
+
+      const oldPayload = parseJsonRecord(existingOp.payload_json) ?? {};
+      const freshImpact = parseJsonRecord(conflict.impact_preview_json);
+      const currentServerRev =
+        params.updatedBaseVersion ??
+        conflict.server_version ??
+        (await this.resolveCurrentServerVersionInTx(
+          tx,
+          existingOp.entity_type,
+          existingOp.entity_id
+        )) ??
+        1;
+      const targetRuleSetVersion =
+        params.updatedRuleSetVersion ??
+        conflict.rule_set_version ??
+        (typeof freshImpact?.rule_set_version === "string"
+          ? freshImpact.rule_set_version
+          : typeof oldPayload.rule_set_version === "string"
+            ? oldPayload.rule_set_version
+            : "route-rules/v1");
+
+      let nextPayload: Record<string, unknown>;
+      let nextPreviewHash =
+        params.updatedPreviewInputHash ??
+        (typeof freshImpact?.preview_input_hash === "string"
+          ? freshImpact.preview_input_hash
+          : typeof oldPayload.preview_input_hash === "string"
+            ? oldPayload.preview_input_hash
+            : "");
+      let nextPreImage: Record<string, unknown> | null = null;
+      let nextOptimisticImage: Record<string, unknown> | null = null;
+
+      if (existingOp.command_type === "route.structure.apply") {
+        const commandObj =
+          params.updatedCommand ??
+          (oldPayload.command && typeof oldPayload.command === "object"
+            ? (oldPayload.command as Record<string, unknown>)
+            : {});
+        const decisionsObj =
+          params.updatedDecisions ??
+          (oldPayload.decisions && typeof oldPayload.decisions === "object"
+            ? (oldPayload.decisions as Record<string, unknown>)
+            : {
+                transit_data_actions: [],
+                day_trip_actions: [],
+                confirm_adjacent_city_merge: false,
+              });
+
+        const serverRow = await tx.getFirstAsync<{ payload_json: string }>(
+          "SELECT payload_json FROM server_candidate_routes WHERE id = ?",
+          existingOp.entity_id
+        );
+        const authoritativeWire = parseJsonRecord(serverRow?.payload_json ?? null);
+        const canRecomputeLocally =
+          authoritativeWire !== null &&
+          !params.updatedPreviewInputHash &&
+          targetRuleSetVersion === ROUTE_RULE_SET_VERSION;
+        if (canRecomputeLocally) {
+          const tripId =
+            typeof authoritativeWire.trip_id === "string"
+              ? authoritativeWire.trip_id
+              : extractTripIdFromScopeId(existingOp.scope_id);
+          const tripRow = tripId
+            ? await tx.getFirstAsync<{ base_currency: string }>(
+                "SELECT base_currency FROM server_trips WHERE id = ?",
+                tripId
+              )
+            : null;
+          const evaluated = evaluateOfflineCandidateRouteStructureChange({
+            wireRoute: authoritativeWire,
+            tripCurrency: tripRow?.base_currency ?? null,
+            wireCommand: commandObj,
+            wireDecisions: decisionsObj,
+            nowUtcIso: params.clientCreatedAtIso,
+            ruleSetVersion: targetRuleSetVersion,
+            onlinePreviewToken: params.updatedPreviewToken ?? null,
+          });
+          nextPreviewHash = evaluated.preview.preview_input_hash;
+          nextPayload = evaluated.commandPayload;
+          nextPreImage = authoritativeWire;
+          nextOptimisticImage = evaluated.optimisticWireRoute;
+        } else {
+          if (
+            targetRuleSetVersion !== ROUTE_RULE_SET_VERSION &&
+            params.updatedCommand !== undefined &&
+            !params.updatedPreviewInputHash
+          ) {
+            throw new Error(
+              `Server rule_set_version '${targetRuleSetVersion}' requires an authoritative server preview_input_hash when modifying the command.`
+            );
+          }
+          if (!nextPreviewHash) {
+            throw new Error("Missing preview_input_hash for route.structure.apply re-apply.");
+          }
+          nextPayload = {
+            command: commandObj,
+            rule_set_version: targetRuleSetVersion,
+            preview_input_hash: nextPreviewHash,
+            preview_token:
+              params.updatedPreviewToken !== undefined
+                ? params.updatedPreviewToken
+                : typeof freshImpact?.preview_token === "string"
+                  ? freshImpact.preview_token
+                  : null,
+            decisions: decisionsObj,
+          };
+          if (authoritativeWire) {
+            nextPreImage = authoritativeWire;
+            nextOptimisticImage = authoritativeWire;
+          }
+        }
+      } else if (existingOp.command_type === "plan.structure.apply") {
+        const commandObj =
+          params.updatedCommand ??
+          (oldPayload.command && typeof oldPayload.command === "object"
+            ? (oldPayload.command as Record<string, unknown>)
+            : {});
+        const decisionsObj =
+          params.updatedDecisions ??
+          (oldPayload.decisions && typeof oldPayload.decisions === "object"
+            ? (oldPayload.decisions as Record<string, unknown>)
+            : {
+                hard_booking_actions: [],
+                transit_data_actions: [],
+                day_trip_actions: [],
+                confirm_adjacent_city_merge: false,
+                confirm_pinned_swap: false,
+                confirm_apply_with_red_conflicts: false,
+              });
+        const expectedVersions =
+          params.updatedExpectedVersions ??
+          (oldPayload.expected_versions && typeof oldPayload.expected_versions === "object"
+            ? (oldPayload.expected_versions as Record<string, number>)
+            : undefined);
+
+        const serverRow = await tx.getFirstAsync<{ trip_id: string; payload_json: string }>(
+          "SELECT trip_id, payload_json FROM server_trip_plans WHERE id = ?",
+          existingOp.entity_id
+        );
+        const authoritativeWire = parseJsonRecord(serverRow?.payload_json ?? null);
+        const canRecomputeLocally =
+          authoritativeWire !== null &&
+          !params.updatedPreviewInputHash &&
+          targetRuleSetVersion === ROUTE_RULE_SET_VERSION;
+        if (canRecomputeLocally) {
+          const tripRow = serverRow
+            ? await tx.getFirstAsync<{ status: TripState }>(
+                "SELECT status FROM server_trips WHERE id = ?",
+                serverRow.trip_id
+              )
+            : null;
+          const evaluated = evaluateOfflineTripPlanStructureChange({
+            wirePlan: authoritativeWire,
+            tripState: tripRow?.status ?? "PLANNING",
+            wireCommand: commandObj,
+            wireDecisions: decisionsObj,
+            nowUtcIso: params.clientCreatedAtIso,
+            ruleSetVersion: targetRuleSetVersion,
+            onlinePreviewToken: params.updatedPreviewToken ?? null,
+            expectedVersions,
+          });
+          nextPreviewHash = evaluated.preview.preview_input_hash;
+          nextPayload = evaluated.commandPayload;
+          nextPreImage = authoritativeWire;
+          nextOptimisticImage = evaluated.optimisticWirePlan;
+        } else {
+          if (
+            targetRuleSetVersion !== ROUTE_RULE_SET_VERSION &&
+            params.updatedCommand !== undefined &&
+            !params.updatedPreviewInputHash
+          ) {
+            throw new Error(
+              `Server rule_set_version '${targetRuleSetVersion}' requires an authoritative server preview_input_hash when modifying the command.`
+            );
+          }
+          if (!nextPreviewHash) {
+            throw new Error("Missing preview_input_hash for plan.structure.apply re-apply.");
+          }
+          nextPayload = {
+            command: commandObj,
+            rule_set_version: targetRuleSetVersion,
+            preview_input_hash: nextPreviewHash,
+            preview_token:
+              params.updatedPreviewToken !== undefined
+                ? params.updatedPreviewToken
+                : typeof freshImpact?.preview_token === "string"
+                  ? freshImpact.preview_token
+                  : null,
+            decisions: decisionsObj,
+            ...(expectedVersions && Object.keys(expectedVersions).length > 0
+              ? { expected_versions: expectedVersions }
+              : {}),
+          };
+          if (authoritativeWire) {
+            nextPreImage = authoritativeWire;
+            nextOptimisticImage = authoritativeWire;
+          }
+        }
+      } else {
+        // plan.dates.materialize (or other repreviewable structural command)
+        nextPayload = {
+          ...oldPayload,
+          rule_set_version: targetRuleSetVersion,
+          preview_input_hash: nextPreviewHash,
+          preview_token:
+            params.updatedPreviewToken !== undefined
+              ? params.updatedPreviewToken
+              : typeof freshImpact?.preview_token === "string"
+                ? freshImpact.preview_token
+                : null,
+          ...(params.updatedResolutions !== undefined
+            ? { resolutions: params.updatedResolutions }
+            : {}),
+          ...(params.confirmHardBookingNeedsReview !== undefined
+            ? { confirm_hard_booking_needs_review: params.confirmHardBookingNeedsReview }
+            : {}),
+          ...(params.updatedExpectedVersions !== undefined
+            ? { expected_versions: params.updatedExpectedVersions }
+            : {}),
+        };
+      }
+
+      await tx.runAsync(
+        "UPDATE sync_conflicts SET resolution_status = 'RESOLVED' WHERE operation_id = ?",
+        params.operationId
+      );
+      await tx.runAsync(
+        "DELETE FROM local_structure_preimages WHERE operation_id = ?",
+        params.operationId
+      );
+      if (
+        nextPreImage &&
+        nextOptimisticImage &&
+        (existingOp.entity_type === "candidate_route" || existingOp.entity_type === "trip_plan")
+      ) {
+        await tx.runAsync(
+          "INSERT INTO local_structure_preimages " +
+            "(operation_id, entity_type, entity_id, scope_id, base_revision, rule_set_version, " +
+            "preview_input_hash, pre_image_json, optimistic_image_json, created_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          params.replacementOperationId,
+          existingOp.entity_type,
+          existingOp.entity_id,
+          existingOp.scope_id,
+          currentServerRev,
+          targetRuleSetVersion,
+          nextPreviewHash,
+          JSON.stringify(nextPreImage),
+          JSON.stringify(nextOptimisticImage),
+          params.clientCreatedAtIso
+        );
+      }
+
+      await tx.runAsync(
+        "UPDATE pending_operations " +
+          "SET operation_id = ?, base_version = ?, payload_json = ?, client_created_at = ?, " +
+          "status = 'PENDING', error_code = NULL, error_detail = NULL, retry_count = 0 " +
+          "WHERE seq = ?",
+        params.replacementOperationId,
+        currentServerRev,
+        JSON.stringify(nextPayload),
+        params.clientCreatedAtIso,
+        existingOp.seq
+      );
+
+      const updated = await tx.getFirstAsync<RawPendingRow>(
+        `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations WHERE seq = ?`,
+        existingOp.seq
+      );
+      if (!updated) {
+        throw new Error("Failed to read updated pending operation after repreview reapply.");
+      }
+      return mapPendingRow(updated);
+    });
+  }
+
+  async listScopes(tx: EncryptedSqliteAdapter = this.db): Promise<EntitlementScopeRecord[]> {
+    return tx.getAllAsync<EntitlementScopeRecord>(
       "SELECT scope_id, scope_version, key_epoch, status, key_locked, updated_at " +
         "FROM entitlement_scopes ORDER BY scope_id ASC"
     );
   }
 
-  /**
-   * Returns currently active/unlocked server-known scopes missing from `authorizedScopeIds`
-   * so callers can lock and cryptographically erase scope DEKs strictly before SQLite purge.
-   */
+  async isScopeAccessible(scopeId: string): Promise<boolean> {
+    const row = await this.db.getFirstAsync<{ status: string; key_locked: number }>(
+      "SELECT status, key_locked FROM entitlement_scopes WHERE scope_id = ?",
+      scopeId
+    );
+    if (!row) {
+      return true;
+    }
+    return row.status === "ACTIVE" && row.key_locked === 0;
+  }
+
   async findActiveScopesMissingFrom(
-    authorizedScopeIds: ReadonlySet<string>
+    authorizedSet: ReadonlySet<string>
   ): Promise<EntitlementScopeRecord[]> {
-    const scopes = await this.listScopes();
-    return scopes.filter(
+    const prior = await this.listScopes();
+    return prior.filter(
       (scope) =>
-        !authorizedScopeIds.has(scope.scope_id) &&
+        !authorizedSet.has(scope.scope_id) &&
+        (scope.status !== "REVOKED" || scope.key_locked === 0)
+    );
+  }
+
+  async getScopesMissingFromAuthorized(authorizedScopeIds: readonly string[]): Promise<string[]> {
+    const missing = await this.findActiveScopesMissingFrom(new Set(authorizedScopeIds));
+    return missing.map((scope) => scope.scope_id);
+  }
+
+  async hasUnpurgedRevokedScopes(authorizedScopeIds: readonly string[]): Promise<boolean> {
+    const authorized = new Set(authorizedScopeIds);
+    const prior = await this.listScopes();
+    return prior.some(
+      (scope) =>
+        !authorized.has(scope.scope_id) &&
         (scope.status !== "REVOKED" || scope.key_locked === 0)
     );
   }
@@ -853,7 +2194,6 @@ export class SyncStore {
       if (existing.version > trip.version) {
         return;
       }
-      // Never resurrect a tombstoned trip from an equal-or-older non-tombstone replay.
       if (
         existing.deleted_at !== null &&
         trip.deleted_at === null &&
@@ -907,17 +2247,532 @@ export class SyncStore {
     );
   }
 
+  private async upsertServerCandidateRouteInTx(
+    tx: EncryptedSqliteAdapter,
+    params: {
+      readonly id: string;
+      readonly scopeId: string;
+      readonly version: number;
+      readonly deletedAt: string | null;
+      readonly snapshot: Readonly<Record<string, unknown>>;
+      readonly fallbackTimestamp: string;
+    }
+  ): Promise<void> {
+    const existing = await tx.getFirstAsync<{
+      version: number;
+      deleted_at: string | null;
+      trip_id: string;
+      created_at: string;
+    }>(
+      "SELECT version, deleted_at, trip_id, created_at FROM server_candidate_routes WHERE id = ?",
+      params.id
+    );
+    if (existing) {
+      if (existing.version > params.version) {
+        return;
+      }
+      if (
+        existing.deleted_at !== null &&
+        params.deletedAt === null &&
+        existing.version >= params.version
+      ) {
+        return;
+      }
+    }
+    const tripId =
+      typeof params.snapshot.trip_id === "string"
+        ? params.snapshot.trip_id
+        : (existing?.trip_id ?? extractTripIdFromScopeId(params.scopeId) ?? "");
+    const title = typeof params.snapshot.title === "string" ? params.snapshot.title : "";
+    const isAnchor = params.snapshot.is_anchor === true ? 1 : 0;
+    const createdAt =
+      typeof params.snapshot.created_at === "string"
+        ? params.snapshot.created_at
+        : (existing?.created_at ?? params.fallbackTimestamp);
+    const updatedAt =
+      typeof params.snapshot.updated_at === "string"
+        ? params.snapshot.updated_at
+        : params.fallbackTimestamp;
+
+    await tx.runAsync(
+      "INSERT INTO server_candidate_routes " +
+        "(id, trip_id, scope_id, title, is_anchor, version, deleted_at, created_at, updated_at, payload_json) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(id) DO UPDATE SET " +
+        "trip_id = excluded.trip_id, " +
+        "scope_id = excluded.scope_id, " +
+        "title = excluded.title, " +
+        "is_anchor = excluded.is_anchor, " +
+        "version = excluded.version, " +
+        "deleted_at = excluded.deleted_at, " +
+        "created_at = excluded.created_at, " +
+        "updated_at = excluded.updated_at, " +
+        "payload_json = excluded.payload_json",
+      params.id,
+      tripId,
+      params.scopeId,
+      title,
+      isAnchor,
+      params.version,
+      params.deletedAt,
+      createdAt,
+      updatedAt,
+      JSON.stringify(params.snapshot)
+    );
+  }
+
+  private async upsertServerTripPlanInTx(
+    tx: EncryptedSqliteAdapter,
+    params: {
+      readonly id: string;
+      readonly scopeId: string;
+      readonly planRevision: number;
+      readonly snapshot: Readonly<Record<string, unknown>>;
+      readonly fallbackTimestamp: string;
+    }
+  ): Promise<void> {
+    const existing = await tx.getFirstAsync<{
+      plan_revision: number;
+      trip_id: string;
+      created_at: string;
+    }>(
+      "SELECT plan_revision, trip_id, created_at FROM server_trip_plans WHERE id = ?",
+      params.id
+    );
+    if (existing && existing.plan_revision > params.planRevision) {
+      return;
+    }
+    const tripId =
+      typeof params.snapshot.trip_id === "string"
+        ? params.snapshot.trip_id
+        : (existing?.trip_id ?? extractTripIdFromScopeId(params.scopeId) ?? "");
+    const ruleSetVersion =
+      typeof params.snapshot.rule_set_version === "string"
+        ? params.snapshot.rule_set_version
+        : "route-rules/v1";
+    const createdAt =
+      typeof params.snapshot.created_at === "string"
+        ? params.snapshot.created_at
+        : (existing?.created_at ?? params.fallbackTimestamp);
+    const updatedAt =
+      typeof params.snapshot.updated_at === "string"
+        ? params.snapshot.updated_at
+        : params.fallbackTimestamp;
+
+    await tx.runAsync(
+      "INSERT INTO server_trip_plans " +
+        "(id, trip_id, scope_id, plan_revision, rule_set_version, created_at, updated_at, payload_json) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(id) DO UPDATE SET " +
+        "trip_id = excluded.trip_id, " +
+        "scope_id = excluded.scope_id, " +
+        "plan_revision = excluded.plan_revision, " +
+        "rule_set_version = excluded.rule_set_version, " +
+        "created_at = excluded.created_at, " +
+        "updated_at = excluded.updated_at, " +
+        "payload_json = excluded.payload_json",
+      params.id,
+      tripId,
+      params.scopeId,
+      params.planRevision,
+      ruleSetVersion,
+      createdAt,
+      updatedAt,
+      JSON.stringify(params.snapshot)
+    );
+  }
+
+  private async upsertServerTripBudgetInTx(
+    tx: EncryptedSqliteAdapter,
+    params: {
+      readonly id: string;
+      readonly scopeId: string;
+      readonly version: number;
+      readonly snapshot: Readonly<Record<string, unknown>>;
+      readonly fallbackTimestamp: string;
+    }
+  ): Promise<void> {
+    const existing = await tx.getFirstAsync<{
+      version: number;
+      trip_id: string;
+      created_at: string;
+    }>(
+      "SELECT version, trip_id, created_at FROM server_trip_budgets WHERE id = ?",
+      params.id
+    );
+    if (existing && existing.version > params.version) {
+      return;
+    }
+    const tripId =
+      typeof params.snapshot.trip_id === "string"
+        ? params.snapshot.trip_id
+        : (existing?.trip_id ?? extractTripIdFromScopeId(params.scopeId) ?? "");
+    const baselineStatus =
+      typeof params.snapshot.initial_target_budget_status === "string"
+        ? params.snapshot.initial_target_budget_status
+        : "UNSET";
+    const forecastRevision =
+      typeof params.snapshot.forecast_revision === "number"
+        ? params.snapshot.forecast_revision
+        : 1;
+    const createdAt =
+      typeof params.snapshot.created_at === "string"
+        ? params.snapshot.created_at
+        : (existing?.created_at ?? params.fallbackTimestamp);
+    const updatedAt =
+      typeof params.snapshot.updated_at === "string"
+        ? params.snapshot.updated_at
+        : params.fallbackTimestamp;
+
+    await tx.runAsync(
+      "INSERT INTO server_trip_budgets " +
+        "(id, trip_id, scope_id, initial_target_budget_status, forecast_revision, version, " +
+        "created_at, updated_at, payload_json) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(id) DO UPDATE SET " +
+        "trip_id = excluded.trip_id, " +
+        "scope_id = excluded.scope_id, " +
+        "initial_target_budget_status = excluded.initial_target_budget_status, " +
+        "forecast_revision = excluded.forecast_revision, " +
+        "version = excluded.version, " +
+        "created_at = excluded.created_at, " +
+        "updated_at = excluded.updated_at, " +
+        "payload_json = excluded.payload_json",
+      params.id,
+      tripId,
+      params.scopeId,
+      baselineStatus,
+      forecastRevision,
+      params.version,
+      createdAt,
+      updatedAt,
+      JSON.stringify(params.snapshot)
+    );
+  }
+
+  private async upsertServerPlaceInTx(
+    tx: EncryptedSqliteAdapter,
+    params: {
+      readonly id: string;
+      readonly version: number;
+      readonly deletedAt: string | null;
+      readonly snapshot: Readonly<Record<string, unknown>>;
+      readonly fallbackTimestamp: string;
+    }
+  ): Promise<void> {
+    const existing = await tx.getFirstAsync<{
+      version: number;
+      deleted_at: string | null;
+      created_at: string;
+    }>("SELECT version, deleted_at, created_at FROM server_places WHERE id = ?", params.id);
+    if (existing) {
+      if (existing.version > params.version) {
+        return;
+      }
+      if (
+        existing.deleted_at !== null &&
+        params.deletedAt === null &&
+        existing.version >= params.version
+      ) {
+        return;
+      }
+    }
+    const createdAt =
+      typeof params.snapshot.created_at === "string"
+        ? params.snapshot.created_at
+        : (existing?.created_at ?? params.fallbackTimestamp);
+    const updatedAt =
+      typeof params.snapshot.updated_at === "string"
+        ? params.snapshot.updated_at
+        : params.fallbackTimestamp;
+
+    await tx.runAsync(
+      "INSERT INTO server_places " +
+        "(id, display_name, normalized_name, city, city_key, country_code, source_type, " +
+        "is_verified, version, deleted_at, created_at, updated_at, payload_json) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(id) DO UPDATE SET " +
+        "display_name = excluded.display_name, " +
+        "normalized_name = excluded.normalized_name, " +
+        "city = excluded.city, " +
+        "city_key = excluded.city_key, " +
+        "country_code = excluded.country_code, " +
+        "source_type = excluded.source_type, " +
+        "is_verified = excluded.is_verified, " +
+        "version = excluded.version, " +
+        "deleted_at = excluded.deleted_at, " +
+        "created_at = excluded.created_at, " +
+        "updated_at = excluded.updated_at, " +
+        "payload_json = excluded.payload_json",
+      params.id,
+      typeof params.snapshot.display_name === "string" ? params.snapshot.display_name : "",
+      typeof params.snapshot.normalized_name === "string" ? params.snapshot.normalized_name : "",
+      typeof params.snapshot.city === "string" ? params.snapshot.city : "",
+      typeof params.snapshot.city_key === "string" ? params.snapshot.city_key : "",
+      typeof params.snapshot.country_code === "string" ? params.snapshot.country_code : "",
+      typeof params.snapshot.source_type === "string" ? params.snapshot.source_type : "MANUAL_USER",
+      params.snapshot.is_verified === true ? 1 : 0,
+      params.version,
+      params.deletedAt,
+      createdAt,
+      updatedAt,
+      JSON.stringify(params.snapshot)
+    );
+  }
+
+  private async upsertServerWishlistItemInTx(
+    tx: EncryptedSqliteAdapter,
+    params: {
+      readonly id: string;
+      readonly scopeId: string;
+      readonly version: number;
+      readonly deletedAt: string | null;
+      readonly snapshot: Readonly<Record<string, unknown>>;
+      readonly fallbackTimestamp: string;
+    }
+  ): Promise<void> {
+    const existing = await tx.getFirstAsync<{
+      version: number;
+      deleted_at: string | null;
+      trip_id: string;
+      created_at: string;
+    }>(
+      "SELECT version, deleted_at, trip_id, created_at FROM server_wishlist_items WHERE id = ?",
+      params.id
+    );
+    if (existing) {
+      if (existing.version > params.version) {
+        return;
+      }
+      if (
+        existing.deleted_at !== null &&
+        params.deletedAt === null &&
+        existing.version >= params.version
+      ) {
+        return;
+      }
+    }
+    const tripId =
+      typeof params.snapshot.trip_id === "string"
+        ? params.snapshot.trip_id
+        : (existing?.trip_id ?? extractTripIdFromScopeId(params.scopeId) ?? "");
+    const createdAt =
+      typeof params.snapshot.created_at === "string"
+        ? params.snapshot.created_at
+        : (existing?.created_at ?? params.fallbackTimestamp);
+    const updatedAt =
+      typeof params.snapshot.updated_at === "string"
+        ? params.snapshot.updated_at
+        : params.fallbackTimestamp;
+
+    await tx.runAsync(
+      "INSERT INTO server_wishlist_items " +
+        "(id, trip_id, scope_id, place_id, city_key, priority, version, deleted_at, " +
+        "created_at, updated_at, payload_json) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(id) DO UPDATE SET " +
+        "trip_id = excluded.trip_id, " +
+        "scope_id = excluded.scope_id, " +
+        "place_id = excluded.place_id, " +
+        "city_key = excluded.city_key, " +
+        "priority = excluded.priority, " +
+        "version = excluded.version, " +
+        "deleted_at = excluded.deleted_at, " +
+        "created_at = excluded.created_at, " +
+        "updated_at = excluded.updated_at, " +
+        "payload_json = excluded.payload_json",
+      params.id,
+      tripId,
+      params.scopeId,
+      typeof params.snapshot.place_id === "string" ? params.snapshot.place_id : null,
+      typeof params.snapshot.city_key === "string" ? params.snapshot.city_key : "",
+      typeof params.snapshot.priority === "string" ? params.snapshot.priority : "BACKUP",
+      params.version,
+      params.deletedAt,
+      createdAt,
+      updatedAt,
+      JSON.stringify(params.snapshot)
+    );
+  }
+
+  private async upsertServerEntityInTx(
+    tx: EncryptedSqliteAdapter,
+    params: {
+      readonly entityType: SyncEntityType;
+      readonly entityId: string;
+      readonly scopeId: string;
+      readonly version: number;
+      readonly deletedAt: string | null;
+      readonly snapshot: Readonly<Record<string, unknown>>;
+      readonly fallbackTimestamp: string;
+    }
+  ): Promise<void> {
+    if (params.entityType === "trip") {
+      if (isTripPayload(params.snapshot)) {
+        await this.upsertServerTripInTx(tx, normalizeServerTrip(params.snapshot));
+      } else if (params.deletedAt !== null) {
+        const existing = await tx.getFirstAsync<RawServerTripRow>(
+          "SELECT id, scope_id, mode, status, title, destination_summary, notes, base_currency, " +
+            "currency_registry_version, expected_travelers, start_timezone, end_timezone, " +
+            "start_at_utc, end_at_utc, version, deleted_at, created_at, updated_at " +
+            "FROM server_trips WHERE id = ?",
+          params.entityId
+        );
+        await this.upsertServerTripInTx(tx, {
+          id: params.entityId,
+          scope_id: params.scopeId,
+          mode: "SOLO",
+          status: existing?.status ?? "CANCELLED",
+          title: existing?.title ?? "[deleted]",
+          destination_summary: existing?.destination_summary ?? "[deleted]",
+          notes: "",
+          base_currency: existing?.base_currency ?? "USD",
+          currency_registry_version:
+            existing?.currency_registry_version ?? DEFAULT_CURRENCY_REGISTRY_VERSION,
+          expected_travelers: existing?.expected_travelers ?? 1,
+          start_timezone: null,
+          end_timezone: null,
+          start_at_utc: null,
+          end_at_utc: null,
+          version: params.version,
+          deleted_at: params.deletedAt,
+          created_at: existing?.created_at ?? params.fallbackTimestamp,
+          updated_at:
+            typeof params.snapshot.updated_at === "string"
+              ? params.snapshot.updated_at
+              : params.fallbackTimestamp,
+        });
+      }
+      return;
+    }
+    if (params.entityType === "candidate_route") {
+      await this.upsertServerCandidateRouteInTx(tx, {
+        id: params.entityId,
+        scopeId: params.scopeId,
+        version: params.version,
+        deletedAt: params.deletedAt,
+        snapshot: params.snapshot,
+        fallbackTimestamp: params.fallbackTimestamp,
+      });
+      return;
+    }
+    if (params.entityType === "trip_plan") {
+      await this.upsertServerTripPlanInTx(tx, {
+        id: params.entityId,
+        scopeId: params.scopeId,
+        planRevision: params.version,
+        snapshot: params.snapshot,
+        fallbackTimestamp: params.fallbackTimestamp,
+      });
+      return;
+    }
+    if (params.entityType === "trip_budget") {
+      await this.upsertServerTripBudgetInTx(tx, {
+        id: params.entityId,
+        scopeId: params.scopeId,
+        version: params.version,
+        snapshot: params.snapshot,
+        fallbackTimestamp: params.fallbackTimestamp,
+      });
+      return;
+    }
+    if (params.entityType === "place") {
+      await this.upsertServerPlaceInTx(tx, {
+        id: params.entityId,
+        version: params.version,
+        deletedAt: params.deletedAt,
+        snapshot: params.snapshot,
+        fallbackTimestamp: params.fallbackTimestamp,
+      });
+      return;
+    }
+    await this.upsertServerWishlistItemInTx(tx, {
+      id: params.entityId,
+      scopeId: params.scopeId,
+      version: params.version,
+      deletedAt: params.deletedAt,
+      snapshot: params.snapshot,
+      fallbackTimestamp: params.fallbackTimestamp,
+    });
+  }
+
+  private async upsertServerBundleInTx(
+    tx: EncryptedSqliteAdapter,
+    bundle: ServerBundleDto,
+    fallbackTimestamp: string
+  ): Promise<void> {
+    if (bundle.trip && isTripPayload(bundle.trip)) {
+      await this.upsertServerTripInTx(tx, normalizeServerTrip(bundle.trip));
+    }
+    if (bundle.candidate_route && typeof bundle.candidate_route === "object") {
+      const r = bundle.candidate_route;
+      if (typeof r.id === "string" && typeof r.scope_id === "string") {
+        await this.upsertServerCandidateRouteInTx(tx, {
+          id: r.id,
+          scopeId: r.scope_id,
+          version: readEntityVersionFromSnapshot("candidate_route", r) ?? 1,
+          deletedAt: typeof r.deleted_at === "string" ? r.deleted_at : null,
+          snapshot: r,
+          fallbackTimestamp,
+        });
+      }
+    }
+    if (bundle.trip_plan && typeof bundle.trip_plan === "object") {
+      const p = bundle.trip_plan;
+      if (typeof p.id === "string" && typeof p.scope_id === "string") {
+        await this.upsertServerTripPlanInTx(tx, {
+          id: p.id,
+          scopeId: p.scope_id,
+          planRevision: readEntityVersionFromSnapshot("trip_plan", p) ?? 1,
+          snapshot: p,
+          fallbackTimestamp,
+        });
+      }
+    }
+    if (bundle.trip_budget && typeof bundle.trip_budget === "object") {
+      const b = bundle.trip_budget;
+      if (typeof b.id === "string" && typeof b.scope_id === "string") {
+        await this.upsertServerTripBudgetInTx(tx, {
+          id: b.id,
+          scopeId: b.scope_id,
+          version: readEntityVersionFromSnapshot("trip_budget", b) ?? 1,
+          snapshot: b,
+          fallbackTimestamp,
+        });
+      }
+    }
+  }
+
+  /**
+   * Rebases ONLY the earliest dependent `PENDING` operation targeting `(entityType, entityId)` to
+   * the exact `committedVersion` of the just-acknowledged operation. Structural commands that
+   * already carry an explicit `base_version >= 1` bound to a JCS `preview_input_hash` are NOT
+   * silently mutated so drift triggers `409 REPREVIEW_REQUIRED` cleanly.
+   */
   private async rebaseNextPendingOpInTx(
     tx: EncryptedSqliteAdapter,
+    entityType: SyncEntityType,
     entityId: string,
     committedVersion: number
   ): Promise<void> {
-    const nextOp = await tx.getFirstAsync<{ seq: number; base_version: number | null }>(
-      "SELECT seq, base_version FROM pending_operations " +
-        "WHERE entity_id = ? AND status = 'PENDING' ORDER BY seq ASC LIMIT 1",
+    const nextOp = await tx.getFirstAsync<{
+      seq: number;
+      base_version: number | null;
+      command_type: SyncCommandType;
+    }>(
+      "SELECT seq, base_version, command_type FROM pending_operations " +
+        "WHERE entity_type = ? AND entity_id = ? AND status = 'PENDING' ORDER BY seq ASC LIMIT 1",
+      entityType,
       entityId
     );
     if (!nextOp) {
+      return;
+    }
+    if (
+      STRUCTURAL_HASH_BOUND_COMMANDS.has(nextOp.command_type) &&
+      nextOp.base_version !== null &&
+      nextOp.base_version >= 1
+    ) {
       return;
     }
     if (nextOp.base_version === null || nextOp.base_version < committedVersion) {
@@ -954,6 +2809,30 @@ export class SyncStore {
     );
     await tx.runAsync("DELETE FROM server_trips WHERE scope_id = ?", params.scopeId);
     await tx.runAsync("DELETE FROM staging_snapshot_trips WHERE scope_id = ?", params.scopeId);
+    await tx.runAsync("DELETE FROM server_candidate_routes WHERE scope_id = ?", params.scopeId);
+    await tx.runAsync(
+      "DELETE FROM staging_snapshot_candidate_routes WHERE scope_id = ?",
+      params.scopeId
+    );
+    await tx.runAsync("DELETE FROM server_trip_plans WHERE scope_id = ?", params.scopeId);
+    await tx.runAsync(
+      "DELETE FROM staging_snapshot_trip_plans WHERE scope_id = ?",
+      params.scopeId
+    );
+    await tx.runAsync("DELETE FROM server_trip_budgets WHERE scope_id = ?", params.scopeId);
+    await tx.runAsync(
+      "DELETE FROM staging_snapshot_trip_budgets WHERE scope_id = ?",
+      params.scopeId
+    );
+    await tx.runAsync("DELETE FROM server_wishlist_items WHERE scope_id = ?", params.scopeId);
+    await tx.runAsync(
+      "DELETE FROM staging_snapshot_wishlist_items WHERE scope_id = ?",
+      params.scopeId
+    );
+    await tx.runAsync(
+      "DELETE FROM local_structure_preimages WHERE scope_id = ?",
+      params.scopeId
+    );
     await tx.runAsync("DELETE FROM sync_conflicts WHERE scope_id = ?", params.scopeId);
     await tx.runAsync("DELETE FROM pending_operations WHERE scope_id = ?", params.scopeId);
   }
@@ -992,7 +2871,7 @@ export class SyncStore {
       }
     }
     const current = await this.getControlCursor(tx);
-    if (isValidCursor(nextControlCursor) && compareCursor(nextControlCursor, current) > 0) {
+    if (isValidBareCursor(nextControlCursor) && compareCursor(nextControlCursor, current) > 0) {
       await this.setMeta("control_cursor", nextControlCursor, tx);
     }
     return [...new Set(revokedScopeIds)];
@@ -1001,23 +2880,33 @@ export class SyncStore {
   async applyCommandAck(params: {
     readonly operationId: string;
     readonly serverTrip: TripResponseDto;
+    readonly entityType?: SyncEntityType | null;
+    readonly entityId?: string;
     /**
      * Exact server version committed by `operationId` (`ack.version`). On idempotent replay after
-     * a lost ACK, `serverTrip.version` may be newer due to another device's intervening edit;
-     * rebasing dependent operations MUST use `committedVersion` so conflicts trigger `409`
-     * instead of silently overwriting newer server changes.
+     * a lost ACK, live snapshots may be newer due to another device's intervening edit; rebasing
+     * dependent operations MUST use each entity's exact `committed_version` so conflicts trigger
+     * `409` instead of silently overwriting newer server changes.
      */
     readonly committedVersion?: number;
+    readonly affectedEntities?: readonly AffectedEntityAckResponseDto[] | null;
   }): Promise<void> {
-    const normalized = normalizeServerTrip(params.serverTrip);
-    const rebaseVersion = params.committedVersion ?? normalized.version;
+    const normalizedTrip = normalizeServerTrip(params.serverTrip);
+    const primaryType: SyncEntityType =
+      params.entityType && isSyncEntityType(params.entityType) ? params.entityType : "trip";
+    const primaryEntityId = params.entityId ?? normalizedTrip.id;
+    const primaryRebaseVersion = params.committedVersion ?? normalizedTrip.version;
+
     await this.db.withTransactionAsync(async (tx) => {
       const scopeRow = await tx.getFirstAsync<{ status: string; key_locked: number }>(
         "SELECT status, key_locked FROM entitlement_scopes WHERE scope_id = ?",
-        normalized.scope_id
+        normalizedTrip.scope_id
       );
       if (scopeRow && (scopeRow.status === "REVOKED" || scopeRow.key_locked === 1)) {
-        // Never re-populate a locally revoked scope from a delayed ACK.
+        await tx.runAsync(
+          "DELETE FROM local_structure_preimages WHERE operation_id = ?",
+          params.operationId
+        );
         await tx.runAsync(
           "DELETE FROM pending_operations WHERE operation_id = ?",
           params.operationId
@@ -1025,20 +2914,75 @@ export class SyncStore {
         return;
       }
 
-      await this.upsertServerTripInTx(tx, normalized);
+      await this.upsertServerTripInTx(tx, normalizedTrip);
       if (!scopeRow) {
         await tx.runAsync(
           "INSERT INTO entitlement_scopes (scope_id, scope_version, key_epoch, status, key_locked, updated_at) " +
             "VALUES (?, 1, 1, 'ACTIVE', 0, ?)",
-          normalized.scope_id,
-          normalized.updated_at
+          normalizedTrip.scope_id,
+          normalizedTrip.updated_at
         );
       }
+
+      const rebasedTargets: Array<{
+        readonly entityType: SyncEntityType;
+        readonly entityId: string;
+        readonly committedVersion: number;
+      }> = [];
+
+      if (params.affectedEntities && params.affectedEntities.length > 0) {
+        for (const aff of params.affectedEntities) {
+          const affScope = await tx.getFirstAsync<{ status: string; key_locked: number }>(
+            "SELECT status, key_locked FROM entitlement_scopes WHERE scope_id = ?",
+            aff.scope_id
+          );
+          if (affScope && (affScope.status === "REVOKED" || affScope.key_locked === 1)) {
+            continue;
+          }
+          const snapshotVersion =
+            readEntityVersionFromSnapshot(aff.entity_type, aff.snapshot) ?? aff.committed_version;
+          await this.upsertServerEntityInTx(tx, {
+            entityType: aff.entity_type,
+            entityId: aff.entity_id,
+            scopeId: aff.scope_id,
+            version: snapshotVersion,
+            deletedAt:
+              aff.deleted_at ??
+              (typeof aff.snapshot.deleted_at === "string" ? aff.snapshot.deleted_at : null),
+            snapshot: aff.snapshot,
+            fallbackTimestamp: normalizedTrip.updated_at,
+          });
+          rebasedTargets.push({
+            entityType: aff.entity_type,
+            entityId: aff.entity_id,
+            committedVersion: aff.committed_version,
+          });
+        }
+      } else {
+        rebasedTargets.push({
+          entityType: primaryType,
+          entityId: primaryEntityId,
+          committedVersion: primaryRebaseVersion,
+        });
+      }
+
+      await tx.runAsync(
+        "DELETE FROM local_structure_preimages WHERE operation_id = ?",
+        params.operationId
+      );
       await tx.runAsync(
         "DELETE FROM pending_operations WHERE operation_id = ?",
         params.operationId
       );
-      await this.rebaseNextPendingOpInTx(tx, normalized.id, rebaseVersion);
+
+      for (const target of rebasedTargets) {
+        await this.rebaseNextPendingOpInTx(
+          tx,
+          target.entityType,
+          target.entityId,
+          target.committedVersion
+        );
+      }
     });
   }
 
@@ -1049,7 +2993,7 @@ export class SyncStore {
     const current = await this.getControlCursor();
     if (
       events.length === 0 &&
-      (!isValidCursor(nextControlCursor) || compareCursor(nextControlCursor, current) <= 0)
+      (!isValidBareCursor(nextControlCursor) || compareCursor(nextControlCursor, current) <= 0)
     ) {
       return [];
     }
@@ -1072,7 +3016,11 @@ export class SyncStore {
         params.nextControlCursor
       );
 
-      // 2. Apply domain changes for non-revoked scopes.
+      // Track matched origin_operation_ids across multi-entity changes in this batch so
+      // pull-before-ACK rebases EVERY affected entity emitted by one command atomically.
+      const matchedOriginOpIds = new Set<string>();
+
+      // 2. Apply domain changes for non-revoked scopes across all 6 v2 entity types.
       for (const ch of params.changes) {
         const scope = await tx.getFirstAsync<{ status: string; key_locked: number }>(
           "SELECT status, key_locked FROM entitlement_scopes WHERE scope_id = ?",
@@ -1082,58 +3030,74 @@ export class SyncStore {
           continue;
         }
 
-        if (ch.change_type === "UPSERT") {
-          await this.upsertServerTripInTx(tx, coerceChangePayloadToTrip(ch));
+        if (ch.entity_type === "trip") {
+          if (ch.change_type === "UPSERT") {
+            await this.upsertServerTripInTx(tx, coerceChangePayloadToTrip(ch));
+          } else {
+            const deletedAt =
+              typeof ch.payload.deleted_at === "string" ? ch.payload.deleted_at : ch.occurred_at;
+            await this.upsertServerEntityInTx(tx, {
+              entityType: "trip",
+              entityId: ch.entity_id,
+              scopeId: ch.scope_id,
+              version: ch.entity_version,
+              deletedAt,
+              snapshot: ch.payload,
+              fallbackTimestamp: ch.occurred_at,
+            });
+          }
         } else {
-          const existing = await tx.getFirstAsync<RawServerTripRow>(
-            "SELECT id, scope_id, mode, status, title, destination_summary, notes, base_currency, " +
-              "currency_registry_version, expected_travelers, start_timezone, end_timezone, " +
-              "start_at_utc, end_at_utc, version, deleted_at, created_at, updated_at " +
-              "FROM server_trips WHERE id = ?",
-            ch.entity_id
-          );
           const deletedAt =
-            typeof ch.payload.deleted_at === "string" ? ch.payload.deleted_at : ch.occurred_at;
-          await this.upsertServerTripInTx(tx, {
-            id: ch.entity_id,
-            scope_id: ch.scope_id,
-            mode: "SOLO",
-            status: existing?.status ?? "CANCELLED",
-            title: existing?.title ?? "[deleted]",
-            destination_summary: existing?.destination_summary ?? "[deleted]",
-            notes: "",
-            base_currency: existing?.base_currency ?? "USD",
-            currency_registry_version:
-              existing?.currency_registry_version ?? DEFAULT_CURRENCY_REGISTRY_VERSION,
-            expected_travelers: existing?.expected_travelers ?? 1,
-            start_timezone: null,
-            end_timezone: null,
-            start_at_utc: null,
-            end_at_utc: null,
+            ch.change_type === "TOMBSTONE"
+              ? typeof ch.payload.deleted_at === "string"
+                ? ch.payload.deleted_at
+                : ch.occurred_at
+              : typeof ch.payload.deleted_at === "string"
+                ? ch.payload.deleted_at
+                : null;
+          await this.upsertServerEntityInTx(tx, {
+            entityType: ch.entity_type,
+            entityId: ch.entity_id,
+            scopeId: ch.scope_id,
             version: ch.entity_version,
-            deleted_at: deletedAt,
-            created_at: existing?.created_at ?? ch.occurred_at,
-            updated_at: ch.occurred_at,
+            deletedAt,
+            snapshot: ch.payload,
+            fallbackTimestamp: ch.occurred_at,
           });
         }
 
-        // Pull-before-ACK reconciliation: match origin_operation_id & rebase dependent ops.
-        const matched = await tx.getFirstAsync<{ operation_id: string }>(
-          "SELECT operation_id FROM pending_operations WHERE operation_id = ?",
-          ch.origin_operation_id
-        );
-        if (matched) {
-          await tx.runAsync(
-            "DELETE FROM pending_operations WHERE operation_id = ?",
+        // Pull-before-ACK reconciliation across single- and multi-entity commands.
+        let matched = matchedOriginOpIds.has(ch.origin_operation_id);
+        if (!matched) {
+          const pendingMatch = await tx.getFirstAsync<{ operation_id: string }>(
+            "SELECT operation_id FROM pending_operations WHERE operation_id = ?",
             ch.origin_operation_id
           );
-          await this.rebaseNextPendingOpInTx(tx, ch.entity_id, ch.entity_version);
+          if (pendingMatch) {
+            matched = true;
+            matchedOriginOpIds.add(ch.origin_operation_id);
+            await tx.runAsync(
+              "DELETE FROM local_structure_preimages WHERE operation_id = ?",
+              ch.origin_operation_id
+            );
+            await tx.runAsync(
+              "DELETE FROM pending_operations WHERE operation_id = ?",
+              ch.origin_operation_id
+            );
+          }
+        }
+        if (matched) {
+          await this.rebaseNextPendingOpInTx(tx, ch.entity_type, ch.entity_id, ch.entity_version);
         }
       }
 
       // 3. Advance domain cursor atomically with all applied changes.
       const currentCursor = await this.getCursor(tx);
-      if (isValidCursor(params.nextCursor) && compareCursor(params.nextCursor, currentCursor) > 0) {
+      if (
+        isValidCursor(params.nextCursor) &&
+        (compareCursor(params.nextCursor, currentCursor) > 0 ||
+          (currentCursor === ZERO_CURSOR && params.nextCursor === ZERO_CURSOR_V2))
+      ) {
         await this.setMeta("cursor", params.nextCursor, tx);
       }
       return revoked;
@@ -1144,48 +3108,100 @@ export class SyncStore {
 
   async recordConflict(params: {
     readonly operationId: string;
+    readonly conflictKind?: ConflictKind;
+    readonly entityType?: SyncEntityType | string;
     readonly serverVersion: number | null;
-    readonly serverSnapshot: TripResponseDto | null;
+    readonly serverSnapshot: TripResponseDto | Readonly<Record<string, unknown>> | null;
+    readonly serverBundle?: ServerBundleDto | null;
+    readonly impactPreview?: Readonly<Record<string, unknown>> | null;
+    readonly ruleSetVersion?: string | null;
+    readonly blockingReasons?: readonly string[] | null;
     readonly detail: string;
     readonly recordedAtIso: string;
   }): Promise<void> {
+    const conflictKind: ConflictKind = params.conflictKind ?? "VERSION_CONFLICT";
     await this.db.withTransactionAsync(async (tx) => {
       const op = await tx.getFirstAsync<RawPendingRow>(
-        "SELECT seq, operation_id, entity_id, scope_id, command_type, base_version, payload_json, " +
-          "client_created_at, status, error_code, error_detail, retry_count " +
-          "FROM pending_operations WHERE operation_id = ?",
+        `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations WHERE operation_id = ?`,
         params.operationId
       );
       if (!op) {
         return;
       }
+      const conflictEntityType: SyncEntityType =
+        params.entityType && isSyncEntityType(params.entityType)
+          ? params.entityType
+          : op.entity_type;
+
+      // Hydrate authoritative server state FIRST (preferring complete server_bundle so coupled
+      // trip/route/plan/budget entities never tear) so primaryServerVersion below always reflects
+      // the authoritative server version of `op.entity_type`/`op.entity_id` even when a secondary
+      // entity (e.g. candidate_route or trip_budget) caused the multi-entity 409 conflict.
+      if (params.serverBundle) {
+        await this.upsertServerBundleInTx(tx, params.serverBundle, params.recordedAtIso);
+      } else if (params.serverSnapshot) {
+        const snap = params.serverSnapshot as Record<string, unknown>;
+        if (isTripPayload(snap)) {
+          await this.upsertServerTripInTx(tx, normalizeServerTrip(snap));
+        } else {
+          const snapVersion =
+            readEntityVersionFromSnapshot(conflictEntityType, snap) ?? params.serverVersion ?? 1;
+          await this.upsertServerEntityInTx(tx, {
+            entityType: conflictEntityType,
+            entityId: typeof snap.id === "string" ? snap.id : op.entity_id,
+            scopeId: typeof snap.scope_id === "string" ? snap.scope_id : op.scope_id,
+            version: snapVersion,
+            deletedAt: typeof snap.deleted_at === "string" ? snap.deleted_at : null,
+            snapshot: snap,
+            fallbackTimestamp: params.recordedAtIso,
+          });
+        }
+      }
+
+      const primaryServerVersion =
+        conflictEntityType === op.entity_type
+          ? params.serverVersion
+          : ((await this.resolveCurrentServerVersionInTx(tx, op.entity_type, op.entity_id)) ??
+            params.serverVersion);
+
       await tx.runAsync(
-        "UPDATE pending_operations SET status = 'CONFLICT', error_code = 'VERSION_CONFLICT', " +
+        "UPDATE pending_operations SET status = 'CONFLICT', error_code = ?, " +
           "error_detail = ? WHERE operation_id = ?",
+        conflictKind,
         params.detail,
         params.operationId
       );
       await tx.runAsync(
         "INSERT INTO sync_conflicts " +
-          "(operation_id, entity_id, scope_id, local_draft_json, server_snapshot_json, " +
-          "server_version, resolution_status, created_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, 'OPEN', ?) " +
+          "(operation_id, conflict_kind, entity_type, entity_id, scope_id, local_draft_json, " +
+          "server_snapshot_json, server_bundle_json, impact_preview_json, rule_set_version, " +
+          "blocking_reasons_json, server_version, resolution_status, created_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?) " +
           "ON CONFLICT(operation_id) DO UPDATE SET " +
+          "conflict_kind = excluded.conflict_kind, " +
+          "entity_type = excluded.entity_type, " +
           "server_snapshot_json = excluded.server_snapshot_json, " +
+          "server_bundle_json = excluded.server_bundle_json, " +
+          "impact_preview_json = excluded.impact_preview_json, " +
+          "rule_set_version = excluded.rule_set_version, " +
+          "blocking_reasons_json = excluded.blocking_reasons_json, " +
           "server_version = excluded.server_version, " +
           "resolution_status = 'OPEN', " +
           "created_at = excluded.created_at",
         op.operation_id,
+        conflictKind,
+        op.entity_type,
         op.entity_id,
         op.scope_id,
         op.payload_json,
         params.serverSnapshot ? JSON.stringify(params.serverSnapshot) : null,
-        params.serverVersion,
+        params.serverBundle ? JSON.stringify(params.serverBundle) : null,
+        params.impactPreview ? JSON.stringify(params.impactPreview) : null,
+        params.ruleSetVersion ?? null,
+        params.blockingReasons ? JSON.stringify(params.blockingReasons) : null,
+        primaryServerVersion,
         params.recordedAtIso
       );
-      if (params.serverSnapshot) {
-        await this.upsertServerTripInTx(tx, normalizeServerTrip(params.serverSnapshot));
-      }
     });
   }
 
@@ -1203,25 +3219,46 @@ export class SyncStore {
     );
   }
 
+  private async clearAllStagingTablesInTx(tx: EncryptedSqliteAdapter): Promise<void> {
+    await tx.runAsync("DELETE FROM staging_snapshot_trips");
+    await tx.runAsync("DELETE FROM staging_snapshot_candidate_routes");
+    await tx.runAsync("DELETE FROM staging_snapshot_trip_plans");
+    await tx.runAsync("DELETE FROM staging_snapshot_trip_budgets");
+    await tx.runAsync("DELETE FROM staging_snapshot_places");
+    await tx.runAsync("DELETE FROM staging_snapshot_wishlist_items");
+  }
+
   /**
-   * Consistent snapshot resync (triggered by 410 SYNC_CURSOR_EXPIRED or initial clean pull):
-   * verifies RFC 8785 JCS SHA-256 checksum BEFORE touching live tables, stages active items &
-   * tombstones into `staging_snapshot_trips`, atomically swaps into `server_trips`, purges
-   * revoked server-known scopes, and preserves unconfirmed offline `trip.create` scopes.
+   * Consistent snapshot resync (triggered by v1->v2 protocol upgrade, `410 SYNC_CURSOR_EXPIRED`,
+   * or clean bootstrap): verifies RFC 8785 JCS SHA-256 checksum (v1 or v2) BEFORE touching live
+   * tables, stages all entities & tombstones into `staging_snapshot_*`, atomically swaps into
+   * `server_*`, purges revoked server-known scopes, preserves unconfirmed offline
+   * `pending_operations`, and resets protocol upgrade flags on `v2`.
    */
   async applySnapshotResync(
     snapshot: SyncSnapshotResponseDto
   ): Promise<{ readonly newlyRevokedScopeIds: string[] }> {
-    const computed = computeSnapshotChecksum(snapshot);
+    let computed: string;
+    try {
+      computed = computeSnapshotChecksumForSnapshot(snapshot);
+    } catch (error) {
+      await this.db.withTransactionAsync((tx) => this.clearAllStagingTablesInTx(tx));
+      throw new SyncChecksumError(
+        `Snapshot canonicalization failed: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
     if (computed !== snapshot.checksum_sha256) {
-      await this.db.runAsync("DELETE FROM staging_snapshot_trips");
+      await this.db.withTransactionAsync((tx) => this.clearAllStagingTablesInTx(tx));
       throw new SyncChecksumError(
         `Snapshot checksum mismatch: expected ${snapshot.checksum_sha256}, computed ${computed}`
       );
     }
 
+    const isV2 = snapshot.protocol_version >= 2;
     const newlyRevokedScopeIds = await this.db.withTransactionAsync(async (tx) => {
-      await tx.runAsync("DELETE FROM staging_snapshot_trips");
+      await this.clearAllStagingTablesInTx(tx);
+
+      // 1. Stage Trips + Trip Tombstones
       for (const itemDto of snapshot.items) {
         const item = normalizeServerTrip(itemDto);
         await tx.runAsync(
@@ -1250,7 +3287,6 @@ export class SyncStore {
           item.updated_at
         );
       }
-
       for (const tombstone of snapshot.tombstones ?? []) {
         await tx.runAsync(
           "INSERT INTO staging_snapshot_trips " +
@@ -1278,21 +3314,185 @@ export class SyncStore {
         );
       }
 
+      // 2. Stage v2 R1.1 entities when protocol_version >= 2
+      if (isV2) {
+        for (const r of snapshot.candidate_routes ?? []) {
+          const id = String(r.id ?? "");
+          const scopeId = String(r.scope_id ?? "");
+          const tripId =
+            typeof r.trip_id === "string"
+              ? r.trip_id
+              : (extractTripIdFromScopeId(scopeId) ?? "");
+          await tx.runAsync(
+            "INSERT INTO staging_snapshot_candidate_routes " +
+              "(id, trip_id, scope_id, title, is_anchor, version, deleted_at, created_at, updated_at, payload_json) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            id,
+            tripId,
+            scopeId,
+            typeof r.title === "string" ? r.title : "",
+            r.is_anchor === true ? 1 : 0,
+            typeof r.version === "number" ? r.version : 1,
+            typeof r.deleted_at === "string" ? r.deleted_at : null,
+            typeof r.created_at === "string" ? r.created_at : snapshot.generated_at,
+            typeof r.updated_at === "string" ? r.updated_at : snapshot.generated_at,
+            JSON.stringify(r)
+          );
+        }
+        for (const rt of snapshot.candidate_route_tombstones ?? []) {
+          const tripId = extractTripIdFromScopeId(rt.scope_id) ?? "";
+          await tx.runAsync(
+            "INSERT INTO staging_snapshot_candidate_routes " +
+              "(id, trip_id, scope_id, title, is_anchor, version, deleted_at, created_at, updated_at, payload_json) " +
+              "VALUES (?, ?, ?, '[deleted]', 0, ?, ?, ?, ?, ?) " +
+              "ON CONFLICT(id) DO UPDATE SET " +
+              "version = excluded.version, deleted_at = excluded.deleted_at, " +
+              "updated_at = excluded.updated_at, payload_json = excluded.payload_json " +
+              "WHERE excluded.version >= staging_snapshot_candidate_routes.version",
+            rt.id,
+            tripId,
+            rt.scope_id,
+            rt.version,
+            rt.deleted_at,
+            rt.updated_at,
+            rt.updated_at,
+            JSON.stringify(rt)
+          );
+        }
+
+        for (const p of snapshot.trip_plans ?? []) {
+          const id = String(p.id ?? "");
+          const scopeId = String(p.scope_id ?? "");
+          const tripId =
+            typeof p.trip_id === "string"
+              ? p.trip_id
+              : (extractTripIdFromScopeId(scopeId) ?? "");
+          await tx.runAsync(
+            "INSERT INTO staging_snapshot_trip_plans " +
+              "(id, trip_id, scope_id, plan_revision, rule_set_version, created_at, updated_at, payload_json) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            id,
+            tripId,
+            scopeId,
+            typeof p.plan_revision === "number" ? p.plan_revision : 1,
+            typeof p.rule_set_version === "string" ? p.rule_set_version : "route-rules/v1",
+            typeof p.created_at === "string" ? p.created_at : snapshot.generated_at,
+            typeof p.updated_at === "string" ? p.updated_at : snapshot.generated_at,
+            JSON.stringify(p)
+          );
+        }
+
+        for (const b of snapshot.trip_budgets ?? []) {
+          const id = String(b.id ?? "");
+          const scopeId = String(b.scope_id ?? "");
+          const tripId =
+            typeof b.trip_id === "string"
+              ? b.trip_id
+              : (extractTripIdFromScopeId(scopeId) ?? "");
+          await tx.runAsync(
+            "INSERT INTO staging_snapshot_trip_budgets " +
+              "(id, trip_id, scope_id, initial_target_budget_status, forecast_revision, version, " +
+              "created_at, updated_at, payload_json) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            id,
+            tripId,
+            scopeId,
+            typeof b.initial_target_budget_status === "string"
+              ? b.initial_target_budget_status
+              : "UNSET",
+            typeof b.forecast_revision === "number" ? b.forecast_revision : 1,
+            typeof b.version === "number" ? b.version : 1,
+            typeof b.created_at === "string" ? b.created_at : snapshot.generated_at,
+            typeof b.updated_at === "string" ? b.updated_at : snapshot.generated_at,
+            JSON.stringify(b)
+          );
+        }
+
+        for (const pl of snapshot.places ?? []) {
+          const id = String(pl.id ?? "");
+          await tx.runAsync(
+            "INSERT INTO staging_snapshot_places " +
+              "(id, display_name, normalized_name, city, city_key, country_code, source_type, " +
+              "is_verified, version, deleted_at, created_at, updated_at, payload_json) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            id,
+            typeof pl.display_name === "string" ? pl.display_name : "",
+            typeof pl.normalized_name === "string" ? pl.normalized_name : "",
+            typeof pl.city === "string" ? pl.city : "",
+            typeof pl.city_key === "string" ? pl.city_key : "",
+            typeof pl.country_code === "string" ? pl.country_code : "",
+            typeof pl.source_type === "string" ? pl.source_type : "MANUAL_USER",
+            pl.is_verified === true ? 1 : 0,
+            typeof pl.version === "number" ? pl.version : 1,
+            typeof pl.deleted_at === "string" ? pl.deleted_at : null,
+            typeof pl.created_at === "string" ? pl.created_at : snapshot.generated_at,
+            typeof pl.updated_at === "string" ? pl.updated_at : snapshot.generated_at,
+            JSON.stringify(pl)
+          );
+        }
+
+        for (const w of snapshot.wishlist_items ?? []) {
+          const id = String(w.id ?? "");
+          const scopeId = String(w.scope_id ?? "");
+          const tripId =
+            typeof w.trip_id === "string"
+              ? w.trip_id
+              : (extractTripIdFromScopeId(scopeId) ?? "");
+          await tx.runAsync(
+            "INSERT INTO staging_snapshot_wishlist_items " +
+              "(id, trip_id, scope_id, place_id, city_key, priority, version, deleted_at, " +
+              "created_at, updated_at, payload_json) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            id,
+            tripId,
+            scopeId,
+            typeof w.place_id === "string" ? w.place_id : null,
+            typeof w.city_key === "string" ? w.city_key : "",
+            typeof w.priority === "string" ? w.priority : "BACKUP",
+            typeof w.version === "number" ? w.version : 1,
+            typeof w.deleted_at === "string" ? w.deleted_at : null,
+            typeof w.created_at === "string" ? w.created_at : snapshot.generated_at,
+            typeof w.updated_at === "string" ? w.updated_at : snapshot.generated_at,
+            JSON.stringify(w)
+          );
+        }
+        for (const wt of snapshot.wishlist_item_tombstones ?? []) {
+          const tripId = extractTripIdFromScopeId(wt.scope_id) ?? "";
+          await tx.runAsync(
+            "INSERT INTO staging_snapshot_wishlist_items " +
+              "(id, trip_id, scope_id, place_id, city_key, priority, version, deleted_at, " +
+              "created_at, updated_at, payload_json) " +
+              "VALUES (?, ?, ?, NULL, '', 'BACKUP', ?, ?, ?, ?, ?) " +
+              "ON CONFLICT(id) DO UPDATE SET " +
+              "version = excluded.version, deleted_at = excluded.deleted_at, " +
+              "updated_at = excluded.updated_at, payload_json = excluded.payload_json " +
+              "WHERE excluded.version >= staging_snapshot_wishlist_items.version",
+            wt.id,
+            tripId,
+            wt.scope_id,
+            wt.version,
+            wt.deleted_at,
+            wt.updated_at,
+            wt.updated_at,
+            JSON.stringify(wt)
+          );
+        }
+      }
+
+      // 3. Purge previously server-known scopes missing from authorized_scopes while strictly
+      //    preserving brand-new unconfirmed offline creates (not yet in entitlement_scopes).
       const authorizedSet = new Set(snapshot.authorized_scopes.map((s) => s.scope_id));
       const revokedIds: string[] = [];
-
-      // Purge previously server-known scopes missing from authorized_scopes while preserving
-      // brand-new unconfirmed offline trip.create ops (not yet in entitlement_scopes).
       const priorScopes = await this.listScopes(tx);
       for (const prior of priorScopes) {
         if (!authorizedSet.has(prior.scope_id)) {
           if (prior.status === "REVOKED" && prior.key_locked === 1) {
-            await tx.runAsync("DELETE FROM server_trips WHERE scope_id = ?", prior.scope_id);
-            await tx.runAsync("DELETE FROM sync_conflicts WHERE scope_id = ?", prior.scope_id);
-            await tx.runAsync(
-              "DELETE FROM pending_operations WHERE scope_id = ?",
-              prior.scope_id
-            );
+            await this.purgeRevokedScopeInTx(tx, {
+              scopeId: prior.scope_id,
+              scopeVersion: prior.scope_version,
+              keyEpoch: prior.key_epoch,
+              occurredAt: prior.updated_at,
+            });
           } else {
             await this.purgeRevokedScopeInTx(tx, {
               scopeId: prior.scope_id,
@@ -1322,7 +3522,7 @@ export class SyncStore {
         );
       }
 
-      // Atomic swap from staging_snapshot_trips -> server_trips.
+      // 4. Atomic swap from staging tables -> authoritative server_* tables.
       await tx.runAsync("DELETE FROM server_trips");
       await tx.runAsync(
         "INSERT INTO server_trips " +
@@ -1334,16 +3534,69 @@ export class SyncStore {
           "start_at_utc, end_at_utc, version, deleted_at, created_at, updated_at " +
           "FROM staging_snapshot_trips"
       );
-      await tx.runAsync("DELETE FROM staging_snapshot_trips");
 
-      // Advance cursors atomically.
+      if (isV2) {
+        await tx.runAsync("DELETE FROM server_candidate_routes");
+        await tx.runAsync(
+          "INSERT INTO server_candidate_routes " +
+            "(id, trip_id, scope_id, title, is_anchor, version, deleted_at, created_at, updated_at, payload_json) " +
+            "SELECT id, trip_id, scope_id, title, is_anchor, version, deleted_at, created_at, updated_at, payload_json " +
+            "FROM staging_snapshot_candidate_routes"
+        );
+
+        await tx.runAsync("DELETE FROM server_trip_plans");
+        await tx.runAsync(
+          "INSERT INTO server_trip_plans " +
+            "(id, trip_id, scope_id, plan_revision, rule_set_version, created_at, updated_at, payload_json) " +
+            "SELECT id, trip_id, scope_id, plan_revision, rule_set_version, created_at, updated_at, payload_json " +
+            "FROM staging_snapshot_trip_plans"
+        );
+
+        await tx.runAsync("DELETE FROM server_trip_budgets");
+        await tx.runAsync(
+          "INSERT INTO server_trip_budgets " +
+            "(id, trip_id, scope_id, initial_target_budget_status, forecast_revision, version, " +
+            "created_at, updated_at, payload_json) " +
+            "SELECT id, trip_id, scope_id, initial_target_budget_status, forecast_revision, version, " +
+            "created_at, updated_at, payload_json " +
+            "FROM staging_snapshot_trip_budgets"
+        );
+
+        await tx.runAsync("DELETE FROM server_places");
+        await tx.runAsync(
+          "INSERT INTO server_places " +
+            "(id, display_name, normalized_name, city, city_key, country_code, source_type, " +
+            "is_verified, version, deleted_at, created_at, updated_at, payload_json) " +
+            "SELECT id, display_name, normalized_name, city, city_key, country_code, source_type, " +
+            "is_verified, version, deleted_at, created_at, updated_at, payload_json " +
+            "FROM staging_snapshot_places"
+        );
+
+        await tx.runAsync("DELETE FROM server_wishlist_items");
+        await tx.runAsync(
+          "INSERT INTO server_wishlist_items " +
+            "(id, trip_id, scope_id, place_id, city_key, priority, version, deleted_at, " +
+            "created_at, updated_at, payload_json) " +
+            "SELECT id, trip_id, scope_id, place_id, city_key, priority, version, deleted_at, " +
+            "created_at, updated_at, payload_json " +
+            "FROM staging_snapshot_wishlist_items"
+        );
+      }
+
+      await this.clearAllStagingTablesInTx(tx);
+
+      // 5. Advance cursors & protocol upgrade state atomically.
       await this.setMeta("cursor", snapshot.snapshot_cursor, tx);
       const currentControl = await this.getControlCursor(tx);
       if (
-        isValidCursor(snapshot.latest_control_cursor) &&
+        isValidBareCursor(snapshot.latest_control_cursor) &&
         compareCursor(snapshot.latest_control_cursor, currentControl) > 0
       ) {
         await this.setMeta("control_cursor", snapshot.latest_control_cursor, tx);
+      }
+      if (isV2) {
+        await this.setMeta("synced_protocol_version", String(snapshot.protocol_version), tx);
+        await this.setMeta("protocol_upgrade_resync_required", "0", tx);
       }
       return revokedIds;
     });
@@ -1351,10 +3604,360 @@ export class SyncStore {
     return { newlyRevokedScopeIds };
   }
 
+  // ---------------------------------------------------------------------------
+  // Local SQLCipher Read Overlays (Single Source of Truth for UI & R1.1 Screens)
+  // ---------------------------------------------------------------------------
+
+  async listCandidateRoutesForTrip(tripId: string): Promise<VisibleEntityOverlay[]> {
+    const scopeId = tripScopeId(tripId);
+    if (!(await this.isScopeAccessible(scopeId))) {
+      return [];
+    }
+    const [rows, pendingOps] = await Promise.all([
+      this.db.getAllAsync<RawPayloadCacheRow>(
+        "SELECT id, scope_id, version, deleted_at, payload_json FROM server_candidate_routes " +
+          "WHERE trip_id = ? AND deleted_at IS NULL ORDER BY is_anchor DESC, id ASC",
+        tripId
+      ),
+      this.listAllPendingOperations(),
+    ]);
+
+    const result: VisibleEntityOverlay[] = [];
+    const seenIds = new Set<string>();
+    for (const row of rows) {
+      seenIds.add(row.id);
+      const entityOps = pendingOps.filter(
+        (op) => op.entityType === "candidate_route" && op.entityId === row.id
+      );
+      const badge = computeEntitySyncBadge(entityOps);
+      const hasCleanPendingDelete =
+        entityOps.some((op) => op.commandType === "route.delete" && op.status === "PENDING") &&
+        !badge.hasConflict &&
+        !badge.hasTerminalFailure;
+      if (hasCleanPendingDelete) {
+        continue;
+      }
+      const latestPreimage = await this.db.getFirstAsync<{ optimistic_image_json: string }>(
+        "SELECT p.optimistic_image_json FROM local_structure_preimages p " +
+          "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
+          "WHERE p.entity_type = 'candidate_route' AND p.entity_id = ? " +
+          "ORDER BY o.seq DESC LIMIT 1",
+        row.id
+      );
+      const data =
+        parseJsonRecord(latestPreimage?.optimistic_image_json ?? row.payload_json) ?? {};
+      result.push({
+        id: row.id,
+        scopeId: row.scope_id ?? scopeId,
+        entityType: "candidate_route",
+        version: readEntityVersionFromSnapshot("candidate_route", data) ?? row.version,
+        data,
+        hasOptimisticStructuralOverlay: latestPreimage !== null,
+        ...badge,
+      });
+    }
+
+    // Overlay unconfirmed offline route.create drafts for local-first visibility
+    for (const op of pendingOps) {
+      if (
+        op.entityType === "candidate_route" &&
+        op.commandType === "route.create" &&
+        op.scopeId === scopeId &&
+        !seenIds.has(op.entityId)
+      ) {
+        seenIds.add(op.entityId);
+        const entityOps = pendingOps.filter(
+          (candidate) =>
+            candidate.entityType === "candidate_route" && candidate.entityId === op.entityId
+        );
+        const badge = computeEntitySyncBadge(entityOps);
+        const hasCleanPendingDelete =
+          entityOps.some((c) => c.commandType === "route.delete" && c.status === "PENDING") &&
+          !badge.hasConflict &&
+          !badge.hasTerminalFailure;
+        if (hasCleanPendingDelete) {
+          continue;
+        }
+        const draft = parseJsonRecord(op.payloadJson) ?? {};
+        result.push({
+          id: op.entityId,
+          scopeId,
+          entityType: "candidate_route",
+          version: 0,
+          data: { id: op.entityId, trip_id: tripId, scope_id: scopeId, ...draft },
+          hasOptimisticStructuralOverlay: false,
+          ...badge,
+        });
+      }
+    }
+    return result;
+  }
+
+  async getCandidateRoute(routeId: string): Promise<VisibleEntityOverlay | null> {
+    const row = await this.db.getFirstAsync<RawPayloadCacheRow>(
+      "SELECT id, scope_id, version, deleted_at, payload_json FROM server_candidate_routes " +
+        "WHERE id = ? AND deleted_at IS NULL",
+      routeId
+    );
+    if (!row) {
+      return null;
+    }
+    if (row.scope_id && !(await this.isScopeAccessible(row.scope_id))) {
+      return null;
+    }
+    const [pendingOps, latestPreimage] = await Promise.all([
+      this.listAllPendingOperations(),
+      this.db.getFirstAsync<{ optimistic_image_json: string }>(
+        "SELECT p.optimistic_image_json FROM local_structure_preimages p " +
+          "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
+          "WHERE p.entity_type = 'candidate_route' AND p.entity_id = ? " +
+          "ORDER BY o.seq DESC LIMIT 1",
+        routeId
+      ),
+    ]);
+    const entityOps = pendingOps.filter(
+      (op) => op.entityType === "candidate_route" && op.entityId === routeId
+    );
+    const data = parseJsonRecord(latestPreimage?.optimistic_image_json ?? row.payload_json) ?? {};
+    return {
+      id: row.id,
+      scopeId: row.scope_id ?? null,
+      entityType: "candidate_route",
+      version: readEntityVersionFromSnapshot("candidate_route", data) ?? row.version,
+      data,
+      hasOptimisticStructuralOverlay: latestPreimage !== null,
+      ...computeEntitySyncBadge(entityOps),
+    };
+  }
+
+  async getTripPlanForTrip(tripId: string): Promise<VisibleEntityOverlay | null> {
+    const scopeId = tripScopeId(tripId);
+    if (!(await this.isScopeAccessible(scopeId))) {
+      return null;
+    }
+    const row = await this.db.getFirstAsync<{
+      id: string;
+      scope_id: string;
+      plan_revision: number;
+      payload_json: string;
+    }>(
+      "SELECT id, scope_id, plan_revision, payload_json FROM server_trip_plans WHERE trip_id = ? LIMIT 1",
+      tripId
+    );
+    if (!row) {
+      return null;
+    }
+    return this.getTripPlan(row.id);
+  }
+
+  async getTripPlan(planId: string): Promise<VisibleEntityOverlay | null> {
+    const row = await this.db.getFirstAsync<{
+      id: string;
+      scope_id: string;
+      plan_revision: number;
+      payload_json: string;
+    }>(
+      "SELECT id, scope_id, plan_revision, payload_json FROM server_trip_plans WHERE id = ?",
+      planId
+    );
+    if (!row) {
+      return null;
+    }
+    if (!(await this.isScopeAccessible(row.scope_id))) {
+      return null;
+    }
+    const [pendingOps, latestPreimage] = await Promise.all([
+      this.listAllPendingOperations(),
+      this.db.getFirstAsync<{ optimistic_image_json: string }>(
+        "SELECT p.optimistic_image_json FROM local_structure_preimages p " +
+          "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
+          "WHERE p.entity_type = 'trip_plan' AND p.entity_id = ? " +
+          "ORDER BY o.seq DESC LIMIT 1",
+        planId
+      ),
+    ]);
+    const entityOps = pendingOps.filter(
+      (op) => op.entityType === "trip_plan" && op.entityId === planId
+    );
+    const data = parseJsonRecord(latestPreimage?.optimistic_image_json ?? row.payload_json) ?? {};
+    return {
+      id: row.id,
+      scopeId: row.scope_id,
+      entityType: "trip_plan",
+      version: readEntityVersionFromSnapshot("trip_plan", data) ?? row.plan_revision,
+      data,
+      hasOptimisticStructuralOverlay: latestPreimage !== null,
+      ...computeEntitySyncBadge(entityOps),
+    };
+  }
+
+  async getTripBudgetForTrip(tripId: string): Promise<VisibleEntityOverlay | null> {
+    const scopeId = tripScopeId(tripId);
+    if (!(await this.isScopeAccessible(scopeId))) {
+      return null;
+    }
+    const row = await this.db.getFirstAsync<{
+      id: string;
+      scope_id: string;
+      version: number;
+      payload_json: string;
+    }>(
+      "SELECT id, scope_id, version, payload_json FROM server_trip_budgets WHERE trip_id = ? LIMIT 1",
+      tripId
+    );
+    if (!row) {
+      return null;
+    }
+    const pendingOps = await this.listAllPendingOperations();
+    const entityOps = pendingOps.filter(
+      (op) => op.entityType === "trip_budget" && op.entityId === row.id
+    );
+    return {
+      id: row.id,
+      scopeId: row.scope_id,
+      entityType: "trip_budget",
+      version: row.version,
+      data: parseJsonRecord(row.payload_json) ?? {},
+      hasOptimisticStructuralOverlay: false,
+      ...computeEntitySyncBadge(entityOps),
+    };
+  }
+
+  async listPlaces(): Promise<VisibleEntityOverlay[]> {
+    const [rows, pendingOps] = await Promise.all([
+      this.db.getAllAsync<{ id: string; version: number; payload_json: string }>(
+        "SELECT id, version, payload_json FROM server_places WHERE deleted_at IS NULL ORDER BY id ASC"
+      ),
+      this.listAllPendingOperations(),
+    ]);
+    const seenIds = new Set<string>();
+    const results: VisibleEntityOverlay[] = rows.map((row) => {
+      seenIds.add(row.id);
+      const entityOps = pendingOps.filter(
+        (op) => op.entityType === "place" && op.entityId === row.id
+      );
+      return {
+        id: row.id,
+        scopeId: null,
+        entityType: "place",
+        version: row.version,
+        data: parseJsonRecord(row.payload_json) ?? {},
+        hasOptimisticStructuralOverlay: false,
+        ...computeEntitySyncBadge(entityOps),
+      };
+    });
+
+    // Overlay unconfirmed offline place.create_manual drafts (private Unverified local-first)
+    for (const op of pendingOps) {
+      if (
+        op.entityType === "place" &&
+        op.commandType === "place.create_manual" &&
+        !seenIds.has(op.entityId)
+      ) {
+        seenIds.add(op.entityId);
+        const entityOps = pendingOps.filter(
+          (candidate) => candidate.entityType === "place" && candidate.entityId === op.entityId
+        );
+        const draft = parseJsonRecord(op.payloadJson) ?? {};
+        results.push({
+          id: op.entityId,
+          scopeId: null,
+          entityType: "place",
+          version: 0,
+          data: {
+            id: op.entityId,
+            source_type: "MANUAL_USER",
+            is_verified: false,
+            ...draft,
+          },
+          hasOptimisticStructuralOverlay: false,
+          ...computeEntitySyncBadge(entityOps),
+        });
+      }
+    }
+    return results;
+  }
+
+  async listWishlistItemsForTrip(tripId: string): Promise<VisibleEntityOverlay[]> {
+    const scopeId = tripScopeId(tripId);
+    if (!(await this.isScopeAccessible(scopeId))) {
+      return [];
+    }
+    const [rows, pendingOps] = await Promise.all([
+      this.db.getAllAsync<RawPayloadCacheRow>(
+        "SELECT id, scope_id, version, deleted_at, payload_json FROM server_wishlist_items " +
+          "WHERE trip_id = ? AND deleted_at IS NULL ORDER BY id ASC",
+        tripId
+      ),
+      this.listAllPendingOperations(),
+    ]);
+    const seenIds = new Set<string>();
+    const results: VisibleEntityOverlay[] = [];
+    for (const row of rows) {
+      seenIds.add(row.id);
+      const entityOps = pendingOps.filter(
+        (op) => op.entityType === "wishlist_item" && op.entityId === row.id
+      );
+      const badge = computeEntitySyncBadge(entityOps);
+      const hasCleanPendingRemove =
+        entityOps.some((op) => op.commandType === "wishlist.remove" && op.status === "PENDING") &&
+        !badge.hasConflict &&
+        !badge.hasTerminalFailure;
+      if (hasCleanPendingRemove) {
+        continue;
+      }
+      results.push({
+        id: row.id,
+        scopeId: row.scope_id ?? scopeId,
+        entityType: "wishlist_item",
+        version: row.version,
+        data: parseJsonRecord(row.payload_json) ?? {},
+        hasOptimisticStructuralOverlay: false,
+        ...badge,
+      });
+    }
+
+    // Overlay unconfirmed offline wishlist.upsert drafts
+    for (const op of pendingOps) {
+      if (
+        op.entityType === "wishlist_item" &&
+        op.commandType === "wishlist.upsert" &&
+        op.scopeId === scopeId &&
+        !seenIds.has(op.entityId)
+      ) {
+        seenIds.add(op.entityId);
+        const entityOps = pendingOps.filter(
+          (candidate) =>
+            candidate.entityType === "wishlist_item" && candidate.entityId === op.entityId
+        );
+        const badge = computeEntitySyncBadge(entityOps);
+        const hasCleanPendingRemove =
+          entityOps.some((c) => c.commandType === "wishlist.remove" && c.status === "PENDING") &&
+          !badge.hasConflict &&
+          !badge.hasTerminalFailure;
+        if (hasCleanPendingRemove) {
+          continue;
+        }
+        const draft = parseJsonRecord(op.payloadJson) ?? {};
+        results.push({
+          id: op.entityId,
+          scopeId,
+          entityType: "wishlist_item",
+          version: 0,
+          data: { id: op.entityId, trip_id: tripId, scope_id: scopeId, ...draft },
+          hasOptimisticStructuralOverlay: false,
+          ...badge,
+        });
+      }
+    }
+    return results;
+  }
+
   /**
    * Computes live visible Solo Trips strictly from local `server_trips` overlaid with
-   * `pending_operations` (excluding tombstones & revoked scopes), enforcing blocking badge
-   * precedence `Conflict > Sync failed > Pending sync > Synced`, sorted by `updated_at DESC, id ASC`.
+   * `pending_operations` (including child R1.1 entity pending/conflict badges rolled up to the
+   * owning Trip, excluding tombstones & revoked scopes), enforcing blocking badge precedence
+   * `Conflict > Sync failed > Pending sync > Synced`, sorted by `updated_at DESC, id ASC`.
    */
   async listVisibleTrips(): Promise<VisibleTripView[]> {
     const profile = await this.getAccountProfile();
@@ -1427,9 +4030,14 @@ export class SyncStore {
       if (revokedScopes.has(op.scopeId)) {
         continue;
       }
-      const parsed = JSON.parse(op.payloadJson) as Record<string, unknown>;
+      const parsed = parseJsonRecord(op.payloadJson) ?? {};
       const hasField = (k: string): boolean => Object.prototype.hasOwnProperty.call(parsed, k);
-      const existing = stateById.get(op.entityId);
+      const owningTripId =
+        op.entityType === "trip" ? op.entityId : extractTripIdFromScopeId(op.scopeId);
+      if (!owningTripId) {
+        continue;
+      }
+      const existing = stateById.get(owningTripId);
       const nextHasConflict = (existing?.hasConflict ?? false) || op.status === "CONFLICT";
       const nextHasTerminalFailure =
         (existing?.hasTerminalFailure ?? false) || op.status === "FAILED_TERMINAL";
@@ -1441,8 +4049,8 @@ export class SyncStore {
           : "Pending sync";
 
       if (op.commandType === "trip.create") {
-        stateById.set(op.entityId, {
-          id: op.entityId,
+        stateById.set(owningTripId, {
+          id: owningTripId,
           scopeId: op.scopeId,
           mode: "SOLO",
           status: "EXPLORING",
@@ -1469,7 +4077,7 @@ export class SyncStore {
           pendingCount: nextPendingCount,
         });
       } else if (op.commandType === "trip.update" && existing) {
-        stateById.set(op.entityId, {
+        stateById.set(owningTripId, {
           ...existing,
           title:
             hasField("title") && typeof parsed.title === "string" ? parsed.title : existing.title,
@@ -1516,9 +4124,18 @@ export class SyncStore {
           pendingCount: nextPendingCount,
         });
       } else if (op.commandType === "trip.delete" && existing) {
-        stateById.set(op.entityId, {
+        stateById.set(owningTripId, {
           ...existing,
           deleted: op.status === "PENDING" && !nextHasConflict && !nextHasTerminalFailure,
+          syncBadge: mergedBadge,
+          hasConflict: nextHasConflict,
+          hasTerminalFailure: nextHasTerminalFailure,
+          pendingCount: nextPendingCount,
+        });
+      } else if (existing) {
+        // Roll up R1.1 lifecycle/route/plan/budget/wishlist pending/conflict status onto owning Trip.
+        stateById.set(owningTripId, {
+          ...existing,
           syncBadge: mergedBadge,
           hasConflict: nextHasConflict,
           hasTerminalFailure: nextHasTerminalFailure,

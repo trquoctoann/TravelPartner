@@ -36,7 +36,12 @@ import type {
 import { EncryptedAccountVault } from "@/platform/security/encryptedVault";
 import { ExpoSecureStoreKeyVault } from "@/platform/security/keyVault";
 import { SecureTokenStore } from "@/platform/security/tokenStore";
-import { computeSnapshotChecksum, tripScopeId, ZERO_CURSOR } from "@/platform/sync/cursor";
+import {
+  computeSnapshotChecksumV2,
+  tripScopeId,
+  ZERO_CURSOR,
+  ZERO_CURSOR_V2,
+} from "@/platform/sync/cursor";
 import { SyncStore } from "@/platform/sync/syncStore";
 
 import { RealSqliteBridgeAdapter } from "./realSqliteAdapter";
@@ -116,7 +121,7 @@ export function makeUpsertSyncChange(
   return {
     change_seq: changeSeq,
     change_type: "UPSERT",
-    cursor: `${100 + changeSeq}:${changeSeq}`,
+    cursor: `v2:${100 + changeSeq}:${changeSeq}`,
     entity_id: trip.id,
     entity_type: "trip",
     entity_version: trip.version,
@@ -392,26 +397,33 @@ export function createR1TestFixture(options?: {
     next_cursor: null,
   };
   const emptyChanges: SyncChangesResponseDto = {
-    protocol_version: 1,
+    protocol_version: 2,
     changes: [],
-    next_cursor: ZERO_CURSOR,
+    next_cursor: ZERO_CURSOR_V2,
     entitlement_events: [],
     next_control_cursor: ZERO_CURSOR,
     has_more: false,
     server_time: "2026-12-04T06:00:00Z",
   };
   const baseSnapshot: Omit<SyncSnapshotResponseDto, "checksum_sha256"> = {
-    protocol_version: 1,
+    protocol_version: 2,
     generated_at: "2026-12-04T06:00:00Z",
-    snapshot_cursor: ZERO_CURSOR,
+    snapshot_cursor: ZERO_CURSOR_V2,
     latest_control_cursor: ZERO_CURSOR,
     authorized_scopes: [],
     items: [],
     tombstones: [],
+    candidate_routes: [],
+    candidate_route_tombstones: [],
+    trip_plans: [],
+    trip_budgets: [],
+    places: [],
+    wishlist_items: [],
+    wishlist_item_tombstones: [],
   };
   const emptySnapshot: SyncSnapshotResponseDto = {
     ...baseSnapshot,
-    checksum_sha256: computeSnapshotChecksum(baseSnapshot),
+    checksum_sha256: computeSnapshotChecksumV2(baseSnapshot),
   };
 
   const apiClient: jest.Mocked<TravelPartnerApiClient> = {
