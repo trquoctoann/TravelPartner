@@ -1,0 +1,157 @@
+# `R1.1 Explore & Plan` — Verification Evidence Report
+
+| Attribute | Value |
+| --- | --- |
+| Overall Status | **R1.1-B6 accepted; B7 device-independent work completed or partially completed as evidenced; physical Android verification and final R1.1 sign-off pending.** |
+| Implementation Plan | [R1.1 Explore & Plan Implementation Plan (`v1.3`)](r1-1-explore-and-plan-implementation-plan.md) |
+| Sync Wire Contract | [Sync Protocol `v2` Contract](sync-v2-contract.md) |
+| Map / Geocoding / Routing ADR | [ADR-008 (`v1.2`, Accepted for `R1.1` List-First; Interactive Native Map Deferred)](adr/008-map-geocoding-routing-and-fallback.md) |
+| Physical Continuation Runbook | [R1.1-B7 Physical Android Verification & Prototype Retirement Runbook](r1-1-b7-runbook.md) |
+| Accepted `R1.0` Predecessor | `ab72091` ([R1.0 Verification Evidence](r1-0-walking-skeleton-evidence.md)) |
+| Locally Accepted `R1.1-B6` Commit | `a74e39f` (`2026-12-08T16:42:15+07:00`) |
+| `R1.1-B7-A` APK Build Baseline Commit | `00c8dd4` (`2026-12-08T16:59:11+07:00`, narrowly scoped `--output-dir` build-script support; zero diff in `apps/mobile/app/`, `apps/mobile/src/`, `apps/mobile/plugins/`, `backend/src/`, or `contracts/`) |
+| Schema Revision (`schema_manifest.json`) | `20261209_0007` (Migrations `0001`–`0007`) |
+| `B7-A` Execution Window | `2026-12-08 16:52–17:06 +07:00` (Windows `win32` host, CPython `3.14.3`, PostgreSQL `17.11` / PostGIS `3.5`, Node/pnpm, JDK `17.0.12`, Android SDK `D:\Android\Sdk`) |
+| Physical Android Verification (`B7-B`) | **`PENDING_DEVICE`** (0 physical Android devices attached at `2026-12-08T16:57:23+07:00`; APK compilation does **not** establish physical-device acceptance) |
+
+---
+
+## 1. Verified `R1.1` Milestone & Commit Ledger (`ab72091..00c8dd4`)
+
+Each batch below reflects its reviewed acceptance state. **Never infer acceptance from code existence or commit messages alone**; historical locally accepted batch evidence is kept strictly distinct from newly executed `B7-A` checks in §2 and §3.
+
+| Batch | Accepted / Executed Commit | Scope Delivered | Status |
+| --- | --- | --- | --- |
+| **`R1.1-B0`** | `34efbf6` *(after `605a8c8`, `6a1914a`)* | `R1.0` closure baseline, `MAP-01` discovery ([map-01-evidence.md](spikes/map-01-evidence.md)), `ADR-008` draft, `R1.1` implementation plan | **Accepted Locally (Historical)** |
+| **`R1.1-B1`** | `5df64c2` *(after `0f644aa`, `636bc13`, `9074ac7`, `3161d7c`)* | Pure-domain promotion of `ROUTE-01`, `TIME-01`, `MONEY-01` into `backend/src/.../domain/` and Hermes-safe `apps/mobile/src/domain/` + shared `contracts/conformance/` fixtures | **Accepted Locally (Historical)** |
+| **`R1.1-B2`** | `668e43c` *(after `6de0516`, `a7f71c9`, `22e586b`, `265284a`)* | Sync `v2` contract ([sync-v2-contract.md](sync-v2-contract.md)), Migration `20261207_0005`, backend Explore/Compare/Finalize/Known-Route/Return-to-Exploring/Budget baseline & forecast | **Accepted Locally (Historical)** |
+| **`R1.1-B3`** | `53be68e` *(after `bf18abb`, `3855460`, `2d80db4`, `81781ca`)* | Migration `20261208_0006` (`materialized_events_json`), backend two-phase `PreviewStructureChange -> ApplyStructureChange` (`CandidateRoute` & `TripPlan`), `TIME-01` date materialization, `409 REPREVIEW_REQUIRED` | **Accepted Locally (Historical)** |
+| **`R1.1-B4`** | `f052a57` *(after `abba32c`)* | Migration `20261209_0007` (`places` EWKB/GiST, `trip_wishlist_items`, `map_provider_cache`), 100m PostGIS Vietnamese-insensitive dedup, `ADR-008` provider adapters (`Geoapify`, `Photon`, `Nominatim`, `ORS`, `Haversine`, `Disabled`) | **Accepted Locally (Historical)** |
+| **`R1.1-B5`** | `ed70ed8` *(after `5485039`, `f5b8433`)* | Mobile SQLCipher `v1 -> v2` non-destructive migration, `SyncCoordinator` `v2`, paginated origin reconciliation, `410` snapshot recovery, offline structural preview/repreview | **Accepted Locally (Historical)** |
+| **`R1.1-B6`** | `a74e39f` *(after `05758ca`, `0d2788f`, `df04f6e`, `d14bbbe`, `666fa10`)* | Native list-first Explore, Route Editor, Compare, Plan, Structure Preview, Materialization Conflict, Transit Comparator, Wishlist, and Add Place screens with canonical backend payloads and committed-lifecycle snapshot recovery | **Accepted Locally (Historical)** |
+| **`R1.1-B7-A`** | `00c8dd4` *(+ doc commits)* | `ADR-008` `v1.2` native map deferral decision, fresh backend + real Postgres 17 + mobile + Hermes + Android debug/standalone-offline APK verification, `B7-B` physical runbook & prototype-retirement checklist | **Device-Independent Completed (Evidenced Below)** |
+| **`R1.1-B7-B`** | *Pending* | Physical Android verification across all 9 categories ([r1-1-b7-runbook.md](r1-1-b7-runbook.md)), optional live provider smoke, and `spike_route_time_01` retirement | **`PENDING_DEVICE`** |
+
+---
+
+## 2. Historical Locally Accepted Review Evidence (Prior to `B7-A`)
+
+The results below are **historical evidence** from prior batch acceptance reviews and are explicitly separated from freshly executed `B7-A` runs in §3:
+
+- **`R1.1-B5` Local Acceptance (`ed70ed8`)**: `139` mobile tests across `17` suites, TypeScript, generated contracts, Android Hermes export, repository hygiene, diff checks, `10` architecture/operational tests, and targeted SQLite probes for snapshot rollback, replay ordering, and genuine cross-device conflict preservation.
+- **`R1.1-B6` Local Acceptance (`a74e39f`)**: `156` mobile tests across `19` suites, TypeScript, generated-contract checks, Android Hermes export, repository hygiene, diff checks, and `10` architecture/operational tests. Physical Android end-to-end verification and final `R1.1` sign-off remained deferred to `R1.1-B7`.
+
+---
+
+## 3. Freshly Executed `R1.1-B7-A` Device-Independent Verification (`2026-12-08`)
+
+### 3.1. Backend Static, Unit, API, OpenAPI, Architecture & Operational Checks (`a74e39f`)
+
+Target environment: Windows `win32` host (`D:\Project\TravelPartner\backend`), locked CPython `3.14.3` (standard GIL enabled).
+
+| Check | Execution Window (`+07:00`) | Command (from `backend/`) | Result |
+| --- | --- | --- | --- |
+| Python runtime & GIL check | `16:52:34` | `python -c "import sys; assert sys.version_info[:2] == (3, 14); assert sys._is_gil_enabled() is True"` | **PASS** (`3.14.3`, standard GIL) |
+| Ruff lint | `16:52:34` | `ruff check src tests scripts migrations` | **PASS** (`All checks passed!`) |
+| Ruff format | `16:52:34` | `ruff format --check src tests scripts migrations` | **PASS** (`225 files already formatted`) |
+| Strict `mypy` (Linux target) | `16:52:34`–`16:52:50` | `mypy --platform linux src tests scripts` | **PASS** (`0` issues across `217` source files) |
+| Strict `mypy` (Windows target) | `16:52:50`–`16:53:07` | `mypy --platform win32 src tests scripts` | **PASS** (`0` issues across `217` source files) |
+| OpenAPI drift check | `16:53:07`–`16:53:10` | `python scripts/export_openapi.py --check` | **PASS** (`contracts/openapi.json` up to date) |
+| Fast unit/API/architecture/ops suite | `16:53:10`–`16:53:48` | `pytest -m "not integration" -q` | **PASS** (**`295 passed`**, `43 deselected` in `36.66s`) |
+| Architecture & operational handoff | `16:53:48`–`16:53:50` | `pytest tests/architecture tests/unit/test_operational_handoff.py -v` | **PASS** (**`10 passed`** in `1.33s`) |
+
+### 3.2. Real PostgreSQL 17 / PostGIS 3.5 Integration Suite (`a74e39f`, Isolated `travel_partner_test`)
+
+Target environment: Local Docker `travel-partner-postgres` (`postgis/postgis:17-3.5-alpine` — PostgreSQL `17.11` / PostGIS `3.5 USE_GEOS=1 USE_PROJ=1 USE_STATS=1`), strictly targeting isolated `travel_partner_test` via `tp_app` and `tp_migrator`.
+
+- **Initial container state (`16:54:23+07:00`)**:
+  - `travel-partner-postgres`: `Exited (0) 6 hours ago`
+  - `redis`: `Exited (0) 5 days ago` *(untouched throughout)*
+- **BEFORE inspection (`16:54:32+07:00`, after `docker compose up -d --wait postgres`)**:
+  - `travel_partner` (development DB — MUST remain untouched): `alembic_version = 20261009_0001`, tables = `alembic_version` only (`n_live_tup = 0`; PostGIS `spatial_ref_sys` untouched).
+  - `travel_partner_test` (isolated test DB): `alembic_version = 20261209_0007`, `30` tables (`accounts` through `trips`).
+- **Execution (`16:54:33`–`16:55:58+07:00`)**:
+  - Command: `pytest -m integration -v --tb=short` (from `backend/`, targeting `travel_partner_test`).
+  - Result: **PASS** — **`43 passed, 295 deselected` in `83.34s`**, covering `0003`–`0007` 2x migration reversibility and zero Alembic metadata drift, `tp_app` acyclic RLS isolation & privilege denials, PostGIS `ST_DWithin(100m)` & Vietnamese diacritic-insensitive deduplication, `xid8` sync `v1`/`v2` concurrency & `410` cursor guard, two-phase `409 REPREVIEW_REQUIRED` & `TIME-01` persistence, idempotency races, append-only audit, readiness checks, and real 2-OS-process worker crash/lease recovery.
+  - **Combined Backend Total**: **`338 passed` (`295` fast + `43` real PostgreSQL 17 integration)**.
+- **AFTER inspection & resource restoration (`16:55:58`–`16:55:59+07:00`)**:
+  - `travel_partner` (development DB): `alembic_version = 20261009_0001`, tables = `alembic_version` only (`n_live_tup = 0`) — **confirmed 100% untouched**.
+  - `travel_partner_test` (isolated test DB): `alembic_version = 20261209_0007`.
+  - Container restored via `docker compose -f docker-compose.yml stop postgres`: final `docker ps -a` confirmed `travel-partner-postgres` back in `Exited (0)` state (`redis` untouched in `Exited (0)`).
+
+### 3.3. Mobile TypeScript, Contracts, Jest Suites, Hermes Bundle & Repo Hygiene
+
+Target environment: Windows `win32` host (`apps/mobile`, `pnpm@9.15.4`, Expo `52.0.49`, React `18.3.1`, React Native `0.76.9`).
+
+| Check | Commit | Execution Window (`+07:00`) | Command (repo root) | Result |
+| --- | --- | --- | --- | --- |
+| Expo config validation | `a74e39f` | `16:56:12`–`16:56:14` | `corepack pnpm --dir apps/mobile exec expo config --json > $null` | **PASS** (`EXIT=0`) |
+| TypeScript check | `a74e39f` | `16:56:14`–`16:56:21` | `corepack pnpm --dir apps/mobile run typecheck` | **PASS** (`tsc --noEmit`, `0` errors) |
+| Generated TS OpenAPI drift | `a74e39f` | `16:56:21`–`16:56:23` | `corepack pnpm --dir apps/mobile run check:api-drift` | **PASS** (`contracts/generated/openapi.d.ts` up to date) |
+| Expo dependency check | `a74e39f` | `16:56:23`–`16:56:25` | `corepack pnpm --dir apps/mobile run check:expo-deps` | **PASS** (`Dependencies are up to date`) |
+| Mobile Jest suite (baseline `a74e39f`) | `a74e39f` | `16:56:25`–`16:56:52` | `corepack pnpm --dir apps/mobile run test` | **PASS** (**`19 suites / 156 tests`**, `25.362s`, incl. UI flows, SQLite sync `v2` recovery, and mocked `200%` layout tests on `360dp`/`407dp`) |
+| Android Hermes bundle export (`a74e39f`) | `a74e39f` | `16:56:52`–`16:57:02` | `corepack pnpm --dir apps/mobile run check:bundle:android` | **PASS** (`1266 modules`, `entry-4cf4a097299745b2aae570864d12f9b5.hbc`, `4,623,657` bytes) |
+| Tracked `docs/` & `.local/` guard | `a74e39f` | `16:57:02` | `git ls-files docs .local` | **PASS** (`<empty>`) |
+| Repo hygiene guard | `a74e39f` | `16:57:02`–`16:57:03` | `python backend/scripts/check_repo_hygiene.py` | **PASS** (`Repository hygiene guard passed.`) |
+| Git whitespace / conflict check | `a74e39f` | `16:57:03` | `git diff --check` | **PASS** (`EXIT=0`) |
+| Mobile verification after APK build-script `--output-dir` addition | `00c8dd4` | `16:58:06`–`16:58:52` | `typecheck`, `test`, `check:bundle:android`, `check_repo_hygiene.py` | **PASS** (**`19 suites / 157 tests`**, `24.318s`; byte-identical Hermes bundle `entry-4cf4a097299745b2aae570864d12f9b5.hbc`, `4,623,657` bytes; hygiene passed) |
+
+### 3.4. Production Android Debug APK Builds (`00c8dd4`, Local Toolchain)
+
+> [!WARNING]
+> **APK compilation and static inspection (`aapt2` / `jar` / DEX) are device-independent checks only.** They do **not** establish physical-device runtime acceptance, Hardware Keystore persistence across reboot, native `FLAG_SECURE` rendering, or physical font-scale readability — all of which remain **`PENDING_DEVICE`** in §6.
+
+Target environment: Windows `win32` host, `D:\Android\Sdk` (`aapt2` `build-tools/35.0.0`), `JDK 17.0.12` (`C:\Program Files\Java\jdk-17`), Gradle `8.10.2`, ABI `arm64-v8a`, `EXPO_PUBLIC_ENVIRONMENT=local`. Both builds executed on clean committed `00c8dd4d09c85924a883c81c2caf80dff5f20fc1` (`tracked_worktree_clean: true`), preserving `.local/r1-0-b6-apk/` untouched and cleaning up ephemeral `apps/mobile/android/` afterward (`exists: False`).
+
+| Artifact (gitignored `.local/r1-1-b7-apk/`) | Build Mode | Execution Window (`+07:00`) | Size (bytes) | SHA-256 | Automated Prebuild & APK Assertions |
+| --- | --- | --- | --- | --- | --- |
+| `app-debug.apk` | `standard_dev_debug_apk` | `16:59:27`–`17:02:19` | `56,969,291` | `a7ab31a29cd57ffc359c9594e74f5a2aa838970de4e8b3077be4c512ab2d6eb4` | **PASS** (`21/21` prebuild checks, `18/18` APK checks, `21` DEX files, `lib/arm64-v8a/libexpo-sqlite.so`, `lib/arm64-v8a/libcrypto.so`, `TravelPartnerCryptoModule`, `allowBackup=false`, `FLAG_SECURE`, `ReactHost.reload` on fontScale) |
+| `app-debug-standalone-offline.apk` | `standalone_offline_debug_apk` | `17:02:20`–`17:05:44` | `59,084,594` | `f7666bd4b17057fcb020e9d99ee512763c1460d1aec189be1feaf32649da5c99` | **PASS** (`21/21` prebuild checks, `19/19` APK checks including `has_embedded_js_bundle: true`, `21` DEX files, zero `ClosureCryptoModule` spike symbols) |
+
+---
+
+## 4. Native Map Decision Recorded (`ADR-008` `v1.2`)
+
+- **Decision**: Keep `R1.1` **list-first** using the implemented coordinate, geocoding, reverse-geocoding, 100m PostGIS/SQLCipher deduplication, and Haversine/online routing capabilities. Explicitly **defer interactive native MapLibre rendering** (`@maplibre/maplibre-react-native >= 11.5.2`) to a dedicated post-`R1.1` **Expo SDK `>= 54` / React `>= 19.1` / React Native `>= 0.80` upgrade and compatibility batch**.
+- **Scope Preserved**: Zero MapLibre dependencies added to `apps/mobile/package.json`; Expo `52.0.49` / React `18.3.1` / RN `0.76.9` baseline unchanged; native-map compatibility is explicitly **unverified** and must satisfy all 6 future acceptance criteria in [ADR-008 §3.4](adr/008-map-geocoding-routing-and-fallback.md#34-mandatory-acceptance-criteria-for-the-future-interactive-native-map-batch).
+
+---
+
+## 5. `NOT_RUN` & Optional Environmental Checks
+
+| Check | Status | Exact Missing Prerequisite / Reason |
+| --- | --- | --- |
+| Optional live Geoapify / OpenRouteService provider smoke | **`NOT_RUN` (Optional)** | No local provider credentials or `backend/.env` configured (`TP_MAP_PROVIDER`, `TP_GEOAPIFY_API_KEY`, `TP_ROUTING_PROVIDER`, `TP_ORS_API_KEY`, `TP_PHOTON_BASE_URL`, `TP_NOMINATIM_BASE_URL` all unset). No accounts registered or paid services provisioned. All adapters remain contract-tested offline in unit/API/integration suites. |
+| Local Android Emulator UI run | **`NOT_RUN`** | `D:\Android\Sdk\emulator\emulator.exe` is not installed on this workstation (no toolchain installed outside authorized procedures; an emulator also does not satisfy physical-device acceptance). |
+| ADB physical device attachment | **`NOT_RUN`** | `D:\Android\Sdk\platform-tools\adb.exe devices -l` returned `0` attached devices at `2026-12-08T16:57:23+07:00` (`adb` server stopped afterward to restore prior host state). |
+
+---
+
+## 6. `R1.1-B7-B` Physical Android Verification Matrix (`PENDING_DEVICE`)
+
+All 9 physical-device categories and post-acceptance `spike_route_time_01` prototype retirement remain **`PENDING_DEVICE`** until executed on a real Android phone following [r1-1-b7-runbook.md](r1-1-b7-runbook.md).
+
+| # | Physical Verification Category | Status | Target Evidence Artifact |
+| --- | --- | --- | --- |
+| 1 | Offline Explore -> route editing -> comparison -> finalization -> Plan editing | **`PENDING_DEVICE`** | Runbook Category 1 (`PENDING_DEVICE`) |
+| 2 | Fresh finalization and re-finalization onto an existing plan | **`PENDING_DEVICE`** | Runbook Category 2 (`PENDING_DEVICE`) |
+| 3 | HardBooking decisions (`REATTACH_IF_VALID` / `KEEP_IN_NEEDS_REVIEW` / `CANCEL_OPERATION`) & standalone fixed items | **`PENDING_DEVICE`** | Runbook Category 3 (`PENDING_DEVICE`) |
+| 4 | `409 REPREVIEW_REQUIRED` resolution (`StructurePreview` & `MaterializationConflict`) & draft preservation | **`PENDING_DEVICE`** | Runbook Category 4 (`PENDING_DEVICE`) |
+| 5 | Partial pull -> `410` snapshot -> deferred replay -> offline edit convergence | **`PENDING_DEVICE`** | Runbook Category 5 (`PENDING_DEVICE`) |
+| 6 | Manual Place entry, provider fallback, 100m duplicates, and Wishlist | **`PENDING_DEVICE`** | Runbook Category 6 (`PENDING_DEVICE`) |
+| 7 | Process termination (`am force-stop`), cold physical reboot (`BOOT_COUNT + 1`), and reconnect convergence | **`PENDING_DEVICE`** | Runbook Category 7 (`PENDING_DEVICE`) |
+| 8 | Physical `200%` (and OEM max + `200%`-capable hardware note) font scaling & accessibility across all 9 R1.1 screens | **`PENDING_DEVICE`** | Runbook Category 8 (`PENDING_DEVICE`) |
+| 9 | Native security (`FLAG_SECURE`, `ProtectedRouteGate`, Keystore, encrypted SQLCipher disk audit, zero-leak `logcat`) | **`PENDING_DEVICE`** | Runbook Category 9 (`PENDING_DEVICE`) |
+| 10 | `spike_route_time_01` prototype retirement (retaining `spike_money_01` & backend `spike_offsec_doc_00` until `R1.3`) | **`PENDING_DEVICE`** *(Blocked on #1–#9)* | Runbook §5 Retirement Checklist |
+
+---
+
+## 7. Carried-Forward `R1.0` & Platform Deferrals (Unchanged)
+
+| Item | Status | Target Gate |
+| --- | --- | --- |
+| Interactive native MapLibre rendering (`@maplibre/maplibre-react-native >= 11.5.2`) | **DEFERRED (`ADR-008` `v1.2`)** | Dedicated post-`R1.1` Expo SDK `>= 54` / RN `>= 0.80` upgrade and compatibility batch |
+| Native Android recovery callback delivery from a live Supabase Cloud email (`travelpartner://auth/callback`) | **PENDING_NATIVE_RUNTIME** | Staging Android build on physical hardware (prior to staging/beta sign-off) |
+| Native `200%` (`font_scale = 2.0`) physical Android Fabric font-scale verification | **DEFERRED HARDWARE CHECK** *(if physical test device caps at OEM max `< 2.0`)* | `200%`-capable Android 14–16 hardware (e.g., AOSP/Pixel) prior to GA |
+| StrongBox hardware keystore attestation | **DEFERRED HARDWARE CHECK** | StrongBox-capable Android hardware when available (opportunistic) |
+| iOS physical-device verification (Keychain, SQLCipher, `NSURLIsExcludedFromBackupKey`, Dynamic Type) | **NOT_RUN** | macOS / EAS build + physical iOS hardware prior to iOS release |
