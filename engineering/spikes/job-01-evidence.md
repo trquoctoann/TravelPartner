@@ -4,18 +4,19 @@
 | --- | --- |
 | Spike ID / Priority | **`JOB-01`** (`P1` pre-`R1.2` engineering gate) |
 | Spike Plan | [JOB-01 Gap Analysis & Bounded Spike Plan](job-01-plan.md) |
-| Target ADR | [ADR-007: Transactional Outbox, Background Jobs & Notification Deduplication (`Proposed — JOB-01 Evidence Complete`)](../adr/007-transactional-outbox-and-background-jobs.md) |
+| Target ADR | [ADR-007: Transactional Outbox, Background Jobs & Notification Deduplication (`Proposed — Isolated JOB-01 Accepted Locally; Production Promotion Pending`)](../adr/007-transactional-outbox-and-background-jobs.md) |
 | Execution Date / Window (`+07:00`) | `2026-12-08` (`19:24:51+07:00`–`19:27:26+07:00`) |
 | Execution Environment | Local Docker `travel-partner-postgres` (`postgis/postgis:17-3.5-alpine` — PostgreSQL `17.11` / PostGIS `3.5`), strictly targeting isolated `travel_partner_test`; Windows `win32` host; Python `3.14.3` |
 | Isolated Prototype Location | `backend/tests/integration/spike_job_01/` (`job01_prototype.py`, `_spike_worker_subprocess.py`, `test_job_01.py`) — zero changes to `backend/src/`, `backend/migrations/`, `schema_manifest.json`, or `contracts/openapi.json` |
-| Overall Spike Verdict | **PASS (`8/8` experiments passed on real PostgreSQL 17; `52/52` full integration suite passed with zero schema/role drift)** |
+| Overall Spike Verdict | **PASS (`8/8` experiments passed on real PostgreSQL 17; isolated `JOB-01` accepted locally at `28be72d` with Candidate 1 approved as technical recommendation; production promotion & `R1.2-B0` deliverables remain pending)** |
 
 > [!IMPORTANT]
 > **Gate Boundary (Read Before Proceeding)**:
-> - All 8 isolated `JOB-01` experiments (`EXP-JOB-01`–`EXP-JOB-08`) passed on real PostgreSQL 17 (`travel_partner_test`) with full teardown and zero production schema changes.
-> - **`ADR-007` production acceptance remains pending technical review sign-off.**
-> - **`R1.1-B7-B` physical Android verification and final `R1.1` sign-off remain pending (`PENDING_DEVICE`).**
-> - No `R1.2` production code, production Alembic migration (`0008`), or production `tp_worker` role has been promoted yet.
+> - **Isolated `JOB-01` Acceptance (`28be72d`)**: All 8 isolated `JOB-01` experiments (`EXP-JOB-01`–`EXP-JOB-08`) passed on real PostgreSQL 17 (`travel_partner_test`) and were accepted locally at commit **`28be72d`** (independent review passed `52` PostgreSQL integration tests and `12` proxy/architecture/operational tests).
+> - **Candidate 1 Technical Recommendation**: Approved as the target worker database privilege model (`tp_worker` + 5 `tp_migrator`-owned `SECURITY DEFINER` SQL functions).
+> - **`ADR-007` Production Promotion**: Remains **pending** (not yet promoted from `Proposed` to `Accepted` for production).
+> - **Unimplemented `R1.2-B0` Production Deliverables**: Migration `0008`, `infra/postgres/init/01-roles.sql`, production worker periodic sweeper / lease heartbeat / DLQ CLI / standing gauges, and operational alert/runbook updates are **not implemented** yet — do **not** mark `R1.2-B0` complete.
+> - **`R1.1-B7-B` Physical Verification**: Physical Android verification and final `R1.1` sign-off remain **`PENDING_DEVICE`**.
 
 ---
 
@@ -88,4 +89,15 @@ During initial live PostgreSQL 17 execution of `EXP-JOB-07`, inserting a backdat
 ## 5. Prototype Isolation & Promotion / Retirement Disposition
 
 - **Current Isolation**: All `JOB-01` prototype code lives solely in `backend/tests/integration/spike_job_01/`. Production `backend/src/`, `backend/migrations/`, `schema_manifest.json`, and `contracts/openapi.json` are completely untouched.
-- **Promotion Trigger**: Only after (1) `R1.1-B7-B` physical Android verification signs off and (2) technical review signs off [ADR-007](../adr/007-transactional-outbox-and-background-jobs.md), `R1.2-B0` will promote Candidate 1 into `infra/postgres/init/01-roles.sql`, Migration `0008`, `platform/outbox.py`, `worker.py`, `alerts.yml`, and the operational runbooks, and retire `backend/tests/integration/spike_job_01/` once production tests supersede it.
+- **Promotion Trigger**: Only after (1) `R1.1-B7-B` physical Android verification signs off and (2) [ADR-007](../adr/007-transactional-outbox-and-background-jobs.md) is promoted from `Proposed` to `Accepted` for production, `R1.2-B0` will promote Candidate 1 into `infra/postgres/init/01-roles.sql`, Migration `0008`, `platform/outbox.py`, `worker.py`, `alerts.yml`, and the operational runbooks, and retire `backend/tests/integration/spike_job_01/` once production tests supersede it.
+
+---
+
+## 6. Local Review Acceptance Log (Appended — Historical Execution Evidence Above Unchanged)
+
+| Milestone / Gate | Status | Recorded Basis |
+| --- | --- | --- |
+| **Isolated `JOB-01` Spike (`backend/tests/integration/spike_job_01/`)** | **Accepted Locally (`28be72d`)** | Independent review verified `52` PostgreSQL 17 integration tests and `12` proxy/architecture/operational tests with zero production schema or role drift. |
+| **Worker Privilege Recommendation (`Candidate 1`)** | **Approved Technical Recommendation** | `tp_worker` (`NOSUPERUSER`, `NOBYPASSRLS`, zero default privileges) + 5 `tp_migrator`-owned `SECURITY DEFINER` SQL functions approved over Candidate 2. |
+| **`ADR-007` Production Promotion (`Proposed -> Accepted`)** | **Pending** | Gated on `R1.1-B7-B` physical Android sign-off and production `R1.2` entry approval. |
+| **`R1.2-B0` Production Deliverables** | **Pending (Unimplemented)** | Production `01-roles.sql`, Migration `0008`, `platform/outbox.py` & `worker.py` extensions, `alerts.yml`, and operational runbooks are not yet implemented; `R1.2-B0` is **not** complete. |

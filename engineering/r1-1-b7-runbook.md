@@ -137,17 +137,67 @@ $SERIAL = "<SELECTED_SERIAL>"
 
 ---
 
-## 3. Reproducible Test Fixtures & Accounts
+## 3. Reproducible Test Fixtures & Disposable Account Prerequisites
 
-Use strictly synthetic non-PII test data (never real personal documents, emails, or credentials):
+Use strictly synthetic non-PII test data (never real personal documents, emails, or credentials). All B7-B fixture commands fail closed unless targeting isolated local PostgreSQL `travel_partner_test` at Alembic revision `20261209_0007` plus loopback API (`127.0.0.1:8000`) and GoTrue stub (`127.0.0.1:8001`).
 
-| Fixture | Synthetic Value | Purpose |
-| --- | --- | --- |
-| Primary Account (`Alpha`) | `b7-alpha@example.com` / synthetic password | Primary Solo Owner across Categories 1–9 |
-| Secondary Device Simulator (Host `curl`/Python) | Same `Alpha` JWT via `dev_supabase_auth_stub.py`, `device_id = "host-second-device"` | Triggers genuine concurrent server edits for `409 REPREVIEW_REQUIRED` (Category 4) and `410` cursor compaction (Category 5) |
-| Primary Trip | Title: `Japan Autumn Loop`, Base Currency: `JPY`, Travelers: `2` | Multi-leg route `Tokyo (3n) -> Kamakura (0n) -> Kyoto (2n)` + Day-Trip `Nikko` on `Tokyo` + `JP -> KR -> JP` re-entry variant |
-| Re-Finalization Plan Fixture | Existing finalized `Tokyo -> Osaka` plan with active `HardBooking` on `Osaka` hotel + standalone fixed `HARD_BOOKING` item | Exercises re-finalization to `Tokyo -> Kyoto` and explicit `HardBooking` disposition (Categories 2 & 3) |
-| Vietnamese & Unicode Place Fixture | `Phố cổ Hội An` (`15.8771, 108.3287`), `Chợ Bến Thành` (`10.7725, 106.6980`), `京都市` (`35.0116, 135.7681`), duplicate probe **`Pho co Hoi An`** (diacritic-stripped equivalent, backend similarity `1.0000 >= 0.72`; or `Pho Co Hoi An - Central`, similarity `0.8500 >= 0.72`) at `15.8774, 108.3289` (`39.63m <= 100.0m`) | Exercises manual fallback, Unicode preservation, `100m` soft duplicate (`BR-03.5`), and repeated-city Wishlist (Category 6) |
+### 3.1. Account & Bootstrap Prerequisites
+
+- **Disposable Account (`Alpha`)**:
+  - Email: `b7-alpha@example.com`
+  - Synthetic password: `B7-Synthetic-Pass-2026!` *(local GoTrue stub only; never used in cloud/staging/prod)*
+  - Publishable key header (`apikey`): `local-dev-publishable-key`
+- **Important Session-Continuity Rule**: `backend/scripts/dev_supabase_auth_stub.py` stores users and its ES256 signing keypair in memory. Keep the **same** auth-stub process running across `b7_fixtures.py seed`, phone sign-in (`b7-alpha@example.com` / `B7-Synthetic-Pass-2026!`), `b7_fixtures.py inspect`, `b7_fixtures.py compete`, and `b7_fixtures.py cleanup` so every device resolves to the exact same `account_id`.
+- **Bootstrap Behavior**: `b7_fixtures.py` automatically registers (or signs into) `b7-alpha@example.com` on `127.0.0.1:8001`, calls `POST /api/v1/account/bootstrap` (`device_id = "host-b7-fixture-seeder"`), creates fixtures via supported application commands (narrowly seeding `trip_plans.{bookings_json, schedule_items_json}` via `tp_migrator` only where R1.1 has no creation command, followed immediately by supported `plan.dates.materialize`), and verifies both `/api/v1/sync/changes?protocol_version=2` and JCS-verified `/api/v1/sync/snapshot?protocol_version=2` before returning.
+
+### 3.2. Reusable Fixture Helper Commands (`backend/scripts/b7_fixtures.py`)
+
+Run from `D:\Project\TravelPartner` after PostgreSQL (`travel_partner_test` at `20261209_0007`), `dev_supabase_auth_stub.py` (`:8001`), and `travel-partner-api` (`:8000`) are running:
+
+```powershell
+# 1. Seed (repeatable: replaces only active [B7-FIX-*] trips via supported trip.delete; unrelated trips stay untouched)
+Push-Location backend
+.\.venv\Scripts\python.exe scripts/b7_fixtures.py seed `
+  --manifest ..\.local\r1-1-b7-e2e\fixtures.json
+Pop-Location
+
+# 2. Inspect current [B7-FIX-*] IDs, plan revisions, bookings, schedule items, Needs Review & materialized events
+Push-Location backend
+.\.venv\Scripts\python.exe scripts/b7_fixtures.py inspect
+Pop-Location
+
+# 3. Commit competing edits from host-second-device on BOTH Category 4 trips (after phone queues offline ops)
+Push-Location backend
+.\.venv\Scripts\python.exe scripts/b7_fixtures.py compete --target both
+Pop-Location
+
+# 4. Cleanup strictly [B7-FIX-*] fixture trips via supported trip.delete (preserves unrelated trips & accounts)
+Push-Location backend
+.\.venv\Scripts\python.exe scripts/b7_fixtures.py cleanup `
+  --manifest ..\.local\r1-1-b7-e2e\fixtures.json
+Pop-Location
+
+# Optional post-session DB hygiene: hard-delete strictly [B7-FIX-*] rows for b7-alpha@example.com from travel_partner_test
+# (never truncates tables and never touches unrelated trips, accounts, or travel_partner dev DB)
+Push-Location backend
+.\.venv\Scripts\python.exe scripts/b7_fixtures.py cleanup --hard-delete `
+  --manifest ..\.local\r1-1-b7-e2e\fixtures.json
+Pop-Location
+```
+
+### 3.3. Seeded & Manual Fixtures Summary
+
+| Fixture / Key | Synthetic Title / Value | Seeded Records & Expected IDs | Purpose |
+| --- | --- | --- | --- |
+| Primary Account (`Alpha`) | `b7-alpha@example.com` / `B7-Synthetic-Pass-2026!` | Bootstrapped via `127.0.0.1:8001` + `POST /api/v1/account/bootstrap` | Primary Solo Owner across Categories 1–9 |
+| Secondary Host Device | `device_id = "host-second-device"` (same `Alpha` account) | Driven by `b7_fixtures.py compete` | Triggers genuine competing server edits for Category 4 (`409 REPREVIEW_REQUIRED`) |
+| Primary Manual Trip (Cat 1 & 5) | `Japan Autumn Loop` (`JPY`, `2` travelers) | Created interactively on-device | Multi-leg `Tokyo (3n) -> Kamakura (0n) -> Kyoto (2n)`, Day-Trip `Nikko`, `JP -> KR -> JP` re-entry, Cat 5 page-50 fault test |
+| `cat3_refinalize` *(seeded)* | `[B7-FIX-CAT3-REFIN] Tokyo -> Osaka HardBooking Plan` (`JPY`, rev `3`) | Finalized `leg-s-tyo` (Day `1–4`) -> `leg-s-osa` (Day `4–6`), transit `ilt-tr-tyo-osa` (Day `4` `09:00`), active HardBooking **`bk-osaka-hotel`** (`leg-s-osa`, Day `4`), standalone `HARD_BOOKING` item **`hb-item-osaka-kaiseki`** (`leg-s-osa`, Day `4` `19:00–21:00`), preserved `FIXED_INSTANT` **`hb-item-tyo-arrival`** (`leg-s-tyo`, `2026-10-10T01:00:00Z`), plus pre-seeded replacement route **`Tokyo -> Kyoto Replacement`** | Category 2 exact-restore + Category 3A re-finalization HardBooking decisions (`RouteCompareScreen`) |
+| `cat3_structural` *(seeded)* | `[B7-FIX-CAT3-STRUCT] Tokyo -> Kyoto -> Osaka HardItem Plan` (`JPY`, rev `4`) | Finalized `leg-s-tyo` (Day `1–3`) -> `leg-s-kyo` (Day `3–5`) -> `leg-s-osa` (Day `5–7`), transits `ilt-tr-tyo-kyo` & `ilt-tr-kyo-osa`, active HardBooking **`bk-struct-osaka-hotel`** (`leg-s-osa`, Day `6`), standalone `HARD_BOOKING` item **`hb-struct-osaka-dinner`** (`leg-s-osa`, Day `6` `19:00–21:00`), preserved `FIXED_INSTANT` **`hb-struct-tyo-flight`** (`leg-s-tyo`, `2026-10-10T01:00:00Z`) | Category 3B structural `MoveTripLeg` (`Move earlier` on `leg-s-osa`, shifting Day `5–7 -> 3–5`) & standalone `HARD_BOOKING` decisions (`StructurePreviewScreen`) |
+| `cat4_structural` *(seeded)* | `[B7-FIX-CAT4A] Structural Conflict Trip` (`VND`, rev `1`) | Finalized `Hanoi (2n, leg-s-han) -> Da Nang (2n, leg-s-dad)` | Category 4 Trip 1 — structural `plan.structure.apply` `409 REPREVIEW_REQUIRED` |
+| `cat4_materialization` *(seeded)* | `[B7-FIX-CAT4B] DST Materialization Conflict Trip` (`USD`, rev `3`, `America/New_York`) | Finalized `NYC (2n, leg-s-nyc) -> BOS (2n, leg-s-bos)`, `ilt-tr-nyc-bos` Day `1` `01:30` (`AMBIGUOUS_LOCAL_TIME` on `2026-11-01`), Day-Trip **`dt-brooklyn`** Day `1` `02:30` (`NONEXISTENT_LOCAL_TIME` on `2026-03-08`), unmaterialized (`RELATIVE_DAY`) | Category 4 Trip 2 — DST preview + offline apply + `409 REPREVIEW_REQUIRED` (`MaterializationConflictScreen`) |
+| `dst_reference` *(seeded)* | `[B7-FIX-DST-REF] Materialized DST Reference Trip` (`USD`, rev `4`, `America/New_York`) | Already materialized on `2026-11-01`: `transit:ilt-tr-nyc-bos` (`FIXED_INSTANT`, `LATER`, `fold=1`, `2026-11-01T06:30:00Z`, `-18000`) & `day_trip:dt-hoboken` (`FIXED_LOCAL`, `EARLIER`, `fold=0`, `2026-11-01T05:30:00Z`, `-14400`) | Category 3C valid materialized DST-boundary reference verification |
+| Vietnamese & Unicode Place Fixture | `Phố cổ Hội An` (`15.8771, 108.3287`), `Chợ Bến Thành` (`10.7725, 106.6980`), `京都市` (`35.0116, 135.7681`), duplicate probe **`Pho co Hoi An`** (similarity `1.0000 >= 0.72`) at `15.8774, 108.3289` (`39.63m <= 100.0m`) | Entered interactively on-device | Manual fallback, Unicode preservation, `100m` soft duplicate (`BR-03.5`), repeated-city Wishlist (Category 6) |
 
 ---
 
@@ -187,31 +237,96 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
   - Status: `PENDING_DEVICE`
   - Executed At (`+07:00`): `____` | Captures / `psql` Proof: `____`
 
-### Category 3 — HardBooking Decisions & Standalone Fixed Items
+### Category 3 — HardBooking Decisions, Standalone Fixed Items & Materialized Cases
 
-- **Preconditions**: Synced `TripPlan` containing (a) an active `HardBooking` on `Osaka` leg (`booked_day = 4`), (b) a standalone `HARD_BOOKING` schedule item on a shifted downstream leg, and (c) materialized `FIXED_INSTANT` events (`plan.dates.materialize`).
+- **Fixture Setup & Verification**:
+  1. Run fixture seeding (from repo root) and sync the phone (`Sync now` on `Trips`):
+     ```powershell
+     Push-Location backend
+     .\.venv\Scripts\python.exe scripts/b7_fixtures.py seed --manifest ..\.local\r1-1-b7-e2e\fixtures.json
+     .\.venv\Scripts\python.exe scripts/b7_fixtures.py inspect
+     Pop-Location
+     ```
+  2. Confirm `inspect` prints `snapshot_checksum_verified: true` and all 5 `[B7-FIX-*]` trips appear on the phone with `Synced` badges.
 - **Procedure**:
-  1. Attempt re-finalization (`Osaka -> Kyoto`) in **Route Compare** without choosing a disposition -> verify UI blocks submission and requires an explicit decision (`KEEP_IN_NEEDS_REVIEW` or `CANCEL_OPERATION`).
-  2. Test `CANCEL_OPERATION` -> verify zero mutation and `HardBooking` remains `ACTIVE`.
-  3. Test structural removal/reorder affecting the standalone `HARD_BOOKING` schedule item in **Structure Preview** -> verify standalone `affected_hard_booking_item_ids` appear in required decisions, invalid `REATTACH_IF_VALID` targets are rejected fail-closed, and explicit `KEEP_IN_NEEDS_REVIEW` parks the entry cleanly (`resolution_status = OPEN`) without deleting booking details or mutating unrelated fixed UTC instants.
-  4. Reconnect and confirm `needs_review_entries` and `materialized_events_json` match server state.
-- **Expected Outcome**: Zero silent deletion, shifting, or auto-parking of any `HardBooking` or standalone fixed item; server accepts exact mobile decisions.
+  1. **Part 3A — Re-Finalization onto Existing `Tokyo -> Osaka` Plan (`[B7-FIX-CAT3-REFIN]`, `RouteCompareScreen`)**:
+     - Expected displaced IDs on `leg-s-osa`: active HardBooking **`bk-osaka-hotel`** (`target_kind = LEG`, Day `4`) AND standalone `HARD_BOOKING` schedule item **`hb-item-osaka-kaiseki`** (`booking_id = null`, Day `4` `19:00–21:00`). Unaffected `FIXED_INSTANT` item **`hb-item-tyo-arrival`** (`leg-s-tyo`, `2026-10-10T01:00:00Z`) must remain preserved.
+     - Open `[B7-FIX-CAT3-REFIN]` -> **Trip plan & budget** -> tap **Return to exploring** -> open **Compare routes** (`RouteCompareScreen`) -> locate pre-seeded **`Tokyo -> Kyoto Replacement`**.
+     - Confirm **HardBooking decisions required** lists both `bk-osaka-hotel` and `hb-item-osaka-kaiseki`, and **Finalize this route** stays disabled while undecided.
+     - Tap **Cancel re-finalization** (`CANCEL_OPERATION`) on `bk-osaka-hotel` -> verify submission remains blocked (`"Re-finalization is blocked while any displaced HardBooking is set to Cancel."`), zero server/local mutation occurs, and both items stay `ACTIVE`/`SCHEDULED`.
+     - Select **Move to Needs Review** (`KEEP_IN_NEEDS_REVIEW`) for **both** `bk-osaka-hotel` and `hb-item-osaka-kaiseki` -> tap **Finalize this route** -> sync -> verify **Items need review** banner appears (`2` open items), both records remain intact (never deleted), and `hb-item-tyo-arrival` keeps `2026-10-10T01:00:00Z` untouched.
+  2. **Part 3B — Structural Reorder Shifting Downstream Leg with Standalone `HARD_BOOKING` Item (`[B7-FIX-CAT3-STRUCT]`, `StructurePreviewScreen`)**:
+     - Expected affected IDs when moving `leg-s-osa` earlier (`[leg-s-tyo, leg-s-osa, leg-s-kyo]`, shifting `leg-s-osa` from Day `5–7` to Day `3–5`): active HardBooking **`bk-struct-osaka-hotel`** (`affected_hard_booking_ids`, Day `6` out of window), standalone `HARD_BOOKING` schedule item **`hb-struct-osaka-dinner`** (`affected_hard_booking_item_ids`, `booking_id = null`, Day `6` out of window), and broken transits **`ilt-tr-tyo-kyo`** & **`ilt-tr-kyo-osa`**. Unaffected `FIXED_INSTANT` item **`hb-struct-tyo-flight`** (`leg-s-tyo` Day `1`, `2026-10-10T01:00:00Z`) must remain preserved.
+     - Open `[B7-FIX-CAT3-STRUCT]` -> **Trip plan & budget** -> on `3. OSA (JP) · Day 5–7`, tap **Move earlier (preview)** -> opens `StructurePreviewScreen`.
+     - Verify **Affected HardBookings** renders both `bk-struct-osaka-hotel` and `hb-struct-osaka-dinner` with choices `Move To Needs Review` (`MOVE_TO_NEEDS_REVIEW`), `Reattach If Valid` (`REATTACH_IF_VALID`), and `Cancel Operation` (`CANCEL_OPERATION`), and **Displaced transits with user data** lists `ilt-tr-tyo-kyo` and `ilt-tr-kyo-osa`.
+     - Test **`Cancel Operation`** -> tap **Confirm & apply change** -> verify clean cancellation with zero mutation.
+     - Test fail-closed **`Reattach If Valid`** on `hb-struct-osaka-dinner` (keeping `bk-struct-osaka-hotel` on `Move To Needs Review` and both broken transits on `Keep In Needs Review`) -> tap **Confirm & apply change** -> verify fail-closed rejection (`HARD_BOOKING_REATTACH_INVALID`) because Day `6` falls outside shifted `leg-s-osa` Day `3–5`!
+     - Switch both `bk-struct-osaka-hotel` and `hb-struct-osaka-dinner` to **`Move To Needs Review`** (and both broken transits to **`Keep In Needs Review`**) -> tap **Confirm & apply change** -> sync -> confirm `leg-s-osa` moves cleanly to Day `3–5` while both HardBooking/item details are preserved in `needs_review_entries` (`resolution_status = OPEN`) and `hb-struct-tyo-flight` keeps `2026-10-10T01:00:00Z` verbatim.
+     - *(Known baseline defect noted for triage — do not conflate with `MoveTripLeg`: on `RemoveTripLeg`/`RemoveDayTrip`, `structure.py:2240-2244` & `apps/mobile/src/domain/route/index.ts:3538-3543` set standalone `HARD_BOOKING` `schedule_items.status = "NEEDS_REVIEW"` and require explicit `MOVE_TO_NEEDS_REVIEW`, but omit appending a `NeedsReviewEntry` row for that standalone item.)*
+  3. **Part 3C — Valid Materialized Fixed-Instant & DST-Boundary Verification (`[B7-FIX-DST-REF]`)**:
+     - Run `b7_fixtures.py inspect` (and open `[B7-FIX-DST-REF]` on-device) to confirm:
+       - `cat3_refinalize` & `cat3_structural` retain `hb-item-tyo-arrival` / `hb-struct-tyo-flight` (`FIXED_INSTANT`, `2026-10-10T01:00:00Z`) and `OPEN` `needs_review` entries for the displaced Osaka records.
+       - `[B7-FIX-DST-REF]` displays materialized calendar dates (`2026-11-01` `America/New_York`) with both `transit:ilt-tr-nyc-bos` (`FIXED_INSTANT`, `LATER`, `fold=1`, `2026-11-01T06:30:00Z`) and `day_trip:dt-hoboken` (`FIXED_LOCAL`, `EARLIER`, `fold=0`, `2026-11-01T05:30:00Z`).
+- **Expected Outcome**: Zero silent deletion, shifting, or auto-parking of any `HardBooking` or standalone fixed item; invalid `REATTACH_IF_VALID` fails closed; explicit `KEEP_IN_NEEDS_REVIEW` / `MOVE_TO_NEEDS_REVIEW` decisions converge identically on mobile SQLCipher and PostgreSQL `trip_plans` / `needs_review_entries` while preserving unaffected `FIXED_INSTANT` UTC timestamps.
 - **Evidence Capture (`PENDING_DEVICE`)**:
   - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | Captures / `psql` Proof: `____`
+  - Executed At (`+07:00`): `____` | Captures / `b7_fixtures.py inspect` Proof: `____`
 
-### Category 4 — `409 REPREVIEW_REQUIRED` Resolution & Draft Preservation
+### Category 4 — `409 REPREVIEW_REQUIRED` Resolution & Draft Preservation (Structural + Materialization)
 
-- **Preconditions**: Synced `TripPlan` at `plan_revision = R` on phone; `host-second-device` ready to advance server to `plan_revision = R + 1`.
+- **Preconditions**:
+  - Fixtures seeded via `b7_fixtures.py seed` and synced to the phone (`Synced` badge on both independent conflict trips):
+    - **Trip 1 (`[B7-FIX-CAT4A] Structural Conflict Trip`)**: finalized `Hanoi -> Da Nang` at **`plan_revision = 1`**.
+    - **Trip 2 (`[B7-FIX-CAT4B] DST Materialization Conflict Trip`)**: finalized `New York -> Boston` (`America/New_York`) at **`plan_revision = 3`** with `ilt-tr-nyc-bos` (Day `1` `01:30`, fall-back fold on `2026-11-01`) and `dt-brooklyn` (Day `1` `02:30`, spring-forward gap on `2026-03-08`), currently unmaterialized (`RELATIVE_DAY`).
+  - Confirm starting revisions via `.\.venv\Scripts\python.exe scripts/b7_fixtures.py inspect` (from `backend/`).
 - **Procedure**:
-  1. Take phone offline; queue a structural edit (`plan.structure.apply`, e.g., insert/move leg) AND on a second trip queue `plan.dates.materialize` with a DST boundary item.
-  2. From host (`host-second-device`), commit a competing structural mutation on the server advancing `plan_revision` to `R + 1`.
-  3. Restore connectivity on phone and trigger sync -> observe server returning **`409 REPREVIEW_REQUIRED`** with fresh `server_bundle` and `impact_preview`, zero partial apply, and badge `Conflict` taking precedence over any later `Pending sync` op on the same trip (while an unrelated trip still syncs independently).
-  4. Open **StructurePreviewScreen** / **MaterializationConflictScreen** -> verify preserved local user draft decisions, inspect updated server diff, test **Re-apply** (re-previewing against `R + 1` and converging to `R + 2`) on Trip 1 and **Discard draft** (restoring server state cleanly) on Trip 2.
-- **Expected Outcome**: Zero silent overwrite, zero lost draft intent, clean convergence on both `Re-apply` and `Discard`.
+  1. **Step 1 — Obtain & Resolve Materialization Preview ONLINE on Trip 2 (`[B7-FIX-CAT4B]`)**:
+     - While **online**, open `[B7-FIX-CAT4B]` -> **Trip plan & budget** -> scroll to **Calendar date setup**.
+     - Enter Trip start date **`2026-03-08`** and tap **Preview calendar dates** -> observe `day_trip:dt-brooklyn` flagged **`NONEXISTENT_LOCAL_TIME`** (`02:30` spring-forward gap in `America/New_York`), disabling **Apply calendar dates**. *(Optional pre-check: test `2026-11-01` first to confirm `transit:ilt-tr-nyc-bos` surfaces `AMBIGUOUS_LOCAL_TIME`, then enter `2026-03-08`.)*
+     - Select **`Next Valid`** (`NEXT_VALID`) for `day_trip:dt-brooklyn` and tap **Re-preview with choices** **while still online** -> confirm signed preview refreshes cleanly (`can_apply_directly = true`, **Apply calendar dates** button enabled) and stays held in `TripPlanScreen` memory.
+  2. **Step 2 — Go OFFLINE Without Losing That Preview & Queue `plan.dates.materialize`**:
+     - **Do NOT navigate away from `TripPlanScreen`!** Enable **Airplane Mode** (or remove `adb reverse tcp:8000` on host so the phone is offline).
+     - Tap **Apply calendar dates** -> confirm `plan.dates.materialize` (`base_version = 3`, signed preview + `NEXT_VALID` choice preserved) queues cleanly offline (`[...] Pending sync` badge, zero crash or lost preview).
+  3. **Step 3 — While Still OFFLINE, Queue Structural Edit on Trip 1 (`[B7-FIX-CAT4A]`)**:
+     - Navigate back to `Trips` -> open `[B7-FIX-CAT4A]` -> **Trip plan & budget**.
+     - Under **Trip legs timeline**, enter City `SGN`, Country `VN`, Timezone `Asia/Ho_Chi_Minh`, Nights `2`, tap **Insert leg (preview)** -> confirm offline preview banner in `StructurePreviewScreen` -> tap **Confirm & apply change** -> queues `plan.structure.apply` (`base_version = 1`) offline (`[...] Pending sync`).
+  4. **Step 4 — Commit Competing Host Changes on BOTH Trips (`host-second-device`)**:
+     ```powershell
+     Push-Location backend
+     .\.venv\Scripts\python.exe scripts/b7_fixtures.py compete --target both
+     Pop-Location
+     ```
+     Confirm output reports **both** trips advanced on PostgreSQL:
+     - `[B7-FIX-CAT4A]`: `plan_revision 1 -> 2` (added `dt-host-hue-1` on `leg-s-dad`),
+     - `[B7-FIX-CAT4B]`: `plan_revision 3 -> 4` (added `dt-host-cambridge-1` on `leg-s-bos`).
+  5. **Step 5 — Reconnect Phone & Trigger Sync (`409 REPREVIEW_REQUIRED` on BOTH Trips)**:
+     - Disable Airplane Mode (restore `adb reverse tcp:8000` / `tcp:8001` if removed) and tap **Sync now**.
+     - Verify **both** `[B7-FIX-CAT4A]` and `[B7-FIX-CAT4B]` receive HTTP **`409 REPREVIEW_REQUIRED`** with fresh `server_bundle` and `impact_preview`, zero partial apply on PostgreSQL, `Conflict` badge precedence over any later `Pending sync` op on the same trip, and unaffected unrelated trips syncing independently.
+  6. **Step 6 — Verify Re-Apply and Discard Outcomes Separately**:
+     - **6A. Re-apply Outcome (on `[B7-FIX-CAT4A]` via `StructurePreviewScreen`, and/or `[B7-FIX-CAT4B]` via `MaterializationConflictScreen`)**:
+       - Open `[B7-FIX-CAT4A]` -> tap **Review conflict** on the warning banner -> opens `StructurePreviewScreen` showing **Re-preview required (server changed)**, `Rev 2`, and the preserved `Insert leg SGN` draft.
+       - Tap **Re-apply on latest revision** -> sync -> verify:
+         - Re-queued `plan.structure.apply` submits against `base_version = 2` with the fresh `preview_token` / `preview_input_hash`,
+         - Server converges to **`plan_revision = 3`** containing **both** host's `dt-host-hue-1` AND phone's inserted `SGN` leg,
+         - Conflict row clears and badge returns to **`Synced`**.
+       - *(If also verifying Re-apply on `MaterializationConflictScreen` for `[B7-FIX-CAT4B]`: note that the preserved `NEXT_VALID` choice is pre-selected; if you change a DST choice, tap **Re-preview with choices** online first to clear dirty state, then tap **Re-apply on latest revision** -> server converges `rev 4 -> 5` with `day_trip:dt-brooklyn` materialized at `2026-03-08T07:00:00Z`.)*
+     - **6B. Discard Draft Outcome (on `[B7-FIX-CAT4B]` via `MaterializationConflictScreen`, and optionally on `[B7-FIX-CAT4A]` after re-seeding)**:
+       - Open `[B7-FIX-CAT4B]` -> tap **Review conflict** -> opens `MaterializationConflictScreen` showing **Review Date Conflict**, `Rev 4`, and the preserved `2026-03-08` + `NEXT_VALID` draft choice.
+       - Tap **Discard draft** -> verify:
+         - Local conflicted pending operation and conflict record are deleted immediately,
+         - Optimistic local overlay reverts cleanly to the authoritative server plan at **`plan_revision = 4`** (host's `dt-host-cambridge-1` intact, `materialized_events` empty / unmaterialized),
+         - **Zero** server mutation occurs (`plan_revision` remains **`4`** in `b7_fixtures.py inspect` and PostgreSQL), and badge returns to **`Synced`**.
+  7. **Step 7 — Scoped Fixture Cleanup (after Categories 3 & 4 finish)**:
+     ```powershell
+     Push-Location backend
+     .\.venv\Scripts\python.exe scripts/b7_fixtures.py cleanup --manifest ..\.local\r1-1-b7-e2e\fixtures.json
+     Pop-Location
+     ```
+     *(Sync phone afterward so tombstones remove `[B7-FIX-*]` trips cleanly while preserving `Japan Autumn Loop` and all other non-fixture trips.)*
+- **Expected Outcome**: Both structural (`plan.structure.apply`) and materialization (`plan.dates.materialize`) paths genuinely hit `409 REPREVIEW_REQUIRED` with zero silent overwrite or lost draft intent; **Re-apply** converges cleanly to `R + 2` keeping both competing and re-applied changes, while **Discard draft** restores authoritative server state at `R + 1` with zero server mutation.
 - **Evidence Capture (`PENDING_DEVICE`)**:
   - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | Captures / `psql` Proof: `____`
+  - Executed At (`+07:00`): `____` | `CAT4A` (`Re-apply`) / `CAT4B` (`Discard` or `Re-apply`) `b7_fixtures.py inspect` Proof: `____`
 
 ### Category 5 — Partial Pull -> `410` Snapshot -> Deferred Replay -> Offline Edit Convergence
 
@@ -318,21 +433,26 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
   - Status: `PENDING_DEVICE`
   - Executed At (`+07:00`): `____` | `BOOT_COUNT`: `____ -> ____` | Captures: `____`
 
-### Category 8 — Physical `200%` Font Scaling & Accessibility Across All 9 `R1.1` Screens
+### Category 8 — Physical Font Scaling & Accessibility Across All 9 `R1.1` Screens
+
+> [!IMPORTANT]
+> **Recorded Accessibility Scope & Font-Scale Distinction**:
+> - **TalkBack Out of Scope**: Preserves the product owner's `2026-12-03` decision removing TalkBack from mobile requirements ([android-physical-closure-evidence.md](spikes/android-physical-closure-evidence.md)). Do not run or report TalkBack as a release gate.
+> - **OEM Maximum vs. Native Physical `200%`**: Keep **OEM-maximum font-scale acceptance** (for example, Redmi Note 13 Pro+ 5G / Xiaomi HyperOS `font_scale = 1.45` = `145%` Display XXL) strictly distinct from **native physical `200%` (`font_scale = 2.0`) verification**. **Never claim the Redmi (or any device capped `< 2.0`) passed native `200%` based on host mocked `200%` Jest tests or its `145%` OEM maximum.** When testing on a `< 2.0`-capped device, record the exact observed `font_scale` for OEM-max hardware acceptance and keep native physical `200%` explicitly flagged as a carried-forward hardware check on `200%`-capable AOSP/Pixel Android 14–16 hardware.
 
 - **Procedure**:
-  1. Set system font scale to `2.0` (`200%`) via Android Settings -> Display / Font size (or verify OEM maximum if hardware caps `< 2.0`, e.g., Xiaomi HyperOS `1.45`; if capped `< 2.0`, record exact observed OEM max AND keep `200%`-capable AOSP/Pixel hardware verification flagged as a carried-forward hardware check):
+  1. Set system font scale to `2.0` (`200%`) via Android Settings -> Display / Font size — or to the device's highest selectable OEM maximum if the OS caps `< 2.0` (e.g., Xiaomi HyperOS `1.45` / `145%`) — and record the exact kernel setting:
      ```powershell
      & $ADB -s $SERIAL shell settings get system font_scale
      ```
   2. Trigger a **live** `font_scale` change while the app is open -> confirm `MainActivity.kt` `ReactHost.reload()` refreshes Fabric metrics cleanly with zero crash.
   3. Inspect all **9 `R1.1` screens** (`ExploreRoutesScreen`, `CandidateRouteEditorScreen`, `RouteCompareScreen`, `TripPlanScreen`, `StructurePreviewScreen`, `MaterializationConflictScreen`, `TransitComparatorScreen`, `TripWishlistScreen`, `AddPlaceScreen`) via screenshots and `uiautomator dump`:
-     - Verify zero clipped/overlapping text, vertical scrolling reaches every CTA, non-color-only status badges (`Conflict`, `Sync failed`, `Pending sync`, `Synced`, `Incomplete estimate`, `UNSET`, `Needs Review`, `Unverified`), and TalkBack / touch-target accessibility (`>= 48dp` interactive hit areas).
+     - Verify zero clipped/overlapping text, vertical scrolling reaches every CTA, non-color-only status badges (`Conflict`, `Sync failed`, `Pending sync`, `Synced`, `Incomplete estimate`, `UNSET`, `Needs Review`, `Unverified`), and `>= 48dp` interactive touch-target hit areas.
   4. Restore system `font_scale` to `1.0` after capture.
-- **Expected Outcome**: All 9 screens remain legible, scrollable, and interactive with zero clipping or crash on live scale change.
+- **Expected Outcome**: All 9 screens remain legible, scrollable, and interactive with zero clipping or crash on live scale change at the observed physical `font_scale`, with OEM-max vs native physical `200%` disposition reported honestly.
 - **Evidence Capture (`PENDING_DEVICE`)**:
   - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | Observed `font_scale`: `____` | Captures: `____`
+  - Executed At (`+07:00`): `____` | Observed `font_scale` (OEM Max vs `2.0`): `____` | Captures: `____`
 
 ### Category 9 — Native Security Checks, Protected-Screen Behavior & Logcat/Disk Secret Audit
 
@@ -342,14 +462,46 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
      - Verify `dumpsys package com.travelpartner.mobile` confirms `allowBackup=false`, `dataExtractionRules`, `fullBackupContent`, and zero global `usesCleartextTraffic`.
   2. **Hardware Keystore & Encrypted SQLCipher Disk Audit (`run-as`)**:
      - Inspect app sandbox files via `& $ADB -s $SERIAL shell run-as com.travelpartner.mobile ls -la files/ databases/` -> verify SQLCipher DB header is **not** plaintext `"SQLite format 3"` and grep for synthetic strings (`Japan Autumn Loop`, `Phố cổ Hội An`, `b7-alpha@example.com`, JWT tokens) returns **`0` plaintext matches** on disk.
-  3. **`ProtectedRouteGate` Fail-Closed Lock & Remote Session Revocation**:
-     - Trigger remote revocation (`POST /api/v1/account/sessions/revoke` from host or offline expired-token logout) -> verify `ProtectedRouteGate` transitions immediately to `LOCKED_REAUTH_REQUIRED` with zero R1.1 Route/Plan/Place PII visible on screen and zero residual DB/key files after wipe completes.
-  4. **Zero-Leak `logcat` & Server Log Audit**:
-     - Dump app-scoped logcat (`adb -s $SERIAL logcat -d --uid=<APP_UID> > .local\r1-1-b7-e2e\b7-app-logcat.txt`) and scan BOTH `b7-app-logcat.txt` and `.local\r1-1-b7-e2e\fastapi-b7.jsonl` for `Bearer `, `eyJ`, `password`, `b7-alpha@example.com`, `Phố cổ Hội An`, and raw SQL/DSN strings -> must return **`0` matches**.
-- **Expected Outcome**: `FLAG_SECURE` active, `allowBackup=false`, encrypted SQLCipher at rest, fail-closed `ProtectedRouteGate`, clean cryptographic wipe, and `0` log/disk leaks.
+  3. **Scenario 9A — Remote Session Revocation -> Confirmed `SESSION_REVOKED` Full Local Wipe**:
+     - **Important**: Remote revocation is **not** detected instantaneously while the phone is offline; detection occurs when the phone executes an online protected request or sync and receives HTTP `401 SESSION_REVOKED`.
+     - From a **separate host session** (`device_id = "host-session-admin"`), sign in as `Alpha`, bootstrap the host session, list owned sessions via **`GET /api/v1/account/sessions`**, identify the **phone's** active session UUID (`is_current == false`, `status == "ACTIVE"`, matching the phone's `device_id`/`device_label`), and revoke it via **`POST /api/v1/account/sessions/{session_id}/revoke`**:
+       ```powershell
+       $API = "http://127.0.0.1:8000"
+       $AUTH = "http://127.0.0.1:8001"
+       $PUB_KEY = "local-dev-publishable-key"
+
+       # 1. Authenticate separate host session on dev_supabase_auth_stub.py
+       $hostAuth = Invoke-RestMethod -Method Post "$AUTH/auth/v1/token?grant_type=password" `
+         -Headers @{ apikey = $PUB_KEY; "Content-Type" = "application/json" } `
+         -Body '{"email":"b7-alpha@example.com","password":"B7-Synthetic-Pass-2026!"}'
+       $hostHeaders = @{ Authorization = "Bearer $($hostAuth.access_token)"; "Content-Type" = "application/json" }
+
+       # 2. Bootstrap separate host session
+       Invoke-RestMethod -Method Post "$API/api/v1/account/bootstrap" -Headers $hostHeaders `
+         -Body '{"display_name":"B7 Alpha Tester","preferred_currency":"JPY","home_timezone":"Asia/Tokyo","device_id":"host-session-admin","device_label":"Host Session Admin"}' | Out-Null
+
+       # 3. List sessions and identify the phone's session UUID (is_current -eq $false, status -eq "ACTIVE")
+       $sessions = (Invoke-RestMethod -Method Get "$API/api/v1/account/sessions" -Headers $hostHeaders).sessions
+       $sessions | Format-Table id, device_id, device_label, status, is_current, last_seen_at
+       $PHONE_SESSION_ID = "<COPY_PHONE_SESSION_UUID_FROM_TABLE>"
+
+       # 4. Revoke ONLY the phone's session UUID
+       Invoke-RestMethod -Method Post "$API/api/v1/account/sessions/$PHONE_SESSION_ID/revoke" -Headers $hostHeaders
+       ```
+     - **Trigger detection on the phone**: with the phone online, tap **Sync now** (or open **Account & Sessions**) to issue a protected request -> confirm server responds `401 SESSION_REVOKED`, `SessionManager` immediately locks protected UI, invokes `EncryptedAccountVault.wipeAccount("REMOTE_SESSION_REVOKED")` (full cryptographic wipe of local SQLCipher DB files and Hardware Keystore key material), clears tokens, and transitions to `SignInScreen` (`SIGNED_OUT`) displaying the `REVOKED_SESSION` notice with zero R1.1 Route/Plan/Place PII visible.
+     - Verify via `& $ADB -s $SERIAL shell run-as com.travelpartner.mobile ls -la files/ databases/` that zero residual account SQLCipher DB or vault key files remain on disk after the wipe completes.
+  4. **Scenario 9B — Expired but Unrevoked Offline Session (`REAUTH_REQUIRED_OFFLINE` -> `LOCKED_REAUTH_REQUIRED` with Encrypted Data Preserved)**:
+     - Restart `dev_supabase_auth_stub.py` with a short access-token TTL (`--access-token-ttl 30`), sign back in on the phone as `b7-alpha@example.com`, create a local draft while offline (Airplane Mode), and wait `> 30s` so the `access_token` expires while the backend `account_sessions` row remains **`ACTIVE`** (NOT revoked!).
+     - **9B-1 (Still Offline)**: confirm protected sync returns `REAUTH_REQUIRED_OFFLINE` (`"Sign in again when back online"` banner) while local encrypted SQLCipher data and the pending draft remain **readable and preserved**.
+     - **9B-2 (Online Terminal Refresh Rejection Without Revocation)**: from a separate host session, invalidate the phone's GoTrue refresh token via `POST /auth/v1/logout?scope=others` (leaving the FastAPI `account_sessions` row `ACTIVE`, so `POST /api/v1/account/session-status` returns `200 EXPIRED_NOT_REVOKED`!). Re-enable connectivity on the phone and tap **Sync now** -> confirm `SessionManager` writes `auth_lock_marker.json`, deletes `refresh_token`, closes SQLCipher, and transitions `ProtectedRouteGate` to **`LOCKED_REAUTH_REQUIRED` (`LockedReauthScreen`)** with **zero cached PII visible on screen**, while `run-as` confirms the encrypted SQLCipher DB file remains **preserved on disk** (NOT wiped).
+     - **9B-3 (Owner Re-Sign-In Unlock)**: sign back in on `LockedReauthScreen` as `b7-alpha@example.com` (matching `account_id` and `session_epoch`) -> confirm `UNLOCKED_PRESERVED_DRAFTS` unlocks the preserved SQLCipher DB and the pending offline draft syncs cleanly.
+     - *(Restore `dev_supabase_auth_stub.py` to default TTL afterward if continuing other runs.)*
+  5. **Zero-Leak `logcat` & Server Log Audit**:
+     - Dump app-scoped logcat (`adb -s $SERIAL logcat -d --uid=<APP_UID> > .local\r1-1-b7-e2e\b7-app-logcat.txt`) and scan BOTH `b7-app-logcat.txt` and `.local\r1-1-b7-e2e\fastapi-b7.jsonl` for `Bearer `, `eyJ`, `B7-Synthetic-Pass-2026!`, `b7-alpha@example.com`, `Phố cổ Hội An`, and raw SQL/DSN strings -> must return **`0` matches**.
+- **Expected Outcome**: `FLAG_SECURE` active, `allowBackup=false`, encrypted SQLCipher at rest, Scenario 9A confirmed `SESSION_REVOKED` executes full local data/key wipe upon online protected request/sync, Scenario 9B expired unrevoked offline session preserves readable offline drafts and locks cleanly (`LOCKED_REAUTH_REQUIRED`) preserving encrypted disk data across terminal refresh rejection until owner re-authentication, and `0` log/disk leaks.
 - **Evidence Capture (`PENDING_DEVICE`)**:
   - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | `logcat` lines scanned / leaks: `____ / ____` | Server log lines / leaks: `____ / ____`
+  - Executed At (`+07:00`): `____` | `9A` Wipe / `9B` Lock-Preserve Verified: `____` | `logcat` lines / leaks: `____ / ____` | Server log lines / leaks: `____ / ____`
 
 ---
 

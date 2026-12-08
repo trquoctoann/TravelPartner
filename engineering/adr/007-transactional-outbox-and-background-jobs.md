@@ -2,15 +2,17 @@
 
 | Attribute | Value |
 | --- | --- |
-| Date / Version | `2026-12-08` / `v0.2` *(Proposed — `JOB-01` Spike Evidence Complete)* |
-| Status | **Proposed — `JOB-01` Evidence Complete (Awaiting Technical Review Sign-Off)** *(All 8 isolated `JOB-01` experiments passed on PostgreSQL 17; NOT YET ACCEPTED for production promotion until technical review & `R1.1-B7-B` sign-off)* |
+| Date / Version | `2026-12-08` / `v0.3` *(Proposed — Isolated `JOB-01` Accepted Locally at `28be72d`; Production Promotion Pending)* |
+| Status | **Proposed — Isolated `JOB-01` Accepted Locally (`28be72d`); Candidate 1 Approved as Technical Recommendation; Production Promotion Pending** *(All 8 isolated `JOB-01` experiments passed and were accepted locally; NOT YET PROMOTED to `Accepted` for production until `R1.1-B7-B` physical Android sign-off and `R1.2-B0` entry)* |
 | Owners | Backend + Technical Architect + Operations |
 | Spike Plan & Evidence | `JOB-01` — [JOB-01 Gap Analysis & Bounded Spike Plan](../spikes/job-01-plan.md), [JOB-01 Spike Execution Evidence](../spikes/job-01-evidence.md) |
 | Related | [ADR-003 (Accepted)](003-postgres-rls-and-data-access.md), [ADR-004 (Accepted)](004-sync-protocol-and-offline-engine.md), [ADR-005 (Accepted)](005-route-time-and-money-invariants.md), [ADR-006 (Accepted)](006-offline-security-and-private-vault-storage.md), [Reliability Contracts](../reliability-contracts.md), [R1.2 Execute Solo Plan](../r1-2-execute-solo-implementation-plan.md) |
 
 > [!IMPORTANT]
-> **Epistemic Status — Proposed (Isolated `JOB-01` Evidence Complete; Production Acceptance Pending Review)**:
-> All 8 isolated `JOB-01` experiments (`EXP-JOB-01`–`EXP-JOB-08`) passed on real local PostgreSQL `17.11` (`travel_partner_test`) on `2026-12-08` ([job-01-evidence.md](../spikes/job-01-evidence.md)) with zero production schema or code changes. However, **this ADR remains `Proposed` (not yet `Accepted` for production)** until technical review signs off Candidate 1 (`tp_worker` + 5 `tp_migrator`-owned `SECURITY DEFINER` functions) and `R1.1-B7-B` physical Android verification completes prior to `R1.2-B0`.
+> **Epistemic Status — Proposed (Isolated `JOB-01` Accepted Locally; Production Promotion Pending)**:
+> - **Isolated `JOB-01` Acceptance (`28be72d`)**: All 8 isolated `JOB-01` experiments (`EXP-JOB-01`–`EXP-JOB-08`) passed on real local PostgreSQL `17.11` (`travel_partner_test`) and were accepted locally at commit **`28be72d`** ([job-01-evidence.md](../spikes/job-01-evidence.md)), with zero production schema or code changes.
+> - **Candidate 1 Recommendation Approved**: **Candidate 1** (`tp_worker` + 5 `tp_migrator`-owned `SECURITY DEFINER` SQL functions) is the approved technical recommendation.
+> - **Production Promotion & `R1.2-B0` Pending**: This ADR remains **`Proposed`** (not yet promoted to production `Accepted`), and `R1.2-B0` production deliverables (Migration `0008`, `infra/postgres/init/01-roles.sql`, production worker extensions, alerts, and runbooks) remain unimplemented until `R1.1-B7-B` physical Android verification signs off.
 
 ---
 
@@ -29,7 +31,7 @@
 
 | Option | Summary | Key Trade-offs | Current Assessment |
 | --- | --- | --- | --- |
-| **Option A — Extend Existing PostgreSQL 17 Transactional Outbox + `FOR UPDATE SKIP LOCKED` Worker (`FND-08`) with Periodic Sweeper, Lease Heartbeat & Scoped Worker RLS** | Reuses verified `outbox_messages`, `job_records`, `OutboxDispatcher`, `JobRunner`, `WorkerRuntime`, and `WorkerMetrics`; adds delayed-job cancellation/superseding, a leader-safe `job_schedules` periodic sweeper, automatic lease renewal heartbeat, audited DLQ CLI, and least-privilege cross-account worker DB access. | Polling latency (`~1–2s` configurable) is higher than in-memory brokers, and high-throughput fan-out (`> 1,000` jobs/s) would eventually warrant partitioning or a dedicated broker — completely acceptable for R1/R2 Solo & small-group workloads with atomic single-DB ACID transactions, single-DB backup/PITR, and `$0` extra infra. | **Recommended (Evidenced in `JOB-01`; Awaiting Sign-Off)** |
+| **Option A — Extend Existing PostgreSQL 17 Transactional Outbox + `FOR UPDATE SKIP LOCKED` Worker (`FND-08`) with Periodic Sweeper, Lease Heartbeat & Scoped Worker RLS** | Reuses verified `outbox_messages`, `job_records`, `OutboxDispatcher`, `JobRunner`, `WorkerRuntime`, and `WorkerMetrics`; adds delayed-job cancellation/superseding, a leader-safe `job_schedules` periodic sweeper, automatic lease renewal heartbeat, audited DLQ CLI, and least-privilege cross-account worker DB access. | Polling latency (`~1–2s` configurable) is higher than in-memory brokers, and high-throughput fan-out (`> 1,000` jobs/s) would eventually warrant partitioning or a dedicated broker — completely acceptable for R1/R2 Solo & small-group workloads with atomic single-DB ACID transactions, single-DB backup/PITR, and `$0` extra infra. | **Approved Technical Recommendation (`JOB-01` `28be72d`); Production Promotion Pending** |
 | **Option B — Redis + Celery / ARQ / Dramatiq** | Adds Redis as a separate broker alongside PostgreSQL. | Loses single-transaction atomicity (still requires PostgreSQL `outbox_messages` to prevent dual-write loss!), adds Redis persistence/eviction failure modes, adds a second stateful store to backup/monitor, and duplicates already-built `FND-08` lease/DLQ machinery. | **Rejected for R1** |
 | **Option C — Cloud Managed Queues / Schedulers (AWS SQS + EventBridge Scheduler / Cloud Tasks)** | Managed delayed delivery and retries. | Violates zero-AWS credit non-dependency and local-first zero-cloud parity; still requires transactional outbox in PostgreSQL for domain atomicity. | **Rejected for R1** |
 
@@ -48,7 +50,7 @@
   - When a Trip's boundaries change (`BR-ST08`), returns to `Exploring` (`BR-ST04`), or is `CANCELLED` (`BR-ST05`), the same domain UoW marks prior `PENDING` boundary jobs `CANCELLED` AND enqueues the replacement intent.
   - As defense-in-depth, every lifecycle handler locks the target `Trip` row (`SELECT ... FOR UPDATE`) and re-evaluates `compute_effective_trip_state(stored_state, start_boundary, end_boundary, now_utc)` before mutating — any stale or already-applied intent commits cleanly as an idempotent no-op.
 
-### 3.2. Least-Privilege Worker Credential, `DbActorContext` & RLS Strategy `[VERIFIED IN ISOLATED JOB-01 — CANDIDATE 1 RECOMMENDED]`
+### 3.2. Least-Privilege Worker Credential, `DbActorContext` & RLS Strategy `[ISOLATED JOB-01 ACCEPTED (28be72d) — CANDIDATE 1 APPROVED RECOMMENDATION; PRODUCTION PROMOTION PENDING]`
 
 `DbActorContext` (`backend/src/travel_partner/platform/uow.py:67-71`) explicitly enforces separation between user and system identities (`ActorType.SYSTEM` rejects any non-null `account_id` and requires `actor_id` with prefix `sys:`). Furthermore, running the worker as `tp_app` with an account-scoped `DbActorContext` would grant access to every table readable by `tp_app` under that account (`places`, `account_sessions`, `trip_wishlist_items`, and future `vault_*`), violating private-table isolation.
 
@@ -122,7 +124,8 @@ All 8 isolated `JOB-01` experiments have been executed and passed against local 
 - [x] **Multi-Process `SIGKILL` + Supervised Heartbeat + OS Signal Drain (`EXP-JOB-06`)**: Verified across real OS worker subprocesses with handler duration `> 2x lease_seconds` (`>= 2` renewals), `< 1s` handler cancellation & join with `0` post-loss side effects on lease theft / renewal exception / renewal timeout / outer-caller cancellation, abrupt `SIGKILL` recovery with `0` duplicate side effects, and real OS stop-signal single-slot drain (`CTRL_BREAK_EVENT` / `SIGBREAK` on Windows host wired to the same signal handler that binds `SIGTERM`/`SIGINT`; native POSIX `SIGTERM` delivery runs on Linux CI in `R1.2-B0`).
 - [x] **Multi-Day Outage Lifecycle Catch-Up, Boundary Guard, `xid8` Compaction & `tzdb` Audit (`EXP-JOB-07`)**: Verified negative rejection of premature `PLANNING -> COMPLETED` before `end_at_utc`, 6-day outage (`PLANNING -> ACTIVE`, direct `PLANNING -> COMPLETED`, `ACTIVE -> COMPLETED`, `EXPLORING` untouched), concurrent sweepers (`0` duplicates), `sync_watermarks < LEAST(safe_xmin, min_live_xid)` compaction preserving tombstones & live rows, and non-destructive `audit_tzdb_upgrade`.
 - [x] **Standing Gauges, Alerts & Cardinality Budget (`EXP-JOB-08`)**: Verified across live loopback `/metrics` & `/health/live`, restart DLQ persistence, `0` high-cardinality ID labels, and `0` log secret leaks.
-- [ ] **Technical Review Sign-Off & `R1.1-B7-B` Gate (`Pending`)**: Formal approval to promote `ADR-007` to `Accepted` and begin `R1.2-B0` production implementation (Migration `0008`, `01-roles.sql`, worker runtime, runbooks, and alerts).
+- [x] **Isolated `JOB-01` Local Review & Candidate 1 Recommendation (`28be72d`)**: Independent review accepted isolated `JOB-01` at `28be72d` (`52` PostgreSQL integration tests + `12` proxy/architecture/operational tests) and approved **Candidate 1** (`tp_worker` + 5 `tp_migrator`-owned `SECURITY DEFINER` SQL functions) as the technical recommendation.
+- [ ] **`ADR-007` Production Promotion & `R1.1-B7-B` Entry Gate (`Pending`)**: Formal production promotion of `ADR-007` from `Proposed` to `Accepted` after `R1.1-B7-B` physical Android sign-off, followed by `R1.2-B0` production implementation (Migration `0008`, `infra/postgres/init/01-roles.sql`, worker runtime extensions, runbooks, and alerts — all currently unimplemented).
 
 ---
 
