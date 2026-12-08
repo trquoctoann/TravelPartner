@@ -1096,16 +1096,18 @@ def _resolve_parked_hard_booking_meta(
             or sched.day_index is not None
         ):
             return None
+        tz_name: str | None = None
         if sched.leg_id is not None:
             tz_name = leg_tz.get(sched.leg_id)
             if tz_name is None:
                 return None
-        elif sched.day_trip_id is not None:
+        if sched.day_trip_id is not None:
             dt_owner = dt_by_key.get(sched.day_trip_id)
             if dt_owner is None or dt_owner.base_leg_key not in leg_tz:
                 return None
-            tz_name = leg_tz[dt_owner.base_leg_key]
-        else:
+            if tz_name is None:
+                tz_name = leg_tz[dt_owner.base_leg_key]
+        if tz_name is None:
             tz_name = default_tz
         start_h, start_m = divmod(max(0, min(1439, sched.start_minute)), 60)
         if (
@@ -1261,13 +1263,14 @@ def evaluate_preserved_hard_booking_placements(
         if in_trip_range:
             if hb_ev.item_id in sched_by_id:
                 sched_item = sched_by_id[hb_ev.item_id]
+                can_place = True
                 if sched_item.leg_id is not None:
                     owner_leg = leg_by_key.get(sched_item.leg_id)
-                    can_place = (
-                        owner_leg is not None
-                        and owner_leg.start_day <= shifted_day <= owner_leg.end_day
-                    )
-                elif sched_item.day_trip_id is not None:
+                    if owner_leg is None or not (
+                        owner_leg.start_day <= shifted_day <= owner_leg.end_day
+                    ):
+                        can_place = False
+                if can_place and sched_item.day_trip_id is not None:
                     dt_owner = dt_by_key.get(sched_item.day_trip_id)
                     base_leg = (
                         leg_by_key.get(dt_owner.base_leg_key) if dt_owner is not None else None
@@ -1277,22 +1280,20 @@ def evaluate_preserved_hard_booking_placements(
                         if dt_owner is not None
                         else None
                     )
-                    dt_day_ok = dt_owner is not None and (
-                        dt_owner.scheduled_day is None
-                        or dt_owner.scheduled_day == shifted_day
-                        or (
-                            dt_ev_date is not None
-                            and (date.fromisoformat(dt_ev_date) - trip_start_date).days + 1
-                            == shifted_day
+                    if dt_ev_date is not None:
+                        dt_day_ok = (
+                            date.fromisoformat(dt_ev_date) - trip_start_date
+                        ).days + 1 == shifted_day
+                    else:
+                        dt_day_ok = dt_owner is not None and (
+                            dt_owner.scheduled_day is None or dt_owner.scheduled_day == shifted_day
                         )
-                    )
-                    can_place = (
-                        base_leg is not None
-                        and base_leg.start_day <= shifted_day <= base_leg.end_day
-                        and dt_day_ok
-                    )
-                else:
-                    can_place = True
+                    if (
+                        base_leg is None
+                        or not (base_leg.start_day <= shifted_day <= base_leg.end_day)
+                        or not dt_day_ok
+                    ):
+                        can_place = False
             elif hb_ev.item_id.startswith("transit:"):
                 tr_key_hb = hb_ev.item_id.removeprefix("transit:")
                 tr_item = tr_by_key.get(tr_key_hb)

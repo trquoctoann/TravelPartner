@@ -1616,5 +1616,225 @@ async def test_r1_1_b3_postgres_fixed_hb_duration_refresh_and_manual_transit_ove
                     nr["source_id"] == "hb-nyc-day3" and nr["resolution_status"] == "OPEN"
                     for nr in r_win_plan["needs_review"]
                 )
+
+                # 7. Dual leg_id + day_trip_id check on Postgres 17: 5-day NYC leg + Day-2 Queens
+                #    day trip + fixed paid activity referencing both leg_id and day_trip_id.
+                trip_dt_id = uuid4()
+                route_dt_id = uuid4()
+                plan_dt_id = uuid4()
+                budget_dt_id = uuid4()
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-dt-t1",
+                        command_type="trip.create",
+                        entity_id=trip_dt_id,
+                        now=clock.now(),
+                        payload={
+                            "title": "PG 5-Day NYC + Queens",
+                            "destination_summary": "NYC",
+                            "base_currency": "USD",
+                            "expected_travelers": 2,
+                        },
+                    )
+                ).status_code == 201
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-dt-r1",
+                        command_type="route.create",
+                        entity_id=route_dt_id,
+                        now=clock.now(),
+                        payload={
+                            "trip_id": str(trip_dt_id),
+                            "title": "NYC 5d",
+                            "total_days": 5,
+                            "expected_travelers": 2,
+                            "start_boundary": {
+                                "location_code": "SFO",
+                                "country_code": "US",
+                                "timezone": "America/Los_Angeles",
+                            },
+                            "end_boundary": {
+                                "location_code": "SFO",
+                                "country_code": "US",
+                                "timezone": "America/Los_Angeles",
+                            },
+                            "day_budget_contexts": [
+                                [1, "s-nyc5"],
+                                [2, "s-nyc5"],
+                                [3, "s-nyc5"],
+                                [4, "s-nyc5"],
+                                [5, "s-nyc5"],
+                            ],
+                            "main_stops": [
+                                {
+                                    "stop_key": "s-nyc5",
+                                    "city_code": "NYC",
+                                    "country_code": "US",
+                                    "timezone": "America/New_York",
+                                    "nights": 4,
+                                    "estimated_minor": "200",
+                                }
+                            ],
+                            "day_trips": [
+                                {
+                                    "day_trip_key": "dt-qns5",
+                                    "base_stop_key": "s-nyc5",
+                                    "city_code": "QNS",
+                                    "country_code": "US",
+                                    "estimated_minor": "30",
+                                }
+                            ],
+                        },
+                    )
+                ).status_code == 201
+                r_dt_fin = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-dt-fin",
+                    command_type="trip.finalize_route",
+                    entity_id=trip_dt_id,
+                    base_version=1,
+                    now=clock.now(),
+                    payload={
+                        "candidate_route_id": str(route_dt_id),
+                        "plan_id": str(plan_dt_id),
+                        "budget_id": str(budget_dt_id),
+                    },
+                )
+                assert r_dt_fin.status_code == 200
+                dt_plan_snap = next(
+                    e["snapshot"]
+                    for e in r_dt_fin.json()["affected_entities"]
+                    if e["entity_type"] == "trip_plan"
+                )
+                pg_leg_nyc5 = dt_plan_snap["legs"][0]["leg_key"]
+                pg_dt_qns5 = dt_plan_snap["day_trips"][0]["day_trip_key"]
+                dt_sched = [
+                    {
+                        "item_id": "hb-pg-qns-tour",
+                        "title": "Queens Paid Tour",
+                        "leg_id": pg_leg_nyc5,
+                        "day_trip_id": pg_dt_qns5,
+                        "day_index": 2,
+                        "start_minute": 600,
+                        "end_minute": 720,
+                        "fixity": "HARD_BOOKING",
+                        "status": "SCHEDULED",
+                        "participants": ["p1"],
+                    }
+                ]
+                mig_engine3 = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine3.begin() as conn:
+                        await conn.execute(
+                            text(
+                                "UPDATE public.day_trip_destinations "
+                                "SET scheduled_day = 2, return_minute_of_day = 1080 "
+                                "WHERE plan_id = :plan_id AND day_trip_key = :dt_key"
+                            ),
+                            {"plan_id": plan_dt_id, "dt_key": pg_dt_qns5},
+                        )
+                        await conn.execute(
+                            text(
+                                "UPDATE public.trip_plans "
+                                "SET schedule_items_json = CAST(:sched AS jsonb) "
+                                "WHERE id = :plan_id"
+                            ),
+                            {"sched": json.dumps(dt_sched), "plan_id": plan_dt_id},
+                        )
+                finally:
+                    await mig_engine3.dispose()
+
+                p_dt10 = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_dt_id}/dates/materialize/preview",
+                        json={"trip_start_date": "2026-10-10"},
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-dt-mat10",
+                        command_type="plan.dates.materialize",
+                        entity_id=plan_dt_id,
+                        base_version=1,
+                        now=clock.now(),
+                        payload={
+                            "trip_start_date": "2026-10-10",
+                            "rule_set_version": p_dt10["rule_set_version"],
+                            "preview_input_hash": p_dt10["preview_input_hash"],
+                            "preview_token": p_dt10["preview_token"],
+                        },
+                    )
+                ).status_code == 200
+
+                p_dt09 = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_dt_id}/dates/materialize/preview",
+                        json={"trip_start_date": "2026-10-09"},
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                assert p_dt09["can_apply_directly"] is False
+                assert p_dt09["hard_booking_conflict_ids"] == ["hb-pg-qns-tour"]
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-dt-mat09-no",
+                        command_type="plan.dates.materialize",
+                        entity_id=plan_dt_id,
+                        base_version=2,
+                        now=clock.now(),
+                        payload={
+                            "trip_start_date": "2026-10-09",
+                            "rule_set_version": p_dt09["rule_set_version"],
+                            "preview_input_hash": p_dt09["preview_input_hash"],
+                            "preview_token": p_dt09["preview_token"],
+                        },
+                    )
+                ).status_code == 422
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-dt-mat09-ok",
+                        command_type="plan.dates.materialize",
+                        entity_id=plan_dt_id,
+                        base_version=2,
+                        now=clock.now(),
+                        payload={
+                            "trip_start_date": "2026-10-09",
+                            "rule_set_version": p_dt09["rule_set_version"],
+                            "preview_input_hash": p_dt09["preview_input_hash"],
+                            "preview_token": p_dt09["preview_token"],
+                            "confirm_hard_booking_needs_review": True,
+                        },
+                    )
+                ).status_code == 200
+                r_dt_plan = (
+                    await client.get(
+                        f"/api/v1/trips/{trip_dt_id}/plan",
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                assert r_dt_plan["day_trips"][0]["scheduled_day"] == 2
+                assert r_dt_plan["schedule_items"][0]["status"] == "UNSCHEDULED"
+                assert r_dt_plan["schedule_items"][0]["day_index"] is None
+                ev_pg_dt = {ev["item_id"]: ev for ev in r_dt_plan["materialized_events"]}
+                assert ev_pg_dt["hb-pg-qns-tour"]["local_date"] == "2026-10-11"
+                assert ev_pg_dt["hb-pg-qns-tour"]["day_index"] is None
+                assert any(
+                    nr["source_id"] == "hb-pg-qns-tour" and nr["resolution_status"] == "OPEN"
+                    for nr in r_dt_plan["needs_review"]
+                )
     finally:
         await _cleanup_all_tables(migrator_db_url)

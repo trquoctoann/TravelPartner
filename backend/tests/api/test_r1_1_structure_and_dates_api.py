@@ -4497,3 +4497,296 @@ async def test_r1_1_b3_preserved_hard_booking_owning_window_validation_leg_trans
                 assert bk["status"] == "ACTIVE"
                 assert bk["scheduled_day"] == 3
             assert all(nr["resolution_status"] == "RESOLVED" for nr in plan_back10["needs_review"])
+
+            # 7. Dual leg_id + day_trip_id activity alignment:
+            #    5-day NYC leg (days 1..5), relative Day-2 Queens day trip, and fixed paid activity
+            #    referencing BOTH leg_id=leg_nyc5 AND day_trip_id=dt_qns5. Moving start Oct 10 ->
+            #    Oct 9 puts the fixed activity on Day 3 (inside NYC 1..5) while the Queens day trip
+            #    stays on Day 2 -> MUST report conflict, block 422 without confirmation, park with
+            #    OPEN NeedsReview when confirmed, and re-attach on Day 3 once the day trip moves to
+            #    Day 3!
+            trip_dual_id = uuid4()
+            route_dual_id = uuid4()
+            plan_dual_id = uuid4()
+            budget_dual_id = uuid4()
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="dual-t1",
+                    command_type="trip.create",
+                    entity_id=trip_dual_id,
+                    now=now,
+                    payload={
+                        "title": "5-Day NYC + Queens Day Trip",
+                        "destination_summary": "NYC",
+                        "base_currency": "USD",
+                        "expected_travelers": 2,
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="dual-r1",
+                    command_type="route.create",
+                    entity_id=route_dual_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_dual_id),
+                        "title": "NYC 5d",
+                        "total_days": 5,
+                        "expected_travelers": 2,
+                        "start_boundary": {
+                            "location_code": "SFO",
+                            "country_code": "US",
+                            "timezone": "America/Los_Angeles",
+                        },
+                        "end_boundary": {
+                            "location_code": "SFO",
+                            "country_code": "US",
+                            "timezone": "America/Los_Angeles",
+                        },
+                        "day_budget_contexts": [
+                            [1, "s-nyc5"],
+                            [2, "s-nyc5"],
+                            [3, "s-nyc5"],
+                            [4, "s-nyc5"],
+                            [5, "s-nyc5"],
+                        ],
+                        "main_stops": [
+                            {
+                                "stop_key": "s-nyc5",
+                                "city_code": "NYC",
+                                "country_code": "US",
+                                "timezone": "America/New_York",
+                                "nights": 4,
+                                "estimated_minor": "200",
+                            }
+                        ],
+                        "day_trips": [
+                            {
+                                "day_trip_key": "dt-qns5",
+                                "base_stop_key": "s-nyc5",
+                                "city_code": "QNS",
+                                "country_code": "US",
+                                "estimated_minor": "30",
+                            }
+                        ],
+                    },
+                )
+            ).status_code == 201
+            r_dual_fin = await _post_cmd(
+                client,
+                tok,
+                op_id="dual-fin",
+                command_type="trip.finalize_route",
+                entity_id=trip_dual_id,
+                base_version=1,
+                now=now,
+                payload={
+                    "candidate_route_id": str(route_dual_id),
+                    "plan_id": str(plan_dual_id),
+                    "budget_id": str(budget_dual_id),
+                },
+            )
+            assert r_dual_fin.status_code == 200, r_dual_fin.text
+            dual_snap = next(
+                e["snapshot"]
+                for e in r_dual_fin.json()["affected_entities"]
+                if e["entity_type"] == "trip_plan"
+            )
+            leg_nyc5 = dual_snap["legs"][0]["leg_key"]
+            dt_qns5 = dual_snap["day_trips"][0]["day_trip_key"]
+
+            cur_dual = sync_store.r1_1.plans[plan_dual_id]
+            sync_store.r1_1.plans[plan_dual_id] = replace(
+                cur_dual,
+                day_trips=tuple(
+                    replace(dt, scheduled_day=2, return_minute_of_day=1080)
+                    for dt in cur_dual.day_trips
+                ),
+                schedule_items=(
+                    ScheduleItemRecord(
+                        item_id="hb-qns-paid-tour",
+                        title="Queens Paid Tasting Tour",
+                        leg_id=leg_nyc5,
+                        day_trip_id=dt_qns5,
+                        day_index=2,
+                        start_minute=600,
+                        end_minute=720,
+                        fixity="HARD_BOOKING",
+                        status="SCHEDULED",
+                        participants=("p1",),
+                    ),
+                ),
+            )
+
+            # Materialize on Oct 10 -> hb-qns-paid-tour anchored on Oct 11 (Day 2).
+            p_d10 = (
+                await client.post(
+                    f"/api/v1/trips/{trip_dual_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-10-10"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert p_d10["can_apply_directly"] is True
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="dual-mat-10",
+                    command_type="plan.dates.materialize",
+                    entity_id=plan_dual_id,
+                    base_version=1,
+                    now=now,
+                    payload={
+                        "trip_start_date": "2026-10-10",
+                        "rule_set_version": p_d10["rule_set_version"],
+                        "preview_input_hash": p_d10["preview_input_hash"],
+                        "preview_token": p_d10["preview_token"],
+                    },
+                )
+            ).status_code == 200
+
+            # Shift start Oct 10 -> Oct 9: Oct 11 is Day 3 (inside NYC 1..5), but Queens day trip
+            # remains Day 2 -> conflict MUST be surfaced and apply MUST block 422 without confirm!
+            p_d09 = (
+                await client.post(
+                    f"/api/v1/trips/{trip_dual_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-10-09"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert p_d09["can_apply_directly"] is False
+            assert p_d09["hard_booking_conflict_ids"] == ["hb-qns-paid-tour"]
+
+            r_d09_no = await _post_cmd(
+                client,
+                tok,
+                op_id="dual-mat-09-no",
+                command_type="plan.dates.materialize",
+                entity_id=plan_dual_id,
+                base_version=2,
+                now=now,
+                payload={
+                    "trip_start_date": "2026-10-09",
+                    "rule_set_version": p_d09["rule_set_version"],
+                    "preview_input_hash": p_d09["preview_input_hash"],
+                    "preview_token": p_d09["preview_token"],
+                },
+            )
+            assert r_d09_no.status_code == 422
+            assert r_d09_no.json()["blocking_reasons"] == [
+                "HARD_BOOKING_OUTSIDE_MATERIALIZED_DATES"
+            ]
+            assert r_d09_no.json()["required_decisions"] == ["hb-qns-paid-tour"]
+
+            r_d09_ok = await _post_cmd(
+                client,
+                tok,
+                op_id="dual-mat-09-ok",
+                command_type="plan.dates.materialize",
+                entity_id=plan_dual_id,
+                base_version=2,
+                now=now,
+                payload={
+                    "trip_start_date": "2026-10-09",
+                    "rule_set_version": p_d09["rule_set_version"],
+                    "preview_input_hash": p_d09["preview_input_hash"],
+                    "preview_token": p_d09["preview_token"],
+                    "confirm_hard_booking_needs_review": True,
+                },
+            )
+            assert r_d09_ok.status_code == 200, r_d09_ok.text
+            dual_plan_09 = (
+                await client.get(
+                    f"/api/v1/trips/{trip_dual_id}/plan",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert dual_plan_09["day_trips"][0]["scheduled_day"] == 2
+            assert dual_plan_09["schedule_items"][0]["status"] == "UNSCHEDULED"
+            assert dual_plan_09["schedule_items"][0]["day_index"] is None
+            ev_d09 = {ev["item_id"]: ev for ev in dual_plan_09["materialized_events"]}
+            assert ev_d09["hb-qns-paid-tour"]["local_date"] == "2026-10-11"
+            assert ev_d09["hb-qns-paid-tour"]["utc_instant"] == "2026-10-11T14:00:00Z"
+            assert ev_d09["hb-qns-paid-tour"]["day_index"] is None
+            assert any(
+                nr["source_id"] == "hb-qns-paid-tour" and nr["resolution_status"] == "OPEN"
+                for nr in dual_plan_09["needs_review"]
+            )
+
+            # Rescheduling the Queens day trip to Day 3 re-aligns with Oct 11 under Oct 9 start!
+            sched_dt_cmd = {
+                "type": "ScheduleDayTrip",
+                "day_trip_key": dt_qns5,
+                "scheduled_day": 3,
+                "return_minute_of_day": 1080,
+            }
+            p_sdt = (
+                await client.post(
+                    f"/api/v1/trips/{trip_dual_id}/structure/preview",
+                    json={"command": sched_dt_cmd},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="dual-sched-dt3",
+                    command_type="plan.structure.apply",
+                    entity_id=plan_dual_id,
+                    base_version=3,
+                    now=now,
+                    payload={
+                        "command": sched_dt_cmd,
+                        "rule_set_version": p_sdt["rule_set_version"],
+                        "preview_input_hash": p_sdt["preview_input_hash"],
+                        "preview_token": p_sdt["preview_token"],
+                    },
+                )
+            ).status_code == 200
+
+            p_d09_aligned = (
+                await client.post(
+                    f"/api/v1/trips/{trip_dual_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-10-09"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert p_d09_aligned["can_apply_directly"] is True
+            assert p_d09_aligned["hard_booking_conflict_ids"] == []
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="dual-mat-09-aligned",
+                    command_type="plan.dates.materialize",
+                    entity_id=plan_dual_id,
+                    base_version=4,
+                    now=now,
+                    payload={
+                        "trip_start_date": "2026-10-09",
+                        "rule_set_version": p_d09_aligned["rule_set_version"],
+                        "preview_input_hash": p_d09_aligned["preview_input_hash"],
+                        "preview_token": p_d09_aligned["preview_token"],
+                    },
+                )
+            ).status_code == 200
+            dual_plan_aligned = (
+                await client.get(
+                    f"/api/v1/trips/{trip_dual_id}/plan",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert dual_plan_aligned["schedule_items"][0]["status"] == "SCHEDULED"
+            assert dual_plan_aligned["schedule_items"][0]["day_index"] == 3
+            ev_aligned = {ev["item_id"]: ev for ev in dual_plan_aligned["materialized_events"]}
+            assert ev_aligned["hb-qns-paid-tour"]["day_index"] == 3
+            assert ev_aligned["hb-qns-paid-tour"]["utc_instant"] == "2026-10-11T14:00:00Z"
+            assert all(
+                nr["resolution_status"] == "RESOLVED" for nr in dual_plan_aligned["needs_review"]
+            )
