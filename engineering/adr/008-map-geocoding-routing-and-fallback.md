@@ -9,7 +9,7 @@
 | Related | [ADR-002 (Accepted)](002-mobile-native-architecture-and-local-storage.md), [ADR-003 (Accepted)](003-postgres-rls-and-data-access.md), [ADR-004 (Accepted)](004-sync-protocol-and-offline-engine.md), [ADR-005 (Accepted)](005-route-time-and-money-invariants.md), [ADR-006 (Accepted)](006-offline-security-and-private-vault-storage.md), [R1.1 Explore & Plan Implementation Plan](../r1-1-explore-and-plan-implementation-plan.md), [R1.1-B7 Physical Android Runbook](../r1-1-b7-runbook.md) |
 
 > [!NOTE]
-> `ADR-007` remains reserved for `JOB-01` (*Transactional outbox / job queue / notification deduplication*, required before `R1.2` implementation). This record closes `DEC-03` (`MAP-01`) for `R1.1` and records the explicit `R1.1-B7` deferral of interactive native MapLibre rendering. Zero paid cloud resources were provisioned and zero AWS credits were spent.
+> `ADR-007` ([Draft — Pending `JOB-01` Execution Evidence](007-transactional-outbox-and-background-jobs.md)) occupies the reserved `JOB-01` slot (*Transactional outbox / job queue / notification deduplication*, required before `R1.2` implementation). This record closes `DEC-03` (`MAP-01`) for `R1.1` and records the explicit `R1.1-B7` deferral of interactive native MapLibre rendering. Zero paid cloud resources were provisioned and zero AWS credits were spent.
 
 ---
 
