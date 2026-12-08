@@ -215,6 +215,7 @@ export interface AppRuntimeContextValue {
 
   // R1.1 local-first SQLCipher read overlays & mutation queue (strictly local SQLCipher SSoT)
   readonly localDataRevision: number;
+  readonly mintUuidV4: () => Promise<string>;
   readonly loadTripCandidateRoutes: (tripId: string) => Promise<readonly VisibleEntityOverlay[]>;
   readonly loadCandidateRoute: (routeId: string) => Promise<VisibleEntityOverlay | null>;
   readonly loadTripPlan: (tripId: string) => Promise<VisibleEntityOverlay | null>;
@@ -1729,6 +1730,7 @@ export function AppProviders({
       resolveConflictKeepServer,
       resolveConflictKeepLocalAsNewEdit,
       localDataRevision,
+      mintUuidV4,
       loadTripCandidateRoutes,
       loadCandidateRoute,
       loadTripPlan,
@@ -1795,6 +1797,7 @@ export function AppProviders({
       deleteTripLocalFirst,
       resolveConflictKeepServer,
       resolveConflictKeepLocalAsNewEdit,
+      mintUuidV4,
       loadTripCandidateRoutes,
       loadCandidateRoute,
       loadTripPlan,

@@ -3,7 +3,14 @@ import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
 import { useAppRuntime } from "@/bootstrap/providers";
-import { normalizeCityKey, StatusChip } from "@/features/r1_1/shared";
+import { StatusChip } from "@/features/r1_1/shared";
+import {
+  formatOpeningHoursWire,
+  hasScheduledLegAssignment,
+  localitiesMatch,
+  normalizeTripPlanWire,
+  resolveCanonicalCityKey,
+} from "@/features/r1_1/wireNormalizers";
 import { mapSyncBadgeToStatus } from "@/features/trips/tripHelpers";
 import type { VisibleEntityOverlay } from "@/platform/sync/syncStore";
 import {
@@ -17,53 +24,6 @@ import {
 import { StateBanner } from "@/shared/ui/StateBanner";
 import { SyncStatusBadge } from "@/shared/ui/SyncStatusBadge";
 import { colors, spacing } from "@/shared/ui/tokens";
-
-const CITY_CODE_ALIAS_TO_KEY: Readonly<Record<string, string>> = {
-  TYO: "tokyo",
-  NRT: "tokyo",
-  HND: "tokyo",
-  OSA: "osaka",
-  KIX: "osaka",
-  KYO: "kyoto",
-  HAN: "ha noi",
-  SGN: "ho chi minh",
-  DAD: "da nang",
-  NYC: "new york",
-  JFK: "new york",
-  BOS: "boston",
-  LON: "london",
-  PAR: "paris",
-  SEL: "seoul",
-  SIN: "singapore",
-  BKK: "bangkok",
-};
-
-function resolveLegCityKey(cityCode: string): string {
-  const upper = cityCode.trim().toUpperCase();
-  return CITY_CODE_ALIAS_TO_KEY[upper] ?? normalizeCityKey(cityCode);
-}
-
-function formatOpeningHours(value: unknown): string | null {
-  if (!value) {
-    return null;
-  }
-  if (typeof value === "string") {
-    return value;
-  }
-  if (typeof value === "object") {
-    const rec = value as Record<string, unknown>;
-    if (typeof rec.summary === "string") {
-      return rec.summary;
-    }
-    if (typeof rec.raw === "string") {
-      return rec.raw;
-    }
-    return Object.entries(rec)
-      .map(([k, v]) => `${k}: ${String(v)}`)
-      .join(", ");
-  }
-  return null;
-}
 
 export interface TripWishlistScreenProps {
   readonly tripId: string;
@@ -97,19 +57,24 @@ export function TripWishlistScreen({
   const [loading, setLoading] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const [selectedLegId, setSelectedLegId] = useState<string | null>(null);
+  const [selectedLegKey, setSelectedLegKey] = useState<string | null>(null);
   const [expandDayTrip, setExpandDayTrip] = useState(false);
   const [hoursDraftById, setHoursDraftById] = useState<Record<string, string>>({});
+
+  const hasLoadedRef = React.useRef(false);
 
   useEffect(() => {
     if (sessionPhase === "CHECKING") {
       return;
     }
     let cancelled = false;
-    setLoading(true);
+    if (!hasLoadedRef.current) {
+      setLoading(true);
+    }
     void Promise.all([loadTripWishlist(tripId), loadLocalPlaces(), loadTripPlan(tripId)])
       .then(([items, loadedPlaces, loadedPlan]) => {
         if (!cancelled) {
+          hasLoadedRef.current = true;
           setWishlistItems(items);
           setPlaces(loadedPlaces);
           setPlan(loadedPlan);
@@ -118,6 +83,7 @@ export function TripWishlistScreen({
       })
       .catch((error: unknown) => {
         if (!cancelled) {
+          hasLoadedRef.current = true;
           setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
           setLoading(false);
         }
@@ -132,27 +98,19 @@ export function TripWishlistScreen({
     placeById.set(p.id, p);
   }
 
-  const legs = (
-    plan && Array.isArray(plan.data.legs) ? plan.data.legs : []
-  ) as Record<string, unknown>[];
-  const dayTrips = (
-    plan && Array.isArray(plan.data.day_trips) ? plan.data.day_trips : []
-  ) as Record<string, unknown>[];
+  const normalizedPlan = plan ? normalizeTripPlanWire(plan.data) : null;
+  const legs = normalizedPlan?.legs ?? [];
+  const dayTrips = normalizedPlan?.dayTrips ?? [];
 
-  const selectedLeg = selectedLegId
-    ? (legs.find((l) => String(l.leg_id ?? "") === selectedLegId) ?? null)
+  const selectedLeg = selectedLegKey
+    ? (legs.find((l) => l.legKey === selectedLegKey) ?? null)
     : null;
-  const activeCityKey = selectedLeg ? resolveLegCityKey(String(selectedLeg.city_code ?? "")) : null;
-  const attachedDayTripCityKeys = new Set<string>(
-    selectedLeg
-      ? dayTrips
-          .filter((dt) => String(dt.base_leg_id ?? "") === String(selectedLeg.leg_id ?? ""))
-          .map((dt) => resolveLegCityKey(String(dt.city_code ?? "")))
-      : []
-  );
+  const attachedDayTrips = selectedLeg
+    ? dayTrips.filter((dt) => dt.baseLegKey === selectedLeg.legKey)
+    : [];
 
   const filteredItems = wishlistItems.filter((item) => {
-    if (!selectedLeg || !activeCityKey) {
+    if (!selectedLeg) {
       return true;
     }
     const placeId = typeof item.data.place_id === "string" ? item.data.place_id : "";
@@ -161,24 +119,33 @@ export function TripWishlistScreen({
       item.data.place && typeof item.data.place === "object"
         ? (item.data.place as Record<string, unknown>)
         : null;
-    const itemCityKey = normalizeCityKey(
-      String(
-        item.data.city_key ??
-          resolvedPlace?.data.city_key ??
-          resolvedPlace?.data.city ??
-          embeddedPlace?.city_key ??
-          embeddedPlace?.city ??
-          ""
-      )
+    const itemCityRaw = String(
+      item.data.city_key ??
+        resolvedPlace?.data.city_key ??
+        resolvedPlace?.data.city ??
+        embeddedPlace?.city_key ??
+        embeddedPlace?.city ??
+        ""
     );
-    if (itemCityKey === activeCityKey) {
+    const itemCountry =
+      typeof resolvedPlace?.data.country_code === "string"
+        ? resolvedPlace.data.country_code
+        : typeof embeddedPlace?.country_code === "string"
+          ? embeddedPlace.country_code
+          : null;
+
+    if (localitiesMatch(selectedLeg.cityCode, selectedLeg.countryCode, itemCityRaw, itemCountry)) {
       return true;
     }
     if (expandDayTrip) {
-      if (attachedDayTripCityKeys.size === 0 || attachedDayTripCityKeys.has(itemCityKey)) {
+      if (
+        attachedDayTrips.some((dt) =>
+          localitiesMatch(dt.cityCode, dt.countryCode, itemCityRaw, itemCountry)
+        )
+      ) {
         return true;
       }
-      // Also surface any outside-city day-trip candidate when Day-Trip expansion is enabled
+      // Also surface outside-city day-trip candidates when Day-Trip expansion is enabled
       return true;
     }
     return false;
@@ -187,18 +154,19 @@ export function TripWishlistScreen({
   const handleTogglePriority = async (item: VisibleEntityOverlay): Promise<void> => {
     setActionError(null);
     const nextPriority = item.data.priority === "MUST_GO" ? "BACKUP" : "MUST_GO";
+    const isCreate = item.version < 1;
     try {
       await queueR11CommandLocalFirst({
         commandType: "wishlist.upsert",
         entityType: "wishlist_item",
         entityId: item.id,
         tripId,
+        ...(isCreate ? { baseVersion: 0 } : {}),
         payload: {
           trip_id: tripId,
           place_id: item.data.place_id,
-          city_key: item.data.city_key ?? "",
           priority: nextPriority,
-          notes: item.data.notes ?? "",
+          notes: typeof item.data.notes === "string" ? item.data.notes : "",
         },
       });
     } catch (error) {
@@ -219,8 +187,7 @@ export function TripWishlistScreen({
         entityId: item.id,
         tripId,
         payload: {
-          wishlist_item_id: item.id,
-          opening_hours_override: { summary: draftText },
+          opening_hours_override: { note: draftText },
         },
       });
       setHoursDraftById((prev) => ({ ...prev, [item.id]: "" }));
@@ -237,7 +204,7 @@ export function TripWishlistScreen({
         entityType: "wishlist_item",
         entityId: item.id,
         tripId,
-        payload: { wishlist_item_id: item.id },
+        payload: {},
       });
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
@@ -284,23 +251,19 @@ export function TripWishlistScreen({
           <View style={styles.actionsStack}>
             <ActionButton
               testID="wishlist-filter-all"
-              variant={selectedLegId === null ? "primary" : "secondary"}
+              variant={selectedLegKey === null ? "primary" : "secondary"}
               label={t("places.filterAllCities")}
-              onPress={() => setSelectedLegId(null)}
+              onPress={() => setSelectedLegKey(null)}
             />
-            {legs.map((leg, idx) => {
-              const legId = String(leg.leg_id ?? `leg-${idx + 1}`);
-              const cityCode = String(leg.city_code ?? "");
-              return (
-                <ActionButton
-                  key={legId}
-                  testID={`wishlist-filter-leg-${legId}`}
-                  variant={selectedLegId === legId ? "primary" : "secondary"}
-                  label={`${cityCode} (Day ${String(leg.start_day ?? idx + 1)}–${String(leg.end_day ?? idx + 1)})`}
-                  onPress={() => setSelectedLegId(legId)}
-                />
-              );
-            })}
+            {legs.map((leg) => (
+              <ActionButton
+                key={leg.legKey}
+                testID={`wishlist-filter-leg-${leg.legKey}`}
+                variant={selectedLegKey === leg.legKey ? "primary" : "secondary"}
+                label={`${leg.cityCode} (Day ${leg.startDay}–${leg.endDay})`}
+                onPress={() => setSelectedLegKey(leg.legKey)}
+              />
+            ))}
             <ActionButton
               testID="wishlist-expand-daytrip-toggle"
               variant={expandDayTrip ? "primary" : "secondary"}
@@ -325,7 +288,7 @@ export function TripWishlistScreen({
             {t("places.emptyWishlistBody")}
           </ScalableText>
           <View style={styles.actionsStack}>
-            {selectedLegId !== null && !expandDayTrip ? (
+            {selectedLegKey !== null && !expandDayTrip ? (
               <ActionButton
                 testID="wishlist-empty-expand-daytrip"
                 variant="secondary"
@@ -366,19 +329,21 @@ export function TripWishlistScreen({
             resolvedPlace?.data.is_verified === true || embeddedPlace?.is_verified === true;
           const isMustGo = item.data.priority === "MUST_GO";
           const effectiveHours =
-            formatOpeningHours(item.data.opening_hours_override) ??
-            formatOpeningHours(resolvedPlace?.data.opening_hours) ??
-            formatOpeningHours(embeddedPlace?.opening_hours);
-          const assignments = Array.isArray(item.data.leg_assignments)
-            ? (item.data.leg_assignments as Record<string, unknown>[])
-            : [];
-          const hasScheduled = assignments.some((a) => a.status === "SCHEDULED");
-          const itemCityKey = normalizeCityKey(
-            String(item.data.city_key ?? resolvedPlace?.data.city_key ?? city)
+            formatOpeningHoursWire(item.data.opening_hours_override) ??
+            formatOpeningHoursWire(resolvedPlace?.data.opening_hours) ??
+            formatOpeningHoursWire(embeddedPlace?.opening_hours);
+          const hasScheduled = hasScheduledLegAssignment(item.data.leg_assignments);
+          const itemCityKey = resolveCanonicalCityKey(
+            String(item.data.city_key ?? resolvedPlace?.data.city_key ?? city),
+            country || null
           );
-          const matchingLegIds = legs
-            .filter((l) => resolveLegCityKey(String(l.city_code ?? "")) === itemCityKey)
-            .map((l) => String(l.leg_id ?? ""));
+          const matchingLegKeys = legs
+            .filter(
+              (l) =>
+                resolveCanonicalCityKey(l.cityCode, l.countryCode) === itemCityKey &&
+                itemCityKey.length > 0
+            )
+            .map((l) => l.legKey);
 
           return (
             <SectionCard
@@ -398,7 +363,11 @@ export function TripWishlistScreen({
                   label={isVerified ? t("places.verifiedBadge") : t("places.unverifiedBadge")}
                 />
                 {hasScheduled ? (
-                  <StatusChip tone="success" label={t("places.scheduledBadge")} />
+                  <StatusChip
+                    testID={`wishlist-scheduled-badge-${item.id}`}
+                    tone="success"
+                    label={t("places.scheduledBadge")}
+                  />
                 ) : null}
                 <SyncStatusBadge status={mapSyncBadgeToStatus(item.syncBadge)} />
               </View>
@@ -407,13 +376,13 @@ export function TripWishlistScreen({
                 {`${city}${country ? `, ${country}` : ""}`}
               </ScalableText>
 
-              {matchingLegIds.length > 0 ? (
+              {matchingLegKeys.length > 0 ? (
                 <ScalableText
                   testID={`wishlist-shared-legs-${item.id}`}
                   softBreak
                   style={[styles.metaText, { fontSize: metrics.captionFontSize }]}
                 >
-                  {`Shared across legs: ${matchingLegIds.join(", ")}`}
+                  {`Shared across legs: ${matchingLegKeys.join(", ")}`}
                 </ScalableText>
               ) : null}
 

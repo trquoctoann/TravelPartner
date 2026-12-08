@@ -3,10 +3,7 @@ import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
 import { useAppRuntime } from "@/bootstrap/providers";
-import {
-  evaluateThreeViewBudgetTs,
-  type BaselineStatus,
-} from "@/domain/money";
+import { evaluateThreeViewBudgetTs } from "@/domain/money";
 import {
   formatSignedMinorDelta,
   humanizeCode,
@@ -14,6 +11,12 @@ import {
   StatusChip,
 } from "@/features/r1_1/shared";
 import { setPendingStructureDraft } from "@/features/r1_1/structureDraftBridge";
+import {
+  CURRENCY_REGISTRY_VERSION,
+  normalizeCostCategory,
+  normalizeTripBudgetWire,
+  normalizeTripPlanWire,
+} from "@/features/r1_1/wireNormalizers";
 import { mapSyncBadgeToStatus } from "@/features/trips/tripHelpers";
 import type { MaterializationPreviewResponseDto } from "@/platform/api/errors";
 import type { VisibleEntityOverlay } from "@/platform/sync/syncStore";
@@ -28,6 +31,11 @@ import {
 import { StateBanner } from "@/shared/ui/StateBanner";
 import { SyncStatusBadge } from "@/shared/ui/SyncStatusBadge";
 import { colors, spacing } from "@/shared/ui/tokens";
+
+type DstResolutionChoice = {
+  readonly ambiguous_policy: "REJECT" | "EARLIER" | "LATER";
+  readonly nonexistent_policy: "REJECT" | "NEXT_VALID" | "SHIFT_FORWARD";
+};
 
 export interface TripPlanScreenProps {
   readonly tripId: string;
@@ -56,6 +64,7 @@ export function TripPlanScreen({
     conflicts,
     isOffline,
     localDataRevision,
+    mintUuidV4,
     loadTripPlan,
     loadTripBudget,
     queueR11CommandLocalFirst,
@@ -82,35 +91,59 @@ export function TripPlanScreen({
   const [insertTimezone, setInsertTimezone] = useState("Asia/Tokyo");
   const [insertNights, setInsertNights] = useState("2");
 
+  // Add & schedule day-trip forms (Planning-phase day-trip entry points)
+  const [newDtBaseLegKey, setNewDtBaseLegKey] = useState("");
+  const [newDtCity, setNewDtCity] = useState("NIKKO");
+  const [newDtCountry, setNewDtCountry] = useState("JP");
+  const [newDtScheduleDay, setNewDtScheduleDay] = useState("");
+  const [newDtEstimateMinor, setNewDtEstimateMinor] = useState("5000");
+  const [scheduleDayDraftByDt, setScheduleDayDraftByDt] = useState<Record<string, string>>({});
+
   // Budget controls
   const [baselineInput, setBaselineInput] = useState("50000");
   const [confirmingBaseline, setConfirmingBaseline] = useState(false);
-  const [estimateLabel, setEstimateLabel] = useState("Food & local transport");
+  const [estimateLabel, setEstimateLabel] = useState("FOOD");
   const [estimateMinorInput, setEstimateMinorInput] = useState("12000");
 
-  // Date materialization
+  // Date materialization + DST resolutions + HardBooking placement conflict confirmation
   const [startDateInput, setStartDateInput] = useState("2026-10-10");
   const [matPreview, setMatPreview] = useState<MaterializationPreviewResponseDto | null>(null);
+  const [dstResolutions, setDstResolutions] = useState<Record<string, DstResolutionChoice>>({});
+  const [confirmHbNeedsReview, setConfirmHbNeedsReview] = useState(false);
   const [previewingMat, setPreviewingMat] = useState(false);
   const [applyingMat, setApplyingMat] = useState(false);
   const [returningExploring, setReturningExploring] = useState(false);
+
+  const hasLoadedRef = React.useRef(false);
 
   useEffect(() => {
     if (sessionPhase === "CHECKING") {
       return;
     }
     let cancelled = false;
-    setLoading(true);
+    if (!hasLoadedRef.current) {
+      setLoading(true);
+    }
     void Promise.all([loadTripPlan(tripId), loadTripBudget(tripId)])
       .then(([loadedPlan, loadedBudget]) => {
         if (!cancelled) {
+          hasLoadedRef.current = true;
           setPlan(loadedPlan);
           setBudget(loadedBudget);
+          if (loadedPlan) {
+            const norm = normalizeTripPlanWire(loadedPlan.data);
+            if (norm.legs.length > 0) {
+              setNewDtBaseLegKey((prev) =>
+                prev && norm.legs.some((l) => l.legKey === prev) ? prev : norm.legs[0]!.legKey
+              );
+            }
+          }
           setLoading(false);
         }
       })
       .catch((error: unknown) => {
         if (!cancelled) {
+          hasLoadedRef.current = true;
           setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
           setLoading(false);
         }
@@ -166,52 +199,41 @@ export function TripPlanScreen({
     );
   }
 
-  const legs = (Array.isArray(plan.data.legs) ? plan.data.legs : []) as Record<string, unknown>[];
-  const interLegTransits = (
-    Array.isArray(plan.data.inter_leg_transits) ? plan.data.inter_leg_transits : []
-  ) as Record<string, unknown>[];
-  const boundaryTransits = (
-    Array.isArray(plan.data.boundary_transits) ? plan.data.boundary_transits : []
-  ) as Record<string, unknown>[];
-  const dayTrips = (Array.isArray(plan.data.day_trips) ? plan.data.day_trips : []) as Record<
-    string,
-    unknown
-  >[];
-  const needsReviewEntries = (
-    Array.isArray(plan.data.needs_review_entries) ? plan.data.needs_review_entries : []
-  ) as Record<string, unknown>[];
-  const timeBasis = String(plan.data.time_basis ?? "RELATIVE_DAY");
+  const normalizedPlan = normalizeTripPlanWire(plan.data);
+  const { legs, interLegTransits, boundaryTransits, dayTrips, openNeedsReview, timeBasis } =
+    normalizedPlan;
+  const legByKey = new Map(legs.map((l) => [l.legKey, l]));
 
-  // Compute authoritative Three-View Budget purely in BigInt from local SQLCipher budget payload
-  const budgetData = budget?.data ?? {};
-  const baselineStatus: BaselineStatus =
-    budgetData.initial_target_budget_status === "SET" ? "SET" : "UNSET";
-  const initialBaselineMinorStr =
-    typeof budgetData.initial_target_budget_minor === "string"
-      ? budgetData.initial_target_budget_minor
-      : null;
-  const forecastRevision =
-    typeof budgetData.forecast_revision === "number" ? budgetData.forecast_revision : 1;
-  const rawEstimateItems = Array.isArray(budgetData.estimate_items)
-    ? (budgetData.estimate_items as Record<string, unknown>[])
-    : Array.isArray(budgetData.estimates)
-      ? (budgetData.estimates as Record<string, unknown>[])
-      : [];
+  // Compute authoritative Three-View Budget purely in BigInt from canonical backend wire DTO
+  const normalizedBudget = normalizeTripBudgetWire(budget?.data ?? {}, tripCurrency);
+  const { baselineStatus, initialTargetBudgetMinorStr, forecastRevision } = normalizedBudget;
+
+  const effectiveEstimateInputs =
+    normalizedBudget.estimates.length > 0
+      ? normalizedBudget.estimates.map((item) => ({
+          estimate_id: item.estimateKey,
+          amount_minor_str: item.convertedTripMinorStr,
+          included_in_main_ticket: item.includedInMainTicket,
+          is_active: item.isActive,
+        }))
+      : normalizedBudget.authoritativeForecastMinorStr !== null
+        ? [
+            {
+              estimate_id: "authoritative-forecast",
+              amount_minor_str: normalizedBudget.authoritativeForecastMinorStr,
+              included_in_main_ticket: false,
+              is_active: true,
+            },
+          ]
+        : [];
 
   const threeView = (() => {
     try {
       return evaluateThreeViewBudgetTs({
         trip_currency: tripCurrency,
         baseline_status: baselineStatus,
-        initial_target_budget_minor_str: initialBaselineMinorStr,
-        estimates: rawEstimateItems.map((item, idx) => ({
-          estimate_id: String(item.estimate_id ?? item.item_key ?? `est-${idx + 1}`),
-          amount_minor_str: String(
-            item.amount_minor ?? item.amount_minor_str ?? item.estimated_minor ?? "0"
-          ),
-          included_in_main_ticket: Boolean(item.included_in_main_ticket),
-          is_active: item.is_active !== false,
-        })),
+        initial_target_budget_minor_str: initialTargetBudgetMinorStr,
+        estimates: effectiveEstimateInputs,
         bookings: [],
         expenses: [],
       });
@@ -246,8 +268,7 @@ export function TripPlanScreen({
         entityId: budget?.id,
         tripId,
         payload: {
-          trip_id: tripId,
-          initial_target_budget_minor: trimmed,
+          target_amount_minor: trimmed,
         },
       });
     } catch (error) {
@@ -260,10 +281,18 @@ export function TripPlanScreen({
   const handleUpsertEstimate = async (): Promise<void> => {
     setActionError(null);
     const trimmed = estimateMinorInput.trim();
-    if (!estimateLabel.trim() || !/^\d+$/.test(trimmed)) {
+    const rawLabel = estimateLabel.trim();
+    if (!rawLabel || !/^\d+$/.test(trimmed)) {
       setActionError(t("explore.validationRequired"));
       return;
     }
+    const normalizedCategory = normalizeCostCategory(rawLabel);
+    const existingEstKeys = new Set(normalizedBudget.estimates.map((e) => e.estimateKey));
+    let estSeq = normalizedBudget.estimates.length + 1;
+    while (existingEstKeys.has(`est-${estSeq}`)) {
+      estSeq += 1;
+    }
+    const estimateKey = `est-${estSeq}`;
     try {
       await queueR11CommandLocalFirst({
         commandType: "budget.estimate.upsert",
@@ -271,11 +300,28 @@ export function TripPlanScreen({
         entityId: budget?.id,
         tripId,
         payload: {
-          estimate_id: `est-${rawEstimateItems.length + 1}`,
-          category: estimateLabel.trim(),
-          amount_minor: trimmed,
+          estimate_key: estimateKey,
+          level: "TRIP_LEVEL",
+          source_ref_id: "trip",
+          category: normalizedCategory,
+          source_amount_minor: trimmed,
+          source_currency: tripCurrency,
+          currency_registry_version: CURRENCY_REGISTRY_VERSION,
+          fx_snapshot: {
+            snapshot_key: `fx-${estimateKey}-${Date.now()}`,
+            base_currency: tripCurrency,
+            quote_currency: tripCurrency,
+            rate: "1",
+            source_type: "PROVIDER_REFERENCE",
+            source_ref: "identity",
+            observed_at_utc: new Date().toISOString(),
+            rounding_mode: "ROUND_HALF_EVEN",
+            currency_registry_version: CURRENCY_REGISTRY_VERSION,
+          },
           included_in_main_ticket: false,
           is_active: true,
+          reason: "USER_ESTIMATE_UPDATED",
+          notes: rawLabel.toUpperCase() === normalizedCategory ? "" : rawLabel,
         },
       });
     } catch (error) {
@@ -283,7 +329,9 @@ export function TripPlanScreen({
     }
   };
 
-  const handlePreviewMaterialize = async (): Promise<void> => {
+  const handlePreviewMaterialize = async (
+    resolutionsOverride?: Readonly<Record<string, DstResolutionChoice>>
+  ): Promise<void> => {
     setActionError(null);
     const trimmedDate = startDateInput.trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate)) {
@@ -296,11 +344,18 @@ export function TripPlanScreen({
     }
     setPreviewingMat(true);
     try {
+      const effectiveResolutions = resolutionsOverride ?? {};
+      const hasResolutions = Object.keys(effectiveResolutions).length > 0;
       const outcome = await previewMaterializeTripDatesOnline(tripId, {
         trip_start_date: trimmedDate,
+        ...(hasResolutions ? { resolutions: effectiveResolutions } : {}),
       });
       if (outcome.ok) {
         setMatPreview(outcome.data);
+        if (!resolutionsOverride) {
+          setDstResolutions({});
+          setConfirmHbNeedsReview(false);
+        }
       } else {
         setActionError(t("shell.errorTitle"));
       }
@@ -329,10 +384,13 @@ export function TripPlanScreen({
           rule_set_version: matPreview.rule_set_version,
           preview_input_hash: matPreview.preview_input_hash,
           preview_token: matPreview.preview_token,
-          resolutions: {},
+          resolutions: dstResolutions,
+          confirm_hard_booking_needs_review: confirmHbNeedsReview,
         },
       });
       setMatPreview(null);
+      setDstResolutions({});
+      setConfirmHbNeedsReview(false);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     } finally {
@@ -344,12 +402,13 @@ export function TripPlanScreen({
     setActionError(null);
     setReturningExploring(true);
     try {
+      const newRouteId = await mintUuidV4();
       await queueR11CommandLocalFirst({
         commandType: "trip.return_to_exploring",
         entityType: "trip",
         entityId: tripId,
         tripId,
-        payload: { trip_id: tripId },
+        payload: { new_route_id: newRouteId },
       });
       onOpenExplore?.();
     } catch (error) {
@@ -358,6 +417,38 @@ export function TripPlanScreen({
       setReturningExploring(false);
     }
   };
+
+  const matItemsById = new Map<string, Record<string, unknown>>();
+  if (matPreview) {
+    for (const rawItem of matPreview.items) {
+      const id = typeof rawItem.item_id === "string" ? rawItem.item_id : "";
+      if (id) {
+        matItemsById.set(id, rawItem);
+      }
+    }
+  }
+
+  const dstItemIds = matPreview
+    ? Array.from(
+        new Set([
+          ...matPreview.unresolved_dst_item_ids,
+          ...matPreview.items
+            .filter(
+              (it) =>
+                it.dst_status === "AMBIGUOUS_LOCAL_TIME" ||
+                it.dst_status === "NONEXISTENT_LOCAL_TIME"
+            )
+            .map((it) => String(it.item_id ?? ""))
+            .filter(Boolean),
+        ])
+      )
+    : [];
+
+  const canApplyMaterialize =
+    matPreview !== null &&
+    matPreview.out_of_range_item_ids.length === 0 &&
+    matPreview.unresolved_dst_item_ids.length === 0 &&
+    (matPreview.hard_booking_conflict_ids.length === 0 || confirmHbNeedsReview);
 
   return (
     <AdaptiveScreenContainer testID="trip-plan-screen">
@@ -394,14 +485,14 @@ export function TripPlanScreen({
         />
       ) : null}
 
-      {needsReviewEntries.length > 0 ? (
+      {openNeedsReview.length > 0 ? (
         <StateBanner
           testID="plan-needs-review-banner"
           tone="warning"
           title={t("plan.needsReviewTitle")}
-          message={t("plan.needsReviewBody", { count: needsReviewEntries.length })}
-          metadataLines={needsReviewEntries.map((entry) =>
-            humanizeCode(`${String(entry.source_kind ?? "ITEM")} ${String(entry.reason ?? "")}`)
+          message={t("plan.needsReviewBody", { count: openNeedsReview.length })}
+          metadataLines={openNeedsReview.map((entry) =>
+            humanizeCode(`${entry.sourceKind} ${entry.reason}`)
           )}
         />
       ) : null}
@@ -434,59 +525,55 @@ export function TripPlanScreen({
       </View>
 
       <SectionCard title={t("plan.legsSectionTitle")} testID="plan-legs-card">
-        {legs.map((leg, idx) => {
-          const legId = String(leg.leg_id ?? `leg-${idx + 1}`);
-          const cityCode = String(leg.city_code ?? "");
-          const countryCode = String(leg.country_code ?? "");
-          const nights = typeof leg.nights === "number" ? leg.nights : 0;
-          const startDay = typeof leg.start_day === "number" ? leg.start_day : idx + 1;
-          const endDay = typeof leg.end_day === "number" ? leg.end_day : startDay + nights;
-          return (
-            <View key={legId} style={styles.subItem} testID={`plan-leg-row-${legId}`}>
-              <ScalableText softBreak style={[styles.itemTitle, { fontSize: metrics.bodyFontSize }]}>
-                {`${idx + 1}. ${cityCode} (${countryCode}) · Day ${startDay}–${endDay} (${nights} nights)`}
-              </ScalableText>
-              {nights === 0 ? (
-                <StatusChip
-                  testID={`plan-leg-zero-night-${legId}`}
-                  tone="info"
-                  label={t("explore.zeroNightNotice")}
+        {legs.map((leg, idx) => (
+          <View key={leg.legKey} style={styles.subItem} testID={`plan-leg-row-${leg.legKey}`}>
+            <ScalableText softBreak style={[styles.itemTitle, { fontSize: metrics.bodyFontSize }]}>
+              {`${idx + 1}. ${leg.cityCode} (${leg.countryCode}) · Day ${leg.startDay}–${leg.endDay} (${leg.nights} nights)`}
+            </ScalableText>
+            {leg.nights === 0 ? (
+              <StatusChip
+                testID={`plan-leg-zero-night-${leg.legKey}`}
+                tone="info"
+                label={t("explore.zeroNightNotice")}
+              />
+            ) : null}
+            <ScalableText softBreak style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
+              {`Timezone: ${leg.timezone}`}
+            </ScalableText>
+            <View style={styles.actionsStack}>
+              {idx > 0 ? (
+                <ActionButton
+                  testID={`plan-leg-move-up-${leg.legKey}`}
+                  variant="secondary"
+                  label={t("plan.moveLegUpButton")}
+                  onPress={() => {
+                    const order = legs.map((l) => l.legKey);
+                    const prevKey = order[idx - 1]!;
+                    order[idx - 1] = order[idx]!;
+                    order[idx] = prevKey;
+                    launchPlanStructurePreview(
+                      { type: "MoveTripLeg", new_leg_order: order },
+                      `Move ${leg.cityCode} earlier`
+                    );
+                  }}
                 />
               ) : null}
-              <ScalableText softBreak style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
-                {`Timezone: ${String(leg.timezone ?? "UTC")}`}
-              </ScalableText>
-              <View style={styles.actionsStack}>
-                {idx > 0 ? (
-                  <ActionButton
-                    testID={`plan-leg-move-up-${legId}`}
-                    variant="secondary"
-                    label={t("plan.moveLegUpButton")}
-                    onPress={() => {
-                      launchPlanStructurePreview(
-                        { type: "MoveTripLeg", leg_id: legId, target_index: idx - 1 },
-                        `Move ${cityCode} earlier`
-                      );
-                    }}
-                  />
-                ) : null}
-                {legs.length > 1 ? (
-                  <ActionButton
-                    testID={`plan-leg-remove-${legId}`}
-                    variant="danger"
-                    label={t("plan.removeLegButton")}
-                    onPress={() => {
-                      launchPlanStructurePreview(
-                        { type: "RemoveTripLeg", leg_id: legId },
-                        `Remove ${cityCode}`
-                      );
-                    }}
-                  />
-                ) : null}
-              </View>
+              {legs.length > 1 ? (
+                <ActionButton
+                  testID={`plan-leg-remove-${leg.legKey}`}
+                  variant="danger"
+                  label={t("plan.removeLegButton")}
+                  onPress={() => {
+                    launchPlanStructurePreview(
+                      { type: "RemoveTripLeg", leg_key: leg.legKey },
+                      `Remove ${leg.cityCode}`
+                    );
+                  }}
+                />
+              ) : null}
             </View>
-          );
-        })}
+          </View>
+        ))}
 
         <FormField
           testID="plan-insert-city-input"
@@ -520,23 +607,33 @@ export function TripPlanScreen({
           label={t("plan.insertLegButton")}
           onPress={() => {
             const nights = Math.max(0, Number.parseInt(insertNights.trim(), 10) || 0);
-            const newLegId = `leg-${legs.length + 1}`;
+            let legSeq = legs.length + 1;
+            while (legByKey.has(`leg-${legSeq}`)) {
+              legSeq += 1;
+            }
+            const newLegKey = `leg-${legSeq}`;
+            const city = insertCity.trim().toUpperCase() || "KIX";
+            const country = insertCountry.trim().toUpperCase() || "JP";
+            const tz = insertTimezone.trim() || "Asia/Tokyo";
             launchPlanStructurePreview(
               {
                 type: "InsertTripLeg",
                 insert_index: legs.length,
                 duration_strategy: "EXTEND_TRIP",
-                leg: {
-                  leg_id: newLegId,
-                  city_code: insertCity.trim().toUpperCase() || "KIX",
-                  country_code: insertCountry.trim().toUpperCase() || "JP",
-                  timezone: insertTimezone.trim() || "Asia/Tokyo",
+                added_days: nights,
+                redistributed_leg_nights: [],
+                new_leg: {
+                  leg_key: newLegKey,
+                  city_code: city,
+                  country_code: country,
+                  timezone: tz,
                   nights,
                   start_day: 1,
                   end_day: 1 + nights,
+                  estimated_minor: null,
                 },
               },
-              `Insert leg ${insertCity.trim().toUpperCase() || "KIX"}`
+              `Insert leg ${city}`
             );
           }}
         />
@@ -548,25 +645,29 @@ export function TripPlanScreen({
             {t("explore.transitEmpty")}
           </ScalableText>
         ) : (
-          interLegTransits.map((tr, idx) => {
-            const transitId = String(tr.transit_id ?? tr.transit_key ?? `tr-${idx + 1}`);
-            const fromLeg = String(tr.from_leg_id ?? tr.from_stop_id ?? "");
-            const toLeg = String(tr.to_leg_id ?? tr.to_stop_id ?? "");
-            const status = String(tr.status ?? "UNSPECIFIED");
+          interLegTransits.map((tr) => {
+            const fromLeg = legByKey.get(tr.fromLegKey);
+            const toLeg = legByKey.get(tr.toLegKey);
+            const fromLabel = fromLeg ? `${fromLeg.cityCode} (${tr.fromLegKey})` : tr.fromLegKey;
+            const toLabel = toLeg ? `${toLeg.cityCode} (${tr.toLegKey})` : tr.toLegKey;
             return (
-              <View key={transitId} style={styles.subItem} testID={`plan-transit-row-${transitId}`}>
+              <View
+                key={tr.transitKey}
+                style={styles.subItem}
+                testID={`plan-transit-row-${tr.transitKey}`}
+              >
                 <ScalableText softBreak style={[styles.itemTitle, { fontSize: metrics.bodyFontSize }]}>
-                  {`${fromLeg} -> ${toLeg} (${status})`}
+                  {`${fromLabel} -> ${toLabel} (${tr.status})`}
                 </ScalableText>
                 <ScalableText softBreak style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
-                  {`Cost: ${safeFormatMinor(tr.estimated_minor as string | null, tripCurrency)} · Overnight: ${humanizeCode(String(tr.overnight_kind ?? "NONE"))}`}
+                  {`Cost: ${safeFormatMinor(tr.estimatedMinor, tripCurrency)} · Overnight: ${humanizeCode(tr.overnightKind)}`}
                 </ScalableText>
                 {onOpenTransit ? (
                   <ActionButton
-                    testID={`plan-open-transit-${transitId}`}
+                    testID={`plan-open-transit-${tr.transitKey}`}
                     variant="secondary"
                     label={t("plan.compareTransitButton")}
-                    onPress={() => onOpenTransit(transitId)}
+                    onPress={() => onOpenTransit(tr.transitKey)}
                   />
                 ) : null}
               </View>
@@ -579,13 +680,13 @@ export function TripPlanScreen({
             <ScalableText style={[styles.itemTitle, { fontSize: metrics.captionFontSize }]}>
               {t("plan.boundaryTransitsTitle")}
             </ScalableText>
-            {boundaryTransits.map((bt, idx) => (
+            {boundaryTransits.map((bt) => (
               <ScalableText
-                key={String(bt.boundary_transit_id ?? idx)}
+                key={bt.boundaryKey}
                 softBreak
                 style={[styles.metaText, { fontSize: metrics.captionFontSize }]}
               >
-                {`${String(bt.boundary_kind ?? "START")}: ${String(bt.from_location_code ?? "")} -> ${String(bt.to_location_code ?? "")}`}
+                {`${bt.boundaryKind}: ${bt.fromLocationCode} -> ${bt.toLocationCode}`}
               </ScalableText>
             ))}
           </View>
@@ -598,40 +699,85 @@ export function TripPlanScreen({
             {t("plan.dayTripsEmpty")}
           </ScalableText>
         ) : (
-          dayTrips.map((dt, idx) => {
-            const dtId = String(dt.day_trip_id ?? dt.day_trip_key ?? `dt-${idx + 1}`);
+          dayTrips.map((dt) => {
+            const baseLeg = legByKey.get(dt.baseLegKey);
+            const defaultSchedDay = String(dt.scheduledDay ?? baseLeg?.startDay ?? 1);
+            const draftSchedDay = scheduleDayDraftByDt[dt.dayTripKey] ?? defaultSchedDay;
             return (
-              <View key={dtId} style={styles.subItem} testID={`plan-daytrip-row-${dtId}`}>
+              <View
+                key={dt.dayTripKey}
+                style={styles.subItem}
+                testID={`plan-daytrip-row-${dt.dayTripKey}`}
+              >
                 <ScalableText softBreak style={[styles.itemTitle, { fontSize: metrics.bodyFontSize }]}>
-                  {`${String(dt.city_code ?? "")} (${String(dt.country_code ?? "")}) from ${String(dt.base_leg_id ?? dt.base_stop_id ?? "")}`}
+                  {`${dt.cityCode} (${dt.countryCode}) from ${baseLeg ? `${baseLeg.cityCode} (${dt.baseLegKey})` : dt.baseLegKey}`}
                 </ScalableText>
+                <ScalableText softBreak style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
+                  {dt.scheduledDay !== null
+                    ? `Scheduled: Day ${dt.scheduledDay}`
+                    : "Unscheduled day-trip"}
+                </ScalableText>
+                <FormField
+                  testID={`plan-daytrip-schedule-input-${dt.dayTripKey}`}
+                  label={t("plan.dayTripScheduleDayLabel")}
+                  keyboardType="number-pad"
+                  value={draftSchedDay}
+                  onChangeText={(value) => {
+                    setScheduleDayDraftByDt((prev) => ({ ...prev, [dt.dayTripKey]: value }));
+                  }}
+                />
                 <View style={styles.actionsStack}>
                   <ActionButton
-                    testID={`plan-daytrip-promote-${dtId}`}
+                    testID={`plan-daytrip-schedule-${dt.dayTripKey}`}
+                    variant="secondary"
+                    label={t("plan.scheduleDayTripButton")}
+                    onPress={() => {
+                      const parsedDay = Number.parseInt(draftSchedDay.trim(), 10);
+                      const targetDay =
+                        Number.isInteger(parsedDay) && parsedDay >= 1
+                          ? parsedDay
+                          : (baseLeg?.startDay ?? 1);
+                      launchPlanStructurePreview(
+                        {
+                          type: "ScheduleDayTrip",
+                          day_trip_key: dt.dayTripKey,
+                          scheduled_day: targetDay,
+                          return_minute_of_day: dt.returnMinuteOfDay ?? 1080,
+                        },
+                        `Schedule ${dt.cityCode} on Day ${targetDay}`
+                      );
+                    }}
+                  />
+                  <ActionButton
+                    testID={`plan-daytrip-promote-${dt.dayTripKey}`}
                     variant="secondary"
                     label={t("plan.promoteDayTripButton")}
                     onPress={() => {
                       launchPlanStructurePreview(
                         {
                           type: "PromoteDayTripToTripLeg",
-                          day_trip_id: dtId,
-                          new_leg_id: `leg-promoted-${dtId}`,
+                          day_trip_key: dt.dayTripKey,
+                          new_leg_key: `leg-promoted-${dt.dayTripKey}`,
+                          new_leg_timezone: baseLeg?.timezone ?? "Asia/Tokyo",
                           nights: 1,
-                          timezone: "Asia/Tokyo",
+                          split_base_leg: true,
+                          return_leg_key: null,
+                          added_days: 1,
                           duration_strategy: "EXTEND_TRIP",
+                          redistributed_leg_nights: [],
                         },
-                        `Promote ${String(dt.city_code ?? dtId)}`
+                        `Promote ${dt.cityCode}`
                       );
                     }}
                   />
                   <ActionButton
-                    testID={`plan-daytrip-remove-${dtId}`}
+                    testID={`plan-daytrip-remove-${dt.dayTripKey}`}
                     variant="danger"
                     label={t("plan.removeDayTripButton")}
                     onPress={() => {
                       launchPlanStructurePreview(
-                        { type: "RemoveDayTrip", day_trip_id: dtId },
-                        `Remove ${String(dt.city_code ?? dtId)}`
+                        { type: "RemoveDayTrip", day_trip_key: dt.dayTripKey },
+                        `Remove ${dt.cityCode}`
                       );
                     }}
                   />
@@ -640,6 +786,104 @@ export function TripPlanScreen({
             );
           })
         )}
+
+        {legs.length > 0 ? (
+          <View style={styles.subItem} testID="plan-add-daytrip-form">
+            <ScalableText style={[styles.itemTitle, { fontSize: metrics.captionFontSize }]}>
+              {`${t("plan.dayTripBaseLegLabel")}: ${newDtBaseLegKey || legs[0]!.legKey}`}
+            </ScalableText>
+            {legs.length > 1 ? (
+              <View style={styles.chipRow}>
+                {legs.map((leg) => (
+                  <ActionButton
+                    key={leg.legKey}
+                    testID={`plan-add-daytrip-base-${leg.legKey}`}
+                    variant={
+                      (newDtBaseLegKey || legs[0]!.legKey) === leg.legKey
+                        ? "primary"
+                        : "secondary"
+                    }
+                    label={`${leg.cityCode} (${leg.legKey})`}
+                    onPress={() => setNewDtBaseLegKey(leg.legKey)}
+                  />
+                ))}
+              </View>
+            ) : null}
+            <FormField
+              testID="plan-add-daytrip-city-input"
+              label={t("explore.firstCityLabel")}
+              autoCapitalize="characters"
+              value={newDtCity}
+              onChangeText={setNewDtCity}
+            />
+            <FormField
+              testID="plan-add-daytrip-country-input"
+              label={t("explore.firstCountryLabel")}
+              autoCapitalize="characters"
+              value={newDtCountry}
+              onChangeText={setNewDtCountry}
+            />
+            <FormField
+              testID="plan-add-daytrip-day-input"
+              label={t("plan.dayTripScheduleDayLabel")}
+              keyboardType="number-pad"
+              value={newDtScheduleDay}
+              onChangeText={setNewDtScheduleDay}
+            />
+            <FormField
+              testID="plan-add-daytrip-estimate-input"
+              label={t("explore.stopEstimateLabel")}
+              keyboardType="number-pad"
+              value={newDtEstimateMinor}
+              onChangeText={setNewDtEstimateMinor}
+            />
+            <ActionButton
+              testID="plan-daytrip-add-preview-button"
+              variant="secondary"
+              label={t("plan.addDayTripButton")}
+              onPress={() => {
+                const city = newDtCity.trim().toUpperCase();
+                const country = newDtCountry.trim().toUpperCase();
+                const baseKey = newDtBaseLegKey || legs[0]!.legKey;
+                if (!city || country.length !== 2 || !baseKey) {
+                  setActionError(t("explore.validationRequired"));
+                  return;
+                }
+                const trimmedDay = newDtScheduleDay.trim();
+                const parsedDay =
+                  trimmedDay.length > 0 && /^\d+$/.test(trimmedDay)
+                    ? Number.parseInt(trimmedDay, 10)
+                    : null;
+                const parsedEst = /^\d+$/.test(newDtEstimateMinor.trim())
+                  ? newDtEstimateMinor.trim()
+                  : null;
+                const existingDtKeys = new Set(dayTrips.map((d) => d.dayTripKey));
+                let dtSeq = dayTrips.length + 1;
+                while (existingDtKeys.has(`dt-${city.toLowerCase()}-${dtSeq}`)) {
+                  dtSeq += 1;
+                }
+                const dtKey = `dt-${city.toLowerCase()}-${dtSeq}`;
+                launchPlanStructurePreview(
+                  {
+                    type: "AddDayTrip",
+                    day_trip: {
+                      day_trip_key: dtKey,
+                      base_leg_key: baseKey,
+                      city_code: city,
+                      country_code: country,
+                      scheduled_day: parsedDay,
+                      return_minute_of_day: parsedDay !== null ? 1080 : null,
+                      place_ids: [],
+                      estimated_minor: parsedEst,
+                      notes: "",
+                    },
+                  },
+                  `Add day-trip ${city}`
+                );
+              }}
+            />
+          </View>
+        ) : null}
       </SectionCard>
 
       <SectionCard title={t("plan.budgetSectionTitle")} testID="plan-budget-card">
@@ -698,7 +942,11 @@ export function TripPlanScreen({
           </ScalableText>
         ) : null}
 
-        <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
+        <ScalableText
+          testID="plan-current-forecast-text"
+          softBreak
+          style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}
+        >
           {`${t("plan.forecastLabel")}: ${threeView ? `${threeView.currentForecastDecimal} ${tripCurrency}` : `0 ${tripCurrency}`}`}
         </ScalableText>
         <ScalableText style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
@@ -706,7 +954,13 @@ export function TripPlanScreen({
         </ScalableText>
 
         <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
-          {`${t("plan.actualLabel")}: ${threeView ? `${threeView.actualNetDecimal} ${tripCurrency}` : `0 ${tripCurrency}`}`}
+          {`${t("plan.actualLabel")}: ${
+            normalizedBudget.authoritativeActualMinorStr !== null
+              ? safeFormatMinor(normalizedBudget.authoritativeActualMinorStr, tripCurrency)
+              : threeView
+                ? `${threeView.actualNetDecimal} ${tripCurrency}`
+                : `0 ${tripCurrency}`
+          }`}
         </ScalableText>
         <ScalableText style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
           {t("plan.actualR11Note")}
@@ -742,7 +996,12 @@ export function TripPlanScreen({
           testID="plan-materialize-date-input"
           label={t("plan.materializeDateLabel")}
           value={startDateInput}
-          onChangeText={setStartDateInput}
+          onChangeText={(value) => {
+            setStartDateInput(value);
+            setMatPreview(null);
+            setDstResolutions({});
+            setConfirmHbNeedsReview(false);
+          }}
         />
         <ActionButton
           testID="plan-materialize-preview-button"
@@ -758,15 +1017,123 @@ export function TripPlanScreen({
             <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
               {`${matPreview.trip_start_date} -> ${matPreview.trip_end_date} (tzdb ${matPreview.tzdb_version})`}
             </ScalableText>
-            {matPreview.unresolved_dst_item_ids.length > 0 ? (
-              <ScalableText softBreak style={[styles.warningText, { fontSize: metrics.captionFontSize }]}>
-                {`Unresolved DST items: ${matPreview.unresolved_dst_item_ids.join(", ")}`}
+
+            {matPreview.out_of_range_item_ids.length > 0 ? (
+              <ScalableText
+                testID="plan-materialize-out-of-range"
+                softBreak
+                style={[styles.warningText, { fontSize: metrics.captionFontSize }]}
+              >
+                {`Out of range: ${matPreview.out_of_range_item_ids.join(", ")}`}
               </ScalableText>
             ) : null}
+
+            {dstItemIds.length > 0 ? (
+              <View testID="plan-materialize-dst-controls" style={styles.subItem}>
+                <ScalableText style={[styles.warningText, { fontSize: metrics.captionFontSize }]}>
+                  {t("plan.materializeDstTitle")}
+                </ScalableText>
+                {dstItemIds.map((itemId) => {
+                  const itemMeta = matItemsById.get(itemId);
+                  const dstStatus = String(itemMeta?.dst_status ?? "AMBIGUOUS_LOCAL_TIME");
+                  const isGap = dstStatus === "NONEXISTENT_LOCAL_TIME";
+                  const currentChoice = dstResolutions[itemId];
+                  return (
+                    <View
+                      key={itemId}
+                      style={styles.subItem}
+                      testID={`plan-mat-dst-row-${itemId}`}
+                    >
+                      <ScalableText
+                        softBreak
+                        style={[styles.itemTitle, { fontSize: metrics.captionFontSize }]}
+                      >
+                        {`${itemId} · ${humanizeCode(dstStatus)}`}
+                      </ScalableText>
+                      <View style={styles.actionsStack}>
+                        {isGap
+                          ? (["NEXT_VALID", "SHIFT_FORWARD"] as const).map((policy) => (
+                              <ActionButton
+                                key={policy}
+                                testID={`plan-mat-dst-${itemId}-${policy}`}
+                                variant={
+                                  currentChoice?.nonexistent_policy === policy
+                                    ? "primary"
+                                    : "secondary"
+                                }
+                                label={humanizeCode(policy)}
+                                onPress={() => {
+                                  setDstResolutions((prev) => ({
+                                    ...prev,
+                                    [itemId]: {
+                                      ambiguous_policy: "REJECT",
+                                      nonexistent_policy: policy,
+                                    },
+                                  }));
+                                }}
+                              />
+                            ))
+                          : (["EARLIER", "LATER"] as const).map((policy) => (
+                              <ActionButton
+                                key={policy}
+                                testID={`plan-mat-dst-${itemId}-${policy}`}
+                                variant={
+                                  currentChoice?.ambiguous_policy === policy
+                                    ? "primary"
+                                    : "secondary"
+                                }
+                                label={humanizeCode(policy)}
+                                onPress={() => {
+                                  setDstResolutions((prev) => ({
+                                    ...prev,
+                                    [itemId]: {
+                                      ambiguous_policy: policy,
+                                      nonexistent_policy: "REJECT",
+                                    },
+                                  }));
+                                }}
+                              />
+                            ))}
+                      </View>
+                    </View>
+                  );
+                })}
+                <ActionButton
+                  testID="plan-materialize-repreview-button"
+                  variant="secondary"
+                  label={
+                    previewingMat ? t("common.loading") : t("plan.materializeRepreviewButton")
+                  }
+                  loading={previewingMat}
+                  onPress={() => {
+                    void handlePreviewMaterialize(dstResolutions);
+                  }}
+                />
+              </View>
+            ) : null}
+
+            {matPreview.hard_booking_conflict_ids.length > 0 ? (
+              <View testID="plan-materialize-hb-conflicts" style={styles.subItem}>
+                <ScalableText style={[styles.warningText, { fontSize: metrics.captionFontSize }]}>
+                  {`${t("plan.materializeHbConflictsTitle")}: ${matPreview.hard_booking_conflict_ids.join(", ")}`}
+                </ScalableText>
+                <ActionButton
+                  testID="plan-materialize-confirm-hb-toggle"
+                  variant={confirmHbNeedsReview ? "primary" : "secondary"}
+                  label={
+                    confirmHbNeedsReview
+                      ? "[ON] Park conflicts in Needs Review"
+                      : "[OFF] Confirm parking conflicts in Needs Review"
+                  }
+                  onPress={() => setConfirmHbNeedsReview((prev) => !prev)}
+                />
+              </View>
+            ) : null}
+
             <ActionButton
               testID="plan-materialize-apply-button"
               label={applyingMat ? t("plan.previewApplying") : t("plan.materializeApplyButton")}
-              disabled={!matPreview.can_apply_directly}
+              disabled={!canApplyMaterialize}
               loading={applyingMat}
               onPress={() => {
                 void handleApplyMaterialize();

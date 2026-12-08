@@ -18,6 +18,12 @@
  * - Blocking badge precedence (`Conflict` > `Sync failed` > `Pending sync` > `Synced`)
  */
 
+import {
+  convertMoneyTs,
+  createFxSnapshotTs,
+  createMoneyTs,
+  type RoundingMode,
+} from "../../domain/money";
 import { ROUTE_RULE_SET_VERSION, type TripState } from "../../domain/route";
 import type {
   AccountProfileResponseDto,
@@ -1409,6 +1415,164 @@ export class SyncStore {
     });
   }
 
+  private buildCanonicalWirePlanFromRoute(params: {
+    readonly planId: string;
+    readonly tripId: string;
+    readonly scopeId: string;
+    readonly sourceRouteId: string | null;
+    readonly routeWire: Readonly<Record<string, unknown>>;
+  }): Record<string, unknown> {
+    const rawStops = Array.isArray(params.routeWire.main_stops)
+      ? [...params.routeWire.main_stops]
+      : [];
+    const sortedStops = rawStops
+      .map((item, idx) => ({
+        raw: (item && typeof item === "object" ? item : {}) as Record<string, unknown>,
+        idx,
+      }))
+      .sort((a, b) => {
+        const posA = typeof a.raw.position === "number" ? a.raw.position : a.idx;
+        const posB = typeof b.raw.position === "number" ? b.raw.position : b.idx;
+        return posA - posB;
+      });
+
+    let cursorDay = 1;
+    const legs = sortedStops.map(({ raw: s }, idx) => {
+      const nights = typeof s.nights === "number" && Number.isInteger(s.nights) ? s.nights : 0;
+      const startDay = cursorDay;
+      const endDay = startDay + nights;
+      cursorDay = endDay;
+      const legKey = String(s.stop_key ?? s.stop_id ?? `leg-${idx + 1}`);
+      return {
+        leg_key: legKey,
+        position: idx,
+        city_code: String(s.city_code ?? ""),
+        country_code: String(s.country_code ?? ""),
+        timezone: String(s.timezone ?? "UTC"),
+        start_day: startDay,
+        end_day: endDay,
+        nights,
+        requires_lodging: nights > 0,
+        started: false,
+        estimated_minor: s.estimated_minor ?? null,
+        source_stop_key: legKey,
+      };
+    });
+
+    const rawTransits = Array.isArray(params.routeWire.transits)
+      ? params.routeWire.transits
+      : [];
+    const interLegTransits =
+      rawTransits.length > 0
+        ? rawTransits.map((raw, idx) => {
+            const tr = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+            return {
+              transit_key: String(tr.transit_key ?? tr.transit_id ?? `tr-${idx + 1}`),
+              position: typeof tr.position === "number" ? tr.position : idx,
+              from_leg_key: String(
+                tr.from_stop_key ?? tr.from_stop_id ?? tr.from_leg_key ?? tr.from_leg_id ?? ""
+              ),
+              to_leg_key: String(
+                tr.to_stop_key ?? tr.to_stop_id ?? tr.to_leg_key ?? tr.to_leg_id ?? ""
+              ),
+              status: String(tr.status ?? "UNSPECIFIED"),
+              options: Array.isArray(tr.options) ? tr.options : [],
+              selected_option_id:
+                typeof tr.selected_option_id === "string" ? tr.selected_option_id : null,
+              overnight_kind: String(tr.overnight_kind ?? "NONE"),
+              overnight_nights: typeof tr.overnight_nights === "number" ? tr.overnight_nights : 0,
+              departure_day: null,
+              departure_minute_of_day: null,
+              started: false,
+              estimated_minor: tr.estimated_minor ?? null,
+              estimated_duration_minutes:
+                typeof tr.estimated_duration_minutes === "number"
+                  ? tr.estimated_duration_minutes
+                  : null,
+              included_in_main_ticket: Boolean(tr.included_in_main_ticket),
+            };
+          })
+        : legs.slice(0, -1).map((fromLeg, idx) => {
+            const toLeg = legs[idx + 1]!;
+            return {
+              transit_key: `tr-${fromLeg.leg_key}-${toLeg.leg_key}`,
+              position: idx,
+              from_leg_key: fromLeg.leg_key,
+              to_leg_key: toLeg.leg_key,
+              status: "UNSPECIFIED",
+              options: [],
+              selected_option_id: null,
+              overnight_kind: "NONE",
+              overnight_nights: 0,
+              departure_day: null,
+              departure_minute_of_day: null,
+              started: false,
+              estimated_minor: null,
+              estimated_duration_minutes: null,
+              included_in_main_ticket: false,
+            };
+          });
+
+    const rawDayTrips = Array.isArray(params.routeWire.day_trips)
+      ? params.routeWire.day_trips
+      : [];
+    const dayTrips = rawDayTrips.map((raw, idx) => {
+      const dt = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+      return {
+        day_trip_key: String(dt.day_trip_key ?? dt.day_trip_id ?? `dt-${idx + 1}`),
+        base_leg_key: String(
+          dt.base_stop_key ?? dt.base_stop_id ?? dt.base_leg_key ?? dt.base_leg_id ?? ""
+        ),
+        city_code: String(dt.city_code ?? ""),
+        country_code: String(dt.country_code ?? ""),
+        scheduled_day: null,
+        return_minute_of_day: null,
+        place_ids: [],
+        estimated_minor: dt.estimated_minor ?? null,
+        notes: typeof dt.notes === "string" ? dt.notes : "",
+      };
+    });
+
+    return {
+      id: params.planId,
+      trip_id: params.tripId,
+      scope_id: params.scopeId,
+      source_candidate_route_id: params.sourceRouteId,
+      plan_revision: 1,
+      rule_set_version: ROUTE_RULE_SET_VERSION,
+      total_days:
+        typeof params.routeWire.total_days === "number"
+          ? params.routeWire.total_days
+          : Math.max(1, cursorDay),
+      expected_travelers:
+        typeof params.routeWire.expected_travelers === "number"
+          ? params.routeWire.expected_travelers
+          : 1,
+      time_basis: "RELATIVE_DAY",
+      trip_start_date: null,
+      start_boundary: params.routeWire.start_boundary ?? null,
+      end_boundary: params.routeWire.end_boundary ?? null,
+      legs,
+      inter_leg_transits: interLegTransits,
+      boundary_transits: [],
+      day_trips: dayTrips,
+      bookings: [],
+      schedule_items: [],
+      needs_review: [],
+      wishlist_place_ids: [],
+      materialized_events: [],
+    };
+  }
+
+  private async listPendingOperationsInTx(
+    tx: EncryptedSqliteAdapter
+  ): Promise<PendingOperationRecord[]> {
+    const rows = await tx.getAllAsync<RawPendingRow>(
+      `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations ORDER BY seq ASC`
+    );
+    return rows.map(mapPendingRow);
+  }
+
   private async getEffectiveCandidateRouteWireInTx(
     tx: EncryptedSqliteAdapter,
     routeId: string
@@ -1421,19 +1585,186 @@ export class SyncStore {
       "SELECT scope_id, deleted_at, payload_json FROM server_candidate_routes WHERE id = ?",
       routeId
     );
-    if (!serverRow || serverRow.deleted_at !== null) {
-      return null;
-    }
-    const latestPreimage = await tx.getFirstAsync<{ optimistic_image_json: string }>(
-      "SELECT p.optimistic_image_json FROM local_structure_preimages p " +
+    const pendingOps = await this.listPendingOperationsInTx(tx);
+    const entityOps = pendingOps.filter(
+      (op) => op.entityType === "candidate_route" && op.entityId === routeId
+    );
+    const latestPreimage = await tx.getFirstAsync<{ optimistic_image_json: string; seq: number }>(
+      "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
         "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
         "WHERE p.entity_type = 'candidate_route' AND p.entity_id = ? " +
         "ORDER BY o.seq DESC LIMIT 1",
       routeId
     );
-    const wire =
-      parseJsonRecord(latestPreimage?.optimistic_image_json ?? serverRow.payload_json) ?? {};
-    return { scopeId: serverRow.scope_id, wire };
+
+    if (serverRow && serverRow.deleted_at === null) {
+      const baseWire =
+        parseJsonRecord(latestPreimage?.optimistic_image_json ?? serverRow.payload_json) ?? {};
+      const wire = this.applyPendingCandidateRouteNonStructuralOverlay(
+        baseWire,
+        entityOps,
+        latestPreimage?.seq ?? 0,
+        null,
+        routeId
+      );
+      return { scopeId: serverRow.scope_id, wire };
+    }
+
+    const createOp = entityOps.find(
+      (op) => op.commandType === "route.create" && op.status === "PENDING"
+    );
+    if (!createOp) {
+      return null;
+    }
+    const tripId = extractTripIdFromScopeId(createOp.scopeId) ?? "";
+    const draft = parseJsonRecord(createOp.payloadJson) ?? {};
+    const synthesizedBase: Record<string, unknown> = {
+      id: routeId,
+      trip_id: tripId,
+      scope_id: createOp.scopeId,
+      version: 1,
+      route_revision: 1,
+      is_anchor: Boolean(draft.is_anchor),
+      main_stops: Array.isArray(draft.main_stops) ? draft.main_stops : [],
+      transits: Array.isArray(draft.transits) ? draft.transits : [],
+      day_trips: Array.isArray(draft.day_trips) ? draft.day_trips : [],
+      cost_lines: Array.isArray(draft.cost_lines) ? draft.cost_lines : [],
+      day_budget_contexts: Array.isArray(draft.day_budget_contexts)
+        ? draft.day_budget_contexts
+        : [],
+      ...draft,
+    };
+    const baseWire = latestPreimage
+      ? (parseJsonRecord(latestPreimage.optimistic_image_json) ?? synthesizedBase)
+      : synthesizedBase;
+    const wire = this.applyPendingCandidateRouteNonStructuralOverlay(
+      baseWire,
+      entityOps,
+      latestPreimage?.seq ?? createOp.seq,
+      null,
+      routeId
+    );
+    return { scopeId: createOp.scopeId, wire };
+  }
+
+  private async resolvePendingOfflinePlanInTx(
+    tx: EncryptedSqliteAdapter,
+    filter: { readonly tripId?: string; readonly planId?: string }
+  ): Promise<{
+    readonly planId: string;
+    readonly tripId: string;
+    readonly scopeId: string;
+    readonly originOp: PendingOperationRecord;
+    readonly baseWire: Record<string, unknown>;
+  } | null> {
+    const pendingOps = await this.listPendingOperationsInTx(tx);
+    const activeLifecycleOps = pendingOps.filter(
+      (op) =>
+        op.status === "PENDING" &&
+        (op.commandType === "trip.finalize_route" || op.commandType === "trip.start_known_route")
+    );
+
+    for (let i = activeLifecycleOps.length - 1; i >= 0; i -= 1) {
+      const op = activeLifecycleOps[i]!;
+      const opTripId = extractTripIdFromScopeId(op.scopeId) ?? op.entityId;
+      if (filter.tripId && opTripId !== filter.tripId) {
+        continue;
+      }
+      // If a later pending `trip.return_to_exploring` supersedes this plan creation, skip it.
+      const superseded = pendingOps.some(
+        (later) =>
+          later.seq > op.seq &&
+          later.scopeId === op.scopeId &&
+          later.status === "PENDING" &&
+          later.commandType === "trip.return_to_exploring"
+      );
+      if (superseded) {
+        continue;
+      }
+
+      const payload = parseJsonRecord(op.payloadJson) ?? {};
+      const planId =
+        typeof payload.plan_id === "string" && payload.plan_id.trim().length > 0
+          ? payload.plan_id.trim()
+          : op.operationId;
+      if (filter.planId && planId !== filter.planId) {
+        continue;
+      }
+
+      const sourceRouteId =
+        typeof payload.candidate_route_id === "string" && payload.candidate_route_id.trim().length > 0
+          ? payload.candidate_route_id.trim()
+          : typeof payload.route_id === "string" && payload.route_id.trim().length > 0
+            ? payload.route_id.trim()
+            : null;
+      const resolvedRoute = sourceRouteId
+        ? await this.getEffectiveCandidateRouteWireInTx(tx, sourceRouteId)
+        : null;
+      if (resolvedRoute) {
+        const baseWire = this.buildCanonicalWirePlanFromRoute({
+          planId,
+          tripId: opTripId,
+          scopeId: op.scopeId,
+          sourceRouteId,
+          routeWire: resolvedRoute.wire,
+        });
+        return { planId, tripId: opTripId, scopeId: op.scopeId, originOp: op, baseWire };
+      }
+
+      // Legacy fallback if an older queued start_known_route payload carried inline legs.
+      if (op.commandType === "trip.start_known_route" && Array.isArray(payload.legs)) {
+        let cursorDay = 1;
+        const legs = payload.legs.map((raw, idx) => {
+          const rec = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+          const nights = typeof rec.nights === "number" ? rec.nights : 1;
+          const startDay = typeof rec.start_day === "number" ? rec.start_day : cursorDay;
+          const endDay = typeof rec.end_day === "number" ? rec.end_day : startDay + nights;
+          cursorDay = endDay;
+          return {
+            leg_key: String(rec.leg_key ?? rec.leg_id ?? `leg-${idx + 1}`),
+            position: idx,
+            city_code: String(rec.city_code ?? ""),
+            country_code: String(rec.country_code ?? ""),
+            timezone: String(rec.timezone ?? "UTC"),
+            start_day: startDay,
+            end_day: endDay,
+            nights,
+            requires_lodging: nights > 0,
+            started: false,
+            estimated_minor: rec.estimated_minor ?? null,
+          };
+        });
+        const baseWire: Record<string, unknown> = {
+          id: planId,
+          trip_id: opTripId,
+          scope_id: op.scopeId,
+          plan_revision: 1,
+          rule_set_version: ROUTE_RULE_SET_VERSION,
+          total_days:
+            typeof payload.total_days === "number" ? payload.total_days : Math.max(1, cursorDay),
+          expected_travelers:
+            typeof payload.expected_travelers === "number" ? payload.expected_travelers : 1,
+          time_basis: "RELATIVE_DAY",
+          trip_start_date: null,
+          legs,
+          inter_leg_transits: Array.isArray(payload.inter_leg_transits)
+            ? payload.inter_leg_transits
+            : [],
+          boundary_transits: Array.isArray(payload.boundary_transits)
+            ? payload.boundary_transits
+            : [],
+          day_trips: Array.isArray(payload.day_trips) ? payload.day_trips : [],
+          bookings: [],
+          schedule_items: [],
+          needs_review: [],
+          wishlist_place_ids: [],
+          materialized_events: [],
+        };
+        return { planId, tripId: opTripId, scopeId: op.scopeId, originOp: op, baseWire };
+      }
+    }
+
+    return null;
   }
 
   private async getEffectiveTripPlanWireInTx(
@@ -1449,19 +1780,42 @@ export class SyncStore {
       scope_id: string;
       payload_json: string;
     }>("SELECT trip_id, scope_id, payload_json FROM server_trip_plans WHERE id = ?", planId);
-    if (!serverRow) {
-      return null;
-    }
-    const latestPreimage = await tx.getFirstAsync<{ optimistic_image_json: string }>(
-      "SELECT p.optimistic_image_json FROM local_structure_preimages p " +
+    const latestPreimage = await tx.getFirstAsync<{ optimistic_image_json: string; seq: number }>(
+      "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
         "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
         "WHERE p.entity_type = 'trip_plan' AND p.entity_id = ? " +
         "ORDER BY o.seq DESC LIMIT 1",
       planId
     );
-    const wire =
-      parseJsonRecord(latestPreimage?.optimistic_image_json ?? serverRow.payload_json) ?? {};
-    return { scopeId: serverRow.scope_id, tripId: serverRow.trip_id, wire };
+    const pendingOps = await this.listPendingOperationsInTx(tx);
+    const entityOps = pendingOps.filter(
+      (op) => op.entityType === "trip_plan" && op.entityId === planId
+    );
+
+    if (serverRow) {
+      const baseWire =
+        parseJsonRecord(latestPreimage?.optimistic_image_json ?? serverRow.payload_json) ?? {};
+      const wire = this.applyPendingTripPlanNonStructuralOverlay(
+        baseWire,
+        entityOps,
+        latestPreimage?.seq ?? 0
+      );
+      return { scopeId: serverRow.scope_id, tripId: serverRow.trip_id, wire };
+    }
+
+    const offlineOrigin = await this.resolvePendingOfflinePlanInTx(tx, { planId });
+    if (!offlineOrigin) {
+      return null;
+    }
+    const baseWire = latestPreimage
+      ? (parseJsonRecord(latestPreimage.optimistic_image_json) ?? offlineOrigin.baseWire)
+      : offlineOrigin.baseWire;
+    const wire = this.applyPendingTripPlanNonStructuralOverlay(
+      baseWire,
+      entityOps,
+      latestPreimage?.seq ?? offlineOrigin.originOp.seq
+    );
+    return { scopeId: offlineOrigin.scopeId, tripId: offlineOrigin.tripId, wire };
   }
 
   /**
@@ -1579,7 +1933,20 @@ export class SyncStore {
         "SELECT status FROM server_trips WHERE id = ?",
         effective.tripId
       );
-      const tripState: TripState = tripRow?.status ?? "PLANNING";
+      let tripState: TripState = tripRow?.status ?? "PLANNING";
+      const scopeOps = (await this.listPendingOperationsInTx(tx)).filter(
+        (op) => op.scopeId === effective.scopeId && op.status === "PENDING"
+      );
+      for (const op of scopeOps) {
+        if (
+          op.commandType === "trip.finalize_route" ||
+          op.commandType === "trip.start_known_route"
+        ) {
+          tripState = "PLANNING";
+        } else if (op.commandType === "trip.return_to_exploring") {
+          tripState = "EXPLORING";
+        }
+      }
 
       const evaluation = evaluateOfflineTripPlanStructureChange({
         wirePlan: effective.wire,
@@ -4065,19 +4432,19 @@ export class SyncStore {
       }
       const p = parseJsonRecord(op.payloadJson) ?? {};
       if (op.commandType === "plan.transit.select_option") {
-        const targetId =
-          typeof p.transit_id === "string"
-            ? p.transit_id
-            : typeof p.transit_key === "string"
-              ? p.transit_key
+        const targetKey =
+          typeof p.transit_key === "string"
+            ? p.transit_key
+            : typeof p.transit_id === "string"
+              ? p.transit_id
               : "";
         const transits = Array.isArray(next.inter_leg_transits) ? [...next.inter_leg_transits] : [];
         next = {
           ...next,
           inter_leg_transits: transits.map((raw) => {
             const item = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-            const key = String(item.transit_id ?? item.transit_key ?? "");
-            if (!targetId || key !== targetId) {
+            const key = String(item.transit_key ?? item.transit_id ?? "");
+            if (!targetKey || key !== targetKey) {
               return item;
             }
             const nextOptions = Array.isArray(p.options)
@@ -4099,7 +4466,7 @@ export class SyncStore {
               ...item,
               options: nextOptions,
               selected_option_id: selectedOptionId ?? null,
-              status: "SPECIFIED",
+              status: typeof p.status === "string" ? p.status : "SPECIFIED",
               ...(matchedOpt?.estimated_minor !== undefined
                 ? { estimated_minor: matchedOpt.estimated_minor }
                 : p.estimated_minor !== undefined
@@ -4110,13 +4477,19 @@ export class SyncStore {
                 : {}),
               ...(matchedOpt?.overnight_kind !== undefined
                 ? { overnight_kind: matchedOpt.overnight_kind }
-                : {}),
+                : p.overnight_kind !== undefined
+                  ? { overnight_kind: p.overnight_kind }
+                  : {}),
               ...(matchedOpt?.overnight_nights !== undefined
                 ? { overnight_nights: matchedOpt.overnight_nights }
-                : {}),
+                : p.overnight_nights !== undefined
+                  ? { overnight_nights: p.overnight_nights }
+                  : {}),
               ...(matchedOpt?.included_in_main_ticket !== undefined
                 ? { included_in_main_ticket: matchedOpt.included_in_main_ticket }
-                : {}),
+                : p.included_in_main_ticket !== undefined
+                  ? { included_in_main_ticket: p.included_in_main_ticket }
+                  : {}),
             };
           }),
         };
@@ -4152,6 +4525,52 @@ export class SyncStore {
     entityOps: readonly PendingOperationRecord[]
   ): Record<string, unknown> {
     let next: Record<string, unknown> = { ...baseData };
+    const tripCurrency =
+      typeof next.trip_currency === "string" && next.trip_currency.trim().length === 3
+        ? next.trip_currency.trim().toUpperCase()
+        : "USD";
+
+    const computeConvertedMinor = (p: Record<string, unknown>): string => {
+      if (typeof p.converted_trip_minor === "string" && /^-?\d+$/.test(p.converted_trip_minor)) {
+        return p.converted_trip_minor;
+      }
+      const rawSrc =
+        typeof p.source_amount_minor === "string"
+          ? p.source_amount_minor
+          : typeof p.source_amount_minor === "number" && Number.isInteger(p.source_amount_minor)
+            ? String(p.source_amount_minor)
+            : typeof p.amount_minor === "string"
+              ? p.amount_minor
+              : "0";
+      const srcCcy =
+        typeof p.source_currency === "string" && p.source_currency.trim().length === 3
+          ? p.source_currency.trim().toUpperCase()
+          : tripCurrency;
+      const fx =
+        p.fx_snapshot && typeof p.fx_snapshot === "object"
+          ? (p.fx_snapshot as Record<string, unknown>)
+          : null;
+      const rate = fx && typeof fx.rate === "string" ? fx.rate : srcCcy === tripCurrency ? "1" : null;
+      if (rate !== null && /^-?\d+$/.test(rawSrc)) {
+        try {
+          const rmRaw = String(fx?.rounding_mode ?? "ROUND_HALF_EVEN");
+          const roundingMode: RoundingMode =
+            rmRaw === "ROUND_HALF_UP" || rmRaw === "ROUND_DOWN" ? rmRaw : "ROUND_HALF_EVEN";
+          const snap = createFxSnapshotTs({
+            snapshotId: String(fx?.snapshot_key ?? fx?.id ?? "fx-local"),
+            baseCurrency: srcCcy,
+            quoteCurrency: tripCurrency,
+            rate,
+            roundingMode,
+          });
+          return convertMoneyTs(createMoneyTs(BigInt(rawSrc), srcCcy), snap).converted.amountMinor.toString();
+        } catch {
+          return rawSrc;
+        }
+      }
+      return rawSrc;
+    };
+
     for (const op of entityOps) {
       if (op.status !== "PENDING") {
         continue;
@@ -4159,46 +4578,76 @@ export class SyncStore {
       const p = parseJsonRecord(op.payloadJson) ?? {};
       if (op.commandType === "budget.confirm_initial_baseline") {
         const targetMinor =
-          typeof p.initial_target_budget_minor === "string"
-            ? p.initial_target_budget_minor
-            : typeof p.target_budget_minor === "string"
-              ? p.target_budget_minor
-              : typeof next.current_forecast_minor === "string"
-                ? next.current_forecast_minor
-                : "0";
+          typeof p.target_amount_minor === "string"
+            ? p.target_amount_minor
+            : typeof p.target_amount_minor === "number" && Number.isInteger(p.target_amount_minor)
+              ? String(p.target_amount_minor)
+              : typeof p.initial_target_budget_minor === "string"
+                ? p.initial_target_budget_minor
+                : typeof p.target_budget_minor === "string"
+                  ? p.target_budget_minor
+                  : typeof next.current_forecast_total_minor === "string"
+                    ? next.current_forecast_total_minor
+                    : typeof next.current_forecast_minor === "string"
+                      ? next.current_forecast_minor
+                      : "0";
         next = {
           ...next,
           initial_target_budget_status: "SET",
           initial_target_budget_minor: targetMinor,
         };
       } else if (op.commandType === "budget.estimate.upsert") {
-        const targetId =
-          typeof p.estimate_id === "string"
-            ? p.estimate_id
-            : typeof p.item_key === "string"
-              ? p.item_key
-              : "";
-        const items = Array.isArray(next.estimate_items)
-          ? [...next.estimate_items]
-          : Array.isArray(next.estimates)
-            ? [...next.estimates]
+        const targetKey =
+          typeof p.estimate_key === "string"
+            ? p.estimate_key
+            : typeof p.estimate_id === "string"
+              ? p.estimate_id
+              : typeof p.item_key === "string"
+                ? p.item_key
+                : "";
+        const items = Array.isArray(next.estimates)
+          ? [...next.estimates]
+          : Array.isArray(next.estimate_items)
+            ? [...next.estimate_items]
             : [];
+        const convertedMinor = computeConvertedMinor(p);
+        const normalizedEntry: Record<string, unknown> = {
+          ...p,
+          estimate_key: targetKey,
+          converted_trip_minor: convertedMinor,
+          is_active: p.is_active ?? true,
+          included_in_main_ticket: Boolean(p.included_in_main_ticket),
+        };
         let matched = false;
         const updated = items.map((raw) => {
           const item = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-          const key = String(item.estimate_id ?? item.item_key ?? "");
-          if (targetId && key === targetId) {
+          const key = String(item.estimate_key ?? item.estimate_id ?? item.item_key ?? "");
+          if (targetKey && key === targetKey) {
             matched = true;
-            return { ...item, ...p };
+            return { ...item, ...normalizedEntry };
           }
           return item;
         });
-        if (!matched && targetId) {
-          updated.push({ ...p, is_active: p.is_active ?? true });
+        if (!matched && targetKey) {
+          updated.push(normalizedEntry);
+        }
+        let forecastSum = 0n;
+        for (const rawItem of updated) {
+          const rec = (rawItem && typeof rawItem === "object" ? rawItem : {}) as Record<string, unknown>;
+          if (rec.is_active === false || rec.included_in_main_ticket === true) {
+            continue;
+          }
+          const minorStr = String(
+            rec.converted_trip_minor ?? rec.source_amount_minor ?? rec.amount_minor ?? "0"
+          );
+          if (/^-?\d+$/.test(minorStr)) {
+            forecastSum += BigInt(minorStr);
+          }
         }
         next = {
           ...next,
-          estimate_items: updated,
+          estimates: updated,
+          current_forecast_total_minor: forecastSum.toString(),
           forecast_revision:
             typeof next.forecast_revision === "number" ? next.forecast_revision + 1 : 2,
         };
@@ -4218,7 +4667,8 @@ export class SyncStore {
       }
       const p = parseJsonRecord(op.payloadJson) ?? {};
       if (op.commandType === "wishlist.upsert") {
-        next = { ...next, ...p };
+        const { place_snapshot: _ignoredSnapshot, ...rest } = p;
+        next = { ...next, ...rest };
       } else if (op.commandType === "wishlist.override_hours") {
         next = {
           ...next,
@@ -4321,8 +4771,18 @@ export class SyncStore {
         if (hasCleanPendingDelete) {
           continue;
         }
+        const latestPreimage = await this.db.getFirstAsync<{
+          optimistic_image_json: string;
+          seq: number;
+        }>(
+          "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
+            "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
+            "WHERE p.entity_type = 'candidate_route' AND p.entity_id = ? " +
+            "ORDER BY o.seq DESC LIMIT 1",
+          op.entityId
+        );
         const draft = parseJsonRecord(op.payloadJson) ?? {};
-        const baseData: Record<string, unknown> = {
+        const synthesizedBase: Record<string, unknown> = {
           id: op.entityId,
           trip_id: tripId,
           scope_id: scopeId,
@@ -4338,10 +4798,13 @@ export class SyncStore {
             : [],
           ...draft,
         };
+        const baseData = latestPreimage
+          ? (parseJsonRecord(latestPreimage.optimistic_image_json) ?? synthesizedBase)
+          : synthesizedBase;
         const data = this.applyPendingCandidateRouteNonStructuralOverlay(
           baseData,
           entityOps,
-          op.seq,
+          latestPreimage?.seq ?? op.seq,
           scopeAnchorRouteId,
           op.entityId
         );
@@ -4349,9 +4812,11 @@ export class SyncStore {
           id: op.entityId,
           scopeId,
           entityType: "candidate_route",
-          version: 0,
+          version: latestPreimage
+            ? (readEntityVersionFromSnapshot("candidate_route", data) ?? 0)
+            : 0,
           data,
-          hasOptimisticStructuralOverlay: false,
+          hasOptimisticStructuralOverlay: latestPreimage !== null,
           ...badge,
         });
       }
@@ -4411,9 +4876,19 @@ export class SyncStore {
           scopeAnchorRouteId = op.entityId;
         }
       }
+      const latestPreimage = await this.db.getFirstAsync<{
+        optimistic_image_json: string;
+        seq: number;
+      }>(
+        "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
+          "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
+          "WHERE p.entity_type = 'candidate_route' AND p.entity_id = ? " +
+          "ORDER BY o.seq DESC LIMIT 1",
+        routeId
+      );
       const tripId = extractTripIdFromScopeId(createOp.scopeId) ?? "";
       const draft = parseJsonRecord(createOp.payloadJson) ?? {};
-      const baseData: Record<string, unknown> = {
+      const synthesizedBase: Record<string, unknown> = {
         id: routeId,
         trip_id: tripId,
         scope_id: createOp.scopeId,
@@ -4429,10 +4904,13 @@ export class SyncStore {
           : [],
         ...draft,
       };
+      const baseData = latestPreimage
+        ? (parseJsonRecord(latestPreimage.optimistic_image_json) ?? synthesizedBase)
+        : synthesizedBase;
       const data = this.applyPendingCandidateRouteNonStructuralOverlay(
         baseData,
         entityOps,
-        createOp.seq,
+        latestPreimage?.seq ?? createOp.seq,
         scopeAnchorRouteId,
         routeId
       );
@@ -4440,9 +4918,11 @@ export class SyncStore {
         id: routeId,
         scopeId: createOp.scopeId,
         entityType: "candidate_route",
-        version: 0,
+        version: latestPreimage
+          ? (readEntityVersionFromSnapshot("candidate_route", data) ?? 0)
+          : 0,
         data,
-        hasOptimisticStructuralOverlay: false,
+        hasOptimisticStructuralOverlay: latestPreimage !== null,
         ...badge,
       };
     }
@@ -4514,139 +4994,44 @@ export class SyncStore {
     }
 
     // Synthesize local-first TripPlan overlay when `trip.start_known_route` or `trip.finalize_route`
-    // was queued while offline and has not yet been acknowledged by the server.
-    const pendingOps = await this.listAllPendingOperations();
-    const scopeOps = pendingOps.filter(
-      (op) => op.scopeId === scopeId && op.status === "PENDING"
+    // was queued while offline and has not yet been acknowledged by the server, preserving the
+    // exact minted UUID `plan_id` and overlaying any queued offline structural/non-structural edits.
+    const offlineOrigin = await this.resolvePendingOfflinePlanInTx(this.db, { tripId });
+    if (!offlineOrigin) {
+      return null;
+    }
+    const [pendingOps, latestPreimage] = await Promise.all([
+      this.listAllPendingOperations(),
+      this.db.getFirstAsync<{ optimistic_image_json: string; seq: number }>(
+        "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
+          "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
+          "WHERE p.entity_type = 'trip_plan' AND p.entity_id = ? " +
+          "ORDER BY o.seq DESC LIMIT 1",
+        offlineOrigin.planId
+      ),
+    ]);
+    const planOps = pendingOps.filter(
+      (op) =>
+        (op.entityType === "trip_plan" && op.entityId === offlineOrigin.planId) ||
+        op.operationId === offlineOrigin.originOp.operationId
     );
-    const knownRouteOp = [...scopeOps]
-      .reverse()
-      .find((op) => op.commandType === "trip.start_known_route");
-    if (knownRouteOp) {
-      const p = parseJsonRecord(knownRouteOp.payloadJson) ?? {};
-      const rawLegs = Array.isArray(p.legs) ? p.legs : [];
-      const planId = typeof p.plan_id === "string" ? p.plan_id : knownRouteOp.entityId;
-      let cursorDay = 1;
-      const legs = rawLegs.map((raw, idx) => {
-        const rec = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-        const nights = typeof rec.nights === "number" ? rec.nights : 1;
-        const startDay = typeof rec.start_day === "number" ? rec.start_day : cursorDay;
-        const endDay = typeof rec.end_day === "number" ? rec.end_day : startDay + nights;
-        cursorDay = endDay;
-        return {
-          leg_id: String(rec.leg_id ?? `leg-${idx + 1}`),
-          city_code: String(rec.city_code ?? ""),
-          country_code: String(rec.country_code ?? ""),
-          timezone: String(rec.timezone ?? "UTC"),
-          start_day: startDay,
-          end_day: endDay,
-          nights,
-          estimated_minor: rec.estimated_minor ?? null,
-        };
-      });
-      const baseData: Record<string, unknown> = {
-        id: planId,
-        plan_id: planId,
-        trip_id: tripId,
-        scope_id: scopeId,
-        plan_revision: 0,
-        rule_set_version: ROUTE_RULE_SET_VERSION,
-        total_days: typeof p.total_days === "number" ? p.total_days : Math.max(1, cursorDay),
-        expected_travelers:
-          typeof p.expected_travelers === "number" ? p.expected_travelers : 1,
-        time_basis: "RELATIVE_DAY",
-        legs,
-        inter_leg_transits: Array.isArray(p.inter_leg_transits) ? p.inter_leg_transits : [],
-        boundary_transits: Array.isArray(p.boundary_transits) ? p.boundary_transits : [],
-        day_trips: Array.isArray(p.day_trips) ? p.day_trips : [],
-        needs_review_entries: [],
-      };
-      const planOps = pendingOps.filter(
-        (op) =>
-          (op.entityType === "trip_plan" && op.entityId === planId) ||
-          op.operationId === knownRouteOp.operationId
-      );
-      const data = this.applyPendingTripPlanNonStructuralOverlay(baseData, planOps, knownRouteOp.seq);
-      return {
-        id: planId,
-        scopeId,
-        entityType: "trip_plan",
-        version: 0,
-        data,
-        hasOptimisticStructuralOverlay: false,
-        ...computeEntitySyncBadge(planOps),
-      };
-    }
-
-    const finalizeOp = [...scopeOps]
-      .reverse()
-      .find((op) => op.commandType === "trip.finalize_route");
-    if (finalizeOp) {
-      const p = parseJsonRecord(finalizeOp.payloadJson) ?? {};
-      const sourceRouteId =
-        typeof p.candidate_route_id === "string"
-          ? p.candidate_route_id
-          : typeof p.route_id === "string"
-            ? p.route_id
-            : null;
-      const route = sourceRouteId ? await this.getCandidateRoute(sourceRouteId) : null;
-      if (route) {
-        const rawStops = Array.isArray(route.data.main_stops) ? route.data.main_stops : [];
-        let cursorDay = 1;
-        const legs = rawStops.map((raw, idx) => {
-          const s = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-          const nights = typeof s.nights === "number" ? s.nights : 0;
-          const startDay = cursorDay;
-          const endDay = startDay + nights;
-          cursorDay = endDay;
-          return {
-            leg_id: String(s.stop_key ?? s.stop_id ?? `leg-${idx + 1}`),
-            city_code: String(s.city_code ?? ""),
-            country_code: String(s.country_code ?? ""),
-            timezone: String(s.timezone ?? "UTC"),
-            start_day: startDay,
-            end_day: endDay,
-            nights,
-            estimated_minor: s.estimated_minor ?? null,
-          };
-        });
-        const planId = `offline-plan-${tripId}`;
-        const baseData: Record<string, unknown> = {
-          id: planId,
-          plan_id: planId,
-          trip_id: tripId,
-          scope_id: scopeId,
-          source_candidate_route_id: sourceRouteId,
-          plan_revision: 0,
-          rule_set_version: ROUTE_RULE_SET_VERSION,
-          total_days:
-            typeof route.data.total_days === "number"
-              ? route.data.total_days
-              : Math.max(1, cursorDay),
-          expected_travelers:
-            typeof route.data.expected_travelers === "number"
-              ? route.data.expected_travelers
-              : 1,
-          time_basis: "RELATIVE_DAY",
-          legs,
-          inter_leg_transits: Array.isArray(route.data.transits) ? route.data.transits : [],
-          boundary_transits: [],
-          day_trips: Array.isArray(route.data.day_trips) ? route.data.day_trips : [],
-          needs_review_entries: [],
-        };
-        return {
-          id: planId,
-          scopeId,
-          entityType: "trip_plan",
-          version: 0,
-          data: baseData,
-          hasOptimisticStructuralOverlay: false,
-          ...computeEntitySyncBadge([finalizeOp]),
-        };
-      }
-    }
-
-    return null;
+    const baseData = latestPreimage
+      ? (parseJsonRecord(latestPreimage.optimistic_image_json) ?? offlineOrigin.baseWire)
+      : offlineOrigin.baseWire;
+    const data = this.applyPendingTripPlanNonStructuralOverlay(
+      baseData,
+      planOps,
+      latestPreimage?.seq ?? offlineOrigin.originOp.seq
+    );
+    return {
+      id: offlineOrigin.planId,
+      scopeId,
+      entityType: "trip_plan",
+      version: readEntityVersionFromSnapshot("trip_plan", data) ?? 1,
+      data,
+      hasOptimisticStructuralOverlay: latestPreimage !== null,
+      ...computeEntitySyncBadge(planOps),
+    };
   }
 
   async getTripPlan(planId: string): Promise<VisibleEntityOverlay | null> {
@@ -4660,7 +5045,42 @@ export class SyncStore {
       planId
     );
     if (!row) {
-      return null;
+      const offlineOrigin = await this.resolvePendingOfflinePlanInTx(this.db, { planId });
+      if (!offlineOrigin || !(await this.isScopeAccessible(offlineOrigin.scopeId))) {
+        return null;
+      }
+      const [pendingOps, latestPreimage] = await Promise.all([
+        this.listAllPendingOperations(),
+        this.db.getFirstAsync<{ optimistic_image_json: string; seq: number }>(
+          "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
+            "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
+            "WHERE p.entity_type = 'trip_plan' AND p.entity_id = ? " +
+            "ORDER BY o.seq DESC LIMIT 1",
+          planId
+        ),
+      ]);
+      const planOps = pendingOps.filter(
+        (op) =>
+          (op.entityType === "trip_plan" && op.entityId === planId) ||
+          op.operationId === offlineOrigin.originOp.operationId
+      );
+      const baseData = latestPreimage
+        ? (parseJsonRecord(latestPreimage.optimistic_image_json) ?? offlineOrigin.baseWire)
+        : offlineOrigin.baseWire;
+      const data = this.applyPendingTripPlanNonStructuralOverlay(
+        baseData,
+        planOps,
+        latestPreimage?.seq ?? offlineOrigin.originOp.seq
+      );
+      return {
+        id: planId,
+        scopeId: offlineOrigin.scopeId,
+        entityType: "trip_plan",
+        version: readEntityVersionFromSnapshot("trip_plan", data) ?? 1,
+        data,
+        hasOptimisticStructuralOverlay: latestPreimage !== null,
+        ...computeEntitySyncBadge(planOps),
+      };
     }
     if (!(await this.isScopeAccessible(row.scope_id))) {
       return null;
@@ -4701,7 +5121,7 @@ export class SyncStore {
     if (!(await this.isScopeAccessible(scopeId))) {
       return null;
     }
-    const [row, pendingOps] = await Promise.all([
+    const [row, pendingOps, tripRow] = await Promise.all([
       this.db.getFirstAsync<{
         id: string;
         scope_id: string;
@@ -4712,39 +5132,59 @@ export class SyncStore {
         tripId
       ),
       this.listAllPendingOperations(),
+      this.db.getFirstAsync<{ base_currency: string }>(
+        "SELECT base_currency FROM server_trips WHERE id = ?",
+        tripId
+      ),
     ]);
     if (!row) {
       const scopeOps = pendingOps.filter(
         (op) => op.scopeId === scopeId && op.status === "PENDING"
       );
-      const knownRouteOp = [...scopeOps]
+      const originOp = [...scopeOps]
         .reverse()
-        .find((op) => op.commandType === "trip.start_known_route");
-      if (!knownRouteOp) {
+        .find(
+          (op) =>
+            op.commandType === "trip.start_known_route" || op.commandType === "trip.finalize_route"
+        );
+      if (!originOp) {
         return null;
       }
-      const budgetId = `offline-budget-${tripId}`;
+      const superseded = scopeOps.some(
+        (later) => later.seq > originOp.seq && later.commandType === "trip.return_to_exploring"
+      );
+      if (superseded) {
+        return null;
+      }
+      const p = parseJsonRecord(originOp.payloadJson) ?? {};
+      const budgetId =
+        typeof p.budget_id === "string" && p.budget_id.trim().length > 0
+          ? p.budget_id.trim()
+          : originOp.operationId;
       const budgetOps = pendingOps.filter(
         (op) =>
-          (op.entityType === "trip_budget" && op.scopeId === scopeId) ||
-          op.operationId === knownRouteOp.operationId
+          (op.entityType === "trip_budget" && (op.entityId === budgetId || op.scopeId === scopeId)) ||
+          op.operationId === originOp.operationId
       );
+      const isFinalize = originOp.commandType === "trip.finalize_route";
       const baseData: Record<string, unknown> = {
         id: budgetId,
         trip_id: tripId,
         scope_id: scopeId,
-        initial_target_budget_status: "UNSET",
-        initial_target_budget_minor: null,
+        trip_currency: tripRow?.base_currency ?? "USD",
+        initial_target_budget_status: isFinalize ? "SET" : "UNSET",
+        initial_target_budget_minor: isFinalize ? "0" : null,
         forecast_revision: 1,
-        actual_spending_minor: "0",
-        estimate_items: [],
+        current_forecast_total_minor: "0",
+        actual_spending_total_minor: "0",
+        estimates: [],
       };
       const data = this.applyPendingBudgetOverlay(baseData, budgetOps);
       return {
         id: budgetId,
         scopeId,
         entityType: "trip_budget",
-        version: 0,
+        version: 1,
         data,
         hasOptimisticStructuralOverlay: false,
         ...computeEntitySyncBadge(budgetOps),
@@ -4817,6 +5257,37 @@ export class SyncStore {
           ...computeEntitySyncBadge(entityOps),
         });
       }
+    }
+
+    // Also project provider place snapshots queued atomically inside `wishlist.upsert`
+    for (const op of pendingOps) {
+      if (op.entityType !== "wishlist_item" || op.commandType !== "wishlist.upsert") {
+        continue;
+      }
+      const draft = parseJsonRecord(op.payloadJson) ?? {};
+      const placeId = typeof draft.place_id === "string" ? draft.place_id : "";
+      const snap =
+        draft.place_snapshot && typeof draft.place_snapshot === "object"
+          ? (draft.place_snapshot as Record<string, unknown>)
+          : null;
+      if (!placeId || !snap || seenIds.has(placeId)) {
+        continue;
+      }
+      seenIds.add(placeId);
+      const sourceType = String(snap.source_type ?? "MANUAL_USER");
+      results.push({
+        id: placeId,
+        scopeId: null,
+        entityType: "place",
+        version: 0,
+        data: {
+          id: placeId,
+          ...snap,
+          is_verified: sourceType !== "MANUAL_USER",
+        },
+        hasOptimisticStructuralOverlay: false,
+        ...computeEntitySyncBadge([op]),
+      });
     }
     return results;
   }

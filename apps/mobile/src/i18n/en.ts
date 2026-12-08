@@ -387,6 +387,10 @@ export const en = {
     boundaryTransitsTitle: "Start & end boundary transits",
     dayTripsSectionTitle: "Attached day-trips",
     dayTripsEmpty: "No day-trips scheduled on this plan yet.",
+    addDayTripButton: "Add day-trip (preview)",
+    scheduleDayTripButton: "Schedule day-trip (preview)",
+    dayTripBaseLegLabel: "Base leg",
+    dayTripScheduleDayLabel: "Schedule day (optional)",
     promoteDayTripButton: "Promote to leg (preview)",
     removeDayTripButton: "Remove day-trip (preview)",
     budgetSectionTitle: "Three-View Budget",
@@ -406,7 +410,10 @@ export const en = {
     materializeSectionTitle: "Calendar date setup",
     materializeDateLabel: "Trip start date (YYYY-MM-DD)",
     materializePreviewButton: "Preview calendar dates",
+    materializeRepreviewButton: "Re-preview with choices",
     materializeApplyButton: "Apply calendar dates",
+    materializeDstTitle: "DST local time choices needed",
+    materializeHbConflictsTitle: "HardBooking placement conflicts",
     materializeOfflineNote:
       "Connect to the internet to preview authoritative DST calendar dates.",
     previewHeading: "Review Structural Impact",
@@ -440,6 +447,9 @@ export const en = {
     transitOfflineFallbackTitle: "Offline Haversine estimate",
     transitOfflineFallbackBody:
       "Online routing is unavailable. Showing deterministic HAVERSINE_OFFLINE distance and duration.",
+    transitCoordsUnavailableTitle: "Endpoint coordinates missing",
+    transitCoordsUnavailableBody:
+      "Add a place with coordinates in both leg cities to estimate live or offline travel duration.",
     transitSelectOptionButton: "Select this option",
     transitSelectedBadge: "[SELECTED] Selected",
     transitWaypointsLabel: "Waypoints",

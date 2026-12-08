@@ -43,6 +43,7 @@ export function RouteCompareScreen({
     trips,
     isOffline,
     localDataRevision,
+    mintUuidV4,
     loadTripCandidateRoutes,
     queueR11CommandLocalFirst,
   } = useAppRuntime();
@@ -55,21 +56,27 @@ export function RouteCompareScreen({
   const [finalizingId, setFinalizingId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const hasLoadedRef = React.useRef(false);
+
   useEffect(() => {
     if (sessionPhase === "CHECKING") {
       return;
     }
     let cancelled = false;
-    setLoading(true);
+    if (!hasLoadedRef.current) {
+      setLoading(true);
+    }
     void loadTripCandidateRoutes(tripId)
       .then((items) => {
         if (!cancelled) {
+          hasLoadedRef.current = true;
           setRoutes(items);
           setLoading(false);
         }
       })
       .catch((error: unknown) => {
         if (!cancelled) {
+          hasLoadedRef.current = true;
           setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
           setLoading(false);
         }
@@ -91,6 +98,8 @@ export function RouteCompareScreen({
     setErrorMessage(null);
     setFinalizingId(routeId);
     try {
+      const planId = await mintUuidV4();
+      const budgetId = await mintUuidV4();
       await queueR11CommandLocalFirst({
         commandType: "trip.finalize_route",
         entityType: "trip",
@@ -98,6 +107,8 @@ export function RouteCompareScreen({
         tripId,
         payload: {
           candidate_route_id: routeId,
+          plan_id: planId,
+          budget_id: budgetId,
         },
       });
       onFinalized?.();

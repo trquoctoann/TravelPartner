@@ -48,6 +48,7 @@ export function ExploreRoutesScreen({
     conflicts,
     isOffline,
     localDataRevision,
+    mintUuidV4,
     loadTripCandidateRoutes,
     queueR11CommandLocalFirst,
   } = useAppRuntime();
@@ -83,22 +84,28 @@ export function ExploreRoutesScreen({
   const [knownNights, setKnownNights] = useState("4");
   const [startingKnown, setStartingKnown] = useState(false);
 
+  const hasLoadedRef = React.useRef(false);
+
   useEffect(() => {
     if (sessionPhase === "CHECKING") {
       return;
     }
     let cancelled = false;
-    setLoading(true);
+    if (!hasLoadedRef.current) {
+      setLoading(true);
+    }
     setLoadError(null);
     void loadTripCandidateRoutes(tripId)
       .then((items) => {
         if (!cancelled) {
+          hasLoadedRef.current = true;
           setRoutes(items);
           setLoading(false);
         }
       })
       .catch((error: unknown) => {
         if (!cancelled) {
+          hasLoadedRef.current = true;
           setLoadError(error instanceof Error ? error.message : t("shell.errorTitle"));
           setLoading(false);
         }
@@ -151,12 +158,12 @@ export function ExploreRoutesScreen({
           main_stops: [
             {
               stop_key: "stop-1",
-              position: 0,
               city_code: cityCode,
               country_code: countryCode,
               timezone: tz,
               nights,
               estimated_minor: null,
+              overlap_lodging_minor: "0",
               notes: "",
             },
           ],
@@ -188,28 +195,48 @@ export function ExploreRoutesScreen({
 
     setStartingKnown(true);
     try {
+      const candidateRouteId = await mintUuidV4();
+      const planId = await mintUuidV4();
+      const budgetId = await mintUuidV4();
+      await queueR11CommandLocalFirst({
+        commandType: "route.create",
+        entityType: "candidate_route",
+        entityId: candidateRouteId,
+        tripId,
+        baseVersion: 0,
+        skipAutoSync: true,
+        payload: {
+          trip_id: tripId,
+          title: `Known route: ${cityCode}`,
+          is_anchor: routes.length === 0,
+          total_days: nights + 1,
+          expected_travelers: trip?.expectedTravelers ?? 1,
+          main_stops: [
+            {
+              stop_key: "stop-1",
+              city_code: cityCode,
+              country_code: countryCode,
+              timezone: tz,
+              nights,
+              estimated_minor: null,
+              overlap_lodging_minor: "0",
+              notes: "",
+            },
+          ],
+          transits: [],
+          day_trips: [],
+          cost_lines: [],
+        },
+      });
       await queueR11CommandLocalFirst({
         commandType: "trip.start_known_route",
         entityType: "trip",
         entityId: tripId,
         tripId,
         payload: {
-          total_days: nights + 1,
-          expected_travelers: trip?.expectedTravelers ?? 1,
-          legs: [
-            {
-              leg_id: "leg-1",
-              city_code: cityCode,
-              country_code: countryCode,
-              timezone: tz,
-              nights,
-              start_day: 1,
-              end_day: nights + 1,
-            },
-          ],
-          inter_leg_transits: [],
-          boundary_transits: [],
-          day_trips: [],
+          candidate_route_id: candidateRouteId,
+          plan_id: planId,
+          budget_id: budgetId,
         },
       });
       setShowKnownForm(false);
@@ -229,7 +256,7 @@ export function ExploreRoutesScreen({
         entityType: "candidate_route",
         entityId: routeId,
         tripId,
-        payload: { route_id: routeId },
+        payload: {},
       });
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
@@ -244,7 +271,7 @@ export function ExploreRoutesScreen({
         entityType: "candidate_route",
         entityId: routeId,
         tripId,
-        payload: { route_id: routeId },
+        payload: {},
       });
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));

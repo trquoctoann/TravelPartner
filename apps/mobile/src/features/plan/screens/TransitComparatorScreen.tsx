@@ -9,6 +9,10 @@ import {
   safeFormatMinor,
   StatusChip,
 } from "@/features/r1_1/shared";
+import {
+  normalizeTripPlanWire,
+  resolveTransitEndpointCoordinates,
+} from "@/features/r1_1/wireNormalizers";
 import type { VisibleEntityOverlay } from "@/platform/sync/syncStore";
 import {
   ActionButton,
@@ -34,13 +38,6 @@ interface DurationEstimateView {
   readonly attributionText: string;
   readonly isFallback: boolean;
 }
-
-const DEFAULT_ESTIMATE_COORDS = {
-  originLat: 35.6812,
-  originLon: 139.7671,
-  destLat: 34.9858,
-  destLon: 135.7588,
-};
 
 function normalizeRoutingMode(
   raw: string
@@ -74,6 +71,7 @@ export function TransitComparatorScreen({
     isOffline,
     localDataRevision,
     loadTripPlan,
+    loadLocalPlaces,
     queueR11CommandLocalFirst,
     estimateTransitDurationOnline,
   } = useAppRuntime();
@@ -82,6 +80,7 @@ export function TransitComparatorScreen({
   const tripCurrency = trip?.baseCurrency ?? "USD";
 
   const [plan, setPlan] = useState<VisibleEntityOverlay | null>(null);
+  const [places, setPlaces] = useState<readonly VisibleEntityOverlay[]>([]);
   const [loading, setLoading] = useState(true);
   const [estimatingOptionId, setEstimatingOptionId] = useState<string | null>(null);
   const [estimatesByOption, setEstimatesByOption] = useState<
@@ -90,21 +89,28 @@ export function TransitComparatorScreen({
   const [selectingOptionId, setSelectingOptionId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const hasLoadedRef = React.useRef(false);
+
   useEffect(() => {
     if (sessionPhase === "CHECKING") {
       return;
     }
     let cancelled = false;
-    setLoading(true);
-    void loadTripPlan(tripId)
-      .then((loaded) => {
+    if (!hasLoadedRef.current) {
+      setLoading(true);
+    }
+    void Promise.all([loadTripPlan(tripId), loadLocalPlaces()])
+      .then(([loadedPlan, loadedPlaces]) => {
         if (!cancelled) {
-          setPlan(loaded);
+          hasLoadedRef.current = true;
+          setPlan(loadedPlan);
+          setPlaces(loadedPlaces);
           setLoading(false);
         }
       })
       .catch((error: unknown) => {
         if (!cancelled) {
+          hasLoadedRef.current = true;
           setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
           setLoading(false);
         }
@@ -112,7 +118,7 @@ export function TransitComparatorScreen({
     return () => {
       cancelled = true;
     };
-  }, [loadTripPlan, localDataRevision, sessionPhase, t, tripId]);
+  }, [loadLocalPlaces, loadTripPlan, localDataRevision, sessionPhase, t, tripId]);
 
   if (loading) {
     return (
@@ -126,15 +132,11 @@ export function TransitComparatorScreen({
     );
   }
 
-  const rawTransits = (
-    plan && Array.isArray(plan.data.inter_leg_transits) ? plan.data.inter_leg_transits : []
-  ) as Record<string, unknown>[];
+  const normalizedPlan = plan ? normalizeTripPlanWire(plan.data) : null;
   const transit =
-    rawTransits.find(
-      (item) => String(item.transit_id ?? item.transit_key ?? "") === transitId
-    ) ?? null;
+    normalizedPlan?.interLegTransits.find((item) => item.transitKey === transitId) ?? null;
 
-  if (!plan || !transit) {
+  if (!plan || !normalizedPlan || !transit) {
     return (
       <AdaptiveScreenContainer testID="transit-comparator-not-found-screen">
         <StateBanner
@@ -149,14 +151,18 @@ export function TransitComparatorScreen({
     );
   }
 
-  const options = (Array.isArray(transit.options) ? transit.options : []) as Record<
-    string,
-    unknown
-  >[];
-  const selectedOptionId =
-    typeof transit.selected_option_id === "string" ? transit.selected_option_id : null;
+  const fromLeg = normalizedPlan.legs.find((l) => l.legKey === transit.fromLegKey) ?? null;
+  const toLeg = normalizedPlan.legs.find((l) => l.legKey === transit.toLegKey) ?? null;
+  const endpointCoords = resolveTransitEndpointCoordinates({ fromLeg, toLeg, places });
+
+  const options = transit.options;
+  const selectedOptionId = transit.selectedOptionId;
 
   const handleEstimateOption = async (opt: Record<string, unknown>): Promise<void> => {
+    if (!endpointCoords) {
+      setErrorMessage(t("plan.transitCoordsUnavailableBody"));
+      return;
+    }
     const optId = String(opt.option_id ?? "");
     const mode = normalizeRoutingMode(String(opt.mode ?? "TRAIN"));
     setErrorMessage(null);
@@ -164,10 +170,10 @@ export function TransitComparatorScreen({
     try {
       if (!isOffline) {
         const outcome = await estimateTransitDurationOnline({
-          origin_latitude: DEFAULT_ESTIMATE_COORDS.originLat,
-          origin_longitude: DEFAULT_ESTIMATE_COORDS.originLon,
-          destination_latitude: DEFAULT_ESTIMATE_COORDS.destLat,
-          destination_longitude: DEFAULT_ESTIMATE_COORDS.destLon,
+          origin_latitude: endpointCoords.originLat,
+          origin_longitude: endpointCoords.originLon,
+          destination_latitude: endpointCoords.destLat,
+          destination_longitude: endpointCoords.destLon,
           mode,
           allow_offline_fallback: true,
         });
@@ -185,9 +191,12 @@ export function TransitComparatorScreen({
           return;
         }
       }
-      // Graceful offline or provider-degraded fallback
+      // Graceful offline or provider-degraded fallback using actual resolved endpoint coordinates
       const fallback = estimateHaversineOffline({
-        ...DEFAULT_ESTIMATE_COORDS,
+        originLat: endpointCoords.originLat,
+        originLon: endpointCoords.originLon,
+        destLat: endpointCoords.destLat,
+        destLon: endpointCoords.destLon,
         mode,
       });
       setEstimatesByOption((prev) => ({
@@ -202,7 +211,10 @@ export function TransitComparatorScreen({
       }));
     } catch {
       const fallback = estimateHaversineOffline({
-        ...DEFAULT_ESTIMATE_COORDS,
+        originLat: endpointCoords.originLat,
+        originLon: endpointCoords.originLon,
+        destLat: endpointCoords.destLat,
+        destLon: endpointCoords.destLon,
         mode,
       });
       setEstimatesByOption((prev) => ({
@@ -244,13 +256,17 @@ export function TransitComparatorScreen({
         entityId: plan.id,
         tripId,
         payload: {
-          transit_id: transitId,
+          transit_key: transit.transitKey,
+          status: "SPECIFIED",
           selected_option_id: optId,
           options,
           estimated_minor: opt.estimated_minor ?? null,
           estimated_duration_minutes: estimate
             ? estimate.durationMinutes + buffer
             : segDuration + buffer,
+          overnight_kind: String(opt.overnight_kind ?? "NONE"),
+          overnight_nights: typeof opt.overnight_nights === "number" ? opt.overnight_nights : 0,
+          included_in_main_ticket: Boolean(opt.included_in_main_ticket),
         },
       });
       onSelected?.();
@@ -262,6 +278,8 @@ export function TransitComparatorScreen({
   };
 
   const anyFallback = Object.values(estimatesByOption).some((e) => e.isFallback);
+  const fromDisplay = fromLeg ? `${fromLeg.cityCode} (${transit.fromLegKey})` : transit.fromLegKey;
+  const toDisplay = toLeg ? `${toLeg.cityCode} (${transit.toLegKey})` : transit.toLegKey;
 
   return (
     <AdaptiveScreenContainer testID="transit-comparator-screen">
@@ -270,7 +288,7 @@ export function TransitComparatorScreen({
           {t("plan.transitHeading")}
         </ScalableText>
         <ScalableText softBreak style={[styles.subtitle, { fontSize: metrics.subheadingFontSize }]}>
-          {`${String(transit.from_leg_id ?? "")} -> ${String(transit.to_leg_id ?? "")} · ${t("plan.transitSubtitle")}`}
+          {`${fromDisplay} -> ${toDisplay} · ${t("plan.transitSubtitle")}`}
         </ScalableText>
         {isOffline ? (
           <View style={styles.chipRow}>
@@ -278,6 +296,15 @@ export function TransitComparatorScreen({
           </View>
         ) : null}
       </View>
+
+      {!endpointCoords ? (
+        <StateBanner
+          testID="transit-coords-unavailable-banner"
+          tone="info"
+          title={t("plan.transitCoordsUnavailableTitle")}
+          message={t("plan.transitCoordsUnavailableBody")}
+        />
+      ) : null}
 
       {anyFallback ? (
         <StateBanner
@@ -397,6 +424,7 @@ export function TransitComparatorScreen({
                     ? t("plan.transitEstimating")
                     : t("plan.transitEstimateButton")
                 }
+                disabled={!endpointCoords || estimatingOptionId !== null}
                 loading={estimatingOptionId === optId}
                 onPress={() => {
                   void handleEstimateOption(opt);

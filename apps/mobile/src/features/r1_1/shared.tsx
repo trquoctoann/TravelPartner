@@ -161,6 +161,7 @@ export function evaluateCandidateRouteLocally(
   const fxDatesSet = new Set<string>();
   const usedIds = new Set<string>();
   const coveredStopIds = new Set<string>();
+  const coveredOverlapStopIds = new Set<string>();
   const coveredTransitIds = new Set<string>();
   const coveredDayTripIds = new Set<string>();
 
@@ -184,8 +185,13 @@ export function evaluateCandidateRouteLocally(
         ? levelRaw
         : "TRIP_LEVEL";
     const sourceRefId = typeof rec.source_ref_id === "string" ? rec.source_ref_id : "";
+    const categoryUpper = String(rec.category ?? "OTHER").toUpperCase();
     if (level === "DESTINATION_MAIN_STOP" && sourceRefId) {
-      coveredStopIds.add(sourceRefId);
+      if (categoryUpper === "OVERLAP_LODGING") {
+        coveredOverlapStopIds.add(sourceRefId);
+      } else {
+        coveredStopIds.add(sourceRefId);
+      }
     } else if (level === "INTERNAL_TRANSIT" && sourceRefId) {
       coveredTransitIds.add(sourceRefId);
     } else if (level === "DESTINATION_DAY_TRIP" && sourceRefId) {
@@ -217,11 +223,13 @@ export function evaluateCandidateRouteLocally(
           ? rec.rate
           : "1";
     const observedDate =
-      typeof fxObj.observed_at === "string"
-        ? fxObj.observed_at.slice(0, 10)
-        : typeof fxObj.as_of_date === "string"
-          ? fxObj.as_of_date
-          : null;
+      typeof fxObj.observed_at_utc === "string"
+        ? fxObj.observed_at_utc.slice(0, 10)
+        : typeof fxObj.observed_at === "string"
+          ? fxObj.observed_at.slice(0, 10)
+          : typeof fxObj.as_of_date === "string"
+            ? fxObj.as_of_date
+            : null;
     if (lineCurrency !== safeCurrency || observedDate) {
       fxDatesSet.add(
         `${lineCurrency} -> ${safeCurrency} @ ${rateStr}${observedDate ? ` (${observedDate})` : ""}`
@@ -268,7 +276,8 @@ export function evaluateCandidateRouteLocally(
     });
   }
 
-  // Add synthetic cost lines for stop / transit / day-trip direct estimates not overridden by cost_lines
+  // Add synthetic cost lines for stop / overlap-lodging / transit / day-trip direct estimates
+  // mirroring backend `StoredCandidateRoute.to_cost_input()` separate coverage semantics.
   for (const stop of domainRoute.main_stops) {
     if (!coveredStopIds.has(stop.stop_id) && stop.estimated_minor !== null) {
       const id = `stop-${stop.stop_id}`;
@@ -278,9 +287,28 @@ export function evaluateCandidateRouteLocally(
           line_id: id,
           level: "DESTINATION_MAIN_STOP",
           source_ref_id: stop.stop_id,
-          category: "LODGING_AND_DAILY",
+          category: "LODGING",
           unit_basis: "GROUP_FLAT",
           unit_amount: minorStrToDecimalForCurrency(String(stop.estimated_minor), safeCurrency),
+          currency: safeCurrency,
+          rate: "1",
+          included_in_main_ticket: false,
+        });
+      }
+    }
+    const overlapMinorStr = String(stop.overlap_lodging_minor ?? "0").trim();
+    const overlapMinor = /^\d+$/.test(overlapMinorStr) ? BigInt(overlapMinorStr) : 0n;
+    if (overlapMinor > 0n && !coveredOverlapStopIds.has(stop.stop_id)) {
+      const overlapId = `overlap-${stop.stop_id}`;
+      if (!usedIds.has(overlapId)) {
+        usedIds.add(overlapId);
+        lines.push({
+          line_id: overlapId,
+          level: "DESTINATION_MAIN_STOP",
+          source_ref_id: stop.stop_id,
+          category: "OVERLAP_LODGING",
+          unit_basis: "GROUP_FLAT",
+          unit_amount: minorStrToDecimalForCurrency(overlapMinor.toString(), safeCurrency),
           currency: safeCurrency,
           rate: "1",
           included_in_main_ticket: false,

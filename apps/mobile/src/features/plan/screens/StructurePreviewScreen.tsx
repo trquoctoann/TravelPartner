@@ -74,6 +74,13 @@ function normalizeImpactRecord(
       ? v.filter((x): x is string[] => Array.isArray(x)).map((pair) => pair.map(String))
       : [];
 
+  const mergedHardBookingIds = Array.from(
+    new Set([
+      ...strArr(raw.affected_hard_booking_ids),
+      ...strArr(raw.affected_hard_booking_item_ids),
+    ])
+  );
+
   return {
     targetKind,
     entityId:
@@ -94,7 +101,7 @@ function normalizeImpactRecord(
     previewInputHash: typeof raw.preview_input_hash === "string" ? raw.preview_input_hash : "",
     previewToken: typeof raw.preview_token === "string" ? raw.preview_token : null,
     blockingReasons: strArr(raw.blocking_reasons),
-    affectedHardBookingIds: strArr(raw.affected_hard_booking_ids),
+    affectedHardBookingIds: mergedHardBookingIds,
     brokenTransitsWithDataIds: strArr(raw.broken_transits_with_data_ids),
     reusableBrokenTransitIds: strArr(raw.reusable_broken_transit_ids),
     orphanedDayTripIds: strArr(raw.orphaned_day_trip_ids),
@@ -451,7 +458,7 @@ export function StructurePreviewScreen({
         ]),
         day_trip_actions: preview.orphanedDayTripIds.map((id) => [
           id,
-          { action: candidateDayTripChoices[id] ?? "REMOVE", target_stop_id: null },
+          { action: candidateDayTripChoices[id] ?? "REMOVE", target_stop_key: null },
         ]),
         confirm_adjacent_city_merge: confirmMerge,
       };
@@ -467,7 +474,12 @@ export function StructurePreviewScreen({
       ]),
       day_trip_actions: preview.orphanedDayTripIds.map((id) => [
         id,
-        { action: planDayTripChoices[id] ?? "REMOVE", target_leg_id: null },
+        {
+          action: planDayTripChoices[id] ?? "REMOVE",
+          target_leg_key: null,
+          promoted_leg_key: null,
+          promoted_timezone: "UTC",
+        },
       ]),
       confirm_adjacent_city_merge: confirmMerge,
       confirm_pinned_swap: true,

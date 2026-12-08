@@ -10,6 +10,10 @@ import {
   StatusChip,
 } from "@/features/r1_1/shared";
 import { setPendingStructureDraft } from "@/features/r1_1/structureDraftBridge";
+import {
+  CURRENCY_REGISTRY_VERSION,
+  normalizeCostCategory,
+} from "@/features/r1_1/wireNormalizers";
 import { mapSyncBadgeToStatus } from "@/features/trips/tripHelpers";
 import type { VisibleEntityOverlay } from "@/platform/sync/syncStore";
 import {
@@ -71,20 +75,25 @@ export function CandidateRouteEditorScreen({
   const [dayTripCountry, setDayTripCountry] = useState("JP");
   const [dayTripEstimate, setDayTripEstimate] = useState("5000");
 
-  const [costCategory, setCostCategory] = useState("FLIGHT");
+  const [costCategory, setCostCategory] = useState("MAIN_TICKET");
   const [costAmountMinor, setCostAmountMinor] = useState("10000");
   const [costCurrency, setCostCurrency] = useState(tripCurrency);
   const [costFxRate, setCostFxRate] = useState("1");
+
+  const hasLoadedRef = React.useRef(false);
 
   useEffect(() => {
     if (sessionPhase === "CHECKING") {
       return;
     }
     let cancelled = false;
-    setLoading(true);
+    if (!hasLoadedRef.current) {
+      setLoading(true);
+    }
     void loadCandidateRoute(routeId)
       .then((item) => {
         if (!cancelled) {
+          hasLoadedRef.current = true;
           setRoute(item);
           if (item) {
             setTitleInput(String(item.data.title ?? ""));
@@ -101,6 +110,7 @@ export function CandidateRouteEditorScreen({
       })
       .catch(() => {
         if (!cancelled) {
+          hasLoadedRef.current = true;
           setLoading(false);
         }
       });
@@ -221,8 +231,6 @@ export function CandidateRouteEditorScreen({
         tripId,
         payload: {
           transit_key: transitKey,
-          from_stop_key: String(transit.from_stop_key ?? transit.from_stop_id ?? ""),
-          to_stop_key: String(transit.to_stop_key ?? transit.to_stop_id ?? ""),
           status: "SPECIFIED",
           estimated_minor: String(transit.estimated_minor ?? "5000"),
           estimated_duration_minutes:
@@ -249,13 +257,20 @@ export function CandidateRouteEditorScreen({
       return;
     }
     try {
+      const existingDtKeys = new Set(
+        dayTrips.map((d) => String(d.day_trip_key ?? d.day_trip_id ?? ""))
+      );
+      let dtSeq = dayTrips.length + 1;
+      while (existingDtKeys.has(`dt-${city.toLowerCase()}-${dtSeq}`)) {
+        dtSeq += 1;
+      }
       await queueR11CommandLocalFirst({
         commandType: "route.day_trip.upsert",
         entityType: "candidate_route",
         entityId: route.id,
         tripId,
         payload: {
-          day_trip_key: `dt-${city.toLowerCase()}-${dayTrips.length + 1}`,
+          day_trip_key: `dt-${city.toLowerCase()}-${dtSeq}`,
           base_stop_key: baseStop,
           city_code: city,
           country_code: country,
@@ -273,10 +288,21 @@ export function CandidateRouteEditorScreen({
     const currency = costCurrency.trim().toUpperCase();
     const minor = costAmountMinor.trim();
     const rate = costFxRate.trim() || "1";
-    if (!costCategory.trim() || currency.length !== 3 || !/^\d+$/.test(minor)) {
+    const rawCat = costCategory.trim();
+    if (!rawCat || currency.length !== 3 || !/^\d+$/.test(minor)) {
       setActionError(t("explore.validationRequired"));
       return;
     }
+    const normalizedCategory = normalizeCostCategory(rawCat);
+    const existingLineKeys = new Set(
+      costLines.map((l) => String(l.line_key ?? l.cost_line_id ?? ""))
+    );
+    let lineSeq = costLines.length + 1;
+    while (existingLineKeys.has(`line-${lineSeq}`)) {
+      lineSeq += 1;
+    }
+    const lineKey = `line-${lineSeq}`;
+    const isSameCurrency = currency === tripCurrency;
     try {
       await queueR11CommandLocalFirst({
         commandType: "route.cost_line.upsert",
@@ -284,18 +310,26 @@ export function CandidateRouteEditorScreen({
         entityId: route.id,
         tripId,
         payload: {
-          line_key: `line-${costLines.length + 1}`,
+          line_key: lineKey,
           level: "TRIP_LEVEL",
-          category: costCategory.trim().toUpperCase(),
+          source_ref_id: "trip",
+          category: normalizedCategory,
           unit_basis: "GROUP_FLAT",
           unit_amount_minor: minor,
           unit_currency: currency,
+          currency_registry_version: CURRENCY_REGISTRY_VERSION,
           included_in_main_ticket: false,
+          notes: rawCat.toUpperCase() === normalizedCategory ? "" : rawCat,
           fx_snapshot: {
-            id: `fx-${costLines.length + 1}`,
-            rate: currency === tripCurrency ? "1" : rate,
+            snapshot_key: `fx-${lineKey}-${Date.now()}`,
+            base_currency: currency,
+            quote_currency: tripCurrency,
+            rate: isSameCurrency ? "1" : rate,
+            source_type: isSameCurrency ? "PROVIDER_REFERENCE" : "MANUAL_OVERRIDE",
+            source_ref: isSameCurrency ? "identity" : "user-entered",
+            observed_at_utc: new Date().toISOString(),
             rounding_mode: "ROUND_HALF_EVEN",
-            observed_at: new Date().toISOString(),
+            currency_registry_version: CURRENCY_REGISTRY_VERSION,
           },
         },
       });
@@ -453,7 +487,7 @@ export function CandidateRouteEditorScreen({
                       swapped[idx - 1] = swapped[idx]!;
                       swapped[idx] = prev;
                       launchStructuralPreview(
-                        { type: "CandidateReorderStops", ordered_stop_ids: swapped },
+                        { type: "CandidateReorderStops", ordered_stop_keys: swapped },
                         `Reorder ${cityCode}`
                       );
                     }}
@@ -469,8 +503,8 @@ export function CandidateRouteEditorScreen({
                       launchStructuralPreview(
                         {
                           type: "CandidateMergeAdjacentStops",
-                          first_stop_id: stopKey,
-                          second_stop_id: secondKey,
+                          first_stop_key: stopKey,
+                          second_stop_key: secondKey,
                         },
                         `Merge ${cityCode}`
                       );
@@ -484,7 +518,7 @@ export function CandidateRouteEditorScreen({
                     label={t("explore.removeStopButton")}
                     onPress={() => {
                       launchStructuralPreview(
-                        { type: "CandidateRemoveStop", stop_id: stopKey },
+                        { type: "CandidateRemoveStop", stop_key: stopKey },
                         `Remove ${cityCode}`
                       );
                     }}
@@ -527,18 +561,27 @@ export function CandidateRouteEditorScreen({
           label={t("explore.addStopButton")}
           onPress={() => {
             const nights = Math.max(0, Number.parseInt(insertNights.trim(), 10) || 0);
-            const newStopKey = `stop-${stops.length + 1}`;
+            const existingStopKeys = new Set(
+              stops.map((s) => String(s.stop_key ?? s.stop_id ?? ""))
+            );
+            let stopSeq = stops.length + 1;
+            while (existingStopKeys.has(`stop-${stopSeq}`)) {
+              stopSeq += 1;
+            }
+            const newStopKey = `stop-${stopSeq}`;
             launchStructuralPreview(
               {
                 type: "CandidateInsertStop",
                 insert_index: stops.length,
                 stop: {
-                  stop_id: newStopKey,
+                  stop_key: newStopKey,
                   city_code: insertCity.trim().toUpperCase() || "OSA",
                   country_code: insertCountry.trim().toUpperCase() || "JP",
                   timezone: insertTimezone.trim() || "Asia/Tokyo",
                   nights,
                   estimated_minor: nights === 0 ? "0" : "15000",
+                  overlap_lodging_minor: "0",
+                  notes: "",
                 },
               },
               `Insert ${insertCity.trim().toUpperCase() || "OSA"}`
@@ -599,7 +642,7 @@ export function CandidateRouteEditorScreen({
                   label={t("explore.removeDayTripButton")}
                   onPress={() => {
                     launchStructuralPreview(
-                      { type: "CandidateRemoveDayTrip", day_trip_id: dtKey },
+                      { type: "CandidateRemoveDayTrip", day_trip_key: dtKey },
                       `Remove day-trip ${String(dt.city_code ?? dtKey)}`
                     );
                   }}

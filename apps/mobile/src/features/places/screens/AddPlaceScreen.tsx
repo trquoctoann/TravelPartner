@@ -3,7 +3,11 @@ import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
 import { useAppRuntime } from "@/bootstrap/providers";
-import { haversineMeters, normalizeCityKey, StatusChip } from "@/features/r1_1/shared";
+import { StatusChip } from "@/features/r1_1/shared";
+import {
+  findLocalDuplicateCandidates,
+  foldVietnameseText,
+} from "@/features/r1_1/wireNormalizers";
 import type {
   DuplicateCandidateResponseDto,
   PlaceCandidateResponseDto,
@@ -37,6 +41,28 @@ interface PendingDuplicatePrompt {
   readonly matches: readonly DuplicateCandidateResponseDto[];
 }
 
+function sanitizeOpeningHoursForWire(
+  raw: Record<string, unknown> | null | undefined
+): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const out: Record<string, unknown> = {};
+  if (typeof raw.is_24_7 === "boolean") {
+    out.is_24_7 = raw.is_24_7;
+  }
+  if (typeof raw.note === "string" && raw.note.trim().length > 0) {
+    out.note = raw.note.trim();
+  }
+  if (Array.isArray(raw.weekday_text) && raw.weekday_text.length > 0) {
+    out.weekday_text = raw.weekday_text.map(String);
+  }
+  if (raw.weekly && typeof raw.weekly === "object" && !Array.isArray(raw.weekly)) {
+    out.weekly = raw.weekly;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 export interface AddPlaceScreenProps {
   readonly tripId: string;
   readonly onSaved?: () => void;
@@ -54,6 +80,7 @@ export function AddPlaceScreen({
     sessionPhase,
     isOffline,
     localDataRevision,
+    mintUuidV4,
     loadLocalPlaces,
     searchPlacesOnline,
     queueR11CommandLocalFirst,
@@ -155,7 +182,6 @@ export function AddPlaceScreen({
 
   const addExistingPlaceToWishlist = async (
     placeId: string,
-    cityKey: string,
     displayName: string
   ): Promise<void> => {
     setSaving(true);
@@ -169,7 +195,6 @@ export function AddPlaceScreen({
         payload: {
           trip_id: tripId,
           place_id: placeId,
-          city_key: cityKey,
           priority: "MUST_GO",
           notes: "",
         },
@@ -184,7 +209,57 @@ export function AddPlaceScreen({
     }
   };
 
-  const createNewPlaceAndAddWishlist = async (params: {
+  const saveProviderCandidateToWishlist = async (params: {
+    readonly candidate: PlaceCandidateResponseDto;
+    readonly confirmDuplicateOverride: boolean;
+  }): Promise<void> => {
+    setSaving(true);
+    setErrorMessage(null);
+    try {
+      const placeId = await mintUuidV4();
+      const c = params.candidate;
+      await queueR11CommandLocalFirst({
+        commandType: "wishlist.upsert",
+        entityType: "wishlist_item",
+        tripId,
+        baseVersion: 0,
+        payload: {
+          trip_id: tripId,
+          place_id: placeId,
+          place_snapshot: {
+            display_name: c.display_name,
+            native_name: c.native_name ?? null,
+            city: c.city,
+            country_code: c.country_code,
+            iana_timezone: c.iana_timezone ?? null,
+            address: c.address ?? "",
+            category: c.category || "general",
+            latitude: String(c.latitude),
+            longitude: String(c.longitude),
+            source_type: c.source_type,
+            source_ref: c.source_ref,
+            attribution_text: c.attribution_text,
+            observed_at_utc: c.observed_at_utc || new Date().toISOString(),
+            expires_at_utc: c.expires_at_utc ?? null,
+            opening_hours: sanitizeOpeningHoursForWire(c.opening_hours),
+            notes: "",
+          },
+          priority: "MUST_GO",
+          notes: "",
+          confirm_duplicate_override: params.confirmDuplicateOverride,
+        },
+      });
+      setDuplicatePrompt(null);
+      setSavedNotice(c.display_name);
+      onSaved?.();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const createManualPlaceAndAddWishlist = async (params: {
     readonly displayName: string;
     readonly city: string;
     readonly countryCode: string;
@@ -193,12 +268,10 @@ export function AddPlaceScreen({
     readonly latitude: number | null;
     readonly longitude: number | null;
     readonly confirmDuplicateOverride: boolean;
-    readonly candidate?: PlaceCandidateResponseDto;
   }): Promise<void> => {
     setSaving(true);
     setErrorMessage(null);
     try {
-      const cityKey = normalizeCityKey(params.city);
       const { entityId: newPlaceId } = await queueR11CommandLocalFirst({
         commandType: "place.create_manual",
         entityType: "place",
@@ -206,19 +279,14 @@ export function AddPlaceScreen({
         baseVersion: 0,
         skipAutoSync: true,
         payload: {
+          trip_id: tripId,
           display_name: params.displayName,
-          normalized_name: normalizeCityKey(params.displayName),
           city: params.city,
-          city_key: cityKey,
           country_code: params.countryCode,
-          category: params.category,
+          category: params.category || "general",
+          latitude: params.latitude !== null ? String(params.latitude) : null,
+          longitude: params.longitude !== null ? String(params.longitude) : null,
           notes: params.notes,
-          latitude: params.latitude,
-          longitude: params.longitude,
-          source_type: params.candidate ? params.candidate.source_type : "MANUAL_USER",
-          source_ref: params.candidate ? params.candidate.source_ref : null,
-          attribution_text: params.candidate ? params.candidate.attribution_text : "User manual entry",
-          is_verified: Boolean(params.candidate),
           confirm_duplicate_override: params.confirmDuplicateOverride,
         },
       });
@@ -230,7 +298,6 @@ export function AddPlaceScreen({
         payload: {
           trip_id: tripId,
           place_id: newPlaceId,
-          city_key: cityKey,
           priority: "MUST_GO",
           notes: params.notes,
         },
@@ -266,16 +333,9 @@ export function AddPlaceScreen({
       });
       return;
     }
-    await createNewPlaceAndAddWishlist({
-      displayName: candidate.display_name,
-      city: candidate.city,
-      countryCode: candidate.country_code,
-      category: candidate.category,
-      notes: "",
-      latitude: candidate.latitude,
-      longitude: candidate.longitude,
-      confirmDuplicateOverride: false,
+    await saveProviderCandidateToWishlist({
       candidate,
+      confirmDuplicateOverride: false,
     });
   };
 
@@ -284,59 +344,35 @@ export function AddPlaceScreen({
     const trimmedName = manualName.trim();
     const trimmedCity = manualCity.trim();
     const countryCode = manualCountry.trim().toUpperCase() || "XX";
-    if (!trimmedName || !trimmedCity) {
+    if (!trimmedName || !trimmedCity || countryCode.length !== 2) {
       setErrorMessage(t("places.manualValidationRequired"));
       return;
     }
+    const latText = manualLat.trim();
+    const lonText = manualLon.trim();
     const parsedLat =
-      manualLat.trim().length > 0 && Number.isFinite(Number(manualLat.trim()))
-        ? Number(manualLat.trim())
-        : null;
+      latText.length > 0 && Number.isFinite(Number(latText)) ? Number(latText) : null;
     const parsedLon =
-      manualLon.trim().length > 0 && Number.isFinite(Number(manualLon.trim()))
-        ? Number(manualLon.trim())
-        : null;
-
-    // Local 100m soft-duplicate detection against cached SQLCipher places
-    const normalizedInputName = normalizeCityKey(trimmedName);
-    const localDuplicates: DuplicateCandidateResponseDto[] = [];
-    for (const cached of cachedPlaces) {
-      const cName = normalizeCityKey(String(cached.data.display_name ?? ""));
-      const cLat = typeof cached.data.latitude === "number" ? cached.data.latitude : null;
-      const cLon = typeof cached.data.longitude === "number" ? cached.data.longitude : null;
-      const dist =
-        parsedLat !== null && parsedLon !== null && cLat !== null && cLon !== null
-          ? haversineMeters(parsedLat, parsedLon, cLat, cLon)
-          : null;
-      const nameMatches =
-        cName.length > 0 &&
-        (cName === normalizedInputName ||
-          cName.includes(normalizedInputName) ||
-          normalizedInputName.includes(cName));
-      if (nameMatches && (dist === null || dist <= 100)) {
-        const rawSource = String(cached.data.source_type ?? "MANUAL_USER");
-        const sourceType: DuplicateCandidateResponseDto["source_type"] =
-          rawSource === "PROVIDER_GEOAPIFY" ||
-          rawSource === "PROVIDER_PHOTON" ||
-          rawSource === "PROVIDER_NOMINATIM" ||
-          rawSource === "MANUAL_OVERRIDE"
-            ? rawSource
-            : "MANUAL_USER";
-        localDuplicates.push({
-          place_id: cached.id,
-          display_name: String(cached.data.display_name ?? ""),
-          city: String(cached.data.city ?? ""),
-          country_code: String(cached.data.country_code ?? ""),
-          distance_meters: dist,
-          match_reason: dist !== null ? "PROXIMITY_AND_NAME" : "SAME_CITY_AND_NAME",
-          name_similarity: 1.0,
-          is_verified: Boolean(cached.data.is_verified),
-          source_type: sourceType,
-          latitude: cLat,
-          longitude: cLon,
-        });
-      }
+      lonText.length > 0 && Number.isFinite(Number(lonText)) ? Number(lonText) : null;
+    if ((latText.length > 0 && parsedLat === null) || (lonText.length > 0 && parsedLon === null)) {
+      setErrorMessage(t("explore.validationRequired"));
+      return;
     }
+    if ((parsedLat === null) !== (parsedLon === null)) {
+      setErrorMessage(t("explore.validationRequired"));
+      return;
+    }
+
+    // Backend-equivalent 3-step 100m soft-duplicate detection against local SQLCipher places
+    // (parses canonical decimal-string coordinates & scopes coordinate-free matches to same locality)
+    const localDuplicates = findLocalDuplicateCandidates({
+      displayName: trimmedName,
+      city: trimmedCity,
+      countryCode,
+      latitude: parsedLat,
+      longitude: parsedLon,
+      cachedPlaces,
+    });
 
     if (localDuplicates.length > 0) {
       setDuplicatePrompt({
@@ -353,7 +389,7 @@ export function AddPlaceScreen({
       return;
     }
 
-    await createNewPlaceAndAddWishlist({
+    await createManualPlaceAndAddWishlist({
       displayName: trimmedName,
       city: trimmedCity,
       countryCode,
@@ -365,11 +401,11 @@ export function AddPlaceScreen({
     });
   };
 
-  const normalizedQuery = normalizeCityKey(queryText);
+  const normalizedQuery = foldVietnameseText(queryText);
   const matchingCachedPlaces =
     normalizedQuery.length >= 2
       ? cachedPlaces.filter((p) =>
-          normalizeCityKey(
+          foldVietnameseText(
             `${String(p.data.display_name ?? "")} ${String(p.data.city ?? "")}`
           ).includes(normalizedQuery)
         )
@@ -449,11 +485,7 @@ export function AddPlaceScreen({
                 label={t("places.useExistingButton")}
                 disabled={saving}
                 onPress={() => {
-                  void addExistingPlaceToWishlist(
-                    match.place_id,
-                    normalizeCityKey(match.city),
-                    match.display_name
-                  );
+                  void addExistingPlaceToWishlist(match.place_id, match.display_name);
                 }}
               />
             </View>
@@ -465,17 +497,23 @@ export function AddPlaceScreen({
               label={t("places.createNewAnywayButton")}
               disabled={saving}
               onPress={() => {
-                void createNewPlaceAndAddWishlist({
-                  displayName: duplicatePrompt.displayName,
-                  city: duplicatePrompt.city,
-                  countryCode: duplicatePrompt.countryCode,
-                  category: duplicatePrompt.category,
-                  notes: duplicatePrompt.notes,
-                  latitude: duplicatePrompt.latitude,
-                  longitude: duplicatePrompt.longitude,
-                  confirmDuplicateOverride: true,
-                  candidate: duplicatePrompt.candidate,
-                });
+                if (duplicatePrompt.kind === "provider_candidate" && duplicatePrompt.candidate) {
+                  void saveProviderCandidateToWishlist({
+                    candidate: duplicatePrompt.candidate,
+                    confirmDuplicateOverride: true,
+                  });
+                } else {
+                  void createManualPlaceAndAddWishlist({
+                    displayName: duplicatePrompt.displayName,
+                    city: duplicatePrompt.city,
+                    countryCode: duplicatePrompt.countryCode,
+                    category: duplicatePrompt.category,
+                    notes: duplicatePrompt.notes,
+                    latitude: duplicatePrompt.latitude,
+                    longitude: duplicatePrompt.longitude,
+                    confirmDuplicateOverride: true,
+                  });
+                }
               }}
             />
             <ActionButton
@@ -563,7 +601,6 @@ export function AddPlaceScreen({
                   onPress={() => {
                     void addExistingPlaceToWishlist(
                       cached.id,
-                      normalizeCityKey(String(cached.data.city_key ?? cached.data.city ?? "")),
                       String(cached.data.display_name ?? "")
                     );
                   }}
