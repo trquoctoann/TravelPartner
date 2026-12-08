@@ -369,8 +369,12 @@ def setup_spike_job01_roles_and_schema(
                 END IF;
 
                 IF NOT (
-                    (v_trip.status = 'PLANNING' AND p_new_status IN ('ACTIVE', 'COMPLETED')
+                    (v_trip.status = 'PLANNING' AND p_new_status = 'ACTIVE'
                         AND v_trip.start_at_utc IS NOT NULL AND v_trip.start_at_utc <= p_now)
+                    OR
+                    (v_trip.status = 'PLANNING' AND p_new_status = 'COMPLETED'
+                        AND v_trip.start_at_utc IS NOT NULL AND v_trip.start_at_utc <= p_now
+                        AND v_trip.end_at_utc IS NOT NULL AND v_trip.end_at_utc <= p_now)
                     OR
                     (v_trip.status = 'ACTIVE' AND p_new_status = 'COMPLETED'
                         AND v_trip.end_at_utc IS NOT NULL AND v_trip.end_at_utc <= p_now)
@@ -671,16 +675,36 @@ def setup_spike_job01_roles_and_schema(
                 f"ON TABLE public.trips TO {SPIKE_WORKER_C2_ROLE}"
             )
             mig_conn.execute(
+                f"GRANT SELECT, INSERT, DELETE ON TABLE public.sync_changes "
+                f"TO {SPIKE_WORKER_C2_ROLE}"
+            )
+            mig_conn.execute(
+                f"GRANT SELECT, UPDATE ON TABLE public.sync_watermarks TO {SPIKE_WORKER_C2_ROLE}"
+            )
+            sys_pred = (
+                "COALESCE(current_setting('app.actor_type', true), '') = 'system' "
+                "AND COALESCE(current_setting('app.actor_id', true), '') LIKE 'sys:%'"
+            )
+            mig_conn.execute(
                 f"DROP POLICY IF EXISTS spike_c2_trips_sel ON public.trips;"
                 f"CREATE POLICY spike_c2_trips_sel ON public.trips FOR SELECT "
-                f"TO {SPIKE_WORKER_C2_ROLE} USING (deleted_at IS NULL);"
+                f"TO {SPIKE_WORKER_C2_ROLE} USING (deleted_at IS NULL AND {sys_pred});"
                 f"DROP POLICY IF EXISTS spike_c2_trips_upd ON public.trips;"
                 f"CREATE POLICY spike_c2_trips_upd ON public.trips FOR UPDATE "
-                f"TO {SPIKE_WORKER_C2_ROLE} USING (deleted_at IS NULL) "
-                f"WITH CHECK (status IN ('ACTIVE', 'COMPLETED'));"
+                f"TO {SPIKE_WORKER_C2_ROLE} USING (deleted_at IS NULL AND {sys_pred}) "
+                f"WITH CHECK (status IN ('ACTIVE', 'COMPLETED') AND {sys_pred});"
                 f"DROP POLICY IF EXISTS spike_c2_plans_sel ON public.trip_plans;"
                 f"CREATE POLICY spike_c2_plans_sel ON public.trip_plans FOR SELECT "
-                f"TO {SPIKE_WORKER_C2_ROLE} USING (true);"
+                f"TO {SPIKE_WORKER_C2_ROLE} USING ({sys_pred});"
+                f"DROP POLICY IF EXISTS spike_c2_sync_sel ON public.sync_changes;"
+                f"CREATE POLICY spike_c2_sync_sel ON public.sync_changes FOR SELECT "
+                f"TO {SPIKE_WORKER_C2_ROLE} USING ({sys_pred});"
+                f"DROP POLICY IF EXISTS spike_c2_sync_ins ON public.sync_changes;"
+                f"CREATE POLICY spike_c2_sync_ins ON public.sync_changes FOR INSERT "
+                f"TO {SPIKE_WORKER_C2_ROLE} WITH CHECK ({sys_pred});"
+                f"DROP POLICY IF EXISTS spike_c2_sync_del ON public.sync_changes;"
+                f"CREATE POLICY spike_c2_sync_del ON public.sync_changes FOR DELETE "
+                f"TO {SPIKE_WORKER_C2_ROLE} USING (change_type = 'UPSERT' AND {sys_pred});"
             )
 
 
@@ -694,6 +718,9 @@ def teardown_spike_job01_roles_and_schema(migrator_db_url: str) -> None:
             ("trips", "spike_c2_trips_sel"),
             ("trips", "spike_c2_trips_upd"),
             ("trip_plans", "spike_c2_plans_sel"),
+            ("sync_changes", "spike_c2_sync_sel"),
+            ("sync_changes", "spike_c2_sync_ins"),
+            ("sync_changes", "spike_c2_sync_del"),
         ):
             mig_conn.execute(f"DROP POLICY IF EXISTS {pol} ON public.{tbl}")
         for fn_sig in SPIKE_FUNCTIONS:
@@ -810,9 +837,20 @@ class SpikeOutboxService:
                     "UPDATE public.spike_job01_job_records "
                     "SET status = 'CANCELLED', cancelled_at = :now, updated_at = :now "
                     "WHERE status = 'PENDING' "
-                    "  AND dedup_key LIKE :prefix"
+                    "  AND dedup_key LIKE :prefix "
+                    "  AND source_outbox_id IN ("
+                    "      SELECT id FROM public.spike_job01_outbox_messages "
+                    "      WHERE aggregate_type = :agg_type "
+                    "        AND aggregate_id = :agg_id "
+                    "        AND dedup_key LIKE :prefix"
+                    "  )"
                 ),
-                {"now": now, "prefix": prefix_filter},
+                {
+                    "now": now,
+                    "agg_type": aggregate_type,
+                    "agg_id": aggregate_id,
+                    "prefix": prefix_filter,
+                },
             )
             await uow.commit()
         r_out_c = cast(CursorResult[Any], r_out)
@@ -1120,24 +1158,60 @@ class SpikeJobRunner:
             if self.heartbeat_interval_seconds is not None
             else max(0.05, self.lease_seconds / 3.0)
         )
+        renew_timeout = max(0.05, min(interval * 1.5, self.lease_seconds / 2.0))
         lease_lost_flag = False
+        lease_lost_reason = "lease_lost"
         handler_task: asyncio.Task[None] = asyncio.create_task(handler(ctx))
 
         async def _heartbeat_loop() -> None:
-            nonlocal lease_lost_flag
+            nonlocal lease_lost_flag, lease_lost_reason
             while not handler_task.done():
                 await asyncio.sleep(interval)
                 if handler_task.done():
                     break
-                still_owned = await self.renew_lease(job_id=ctx.job_id, lease_token=ctx.lease_token)
+                try:
+                    still_owned = await asyncio.wait_for(
+                        self.renew_lease(job_id=ctx.job_id, lease_token=ctx.lease_token),
+                        timeout=renew_timeout,
+                    )
+                except TimeoutError:
+                    lease_lost_flag = True
+                    lease_lost_reason = "heartbeat_timeout"
+                    self.lease_loss_cancellations += 1
+                    handler_task.cancel()
+                    break
+                except Exception:
+                    lease_lost_flag = True
+                    lease_lost_reason = "heartbeat_error"
+                    self.lease_loss_cancellations += 1
+                    handler_task.cancel()
+                    break
                 if not still_owned:
                     lease_lost_flag = True
+                    lease_lost_reason = "lease_superseded"
                     self.lease_loss_cancellations += 1
                     handler_task.cancel()
                     break
 
-        hb_task = asyncio.create_task(_heartbeat_loop()) if self.enable_heartbeat else None
+        hb_task: asyncio.Task[None] | None = (
+            asyncio.create_task(_heartbeat_loop()) if self.enable_heartbeat else None
+        )
         try:
+            if hb_task is not None:
+                done, _pending = await asyncio.wait(
+                    {handler_task, hb_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if hb_task in done and not handler_task.done():
+                    # If the heartbeat task exited for any reason before the handler finished,
+                    # lease ownership can no longer be guaranteed: cancel handler immediately.
+                    if not hb_task.cancelled():
+                        _ = hb_task.exception()
+                    if not lease_lost_flag:
+                        lease_lost_flag = True
+                        lease_lost_reason = "heartbeat_exited"
+                        self.lease_loss_cancellations += 1
+                    handler_task.cancel()
             await handler_task
         except asyncio.CancelledError:
             if lease_lost_flag:
@@ -1148,7 +1222,7 @@ class SpikeJobRunner:
                     stage="runner",
                     worker_id=self.worker_id,
                     job_type=ctx.job_type,
-                    outcome="lease_lost",
+                    outcome=lease_lost_reason,
                 )
                 return "lease_lost"
             raise
@@ -1178,10 +1252,14 @@ class SpikeJobRunner:
             )
             return "retry" if applied else "lease_lost"
         finally:
-            if hb_task is not None and not hb_task.done():
-                hb_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await hb_task
+            if hb_task is not None:
+                if not hb_task.done():
+                    hb_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await hb_task
+                elif not hb_task.cancelled():
+                    # Always observe any completed heartbeat exception so none escape silently.
+                    _ = hb_task.exception()
 
         applied = await self.ack_succeeded(job_id=ctx.job_id, lease_token=ctx.lease_token)
         return "succeeded" if applied else "lease_lost"

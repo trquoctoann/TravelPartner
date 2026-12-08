@@ -5,18 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import httpx
 import psycopg
 import pytest
 from sqlalchemy import text
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import ProgrammingError
 
 from tests.integration.spike_job_01.job01_prototype import (
@@ -432,6 +434,261 @@ async def test_exp_job_01_worker_privileges_maintenance_ops_and_private_table_de
                     ).all()
                     assert remaining_jobs == ["aged-dlq"]
 
+                # 3b. Candidate 2 (tp_worker_spike_c2) positive execution across ALL 4 R1.2
+                # scheduled jobs (lifecycle, compaction, tzdb audit, operational purge).
+                t_c2, _ = await _seed_planning_trip_with_boundaries(
+                    migrator_db_url,
+                    owner_account_id=acct_a_id,
+                    title="Alpha C2 Due Trip",
+                    status="PLANNING",
+                    start_at_utc=now - timedelta(minutes=5),
+                    end_at_utc=now + timedelta(days=3),
+                    materialized_events=[
+                        {
+                            "event_id": "ev-c2-tz-old",
+                            "time_basis": "FIXED_LOCAL",
+                            "local_date": "2026-12-11",
+                            "local_time": "10:00:00",
+                            "iana_timezone": "Asia/Tokyo",
+                            "derived_utc_instant": "2026-12-11T01:00:00Z",
+                            "offset_at_confirmation_seconds": 32400,
+                            "fold": 0,
+                            "tzdb_version": "iana-2025a",
+                        }
+                    ],
+                )
+                async with mig_engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO public.sync_changes ("
+                            "  scope_id, entity_type, entity_id, change_type, entity_version, "
+                            "  origin_operation_id, payload_json, occurred_at"
+                            ") VALUES ("
+                            "  :sc, 'trip', :tid, 'UPSERT', 1, 'c2-old-upsert', '{}'::jsonb, :old"
+                            ")"
+                        ),
+                        {"sc": f"trip:{t_c2}", "tid": t_c2, "old": now - timedelta(days=60)},
+                    )
+                    await conn.execute(
+                        text(
+                            "INSERT INTO public.idempotency_records ("
+                            "  id, actor_id, operation_id, command_type, schema_version, "
+                            "  payload_hash, fingerprint_hash, status, response_status_code, "
+                            "  response_payload, created_at, updated_at, completed_at, expires_at"
+                            ") VALUES ("
+                            "  :id, 'acct:c2', 'op-c2-exp', 'trip.update', '1', "
+                            "  repeat('e',64), repeat('f',64), 'COMPLETED', 200, '{}'::jsonb, "
+                            "  :old_c, :old_c, :old_c, :old_e"
+                            ")"
+                        ),
+                        {
+                            "id": uuid4(),
+                            "old_c": now - timedelta(days=200),
+                            "old_e": now - timedelta(days=2),
+                        },
+                    )
+                    await conn.execute(
+                        text(
+                            "INSERT INTO public.spike_job01_outbox_messages ("
+                            "  id, event_type, dedup_key, aggregate_type, aggregate_id, "
+                            "  payload_json, status, available_at, created_at, dispatched_at"
+                            ") VALUES ("
+                            "  :oid, 'trip.lifecycle', 'c2-aged-out', 'trip', :tid, "
+                            "  '{}'::jsonb, 'DISPATCHED', :aged, :aged, :aged"
+                            ")"
+                        ),
+                        {"oid": uuid4(), "tid": str(t_c2), "aged": now - timedelta(days=45)},
+                    )
+                    await conn.execute(
+                        text(
+                            "INSERT INTO public.spike_job01_job_records ("
+                            "  id, job_type, dedup_key, payload_json, status, attempt_count, "
+                            "  max_attempts, available_at, created_at, updated_at, completed_at"
+                            ") VALUES ("
+                            "  :jid, 'trip.lifecycle', 'c2-aged-ok', '{}'::jsonb, 'SUCCEEDED', "
+                            "  1, 3, :aged, :aged, :aged, :aged"
+                            ")"
+                        ),
+                        {"jid": uuid4(), "aged": now - timedelta(days=45)},
+                    )
+
+                worker_c2_sf = create_session_factory(worker_c2_engine)
+                # C2 Job 1: trip.lifecycle (discover + update + sync_changes + audit_events).
+                async with SqlAlchemyUnitOfWork(
+                    worker_c2_sf, actor_context=DbActorContext.system("c2_lifecycle")
+                ) as uow:
+                    c2_due = (
+                        await uow.session.execute(
+                            text(
+                                "SELECT id, owner_account_id, scope_id, status, version "
+                                "FROM public.trips "
+                                "WHERE id = :tid AND status = 'PLANNING' "
+                                "  AND start_at_utc <= :now FOR UPDATE"
+                            ),
+                            {"tid": t_c2, "now": now},
+                        )
+                    ).one()
+                    assert c2_due[0] == t_c2
+                    await uow.session.execute(
+                        text(
+                            "UPDATE public.trips SET status = 'ACTIVE', version = 2, "
+                            "updated_at = :now WHERE id = :tid AND version = 1"
+                        ),
+                        {"now": now, "tid": t_c2},
+                    )
+                    await uow.session.execute(
+                        text(
+                            "INSERT INTO public.sync_changes ("
+                            "  scope_id, entity_type, entity_id, change_type, entity_version, "
+                            "  origin_operation_id, payload_json, occurred_at"
+                            ") VALUES ("
+                            "  :sc, 'trip', :tid, 'UPSERT', 2, :op, '{}'::jsonb, :now"
+                            ")"
+                        ),
+                        {"sc": str(c2_due[2]), "tid": t_c2, "op": f"sys:c2:{t_c2}", "now": now},
+                    )
+                    await uow.session.execute(
+                        text(
+                            "INSERT INTO public.audit_events ("
+                            "  id, occurred_at, actor_id, actor_type, action, target_type, "
+                            "  target_id, before_version, after_version, operation_id, "
+                            "  metadata_json"
+                            ") VALUES ("
+                            "  :aid, :now, 'sys:c2_lifecycle', 'system', "
+                            "  'trip.lifecycle.auto_transitioned', 'trip', :tid_s, 1, 2, :op, "
+                            '  \'{"source":"c2_worker"}\'::jsonb'
+                            ")"
+                        ),
+                        {
+                            "aid": uuid4(),
+                            "now": now,
+                            "tid_s": str(t_c2),
+                            "op": f"sys:c2:{t_c2}",
+                        },
+                    )
+                    await uow.commit()
+
+                # C2 Job 2: sync.changes.compact (watermark advance + aged UPSERT deletion).
+                async with SqlAlchemyUnitOfWork(
+                    worker_c2_sf, actor_context=DbActorContext.system("c2_compaction")
+                ) as uow:
+                    c2_target = cast(
+                        tuple[Any, ...],
+                        (
+                            await uow.session.execute(
+                                text(
+                                    "SELECT commit_xid::text, change_seq "
+                                    "FROM public.sync_changes "
+                                    "WHERE origin_operation_id = 'c2-old-upsert' "
+                                    "  AND commit_xid < pg_snapshot_xmin(pg_current_snapshot())"
+                                )
+                            )
+                        ).one(),
+                    )
+                    await uow.session.execute(
+                        text(
+                            "UPDATE public.sync_watermarks "
+                            "SET min_retained_xid = CAST(:xid AS xid8), "
+                            "    min_retained_seq = :seq, updated_at = NOW() "
+                            "WHERE id = 1"
+                        ),
+                        {"xid": str(c2_target[0]), "seq": int(c2_target[1])},
+                    )
+                    c2_del = cast(
+                        CursorResult[Any],
+                        await uow.session.execute(
+                            text(
+                                "DELETE FROM public.sync_changes "
+                                "WHERE origin_operation_id = 'c2-old-upsert' "
+                                "  AND change_type = 'UPSERT'"
+                            )
+                        ),
+                    )
+                    assert int(c2_del.rowcount or 0) == 1
+                    await uow.commit()
+
+                # C2 Job 3: temporal.tzdb_upgrade_audit (allowlisted column read).
+                async with SqlAlchemyUnitOfWork(
+                    worker_c2_sf, actor_context=DbActorContext.system("c2_tzdb_audit")
+                ) as uow:
+                    c2_plans = (
+                        await uow.session.execute(
+                            text(
+                                "SELECT id, trip_id, scope_id, plan_revision, "
+                                "       materialized_events_json "
+                                "FROM public.trip_plans WHERE trip_id = :tid"
+                            ),
+                            {"tid": t_c2},
+                        )
+                    ).all()
+                    await uow.commit()
+                    assert len(c2_plans) == 1
+                    assert c2_plans[0][4][0]["tzdb_version"] == "iana-2025a"
+
+                # C2 Job 4: retention.purge_expired_operational_records (preserving <180d & DLQ).
+                async with SqlAlchemyUnitOfWork(
+                    worker_c2_sf, actor_context=DbActorContext.system("c2_purge")
+                ) as uow:
+                    c2_p_idem = cast(
+                        CursorResult[Any],
+                        await uow.session.execute(
+                            text("DELETE FROM public.idempotency_records WHERE expires_at < :now"),
+                            {"now": now},
+                        ),
+                    )
+                    c2_p_jobs = cast(
+                        CursorResult[Any],
+                        await uow.session.execute(
+                            text(
+                                "DELETE FROM public.spike_job01_job_records "
+                                "WHERE status IN ('SUCCEEDED', 'CANCELLED', 'DISCARDED') "
+                                "  AND updated_at < :cutoff"
+                            ),
+                            {"cutoff": now - timedelta(days=30)},
+                        ),
+                    )
+                    c2_p_out = cast(
+                        CursorResult[Any],
+                        await uow.session.execute(
+                            text(
+                                "DELETE FROM public.spike_job01_outbox_messages "
+                                "WHERE status IN ('DISPATCHED', 'CANCELLED') "
+                                "  AND COALESCE(dispatched_at, cancelled_at) < :cutoff"
+                            ),
+                            {"cutoff": now - timedelta(days=30)},
+                        ),
+                    )
+                    await uow.commit()
+                    assert int(c2_p_idem.rowcount or 0) == 1
+                    assert int(c2_p_jobs.rowcount or 0) == 1
+                    assert int(c2_p_out.rowcount or 0) == 1
+
+                async with mig_engine.connect() as conn:
+                    assert (
+                        await conn.scalar(
+                            text("SELECT status FROM public.trips WHERE id = :tid"), {"tid": t_c2}
+                        )
+                        == "ACTIVE"
+                    )
+                    assert (
+                        await conn.scalar(
+                            text(
+                                "SELECT COUNT(*) FROM public.idempotency_records "
+                                "WHERE operation_id = 'op-keep'"
+                            )
+                        )
+                        == 1
+                    )
+                    assert (
+                        await conn.scalar(
+                            text(
+                                "SELECT COUNT(*) FROM public.spike_job01_job_records "
+                                "WHERE dedup_key = 'aged-dlq'"
+                            )
+                        )
+                        == 1
+                    )
+
                 # 4. CRITICAL NEGATIVE TESTS (Candidate 1 & Candidate 2):
                 # Test BOTH unscoped AND with spoofed `SET LOCAL app.account_id = <acct_a_id>`!
                 forbidden_c1_queries = (
@@ -498,26 +755,41 @@ async def test_exp_job_01_worker_privileges_maintenance_ops_and_private_table_de
                             finally:
                                 await tx.rollback()
 
-                # 5. Negative test: tp_app MUST get 42501 invoking any SECURITY DEFINER worker fn!
-                async with app_engine.connect() as conn:
-                    tx = await conn.begin()
-                    try:
-                        await conn.execute(
-                            text(
-                                "SELECT set_config('app.actor_type', 'system', true), "
-                                "set_config('app.actor_id', 'sys:spoof', true)"
-                            )
-                        )
-                        with pytest.raises(ProgrammingError) as exc_info:
+                # 5. Negative test: tp_app MUST get 42501 invoking ALL 5 SECURITY DEFINER fns!
+                all_worker_fn_calls = (
+                    "SELECT * FROM public.spike_job01_discover_due_trip_transitions(NOW(), 10)",
+                    (
+                        "SELECT * FROM public.spike_job01_apply_trip_lifecycle_transition("
+                        "'00000000-0000-0000-0000-000000000001'::uuid, 1, 'ACTIVE', "
+                        "'op-spoof', NOW(), 'sys:spoof')"
+                    ),
+                    (
+                        "SELECT * FROM public.spike_job01_compact_sync_changes("
+                        "NOW() - INTERVAL '30 days')"
+                    ),
+                    "SELECT * FROM public.spike_job01_list_plans_for_tzdb_audit('iana-2026f', 10)",
+                    (
+                        "SELECT * FROM public.spike_job01_purge_expired_operational_records("
+                        "NOW(), 30, 10)"
+                    ),
+                )
+                for fn_sql in all_worker_fn_calls:
+                    async with app_engine.connect() as conn:
+                        tx = await conn.begin()
+                        try:
                             await conn.execute(
                                 text(
-                                    "SELECT * FROM "
-                                    "public.spike_job01_discover_due_trip_transitions(NOW(), 10)"
+                                    "SELECT set_config('app.actor_type', 'system', true), "
+                                    "set_config('app.actor_id', 'sys:spoof', true)"
                                 )
                             )
-                        assert getattr(exc_info.value.orig, "sqlstate", None) == "42501"
-                    finally:
-                        await tx.rollback()
+                            with pytest.raises(ProgrammingError) as exc_info:
+                                await conn.execute(text(fn_sql))
+                            assert getattr(exc_info.value.orig, "sqlstate", None) == "42501", (
+                                f"Expected 42501 for tp_app calling {fn_sql}"
+                            )
+                        finally:
+                            await tx.rollback()
     finally:
         await worker_engine.dispose()
         await worker_c2_engine.dispose()
@@ -666,19 +938,72 @@ async def test_exp_job_03_dedup_a_to_b_to_a_rescheduling_and_notification_seam(
     time_a = now + timedelta(hours=2)
     time_b = now + timedelta(hours=5)
 
-    current_gen: dict[str, int] = {"lifecycle": 1, "notify": 1}
+    mig_dsn = migrator_db_url.replace("postgresql+psycopg://", "postgresql://", 1)
+    sched_table = f"_spike_job01_sched_{uuid4().hex[:8]}"
+    with psycopg.connect(mig_dsn, autocommit=True) as m_conn:
+        m_conn.execute(
+            f"CREATE TABLE public.{sched_table} ("
+            "  aggregate_type varchar(64) NOT NULL, "
+            "  aggregate_id varchar(128) NOT NULL, "
+            "  current_generation integer NOT NULL, "
+            "  cancelled boolean NOT NULL DEFAULT false, "
+            "  PRIMARY KEY (aggregate_type, aggregate_id)"
+            ");"
+            f"GRANT SELECT ON TABLE public.{sched_table} TO {SPIKE_WORKER_ROLE};"
+        )
+
+    def _set_db_generation(
+        agg_type: str, agg_id: str, generation: int, *, cancelled: bool = False
+    ) -> None:
+        with psycopg.connect(mig_dsn, autocommit=True) as m_conn:
+            m_conn.execute(
+                f"INSERT INTO public.{sched_table} "  # noqa: S608
+                "(aggregate_type, aggregate_id, current_generation, cancelled) "
+                "VALUES (%s, %s, %s, %s) "
+                "ON CONFLICT (aggregate_type, aggregate_id) "
+                "DO UPDATE SET current_generation = EXCLUDED.current_generation, "
+                "              cancelled = EXCLUDED.cancelled",
+                (agg_type, agg_id, generation, cancelled),
+            )
+
+    _set_db_generation("trip", str(trip_id), 1)
+    _set_db_generation("checklist_item", str(checklist_id), 1)
+
     delivered_lifecycle: list[tuple[str, int]] = []
     delivered_notifications: list[tuple[str, int]] = []
+    stale_noop_keys: list[str] = []
+
+    async def _check_db_generation(agg_type: str, agg_id: str, payload_gen: int) -> bool:
+        async with worker_engine.connect() as w_conn:
+            row = (
+                await w_conn.execute(
+                    text(
+                        f"SELECT current_generation, cancelled FROM public.{sched_table} "  # noqa: S608
+                        "WHERE aggregate_type = :at AND aggregate_id = :aid"
+                    ),
+                    {"at": agg_type, "aid": agg_id},
+                )
+            ).one_or_none()
+        if row is None:
+            return False
+        db_gen, db_cancelled = cast(tuple[Any, ...], row)
+        return (not bool(db_cancelled)) and int(db_gen) == payload_gen
 
     async def _handle_lifecycle(ctx: JobContext) -> None:
-        if int(ctx.payload["schedule_generation"]) != current_gen["lifecycle"]:
-            return  # Stale-generation defense-in-depth no-op.
-        delivered_lifecycle.append((ctx.dedup_key, int(ctx.payload["schedule_generation"])))
+        gen = int(ctx.payload["schedule_generation"])
+        agg_id = str(ctx.payload["aggregate_id"])
+        if not await _check_db_generation("trip", agg_id, gen):
+            stale_noop_keys.append(ctx.dedup_key)
+            return  # Stale-generation DB-backed defense-in-depth no-op.
+        delivered_lifecycle.append((ctx.dedup_key, gen))
 
     async def _handle_notify(ctx: JobContext) -> None:
-        if int(ctx.payload["schedule_generation"]) != current_gen["notify"]:
+        gen = int(ctx.payload["schedule_generation"])
+        agg_id = str(ctx.payload["aggregate_id"])
+        if not await _check_db_generation("checklist_item", agg_id, gen):
+            stale_noop_keys.append(ctx.dedup_key)
             return
-        delivered_notifications.append((ctx.dedup_key, int(ctx.payload["schedule_generation"])))
+        delivered_notifications.append((ctx.dedup_key, gen))
 
     runner = SpikeJobRunner(
         session_factory=sf,
@@ -708,7 +1033,7 @@ async def test_exp_job_03_dedup_a_to_b_to_a_rescheduling_and_notification_seam(
                     lc_gen1,
                     "trip",
                     str(trip_id),
-                    {"schedule_generation": 1},
+                    {"schedule_generation": 1, "aggregate_id": str(trip_id)},
                     available_at=time_a,
                 )
             )
@@ -722,7 +1047,7 @@ async def test_exp_job_03_dedup_a_to_b_to_a_rescheduling_and_notification_seam(
                     lc_gen1,
                     "trip",
                     str(trip_id),
-                    {"schedule_generation": 1},
+                    {"schedule_generation": 1, "aggregate_id": str(trip_id)},
                     available_at=time_a,
                 )
             )
@@ -735,7 +1060,7 @@ async def test_exp_job_03_dedup_a_to_b_to_a_rescheduling_and_notification_seam(
                     nt_gen1,
                     "checklist_item",
                     str(checklist_id),
-                    {"schedule_generation": 1},
+                    {"schedule_generation": 1, "aggregate_id": str(checklist_id)},
                     available_at=time_a,
                 )
             )
@@ -748,7 +1073,7 @@ async def test_exp_job_03_dedup_a_to_b_to_a_rescheduling_and_notification_seam(
                     nt_gen1,
                     "checklist_item",
                     str(checklist_id),
-                    {"schedule_generation": 1},
+                    {"schedule_generation": 1, "aggregate_id": str(checklist_id)},
                     available_at=time_a,
                 )
             )
@@ -756,19 +1081,18 @@ async def test_exp_job_03_dedup_a_to_b_to_a_rescheduling_and_notification_seam(
         )
         assert await outbox.dispatch_batch(dispatch_future=True) == 2
 
-        # 2. Move A -> B (gen2): cancel gen1, enqueue gen2 at time_b.
-        current_gen["lifecycle"] = 2
-        current_gen["notify"] = 2
-        await outbox.cancel_pending_for_aggregate(
-            aggregate_type="trip",
-            aggregate_id=str(trip_id),
-            dedup_prefix=f"trip.lifecycle:{trip_id}:ACTIVE:",
-        )
-        await outbox.cancel_pending_for_aggregate(
-            aggregate_type="checklist_item",
-            aggregate_id=str(checklist_id),
-            dedup_prefix=f"notify:local_push:{acct_id}:checklist_item:{checklist_id}:",
-        )
+        # Late-delivery race: advance to Time A and CLAIM BOTH gen1 jobs into LEASED state
+        # BEFORE the durable reschedule A (gen1) -> B (gen2) -> A (gen3) commits in PostgreSQL!
+        clock.advance(timedelta(seconds=2 * 3600 + 1))
+        claimed_a = await runner.claim_one()
+        claimed_b = await runner.claim_one()
+        assert claimed_a is not None and claimed_b is not None
+        claimed_gen1_jobs = [claimed_a, claimed_b]
+        assert {c.dedup_key for c in claimed_gen1_jobs} == {lc_gen1, nt_gen1}
+
+        # 2. Durable reschedule A -> B (gen2) in PostgreSQL while gen1 is already LEASED.
+        _set_db_generation("trip", str(trip_id), 2)
+        _set_db_generation("checklist_item", str(checklist_id), 2)
         lc_gen2 = build_lifecycle_dedup_key(
             trip_id=trip_id, target_status="ACTIVE", boundary_utc=time_b, schedule_generation=2
         )
@@ -788,7 +1112,7 @@ async def test_exp_job_03_dedup_a_to_b_to_a_rescheduling_and_notification_seam(
                     lc_gen2,
                     "trip",
                     str(trip_id),
-                    {"schedule_generation": 2},
+                    {"schedule_generation": 2, "aggregate_id": str(trip_id)},
                     available_at=time_b,
                 )
             )
@@ -801,7 +1125,7 @@ async def test_exp_job_03_dedup_a_to_b_to_a_rescheduling_and_notification_seam(
                     nt_gen2,
                     "checklist_item",
                     str(checklist_id),
-                    {"schedule_generation": 2},
+                    {"schedule_generation": 2, "aggregate_id": str(checklist_id)},
                     available_at=time_b,
                 )
             )
@@ -809,19 +1133,23 @@ async def test_exp_job_03_dedup_a_to_b_to_a_rescheduling_and_notification_seam(
         )
         assert await outbox.dispatch_batch(dispatch_future=True) == 2
 
-        # 3. Move B -> back to Time A (gen3): MUST NOT be suppressed by cancelled gen1!
-        current_gen["lifecycle"] = 3
-        current_gen["notify"] = 3
-        await outbox.cancel_pending_for_aggregate(
+        # 3. Durable reschedule B -> back to Time A (gen3) in PostgreSQL: cancel pending gen2
+        # and enqueue gen3 at Time A (MUST NOT be suppressed by gen1!).
+        _set_db_generation("trip", str(trip_id), 3)
+        _set_db_generation("checklist_item", str(checklist_id), 3)
+        _, cancelled_lc_gen2 = await outbox.cancel_pending_for_aggregate(
             aggregate_type="trip",
             aggregate_id=str(trip_id),
-            dedup_prefix=f"trip.lifecycle:{trip_id}:ACTIVE:",
+            dedup_prefix=None,
         )
-        await outbox.cancel_pending_for_aggregate(
+        _, cancelled_nt_gen2 = await outbox.cancel_pending_for_aggregate(
             aggregate_type="checklist_item",
             aggregate_id=str(checklist_id),
-            dedup_prefix=f"notify:local_push:{acct_id}:checklist_item:{checklist_id}:",
+            dedup_prefix=None,
         )
+        assert cancelled_lc_gen2 == 1
+        assert cancelled_nt_gen2 == 1
+
         lc_gen3 = build_lifecycle_dedup_key(
             trip_id=trip_id, target_status="ACTIVE", boundary_utc=time_a, schedule_generation=3
         )
@@ -841,7 +1169,7 @@ async def test_exp_job_03_dedup_a_to_b_to_a_rescheduling_and_notification_seam(
                     lc_gen3,
                     "trip",
                     str(trip_id),
-                    {"schedule_generation": 3},
+                    {"schedule_generation": 3, "aggregate_id": str(trip_id)},
                     available_at=time_a,
                 )
             )
@@ -854,7 +1182,7 @@ async def test_exp_job_03_dedup_a_to_b_to_a_rescheduling_and_notification_seam(
                     nt_gen3,
                     "checklist_item",
                     str(checklist_id),
-                    {"schedule_generation": 3},
+                    {"schedule_generation": 3, "aggregate_id": str(checklist_id)},
                     available_at=time_a,
                 )
             )
@@ -862,39 +1190,122 @@ async def test_exp_job_03_dedup_a_to_b_to_a_rescheduling_and_notification_seam(
         )
         assert await outbox.dispatch_batch(dispatch_future=True) == 2
 
-        # Advance to Time A -> ONLY gen3 delivers cleanly for BOTH lifecycle and notification!
-        clock.advance(timedelta(seconds=2 * 3600 + 1))
+        # Now RESUME the already-claimed stale gen1 handlers after gen3 is durable in DB:
+        # DB-backed generation check MUST prevent any stale effect!
+        for stale_ctx in claimed_gen1_jobs:
+            assert await runner.execute_claimed(stale_ctx) == "succeeded"
+        assert set(stale_noop_keys) == {lc_gen1, nt_gen1}
+        assert delivered_lifecycle == []
+        assert delivered_notifications == []
+
+        # Run due gen3 jobs -> ONLY gen3 delivers cleanly for BOTH lifecycle and notification!
         await runner.run_batch(max_slots=10)
         assert delivered_lifecycle == [(lc_gen3, 3)]
         assert delivered_notifications == [(nt_gen3, 3)]
 
-        # 4. CancelTrip cancels a newly queued future intent cleanly (0 deliverables).
-        trip_cancel_id = uuid4()
-        cancel_key = build_lifecycle_dedup_key(
-            trip_id=trip_cancel_id,
+        # 4. Aggregate-scoped CancelTrip (dedup_prefix=None) cancels Trip A's lifecycle AND
+        # reminder intents while leaving unrelated Trip B and Reminder B untouched & executable!
+        trip_a_cancel = uuid4()
+        rem_a_cancel = uuid4()
+        trip_b_keep = uuid4()
+        rem_b_keep = uuid4()
+        future_due = clock.now() + timedelta(hours=1)
+        _set_db_generation("trip", str(trip_b_keep), 1)
+        _set_db_generation("checklist_item", str(rem_b_keep), 1)
+
+        cancel_lc_a = build_lifecycle_dedup_key(
+            trip_id=trip_a_cancel,
             target_status="ACTIVE",
-            boundary_utc=now + timedelta(days=2),
+            boundary_utc=future_due,
             schedule_generation=1,
         )
-        await outbox.enqueue(
+        cancel_nt_a = build_notification_dedup_key(
+            channel="local_push",
+            recipient_account_id=acct_id,
+            source_entity_type="checklist_item",
+            source_entity_id=rem_a_cancel,
+            milestone_kind="T_MINUS_1D",
+            occurrence_utc=future_due,
+            schedule_generation=1,
+        )
+        keep_lc_b = build_lifecycle_dedup_key(
+            trip_id=trip_b_keep,
+            target_status="ACTIVE",
+            boundary_utc=future_due,
+            schedule_generation=1,
+        )
+        keep_nt_b = build_notification_dedup_key(
+            channel="local_push",
+            recipient_account_id=acct_id,
+            source_entity_type="checklist_item",
+            source_entity_id=rem_b_keep,
+            milestone_kind="T_MINUS_1D",
+            occurrence_utc=future_due,
+            schedule_generation=1,
+        )
+
+        for inp in (
             SpikeOutboxInput(
                 "trip.lifecycle.boundary",
-                cancel_key,
+                cancel_lc_a,
                 "trip",
-                str(trip_cancel_id),
-                {"schedule_generation": 1},
-                available_at=now + timedelta(days=2),
-            )
-        )
-        await outbox.dispatch_batch(dispatch_future=True)
-        _, cancelled_jobs = await outbox.cancel_pending_for_aggregate(
+                str(trip_a_cancel),
+                {"schedule_generation": 1, "aggregate_id": str(trip_a_cancel)},
+                available_at=future_due,
+            ),
+            SpikeOutboxInput(
+                "notify.reminder",
+                cancel_nt_a,
+                "checklist_item",
+                str(rem_a_cancel),
+                {"schedule_generation": 1, "aggregate_id": str(rem_a_cancel)},
+                available_at=future_due,
+            ),
+            SpikeOutboxInput(
+                "trip.lifecycle.boundary",
+                keep_lc_b,
+                "trip",
+                str(trip_b_keep),
+                {"schedule_generation": 1, "aggregate_id": str(trip_b_keep)},
+                available_at=future_due,
+            ),
+            SpikeOutboxInput(
+                "notify.reminder",
+                keep_nt_b,
+                "checklist_item",
+                str(rem_b_keep),
+                {"schedule_generation": 1, "aggregate_id": str(rem_b_keep)},
+                available_at=future_due,
+            ),
+        ):
+            assert await outbox.enqueue(inp) is not None
+        assert await outbox.dispatch_batch(dispatch_future=True) == 4
+
+        # Cancel Trip A and Reminder A using default dedup_prefix=None -> MUST NOT touch B!
+        _, cancelled_trip_a_jobs = await outbox.cancel_pending_for_aggregate(
             aggregate_type="trip",
-            aggregate_id=str(trip_cancel_id),
-            dedup_prefix=f"trip.lifecycle:{trip_cancel_id}:",
+            aggregate_id=str(trip_a_cancel),
+            dedup_prefix=None,
         )
-        assert cancelled_jobs == 1
+        _, cancelled_rem_a_jobs = await outbox.cancel_pending_for_aggregate(
+            aggregate_type="checklist_item",
+            aggregate_id=str(rem_a_cancel),
+            dedup_prefix=None,
+        )
+        assert cancelled_trip_a_jobs == 1
+        assert cancelled_rem_a_jobs == 1
+
+        # Verify Trip B and Reminder B remained PENDING and deliver cleanly when due.
+        clock.advance(timedelta(hours=2))
+        await runner.run_batch(max_slots=10)
+        assert (keep_lc_b, 1) in delivered_lifecycle
+        assert (keep_nt_b, 1) in delivered_notifications
+        assert all(k != cancel_lc_a for k, _ in delivered_lifecycle)
+        assert all(k != cancel_nt_a for k, _ in delivered_notifications)
     finally:
         await worker_engine.dispose()
+        with psycopg.connect(mig_dsn, autocommit=True) as m_conn:
+            m_conn.execute(f"DROP TABLE IF EXISTS public.{sched_table}")
         teardown_spike_job01_roles_and_schema(migrator_db_url)
 
 
@@ -1224,6 +1635,75 @@ async def test_exp_job_06_multiprocess_sigkill_lease_heartbeat_and_graceful_sigt
         assert loss_runner.lease_loss_cancellations == 1
         assert elapsed < 1.0
 
+        # Part B2: Heartbeat exception AND timeout supervision — if renew_lease raises or times
+        # out, handler MUST cancel cleanly before performing any post-lease side effect.
+        hb_err_effect_executed = False
+
+        async def _hb_err_handler(ctx: JobContext) -> None:
+            nonlocal hb_err_effect_executed
+            _ = ctx
+            await asyncio.sleep(2.5)
+            hb_err_effect_executed = True
+
+        class _FailingHeartbeatRunner(SpikeJobRunner):
+            async def renew_lease(self, *, job_id: UUID, lease_token: UUID) -> bool:
+                _ = (job_id, lease_token)
+                raise RuntimeError("simulated DB disconnect during renew_lease")
+
+        err_runner = _FailingHeartbeatRunner(
+            session_factory=sf,
+            handlers={"exp6.hb_err": _hb_err_handler},
+            clock=SystemUtcClock(),
+            worker_id="hb-err-worker",
+            lease_seconds=1.0,
+            enable_heartbeat=True,
+            heartbeat_interval_seconds=0.15,
+        )
+        await outbox.enqueue(SpikeOutboxInput("exp6.hb_err", "exp6-hberr-1", "test", "he-1", {}))
+        await outbox.dispatch_batch()
+        claimed_err = await err_runner.claim_one()
+        assert claimed_err is not None
+        t_err = time.perf_counter()
+        err_outcome = await err_runner.execute_claimed(claimed_err)
+        assert err_outcome == "lease_lost"
+        assert hb_err_effect_executed is False
+        assert err_runner.lease_loss_cancellations == 1
+        assert (time.perf_counter() - t_err) < 1.0
+
+        hb_timeout_effect_executed = False
+
+        async def _hb_timeout_handler(ctx: JobContext) -> None:
+            nonlocal hb_timeout_effect_executed
+            _ = ctx
+            await asyncio.sleep(2.5)
+            hb_timeout_effect_executed = True
+
+        class _HangingHeartbeatRunner(SpikeJobRunner):
+            async def renew_lease(self, *, job_id: UUID, lease_token: UUID) -> bool:
+                _ = (job_id, lease_token)
+                await asyncio.sleep(10.0)
+                return True
+
+        to_runner = _HangingHeartbeatRunner(
+            session_factory=sf,
+            handlers={"exp6.hb_to": _hb_timeout_handler},
+            clock=SystemUtcClock(),
+            worker_id="hb-to-worker",
+            lease_seconds=0.6,
+            enable_heartbeat=True,
+            heartbeat_interval_seconds=0.1,
+        )
+        await outbox.enqueue(SpikeOutboxInput("exp6.hb_to", "exp6-hbto-1", "test", "ht-1", {}))
+        await outbox.dispatch_batch()
+        claimed_to = await to_runner.claim_one()
+        assert claimed_to is not None
+        t_to = time.perf_counter()
+        to_outcome = await to_runner.execute_claimed(claimed_to)
+        assert to_outcome == "lease_lost"
+        assert hb_timeout_effect_executed is False
+        assert to_runner.lease_loss_cancellations == 1
+        assert (time.perf_counter() - t_to) < 1.2
+
         # Part C: 2 Real OS Worker Subprocesses — SIGKILL Worker 1, Worker 2 reclaims once.
         crash_marker = tmp_path / "crash_ready.json"
         await outbox.enqueue(SpikeOutboxInput("exp6.crash", "exp6-crash-1", "test", "c-1", {}))
@@ -1299,30 +1779,76 @@ async def test_exp_job_06_multiprocess_sigkill_lease_heartbeat_and_graceful_sigt
             is False
         )
 
-        # Part D: Graceful SIGTERM / stop_event drains strictly the active slot (<= 1 job of 10).
-        stop_event = asyncio.Event()
-        drained: list[str] = []
-
-        async def _drain_handler(ctx: JobContext) -> None:
-            drained.append(ctx.dedup_key)
-            stop_event.set()  # Simulate SIGTERM arriving during slot #1.
-
-        for i in range(10):
+        # Part D: Real OS signal graceful drain in a separate worker subprocess (SIGBREAK /
+        # CTRL_BREAK_EVENT on Windows, SIGTERM on POSIX): finishes strictly slot #1 of 5 and exits.
+        drain_marker = tmp_path / "drain_inflight.json"
+        drain_result = tmp_path / "drain_result.json"
+        for i in range(5):
             await outbox.enqueue(
                 SpikeOutboxInput("exp6.drain", f"exp6-drain-{i}", "test", f"d-{i}", {})
             )
         await outbox.dispatch_batch(batch_size=20)
-        drain_runner = SpikeJobRunner(
-            session_factory=sf,
-            handlers={"exp6.drain": _drain_handler},
-            clock=SystemUtcClock(),
-            worker_id="drain-worker",
+        creationflags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if sys.platform == "win32" else 0
         )
-        drain_outcomes = await drain_runner.run_batch(max_slots=10, stop_event=stop_event)
-        assert drain_outcomes == ["succeeded"]
-        assert len(drained) == 1
+        proc_drain = await asyncio.to_thread(
+            lambda: subprocess.Popen(  # noqa: S603
+                [
+                    sys.executable,
+                    "-m",
+                    harness_mod,
+                    "--mode",
+                    "signal_drain",
+                    "--worker-id",
+                    "os-worker-drain",
+                    "--job-type",
+                    "exp6.drain",
+                    "--effect-table",
+                    effect_table,
+                    "--lease-seconds",
+                    "5.0",
+                    "--hold-seconds",
+                    "1.2",
+                    "--marker-file",
+                    str(drain_marker),
+                    "--result-file",
+                    str(drain_result),
+                ],
+                cwd=str(BACKEND_ROOT),
+                env=sub_env,
+                creationflags=creationflags,
+            )
+        )
+        try:
+            for _ in range(300):
+                if drain_marker.is_file():
+                    break
+                await asyncio.sleep(0.05)
+            assert drain_marker.is_file(), "Drain subprocess did not start slot 1 in time."
+            os_sig = (
+                getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM)
+                if sys.platform == "win32"
+                else signal.SIGTERM
+            )
+            proc_drain.send_signal(os_sig)
+            assert await asyncio.to_thread(proc_drain.wait, 15) == 0
+        finally:
+            if proc_drain.poll() is None:
+                proc_drain.kill()
+
+        drain_info = json.loads(drain_result.read_text(encoding="utf-8"))
+        assert drain_info["stop_event_set"] is True
+        assert len(drain_info["received_signals"]) >= 1
+        assert drain_info["outcomes"] == ["succeeded"]
 
         async with worker_engine.connect() as w_conn:
+            pending_drain = await w_conn.scalar(
+                text(
+                    "SELECT COUNT(*) FROM public.spike_job01_job_records "
+                    "WHERE job_type = 'exp6.drain' AND status = 'PENDING'"
+                )
+            )
+            assert pending_drain == 4
             eff_rows = (
                 await w_conn.execute(
                     text(
@@ -1331,10 +1857,15 @@ async def test_exp_job_06_multiprocess_sigkill_lease_heartbeat_and_graceful_sigt
                     )
                 )
             ).all()
-            assert eff_rows == [
-                ("exp6-crash-1", "os-worker-2", 2),
-                ("exp6-hb-1", "os-worker-hb", 1),
-            ]
+            assert len(eff_rows) == 3
+            assert ("exp6-crash-1", "os-worker-2", 2) in eff_rows
+            assert ("exp6-hb-1", "os-worker-hb", 1) in eff_rows
+            drain_effs = [r for r in eff_rows if str(r[0]).startswith("exp6-drain-")]
+            assert (
+                len(drain_effs) == 1
+                and drain_effs[0][1] == "os-worker-drain"
+                and drain_effs[0][2] == 1
+            )
     finally:
         await worker_engine.dispose()
         with psycopg.connect(mig_dsn, autocommit=True) as conn:
@@ -1455,6 +1986,54 @@ async def test_exp_job_07_outage_catchup_compaction_and_tzdb_upgrade_audit(
                     "  (:sc, 'trip', :tid, 'TOMBSTONE', 2, 'old-tomb', '{}'::jsonb, :old)"
                 ),
                 {"sc": f"trip:{trip_d}", "tid": trip_d, "old": old_ts},
+            )
+
+        # Negative guard: PLANNING trip whose start_at_utc elapsed while end_at_utc is still
+        # 5 days in the future MUST reject premature transition to COMPLETED!
+        async with SqlAlchemyUnitOfWork(
+            sf_1, actor_context=DbActorContext.system("lifecycle_worker")
+        ) as uow:
+            premature = cast(
+                tuple[Any, ...],
+                (
+                    await uow.session.execute(
+                        text(
+                            "SELECT * FROM public.spike_job01_apply_trip_lifecycle_transition("
+                            "  :tid, 1, 'COMPLETED', 'sys:premature:trip_a', :now, "
+                            "  'sys:lifecycle_worker'"
+                            ")"
+                        ),
+                        {"tid": trip_a, "now": day6},
+                    )
+                ).one(),
+            )
+            await uow.commit()
+            assert premature == (False, "PLANNING", "PLANNING", 1, None)
+
+        async with mig_engine.connect() as conn:
+            assert (
+                await conn.scalar(
+                    text("SELECT status FROM public.trips WHERE id = :tid"), {"tid": trip_a}
+                )
+                == "PLANNING"
+            )
+            assert (
+                await conn.scalar(
+                    text(
+                        "SELECT COUNT(*) FROM public.sync_changes "
+                        "WHERE origin_operation_id = 'sys:premature:trip_a'"
+                    )
+                )
+                == 0
+            )
+            assert (
+                await conn.scalar(
+                    text(
+                        "SELECT COUNT(*) FROM public.audit_events "
+                        "WHERE operation_id = 'sys:premature:trip_a'"
+                    )
+                )
+                == 0
             )
 
         # Run 2 concurrent leader-safe sweepers simultaneously -> zero duplicate transitions!
