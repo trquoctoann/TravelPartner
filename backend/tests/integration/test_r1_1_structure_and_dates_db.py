@@ -1353,6 +1353,10 @@ async def test_r1_1_b3_postgres_fixed_hb_duration_refresh_and_manual_transit_ove
                 ev_map = {ev["item_id"]: ev for ev in r_plan["materialized_events"]}
                 assert ev_map["hb-flight"]["utc_instant"] == "2026-10-10T14:00:00Z"
                 assert ev_map["hb-flight"]["local_date"] == "2026-10-10"
+                assert ev_map["hb-flight"]["day_index"] is None
+                hb_sched = next(s for s in r_plan["schedule_items"] if s["item_id"] == "hb-flight")
+                assert hb_sched["status"] == "UNSCHEDULED"
+                assert hb_sched["day_index"] is None
                 assert ev_map["flex-museum"]["utc_instant"] == "2026-10-11T16:00:00Z"
                 assert ev_map["flex-museum"]["duration_minutes"] == 120
                 assert r_plan["inter_leg_transits"][0]["estimated_minor"] == "300"
@@ -1393,6 +1397,224 @@ async def test_r1_1_b3_postgres_fixed_hb_duration_refresh_and_manual_transit_ove
                     ev["item_id"]: ev for ev in r_snap["trip_plans"][0]["materialized_events"]
                 }
                 assert snap_ev_map["hb-flight"]["utc_instant"] == "2026-10-10T14:00:00Z"
+                assert snap_ev_map["hb-flight"]["day_index"] is None
                 assert snap_ev_map["flex-museum"]["duration_minutes"] == 120
+
+                # 6. Owning-leg window check on Postgres 17: shift NYC Day-3 booking (Oct 12)
+                #    outside NYC (days 1..3) by shifting trip start Oct 10 -> Oct 9 (Day 4).
+                trip_win_id = uuid4()
+                route_win_id = uuid4()
+                plan_win_id = uuid4()
+                budget_win_id = uuid4()
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-win-t1",
+                        command_type="trip.create",
+                        entity_id=trip_win_id,
+                        now=clock.now(),
+                        payload={
+                            "title": "PG Owning Window",
+                            "destination_summary": "NYC & BOS",
+                            "base_currency": "USD",
+                            "expected_travelers": 2,
+                        },
+                    )
+                ).status_code == 201
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-win-r1",
+                        command_type="route.create",
+                        entity_id=route_win_id,
+                        now=clock.now(),
+                        payload={
+                            "trip_id": str(trip_win_id),
+                            "title": "NYC 1-3 BOS 3-4",
+                            "total_days": 4,
+                            "expected_travelers": 2,
+                            "start_boundary": {
+                                "location_code": "SFO",
+                                "country_code": "US",
+                                "timezone": "America/Los_Angeles",
+                            },
+                            "end_boundary": {
+                                "location_code": "SFO",
+                                "country_code": "US",
+                                "timezone": "America/Los_Angeles",
+                            },
+                            "day_budget_contexts": [
+                                [1, "s-nyc"],
+                                [2, "s-nyc"],
+                                [3, "s-nyc"],
+                                [4, "s-bos"],
+                            ],
+                            "main_stops": [
+                                {
+                                    "stop_key": "s-nyc",
+                                    "city_code": "NYC",
+                                    "country_code": "US",
+                                    "timezone": "America/New_York",
+                                    "nights": 2,
+                                    "estimated_minor": "100",
+                                },
+                                {
+                                    "stop_key": "s-bos",
+                                    "city_code": "BOS",
+                                    "country_code": "US",
+                                    "timezone": "America/New_York",
+                                    "nights": 1,
+                                    "estimated_minor": "100",
+                                },
+                            ],
+                            "transits": [
+                                {
+                                    "transit_key": "tr-nb",
+                                    "from_stop_key": "s-nyc",
+                                    "to_stop_key": "s-bos",
+                                    "status": "SPECIFIED",
+                                    "estimated_minor": "50",
+                                    "estimated_duration_minutes": 180,
+                                }
+                            ],
+                        },
+                    )
+                ).status_code == 201
+                r_win_fin = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-win-fin",
+                    command_type="trip.finalize_route",
+                    entity_id=trip_win_id,
+                    base_version=1,
+                    now=clock.now(),
+                    payload={
+                        "candidate_route_id": str(route_win_id),
+                        "plan_id": str(plan_win_id),
+                        "budget_id": str(budget_win_id),
+                    },
+                )
+                assert r_win_fin.status_code == 200
+                win_plan = next(
+                    e["snapshot"]
+                    for e in r_win_fin.json()["affected_entities"]
+                    if e["entity_type"] == "trip_plan"
+                )
+                win_leg_nyc = win_plan["legs"][0]["leg_key"]
+                win_sched = [
+                    {
+                        "item_id": "hb-nyc-day3",
+                        "title": "NYC Day 3 HardBooking",
+                        "leg_id": win_leg_nyc,
+                        "day_trip_id": None,
+                        "day_index": 3,
+                        "start_minute": 600,
+                        "end_minute": 660,
+                        "fixity": "HARD_BOOKING",
+                        "status": "SCHEDULED",
+                        "participants": ["p1"],
+                    }
+                ]
+                mig_engine2 = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine2.begin() as conn:
+                        await conn.execute(
+                            text(
+                                "UPDATE public.trip_plans "
+                                "SET schedule_items_json = CAST(:sched AS jsonb) "
+                                "WHERE id = :plan_id"
+                            ),
+                            {"sched": json.dumps(win_sched), "plan_id": plan_win_id},
+                        )
+                finally:
+                    await mig_engine2.dispose()
+
+                p_w10 = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_win_id}/dates/materialize/preview",
+                        json={"trip_start_date": "2026-10-10"},
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-win-mat10",
+                        command_type="plan.dates.materialize",
+                        entity_id=plan_win_id,
+                        base_version=1,
+                        now=clock.now(),
+                        payload={
+                            "trip_start_date": "2026-10-10",
+                            "rule_set_version": p_w10["rule_set_version"],
+                            "preview_input_hash": p_w10["preview_input_hash"],
+                            "preview_token": p_w10["preview_token"],
+                        },
+                    )
+                ).status_code == 200
+
+                p_w09 = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_win_id}/dates/materialize/preview",
+                        json={"trip_start_date": "2026-10-09"},
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                assert p_w09["can_apply_directly"] is False
+                assert p_w09["hard_booking_conflict_ids"] == ["hb-nyc-day3"]
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-win-mat09-no",
+                        command_type="plan.dates.materialize",
+                        entity_id=plan_win_id,
+                        base_version=2,
+                        now=clock.now(),
+                        payload={
+                            "trip_start_date": "2026-10-09",
+                            "rule_set_version": p_w09["rule_set_version"],
+                            "preview_input_hash": p_w09["preview_input_hash"],
+                            "preview_token": p_w09["preview_token"],
+                        },
+                    )
+                ).status_code == 422
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-win-mat09-ok",
+                        command_type="plan.dates.materialize",
+                        entity_id=plan_win_id,
+                        base_version=2,
+                        now=clock.now(),
+                        payload={
+                            "trip_start_date": "2026-10-09",
+                            "rule_set_version": p_w09["rule_set_version"],
+                            "preview_input_hash": p_w09["preview_input_hash"],
+                            "preview_token": p_w09["preview_token"],
+                            "confirm_hard_booking_needs_review": True,
+                        },
+                    )
+                ).status_code == 200
+                r_win_plan = (
+                    await client.get(
+                        f"/api/v1/trips/{trip_win_id}/plan",
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                assert r_win_plan["schedule_items"][0]["status"] == "UNSCHEDULED"
+                assert r_win_plan["schedule_items"][0]["day_index"] is None
+                assert r_win_plan["materialized_events"][0]["day_index"] is None
+                assert r_win_plan["materialized_events"][0]["local_date"] == "2026-10-12"
+                assert any(
+                    nr["source_id"] == "hb-nyc-day3" and nr["resolution_status"] == "OPEN"
+                    for nr in r_win_plan["needs_review"]
+                )
     finally:
         await _cleanup_all_tables(migrator_db_url)

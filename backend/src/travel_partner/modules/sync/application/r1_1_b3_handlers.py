@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
@@ -64,6 +64,7 @@ from travel_partner.modules.finance.domain.records import (
 from travel_partner.modules.itinerary.application.structure_codec import (
     build_stored_materialized_events,
     compute_plan_materialization_input_hash,
+    evaluate_preserved_hard_booking_placements,
     merge_persisted_materialization_resolutions,
     parse_and_canonicalize_materialize_resolutions,
     parse_and_canonicalize_plan_decisions,
@@ -701,6 +702,7 @@ def _sign_materialization_preview(
     preview: MaterializationPreview,
     preview_input_hash: str,
     now: datetime,
+    placement_conflict_ids: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     expires_at = now + timedelta(seconds=DEFAULT_PREVIEW_TTL_SECONDS)
     token = signer.sign(
@@ -723,6 +725,7 @@ def _sign_materialization_preview(
         preview_input_hash=preview_input_hash,
         signed_preview_token=token,
         expires_at_utc=expires_at,
+        placement_conflict_ids=placement_conflict_ids,
     )
 
 
@@ -2069,10 +2072,19 @@ async def execute_r1_1_b3_sync_command(
                 blocking_reasons=[exc.code],
             ) from exc
 
+        valid_hb_days, placement_conflicts = evaluate_preserved_hard_booking_placements(
+            existing_plan,
+            preserved_events=temporal_inputs.preserved_hard_booking_events,
+            trip_start_date=start_date,
+        )
+        all_hb_conflicts = tuple(
+            sorted(set(fresh_mat.hard_booking_conflict_ids) | set(placement_conflicts))
+        )
         fresh_input_hash = compute_plan_materialization_input_hash(
             plan_id=existing_plan.id,
             base_plan_revision=existing_plan.plan_revision,
             preview=fresh_mat,
+            placement_conflict_ids=placement_conflicts,
         )
         repreview_reason = _check_online_preview_token(
             preview_signer,
@@ -2104,6 +2116,7 @@ async def execute_r1_1_b3_sync_command(
                 preview=fresh_mat,
                 preview_input_hash=fresh_input_hash,
                 now=now,
+                placement_conflict_ids=placement_conflicts,
             )
             raise AppError(
                 code=ErrorCode.REPREVIEW_REQUIRED,
@@ -2142,7 +2155,7 @@ async def execute_r1_1_b3_sync_command(
                     reasons.append(it_prev.dst_status)
             req_dec = sorted(
                 set(fresh_mat.unresolved_dst_item_ids)
-                | set(fresh_mat.hard_booking_conflict_ids)
+                | set(all_hb_conflicts)
                 | set(fresh_mat.out_of_range_item_ids)
             )
             raise _val_err(
@@ -2153,58 +2166,26 @@ async def execute_r1_1_b3_sync_command(
                 required_decisions=req_dec or None,
             ) from exc
 
-        # Recompute day_index for in-range preserved HardBookings only when their authoritative
-        # local_date remains within their owning leg/transit/day-trip day bounds; NEVER move their
-        # authoritative UTC instant or local_date.
-        leg_by_key = {leg.leg_key: leg for leg in existing_plan.legs}
-        dt_by_key = {dt.day_trip_key: dt for dt in existing_plan.day_trips}
-        sched_by_id = {sched.item_id: sched for sched in existing_plan.schedule_items}
-        tr_by_key = {tr.transit_key: tr for tr in existing_plan.inter_leg_transits}
-        hb_day_reassignments: dict[str, int] = {}
+        if all_hb_conflicts and not confirm_hb:
+            raise _val_err(
+                "body.payload",
+                "value_error",
+                "Materialized trip dates place preserved HardBookings outside their owning "
+                "leg, transit, or day-trip window; confirm Needs Review.",
+                blocking_reasons=["HARD_BOOKING_OUTSIDE_MATERIALIZED_DATES"],
+                required_decisions=list(all_hb_conflicts),
+            )
+
+        # Keep every preserved HardBooking's authoritative UTC instant & local_date verbatim;
+        # assign exact shifted day_index when within owning window, or clear day_index (None) and
+        # park the relative item in Needs Review when unplaceable so indices never contradict dates.
+        conflict_hb_set = set(all_hb_conflicts)
         preserved_hbs: list[StoredMaterializedEvent] = []
         for hb_ev in temporal_inputs.preserved_hard_booking_events:
-            shifted_day = (date.fromisoformat(hb_ev.local_date) - start_date).days + 1
-            if 1 <= shifted_day <= existing_plan.total_days and shifted_day != hb_ev.day_index:
-                can_shift_day = False
-                if hb_ev.item_id in sched_by_id:
-                    sched_item = sched_by_id[hb_ev.item_id]
-                    if sched_item.leg_id is not None and sched_item.leg_id in leg_by_key:
-                        owner_leg = leg_by_key[sched_item.leg_id]
-                        can_shift_day = owner_leg.start_day <= shifted_day <= owner_leg.end_day
-                    elif sched_item.day_trip_id is not None and sched_item.day_trip_id in dt_by_key:
-                        base_leg = leg_by_key.get(dt_by_key[sched_item.day_trip_id].base_leg_key)
-                        can_shift_day = (
-                            base_leg is not None
-                            and base_leg.start_day <= shifted_day <= base_leg.end_day
-                        )
-                    else:
-                        can_shift_day = True
-                elif hb_ev.item_id.startswith("transit:"):
-                    tr_key_hb = hb_ev.item_id.removeprefix("transit:")
-                    tr_item = tr_by_key.get(tr_key_hb)
-                    if tr_item is not None:
-                        from_leg = leg_by_key.get(tr_item.from_leg_key)
-                        to_leg = leg_by_key.get(tr_item.to_leg_key)
-                        can_shift_day = (
-                            from_leg is not None
-                            and to_leg is not None
-                            and from_leg.start_day <= shifted_day <= from_leg.end_day
-                            and shifted_day + tr_item.overnight_nights <= to_leg.start_day
-                        )
-                elif hb_ev.item_id.startswith("day_trip:"):
-                    dt_key_hb = hb_ev.item_id.removeprefix("day_trip:")
-                    dt_item = dt_by_key.get(dt_key_hb)
-                    if dt_item is not None:
-                        base_leg = leg_by_key.get(dt_item.base_leg_key)
-                        can_shift_day = (
-                            base_leg is not None
-                            and base_leg.start_day <= shifted_day <= base_leg.end_day
-                        )
-                if can_shift_day:
-                    hb_day_reassignments[hb_ev.item_id] = shifted_day
-                    preserved_hbs.append(replace(hb_ev, day_index=shifted_day))
-                    continue
-            preserved_hbs.append(hb_ev)
+            if hb_ev.item_id in valid_hb_days:
+                preserved_hbs.append(replace(hb_ev, day_index=valid_hb_days[hb_ev.item_id]))
+            else:
+                preserved_hbs.append(replace(hb_ev, day_index=None))
 
         stored_mat_events = build_stored_materialized_events(
             relative_items=temporal_inputs.relative_items,
@@ -2224,11 +2205,23 @@ async def execute_r1_1_b3_sync_command(
             elif isinstance(ev, FixedLocalEvent):
                 adjusted_minutes[ev.event_id] = ev.local_time.hour * 60 + ev.local_time.minute
 
+        booking_day_updates: dict[str, int] = {}
+        booking_parked_ids: set[str] = set()
         updated_schedule_items = []
         for sched in existing_plan.schedule_items:
             next_sched = sched
-            if next_sched.item_id in hb_day_reassignments and next_sched.status == "SCHEDULED":
-                next_sched = replace(next_sched, day_index=hb_day_reassignments[next_sched.item_id])
+            if next_sched.item_id in valid_hb_days:
+                next_sched = replace(
+                    next_sched,
+                    status="SCHEDULED",
+                    day_index=valid_hb_days[next_sched.item_id],
+                )
+                if next_sched.booking_id is not None:
+                    booking_day_updates[next_sched.booking_id] = valid_hb_days[next_sched.item_id]
+            elif next_sched.item_id in conflict_hb_set:
+                next_sched = replace(next_sched, status="UNSCHEDULED", day_index=None)
+                if next_sched.booking_id is not None:
+                    booking_parked_ids.add(next_sched.booking_id)
             if next_sched.item_id in adjusted_minutes and next_sched.status == "SCHEDULED":
                 new_start = adjusted_minutes[next_sched.item_id]
                 dur = max(1, next_sched.end_minute - next_sched.start_minute)
@@ -2239,7 +2232,12 @@ async def execute_r1_1_b3_sync_command(
         updated_transits = []
         for tr in existing_plan.inter_leg_transits:
             key_id = f"transit:{tr.transit_key}"
-            next_tr_day = hb_day_reassignments.get(key_id, tr.departure_day)
+            if key_id in valid_hb_days:
+                next_tr_day: int | None = valid_hb_days[key_id]
+            elif key_id in conflict_hb_set:
+                next_tr_day = None
+            else:
+                next_tr_day = tr.departure_day
             next_tr_min = (
                 adjusted_minutes[key_id]
                 if key_id in adjusted_minutes and tr.departure_minute_of_day is not None
@@ -2257,7 +2255,12 @@ async def execute_r1_1_b3_sync_command(
         updated_day_trips = []
         for dt in existing_plan.day_trips:
             key_id = f"day_trip:{dt.day_trip_key}"
-            next_dt_day = hb_day_reassignments.get(key_id, dt.scheduled_day)
+            if key_id in valid_hb_days:
+                next_dt_day: int | None = valid_hb_days[key_id]
+            elif key_id in conflict_hb_set:
+                next_dt_day = None
+            else:
+                next_dt_day = dt.scheduled_day
             next_dt_min = (
                 adjusted_minutes[key_id]
                 if key_id in adjusted_minutes and dt.return_minute_of_day is not None
@@ -2272,9 +2275,31 @@ async def execute_r1_1_b3_sync_command(
                 )
             )
 
-        # Record explicit NeedsReview entries for confirmed out-of-range HardBookings and resolve
-        # prior materialization-range entries once a HardBooking returns inside trip dates.
-        conflict_hb_set = set(fresh_mat.hard_booking_conflict_ids)
+        updated_bookings = []
+        for bk in existing_plan.bookings:
+            next_bk = bk
+            if bk.booking_id in booking_day_updates:
+                next_bk = replace(
+                    bk, status="ACTIVE", scheduled_day=booking_day_updates[bk.booking_id]
+                )
+            elif bk.booking_id in booking_parked_ids:
+                next_bk = replace(bk, status="NEEDS_REVIEW", scheduled_day=None)
+            elif bk.is_hard_booking and bk.target_kind == "TRANSIT":
+                tr_ev_id = f"transit:{bk.target_id}"
+                if tr_ev_id in valid_hb_days:
+                    next_bk = replace(bk, status="ACTIVE", scheduled_day=valid_hb_days[tr_ev_id])
+                elif tr_ev_id in conflict_hb_set:
+                    next_bk = replace(bk, status="NEEDS_REVIEW", scheduled_day=None)
+            elif bk.is_hard_booking and bk.target_kind == "DAY_TRIP":
+                dt_ev_id = f"day_trip:{bk.target_id}"
+                if dt_ev_id in valid_hb_days:
+                    next_bk = replace(bk, status="ACTIVE", scheduled_day=valid_hb_days[dt_ev_id])
+                elif dt_ev_id in conflict_hb_set:
+                    next_bk = replace(bk, status="NEEDS_REVIEW", scheduled_day=None)
+            updated_bookings.append(next_bk)
+
+        # Record explicit NeedsReview entries for confirmed out-of-window HardBookings and resolve
+        # prior materialization entries once a HardBooking returns inside its valid window.
         nr_by_key: dict[str, StoredNeedsReviewEntry] = {}
         for nr in existing_plan.needs_review:
             if (
@@ -2285,7 +2310,7 @@ async def execute_r1_1_b3_sync_command(
                 nr_by_key[nr.entry_key] = replace(nr, resolution_status="RESOLVED", resolved_at=now)
             else:
                 nr_by_key[nr.entry_key] = nr
-        for hb_id in fresh_mat.hard_booking_conflict_ids:
+        for hb_id in all_hb_conflicts:
             entry_key = f"mat-hb-{hb_id}"[:96]
             prev_nr = nr_by_key.get(entry_key)
             nr_by_key[entry_key] = StoredNeedsReviewEntry(
@@ -2305,6 +2330,7 @@ async def execute_r1_1_b3_sync_command(
             existing_plan,
             plan_revision=next_plan_rev,
             plan_revision_id=f"{existing_plan.id}-rev-{next_plan_rev}",
+            bookings=tuple(updated_bookings),
             schedule_items=tuple(updated_schedule_items),
             legs=tuple(replace(leg, id=uuid4()) for leg in existing_plan.legs),
             inter_leg_transits=tuple(updated_transits),

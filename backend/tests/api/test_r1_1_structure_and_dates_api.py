@@ -3700,6 +3700,12 @@ async def test_r1_1_b3_second_review_regressions_fixed_hb_duration_and_manual_tr
             ev_by_id_11 = {ev["item_id"]: ev for ev in plan_after_11["materialized_events"]}
             assert ev_by_id_11["hb-flight"]["utc_instant"] == "2026-10-10T14:00:00Z"
             assert ev_by_id_11["hb-flight"]["local_date"] == "2026-10-10"
+            assert ev_by_id_11["hb-flight"]["day_index"] is None
+            hb_sched_11 = next(
+                s for s in plan_after_11["schedule_items"] if s["item_id"] == "hb-flight"
+            )
+            assert hb_sched_11["status"] == "UNSCHEDULED"
+            assert hb_sched_11["day_index"] is None
             assert ev_by_id_11["flex-museum"]["utc_instant"] == "2026-10-11T14:00:00Z"
             assert ev_by_id_11["flex-museum"]["local_date"] == "2026-10-11"
             assert any(
@@ -4080,3 +4086,414 @@ async def test_r1_1_b3_second_review_regressions_fixed_hb_duration_and_manual_tr
             assert tr_plan_4["inter_leg_transits"][0]["estimated_minor"] == "200"
             assert tr_plan_4["inter_leg_transits"][0]["estimated_duration_minutes"] == 180
             assert tr_bud_4["current_forecast_total_minor"] == "210"
+
+
+async def test_r1_1_b3_preserved_hard_booking_owning_window_validation_leg_transit_daytrip() -> (
+    None
+):
+    """Owning-window placement validation for leg, transit, and day-trip HardBookings."""
+    now = datetime(2026, 12, 8, 9, 35, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+    (
+        _,
+        sync_store,
+        _,
+        accounts_service,
+        trips_service,
+        sync_service,
+        exploration_service,
+        itinerary_service,
+        finance_service,
+    ) = _build_services(clock)
+
+    with _running_ec_jwks() as (jwks_server, ec_priv):
+        settings = load_app_settings(
+            env_file=None,
+            auth_enabled=True,
+            auth_issuer=jwks_server.issuer,
+            auth_audience=("authenticated",),
+            auth_jwks_url=jwks_server.jwks_url,
+            auth_algorithms=(AuthAlgorithm.ES256,),
+        )
+        app = create_app(
+            settings,
+            clock=clock,
+            accounts_service=accounts_service,
+            trips_service=trips_service,
+            sync_service=sync_service,
+            exploration_service=exploration_service,
+            itinerary_service=itinerary_service,
+            finance_service=finance_service,
+        )
+        tok = _make_token(
+            ec_priv,
+            issuer=jwks_server.issuer,
+            sub="sub-b3-win-alpha",
+            now=now,
+            session_id="sess-b3-win-alpha",
+        )
+        trip_id = uuid4()
+        route_id = uuid4()
+        plan_id = uuid4()
+        budget_id = uuid4()
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            assert (
+                await client.post(
+                    "/api/v1/account/bootstrap",
+                    json={"display_name": "Win Alpha", "preferred_currency": "USD"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="win-t1",
+                    command_type="trip.create",
+                    entity_id=trip_id,
+                    now=now,
+                    payload={
+                        "title": "NYC 1-3 BOS 3-4",
+                        "destination_summary": "NYC & BOS",
+                        "base_currency": "USD",
+                        "expected_travelers": 2,
+                    },
+                )
+            ).status_code == 201
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="win-r1",
+                    command_type="route.create",
+                    entity_id=route_id,
+                    now=now,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "title": "NYC 2n -> BOS 1n",
+                        "total_days": 4,
+                        "expected_travelers": 2,
+                        "start_boundary": {
+                            "location_code": "SFO",
+                            "country_code": "US",
+                            "timezone": "America/Los_Angeles",
+                        },
+                        "end_boundary": {
+                            "location_code": "SFO",
+                            "country_code": "US",
+                            "timezone": "America/Los_Angeles",
+                        },
+                        "day_budget_contexts": [
+                            [1, "s-nyc"],
+                            [2, "s-nyc"],
+                            [3, "s-nyc"],
+                            [4, "s-bos"],
+                        ],
+                        "main_stops": [
+                            {
+                                "stop_key": "s-nyc",
+                                "city_code": "NYC",
+                                "country_code": "US",
+                                "timezone": "America/New_York",
+                                "nights": 2,
+                                "estimated_minor": "100",
+                            },
+                            {
+                                "stop_key": "s-bos",
+                                "city_code": "BOS",
+                                "country_code": "US",
+                                "timezone": "America/New_York",
+                                "nights": 1,
+                                "estimated_minor": "100",
+                            },
+                        ],
+                        "transits": [
+                            {
+                                "transit_key": "tr-nb",
+                                "from_stop_key": "s-nyc",
+                                "to_stop_key": "s-bos",
+                                "status": "SPECIFIED",
+                                "estimated_minor": "50",
+                                "estimated_duration_minutes": 180,
+                            }
+                        ],
+                        "day_trips": [
+                            {
+                                "day_trip_key": "dt-queens",
+                                "base_stop_key": "s-nyc",
+                                "city_code": "QNS",
+                                "country_code": "US",
+                                "estimated_minor": "25",
+                            }
+                        ],
+                    },
+                )
+            ).status_code == 201
+            r_fin = await _post_cmd(
+                client,
+                tok,
+                op_id="win-fin",
+                command_type="trip.finalize_route",
+                entity_id=trip_id,
+                base_version=1,
+                now=now,
+                payload={
+                    "candidate_route_id": str(route_id),
+                    "plan_id": str(plan_id),
+                    "budget_id": str(budget_id),
+                },
+            )
+            assert r_fin.status_code == 200, r_fin.text
+            plan_snap = next(
+                e["snapshot"]
+                for e in r_fin.json()["affected_entities"]
+                if e["entity_type"] == "trip_plan"
+            )
+            leg_nyc = plan_snap["legs"][0]["leg_key"]
+            tr_key = plan_snap["inter_leg_transits"][0]["transit_key"]
+            dt_key = plan_snap["day_trips"][0]["day_trip_key"]
+            assert plan_snap["legs"][0]["start_day"] == 1
+            assert plan_snap["legs"][0]["end_day"] == 3
+            assert plan_snap["legs"][1]["start_day"] == 3
+            assert plan_snap["legs"][1]["end_day"] == 4
+
+            # Seed Day-3 HardBookings across all three placement types:
+            # 1) Leg schedule item on NYC (days 1..3),
+            # 2) Inter-leg transit NYC->BOS departing Day 3 at 10:00,
+            # 3) Day trip attached to NYC scheduled Day 3 returning at 18:00.
+            cur_plan = sync_store.r1_1.plans[plan_id]
+            sync_store.r1_1.plans[plan_id] = replace(
+                cur_plan,
+                inter_leg_transits=tuple(
+                    replace(tr, departure_day=3, departure_minute_of_day=600)
+                    for tr in cur_plan.inter_leg_transits
+                ),
+                day_trips=tuple(
+                    replace(dt, scheduled_day=3, return_minute_of_day=1080)
+                    for dt in cur_plan.day_trips
+                ),
+                bookings=(
+                    BookingRecord(
+                        booking_id="bk-nyc-show",
+                        title="Broadway Show",
+                        target_kind="LEG",
+                        target_id=leg_nyc,
+                        is_hard_booking=True,
+                        status="ACTIVE",
+                        scheduled_day=3,
+                    ),
+                    BookingRecord(
+                        booking_id="bk-tr-nb",
+                        title="Acela NYC->BOS",
+                        target_kind="TRANSIT",
+                        target_id=tr_key,
+                        is_hard_booking=True,
+                        status="ACTIVE",
+                        scheduled_day=3,
+                    ),
+                    BookingRecord(
+                        booking_id="bk-dt-queens",
+                        title="Queens Food Tour",
+                        target_kind="DAY_TRIP",
+                        target_id=dt_key,
+                        is_hard_booking=True,
+                        status="ACTIVE",
+                        scheduled_day=3,
+                    ),
+                ),
+                schedule_items=(
+                    ScheduleItemRecord(
+                        item_id="hb-nyc-show",
+                        title="Broadway Show",
+                        leg_id=leg_nyc,
+                        day_trip_id=None,
+                        day_index=3,
+                        start_minute=600,
+                        end_minute=720,
+                        fixity="HARD_BOOKING",
+                        booking_id="bk-nyc-show",
+                        status="SCHEDULED",
+                        participants=("p1",),
+                    ),
+                ),
+            )
+
+            # 1. Initial materialization on 2026-10-10 fixes all three on Oct 12 (Day 3).
+            p_oct10 = (
+                await client.post(
+                    f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-10-10"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert p_oct10["can_apply_directly"] is True
+            assert p_oct10["hard_booking_conflict_ids"] == []
+            assert (
+                await _post_cmd(
+                    client,
+                    tok,
+                    op_id="win-mat-oct10",
+                    command_type="plan.dates.materialize",
+                    entity_id=plan_id,
+                    base_version=1,
+                    now=now,
+                    payload={
+                        "trip_start_date": "2026-10-10",
+                        "rule_set_version": p_oct10["rule_set_version"],
+                        "preview_input_hash": p_oct10["preview_input_hash"],
+                        "preview_token": p_oct10["preview_token"],
+                    },
+                )
+            ).status_code == 200
+
+            # 2. Moving start from Oct 10 -> Oct 9 makes Oct 12 Day 4 (inside trip 1..4,
+            #    but OUTSIDE NYC 1..3, transit window 1..3, and day-trip base leg 1..3)!
+            expected_conflicts = sorted([f"day_trip:{dt_key}", "hb-nyc-show", f"transit:{tr_key}"])
+            p_oct09 = (
+                await client.post(
+                    f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-10-09"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert p_oct09["can_apply_directly"] is False
+            assert p_oct09["hard_booking_conflict_ids"] == expected_conflicts
+
+            # 3. Apply WITHOUT confirm_hard_booking_needs_review=True MUST reject 422!
+            r_blocked = await _post_cmd(
+                client,
+                tok,
+                op_id="win-mat-oct09-blocked",
+                command_type="plan.dates.materialize",
+                entity_id=plan_id,
+                base_version=2,
+                now=now,
+                payload={
+                    "trip_start_date": "2026-10-09",
+                    "rule_set_version": p_oct09["rule_set_version"],
+                    "preview_input_hash": p_oct09["preview_input_hash"],
+                    "preview_token": p_oct09["preview_token"],
+                },
+            )
+            assert r_blocked.status_code == 422
+            assert r_blocked.json()["blocking_reasons"] == [
+                "HARD_BOOKING_OUTSIDE_MATERIALIZED_DATES"
+            ]
+            assert r_blocked.json()["required_decisions"] == expected_conflicts
+
+            # 4. Apply WITH confirm_hard_booking_needs_review=True succeeds, clears stale
+            #    day indices (no contradictory day_index=3), preserves Oct 12 UTC instants,
+            #    parks bookings in NEEDS_REVIEW, and creates OPEN NeedsReview entries!
+            r_confirmed = await _post_cmd(
+                client,
+                tok,
+                op_id="win-mat-oct09-confirmed",
+                command_type="plan.dates.materialize",
+                entity_id=plan_id,
+                base_version=2,
+                now=now,
+                payload={
+                    "trip_start_date": "2026-10-09",
+                    "rule_set_version": p_oct09["rule_set_version"],
+                    "preview_input_hash": p_oct09["preview_input_hash"],
+                    "preview_token": p_oct09["preview_token"],
+                    "confirm_hard_booking_needs_review": True,
+                },
+            )
+            assert r_confirmed.status_code == 200, r_confirmed.text
+            plan_09 = (
+                await client.get(
+                    f"/api/v1/trips/{trip_id}/plan",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            ev_09 = {ev["item_id"]: ev for ev in plan_09["materialized_events"]}
+            assert ev_09["hb-nyc-show"]["local_date"] == "2026-10-12"
+            assert ev_09["hb-nyc-show"]["utc_instant"] == "2026-10-12T14:00:00Z"
+            assert ev_09["hb-nyc-show"]["day_index"] is None
+            assert ev_09[f"transit:{tr_key}"]["local_date"] == "2026-10-12"
+            assert ev_09[f"transit:{tr_key}"]["utc_instant"] == "2026-10-12T14:00:00Z"
+            assert ev_09[f"transit:{tr_key}"]["day_index"] is None
+            assert ev_09[f"day_trip:{dt_key}"]["local_date"] == "2026-10-12"
+            assert ev_09[f"day_trip:{dt_key}"]["utc_instant"] == "2026-10-12T22:00:00Z"
+            assert ev_09[f"day_trip:{dt_key}"]["day_index"] is None
+
+            assert plan_09["schedule_items"][0]["status"] == "UNSCHEDULED"
+            assert plan_09["schedule_items"][0]["day_index"] is None
+            assert plan_09["inter_leg_transits"][0]["departure_day"] is None
+            assert plan_09["day_trips"][0]["scheduled_day"] is None
+            for bk in plan_09["bookings"]:
+                assert bk["status"] == "NEEDS_REVIEW"
+                assert bk["scheduled_day"] is None
+            open_nr_sources = sorted(
+                nr["source_id"]
+                for nr in plan_09["needs_review"]
+                if nr["reason"] == "HARD_BOOKING_OUTSIDE_MATERIALIZED_DATES"
+                and nr["resolution_status"] == "OPEN"
+            )
+            assert open_nr_sources == expected_conflicts
+
+            # 5. Re-previewing Oct 9 while parked STILL reports all three conflicts!
+            p_oct09_again = (
+                await client.post(
+                    f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-10-09"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert p_oct09_again["can_apply_directly"] is False
+            assert p_oct09_again["hard_booking_conflict_ids"] == expected_conflicts
+
+            # 6. Moving trip_start_date BACK to Oct 10 restores Day 3 within all three windows,
+            #    re-attaches items/bookings cleanly, and resolves all NeedsReview entries!
+            p_back10 = (
+                await client.post(
+                    f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-10-10"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            assert p_back10["can_apply_directly"] is True
+            assert p_back10["hard_booking_conflict_ids"] == []
+            r_back10 = await _post_cmd(
+                client,
+                tok,
+                op_id="win-mat-back-oct10",
+                command_type="plan.dates.materialize",
+                entity_id=plan_id,
+                base_version=3,
+                now=now,
+                payload={
+                    "trip_start_date": "2026-10-10",
+                    "rule_set_version": p_back10["rule_set_version"],
+                    "preview_input_hash": p_back10["preview_input_hash"],
+                    "preview_token": p_back10["preview_token"],
+                },
+            )
+            assert r_back10.status_code == 200, r_back10.text
+            plan_back10 = (
+                await client.get(
+                    f"/api/v1/trips/{trip_id}/plan",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+            ).json()
+            ev_b10 = {ev["item_id"]: ev for ev in plan_back10["materialized_events"]}
+            assert ev_b10["hb-nyc-show"]["day_index"] == 3
+            assert ev_b10["hb-nyc-show"]["utc_instant"] == "2026-10-12T14:00:00Z"
+            assert ev_b10[f"transit:{tr_key}"]["day_index"] == 3
+            assert ev_b10[f"day_trip:{dt_key}"]["day_index"] == 3
+            assert plan_back10["schedule_items"][0]["status"] == "SCHEDULED"
+            assert plan_back10["schedule_items"][0]["day_index"] == 3
+            assert plan_back10["inter_leg_transits"][0]["departure_day"] == 3
+            assert plan_back10["day_trips"][0]["scheduled_day"] == 3
+            for bk in plan_back10["bookings"]:
+                assert bk["status"] == "ACTIVE"
+                assert bk["scheduled_day"] == 3
+            assert all(nr["resolution_status"] == "RESOLVED" for nr in plan_back10["needs_review"])

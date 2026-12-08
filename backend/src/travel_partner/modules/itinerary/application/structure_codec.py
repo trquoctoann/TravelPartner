@@ -1068,6 +1068,105 @@ def stored_materialized_event_to_domain(
     )
 
 
+def _resolve_parked_hard_booking_meta(
+    plan: StoredTripPlan,
+    ev: StoredMaterializedEvent,
+) -> tuple[str, int] | None:
+    """Validate a date-materialization-parked HardBooking (`day_index=None`) against live plan.
+
+    Returns `(title, duration_minutes)` if the underlying HardBooking schedule item, transit, or
+    day trip still exists in parked state with matching wall time, timezone, and time basis.
+    """
+    if not ev.is_hard_booking or ev.day_index is not None:
+        return None
+    ordered_legs = sorted(plan.legs, key=lambda leg: leg.position)
+    if not ordered_legs:
+        return None
+    leg_tz = {leg.leg_key: leg.timezone for leg in ordered_legs}
+    default_tz = ordered_legs[0].timezone
+    dt_by_key = {dt.day_trip_key: dt for dt in plan.day_trips}
+    sched_by_id = {sched.item_id: sched for sched in plan.schedule_items}
+    tr_by_key = {tr.transit_key: tr for tr in plan.inter_leg_transits}
+
+    if ev.item_id in sched_by_id:
+        sched = sched_by_id[ev.item_id]
+        if (
+            sched.fixity != "HARD_BOOKING"
+            or sched.status != "UNSCHEDULED"
+            or sched.day_index is not None
+        ):
+            return None
+        if sched.leg_id is not None:
+            tz_name = leg_tz.get(sched.leg_id)
+            if tz_name is None:
+                return None
+        elif sched.day_trip_id is not None:
+            dt_owner = dt_by_key.get(sched.day_trip_id)
+            if dt_owner is None or dt_owner.base_leg_key not in leg_tz:
+                return None
+            tz_name = leg_tz[dt_owner.base_leg_key]
+        else:
+            tz_name = default_tz
+        start_h, start_m = divmod(max(0, min(1439, sched.start_minute)), 60)
+        if (
+            tz_name != ev.iana_timezone
+            or time(start_h, start_m).isoformat() != ev.local_time
+            or ev.time_basis != "FIXED_INSTANT"
+        ):
+            return None
+        return sched.title, max(1, sched.end_minute - sched.start_minute)
+
+    if ev.item_id.startswith("transit:"):
+        tr_key = ev.item_id.removeprefix("transit:")
+        tr = tr_by_key.get(tr_key)
+        if tr is None or tr.departure_day is not None or tr.departure_minute_of_day is None:
+            return None
+        has_hb = any(
+            bk.is_hard_booking
+            and bk.target_kind == "TRANSIT"
+            and bk.target_id == tr_key
+            and bk.status in {"ACTIVE", "NEEDS_REVIEW"}
+            for bk in plan.bookings
+        )
+        if not has_hb:
+            return None
+        dep_h, dep_m = divmod(tr.departure_minute_of_day, 60)
+        if (
+            leg_tz.get(tr.from_leg_key) != ev.iana_timezone
+            or time(dep_h, dep_m).isoformat() != ev.local_time
+            or ev.time_basis != "FIXED_INSTANT"
+        ):
+            return None
+        return f"Transit {tr.from_leg_key} -> {tr.to_leg_key}", max(
+            1, tr.estimated_duration_minutes or 60
+        )
+
+    if ev.item_id.startswith("day_trip:"):
+        dt_key = ev.item_id.removeprefix("day_trip:")
+        dt = dt_by_key.get(dt_key)
+        if dt is None or dt.scheduled_day is not None or dt.return_minute_of_day is None:
+            return None
+        has_hb = any(
+            bk.is_hard_booking
+            and bk.target_kind == "DAY_TRIP"
+            and bk.target_id == dt_key
+            and bk.status in {"ACTIVE", "NEEDS_REVIEW"}
+            for bk in plan.bookings
+        )
+        if not has_hb:
+            return None
+        ret_h, ret_m = divmod(dt.return_minute_of_day, 60)
+        if (
+            leg_tz.get(dt.base_leg_key) != ev.iana_timezone
+            or time(ret_h, ret_m).isoformat() != ev.local_time
+            or ev.time_basis != "FIXED_LOCAL"
+        ):
+            return None
+        return f"Day trip {dt.city_code}", 60
+
+    return None
+
+
 def partition_plan_temporal_inputs(
     plan: StoredTripPlan,
     *,
@@ -1077,10 +1176,10 @@ def partition_plan_temporal_inputs(
     """Split active plan items into relative items vs already-fixed HardBooking events.
 
     Already-materialized HardBookings (`is_hard_booking=True` with an authoritative UTC instant)
-    are NOT silently re-materialized as relative items when `trip_start_date` changes; instead they
-    are passed to `preview_materialize_trip_dates` / `apply_materialize_trip_dates` via
-    `existing_hard_bookings` so out-of-range conflicts are surfaced and authoritative instants are
-    preserved verbatim.
+    — whether currently scheduled on a day or parked in Needs Review (`day_index=None`) — are NOT
+    silently re-materialized as relative items when `trip_start_date` changes; instead they are
+    passed via `existing_hard_bookings` so trip-range AND owning-window conflicts are surfaced and
+    authoritative instants are preserved verbatim.
     """
     explicit = explicit_resolutions or {}
     all_relative = build_relative_items_from_plan(plan)
@@ -1094,16 +1193,25 @@ def partition_plan_temporal_inputs(
         if not ev.is_hard_booking:
             continue
         rel = rel_by_id.get(ev.item_id)
-        if rel is None or not rel.is_hard_booking:
-            continue
-        target_date = trip_start_date + timedelta(days=rel.day_index - 1)
-        if ev.item_id in explicit and target_date.isoformat() == ev.local_date:
-            continue
-        refreshed_ev = replace(
-            ev,
-            title=rel.title,
-            duration_minutes=rel.duration_minutes,
-        )
+        if rel is not None and rel.is_hard_booking:
+            target_date = trip_start_date + timedelta(days=rel.day_index - 1)
+            if ev.item_id in explicit and target_date.isoformat() == ev.local_date:
+                continue
+            refreshed_ev = replace(
+                ev,
+                title=rel.title,
+                duration_minutes=rel.duration_minutes,
+            )
+        else:
+            parked_meta = _resolve_parked_hard_booking_meta(plan, ev)
+            if parked_meta is None:
+                continue
+            parked_title, parked_dur = parked_meta
+            refreshed_ev = replace(
+                ev,
+                title=parked_title,
+                duration_minutes=parked_dur,
+            )
         domain_hb = stored_materialized_event_to_domain(refreshed_ev)
         if domain_hb is None:
             continue
@@ -1117,6 +1225,102 @@ def partition_plan_temporal_inputs(
         existing_hard_bookings=tuple(existing_hbs),
         preserved_hard_booking_events=tuple(preserved_events),
     )
+
+
+def evaluate_preserved_hard_booking_placements(
+    plan: StoredTripPlan,
+    *,
+    preserved_events: tuple[StoredMaterializedEvent, ...],
+    trip_start_date: date,
+) -> tuple[dict[str, int], tuple[str, ...]]:
+    """Validate every preserved HardBooking's authoritative date against trip & owning windows.
+
+    Checks:
+    - Overall trip range (`1 <= shifted_day <= plan.total_days`),
+    - Schedule items against owning `TripLeg` (`start_day..end_day`) or owning `DayTripDestination`
+      base leg (`start_day..end_day`) and scheduled day alignment,
+    - Inter-leg transits against `from_leg.start_day..from_leg.end_day` and
+      `shifted_day + overnight_nights <= to_leg.start_day`,
+    - Day-trip destinations against `base_leg.start_day..base_leg.end_day`.
+
+    Returns `(valid_day_by_item_id, sorted_conflict_item_ids)`.
+    """
+    leg_by_key = {leg.leg_key: leg for leg in plan.legs}
+    dt_by_key = {dt.day_trip_key: dt for dt in plan.day_trips}
+    sched_by_id = {sched.item_id: sched for sched in plan.schedule_items}
+    tr_by_key = {tr.transit_key: tr for tr in plan.inter_leg_transits}
+    preserved_date_by_id = {ev.item_id: ev.local_date for ev in preserved_events}
+
+    valid_days: dict[str, int] = {}
+    conflict_ids: list[str] = []
+
+    for hb_ev in preserved_events:
+        shifted_day = (date.fromisoformat(hb_ev.local_date) - trip_start_date).days + 1
+        in_trip_range = 1 <= shifted_day <= plan.total_days
+        can_place = False
+        if in_trip_range:
+            if hb_ev.item_id in sched_by_id:
+                sched_item = sched_by_id[hb_ev.item_id]
+                if sched_item.leg_id is not None:
+                    owner_leg = leg_by_key.get(sched_item.leg_id)
+                    can_place = (
+                        owner_leg is not None
+                        and owner_leg.start_day <= shifted_day <= owner_leg.end_day
+                    )
+                elif sched_item.day_trip_id is not None:
+                    dt_owner = dt_by_key.get(sched_item.day_trip_id)
+                    base_leg = (
+                        leg_by_key.get(dt_owner.base_leg_key) if dt_owner is not None else None
+                    )
+                    dt_ev_date = (
+                        preserved_date_by_id.get(f"day_trip:{dt_owner.day_trip_key}")
+                        if dt_owner is not None
+                        else None
+                    )
+                    dt_day_ok = dt_owner is not None and (
+                        dt_owner.scheduled_day is None
+                        or dt_owner.scheduled_day == shifted_day
+                        or (
+                            dt_ev_date is not None
+                            and (date.fromisoformat(dt_ev_date) - trip_start_date).days + 1
+                            == shifted_day
+                        )
+                    )
+                    can_place = (
+                        base_leg is not None
+                        and base_leg.start_day <= shifted_day <= base_leg.end_day
+                        and dt_day_ok
+                    )
+                else:
+                    can_place = True
+            elif hb_ev.item_id.startswith("transit:"):
+                tr_key_hb = hb_ev.item_id.removeprefix("transit:")
+                tr_item = tr_by_key.get(tr_key_hb)
+                if tr_item is not None:
+                    from_leg = leg_by_key.get(tr_item.from_leg_key)
+                    to_leg = leg_by_key.get(tr_item.to_leg_key)
+                    can_place = (
+                        from_leg is not None
+                        and to_leg is not None
+                        and from_leg.start_day <= shifted_day <= from_leg.end_day
+                        and shifted_day + tr_item.overnight_nights <= to_leg.start_day
+                    )
+            elif hb_ev.item_id.startswith("day_trip:"):
+                dt_key_hb = hb_ev.item_id.removeprefix("day_trip:")
+                dt_item = dt_by_key.get(dt_key_hb)
+                if dt_item is not None:
+                    base_leg = leg_by_key.get(dt_item.base_leg_key)
+                    can_place = (
+                        base_leg is not None
+                        and base_leg.start_day <= shifted_day <= base_leg.end_day
+                    )
+
+        if can_place:
+            valid_days[hb_ev.item_id] = shifted_day
+        else:
+            conflict_ids.append(hb_ev.item_id)
+
+    return valid_days, tuple(sorted(set(conflict_ids)))
 
 
 def merge_persisted_materialization_resolutions(
@@ -1262,7 +1466,9 @@ def prune_stale_materialized_events(plan: StoredTripPlan) -> tuple[StoredMateria
 
     Refreshes non-instant metadata (`title`, `duration_minutes`, `is_hard_booking`) in place when
     the anchored start day, start wall time, timezone, and time basis are unchanged so plan reads
-    and sync snapshots stay consistent after duration-only edits.
+    and sync snapshots stay consistent after duration-only edits. Also retains materialized
+    HardBookings explicitly parked in Needs Review (`day_index=None`) while their underlying plan
+    record remains intact.
     """
     if not plan.materialized_events:
         return ()
@@ -1271,6 +1477,10 @@ def prune_stale_materialized_events(plan: StoredTripPlan) -> tuple[StoredMateria
     for ev in plan.materialized_events:
         rel = current_by_id.get(ev.item_id)
         if rel is None:
+            parked_meta = _resolve_parked_hard_booking_meta(plan, ev)
+            if parked_meta is not None:
+                parked_title, parked_dur = parked_meta
+                kept.append(replace(ev, title=parked_title, duration_minutes=parked_dur))
             continue
         rel_time_iso = rel.local_time.isoformat() if rel.local_time is not None else None
         expected_basis = "CALENDAR_DATE_ONLY" if rel.local_time is None else rel.target_basis
@@ -1297,17 +1507,20 @@ def compute_plan_materialization_input_hash(
     plan_id: UUID,
     base_plan_revision: int,
     preview: MaterializationPreview,
+    placement_conflict_ids: tuple[str, ...] = (),
 ) -> str:
-    """Bind MaterializationPreview.preview_hash to the exact TripPlan ID and plan_revision."""
-    return compute_jcs_sha256(
-        {
-            "plan_id": str(plan_id),
-            "base_plan_revision": base_plan_revision,
-            "materialization_preview_hash": preview.preview_hash,
-            "rule_set_version": preview.rule_set_version,
-            "tzdb_version": preview.tzdb_version,
-        }
-    )
+    """Bind MaterializationPreview.preview_hash & placement conflicts to TripPlan ID & revision."""
+    all_hb_conflicts = sorted(set(preview.hard_booking_conflict_ids) | set(placement_conflict_ids))
+    payload: dict[str, Any] = {
+        "plan_id": str(plan_id),
+        "base_plan_revision": base_plan_revision,
+        "materialization_preview_hash": preview.preview_hash,
+        "rule_set_version": preview.rule_set_version,
+        "tzdb_version": preview.tzdb_version,
+    }
+    if all_hb_conflicts:
+        payload["hard_booking_conflict_ids"] = all_hb_conflicts
+    return compute_jcs_sha256(payload)
 
 
 def _serialize_candidate(cand: LocalTimeCandidate | None) -> dict[str, Any] | None:
@@ -1370,8 +1583,11 @@ def serialize_materialization_preview(
     preview_input_hash: str,
     signed_preview_token: str,
     expires_at_utc: datetime,
+    placement_conflict_ids: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Serialize MaterializationPreview into canonical JSON-ready dictionary."""
+    all_hb_conflicts = sorted(set(preview.hard_booking_conflict_ids) | set(placement_conflict_ids))
+    can_apply = preview.can_apply_directly and len(all_hb_conflicts) == 0
     return {
         "plan_id": str(plan_id),
         "base_plan_revision": base_plan_revision,
@@ -1383,9 +1599,9 @@ def serialize_materialization_preview(
         "preview_input_hash": preview_input_hash,
         "preview_token": signed_preview_token,
         "expires_at_utc": format_utc_iso(expires_at_utc),
-        "can_apply_directly": preview.can_apply_directly,
+        "can_apply_directly": can_apply,
         "items": [_serialize_mat_item(it) for it in preview.items],
         "out_of_range_item_ids": list(preview.out_of_range_item_ids),
         "unresolved_dst_item_ids": list(preview.unresolved_dst_item_ids),
-        "hard_booking_conflict_ids": list(preview.hard_booking_conflict_ids),
+        "hard_booking_conflict_ids": all_hb_conflicts,
     }

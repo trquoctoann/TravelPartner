@@ -50,7 +50,7 @@ class StoredMaterializedEvent:
     item_id: str
     title: str
     time_basis: MaterializedTimeBasis
-    day_index: int
+    day_index: int | None
     local_date: str
     local_time: str | None
     iana_timezone: str
@@ -121,12 +121,13 @@ def materialized_events_from_json(
         )
         off_raw = raw.get("offset_at_confirmation_seconds")
         dur_raw = raw.get("duration_minutes")
+        day_raw = raw.get("day_index")
         result.append(
             StoredMaterializedEvent(
                 item_id=str(raw["item_id"]),
                 title=str(raw["title"]),
                 time_basis=basis,
-                day_index=int(raw["day_index"]),
+                day_index=int(day_raw) if day_raw is not None else None,
                 local_date=str(raw["local_date"]),
                 local_time=(str(raw["local_time"]) if raw.get("local_time") is not None else None),
                 iana_timezone=str(raw["iana_timezone"]),

@@ -25,6 +25,7 @@ from travel_partner.modules.exploration.domain.entities import (
 from travel_partner.modules.itinerary.application.ports import ItineraryReadUnitOfWorkFactory
 from travel_partner.modules.itinerary.application.structure_codec import (
     compute_plan_materialization_input_hash,
+    evaluate_preserved_hard_booking_placements,
     merge_persisted_materialization_resolutions,
     parse_and_canonicalize_materialize_resolutions,
     parse_and_canonicalize_plan_structure_command,
@@ -357,10 +358,16 @@ class ItineraryService:
                 extensions={"blocking_reasons": [exc.code]},
             ) from exc
 
+        _, placement_conflicts = evaluate_preserved_hard_booking_placements(
+            plan,
+            preserved_events=temporal_inputs.preserved_hard_booking_events,
+            trip_start_date=start_date,
+        )
         preview_input_hash = compute_plan_materialization_input_hash(
             plan_id=plan.id,
             base_plan_revision=plan.plan_revision,
             preview=mat_preview,
+            placement_conflict_ids=placement_conflicts,
         )
         signed_token = self._preview_signer.sign(
             PreviewTokenClaims(
@@ -382,6 +389,7 @@ class ItineraryService:
             preview_input_hash=preview_input_hash,
             signed_preview_token=signed_token,
             expires_at_utc=expires_at,
+            placement_conflict_ids=placement_conflicts,
         )
         return PlanDateMaterializationPreviewResult(
             preview=mat_preview,
