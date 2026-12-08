@@ -3,6 +3,10 @@ import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
 import { useAppRuntime } from "@/bootstrap/providers";
+import {
+  isMaterializationRepreviewConflict,
+  MaterializationConflictScreen,
+} from "@/features/plan/screens/MaterializationConflictScreen";
 import { StructurePreviewScreen } from "@/features/plan/screens/StructurePreviewScreen";
 import { extractTripIdFromScopeId } from "@/platform/sync/cursor";
 import {
@@ -52,6 +56,16 @@ export function SyncConflictScreen({
 
   if (conflict.conflictKind === "REPREVIEW_REQUIRED") {
     const resolvedTripId = extractTripIdFromScopeId(conflict.scopeId) ?? conflict.entityId;
+    if (isMaterializationRepreviewConflict(conflict)) {
+      return (
+        <MaterializationConflictScreen
+          tripId={resolvedTripId}
+          repreviewOperationId={conflict.operationId}
+          onApplied={onResolved}
+          onBack={onBack}
+        />
+      );
+    }
     return (
       <StructurePreviewScreen
         tripId={resolvedTripId}

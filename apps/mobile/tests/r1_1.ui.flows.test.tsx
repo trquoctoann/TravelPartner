@@ -57,7 +57,12 @@ import { persistAuthLockMarkerAtomically } from "@/platform/security/startupBoot
 import { tripScopeId, ZERO_CURSOR } from "@/platform/sync/cursor";
 import type { PendingOperationRecord, SyncStore } from "@/platform/sync/syncStore";
 
-import { assertAllPendingOperationsAcceptedByBackend } from "./helpers/backendCommandValidator";
+import {
+  assertAllPendingOperationsAcceptedByBackend,
+  assertMaterializationOpAppliesOnBackend,
+  assertOfflineFinalizationAndQueuedEditConvergeOnBackend,
+  assertTransitOptionSelectionConvergesOnBackend,
+} from "./helpers/backendCommandValidator";
 import {
   type ActWarningGuard,
   createR1TestFixture,
@@ -410,8 +415,6 @@ async function seedAuthenticatedR11World(
     rule_set_version: "route-rules/v1",
     total_days: 6,
     expected_travelers: 2,
-    time_basis: "RELATIVE_DAY",
-    trip_start_date: null,
     start_boundary: { location_code: "SGN", country_code: "VN", timezone: "Asia/Ho_Chi_Minh" },
     end_boundary: { location_code: "SGN", country_code: "VN", timezone: "Asia/Ho_Chi_Minh" },
     legs: [
@@ -1039,6 +1042,18 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       "trip.start_known_route",
     ]);
     assertAllPendingOperationsAcceptedByBackend(ops);
+
+    // EC-01.1 convergence: known-route offline plan uses `leg-stop-1` & budget baseline stays UNSET (null)
+    await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      const knownPlan = await store.getTripPlanForTrip(tripId);
+      const knownBudget = await store.getTripBudgetForTrip(tripId);
+      expect(knownPlan).not.toBeNull();
+      expect(knownBudget).not.toBeNull();
+      const legs = (knownPlan!.data.legs as Array<Record<string, unknown>>) ?? [];
+      expect(legs.map((l) => l.leg_key)).toEqual(["leg-stop-1"]);
+      expect(knownBudget!.data.initial_target_budget_status).toBe("UNSET");
+      expect(knownBudget!.data.initial_target_budget_minor).toBeNull();
+    });
   });
 
   it("includes overlap_lodging_minor in route comparisons, validates Route Editor mutations & structural commands, and makes an offline finalized plan writable", async () => {
@@ -1173,7 +1188,10 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
     editorView.unmount();
 
     // 2. RouteCompareScreen on a fresh exploring trip (no server_trip_plans row yet!) ->
-    //    finalize offline with real UUID plan_id, then IMMEDIATELY perform an offline structural edit!
+    //    finalize offline with real UUID plan_id, verify backend-parity topology (`leg-s1`, `leg-s2`,
+    //    overnight shift, `ilt-tr-1`, boundaries, `dt-nara`, `day_budget_contexts`) & finalized budget
+    //    (SET baseline = 35500 JPY including overlap_lodging_minor & USD->JPY FX line, NEVER 0!),
+    //    then IMMEDIATELY queue AddDayTrip targeting `leg-s1` and prove full backend execution convergence!
     const offlineFixture = createTrackedFixture({ initialOffline: true });
     const fresh = makeFreshAuthTokens();
     await offlineFixture.tokenStore.setAccessToken(fresh.accessToken);
@@ -1181,6 +1199,126 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
     await offlineFixture.tokenStore.setActiveAccountId("acct-r1-alpha");
     const offlineTripId = "11111111-1111-4111-8111-111111111177";
     const offlineRouteId = "22222222-2222-4222-8222-222222222277";
+    const offlineScopeId = tripScopeId(offlineTripId);
+    const offlineRouteDto: Record<string, unknown> = {
+      id: offlineRouteId,
+      trip_id: offlineTripId,
+      scope_id: offlineScopeId,
+      title: "Offline Finalize Route",
+      notes: "",
+      is_anchor: true,
+      version: 1,
+      total_days: 6,
+      expected_travelers: 2,
+      main_stops: [
+        {
+          stop_key: "s1",
+          position: 0,
+          city_code: "TYO",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          nights: 2,
+          estimated_minor: "10000",
+          overlap_lodging_minor: "5000",
+          spend_tier: null,
+          notes: "",
+        },
+        {
+          stop_key: "s2",
+          position: 1,
+          city_code: "OSA",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          nights: 2,
+          estimated_minor: "12000",
+          overlap_lodging_minor: "0",
+          spend_tier: null,
+          notes: "",
+        },
+      ],
+      transits: [
+        {
+          transit_key: "tr-1",
+          position: 0,
+          from_stop_key: "s1",
+          to_stop_key: "s2",
+          status: "SPECIFIED",
+          options: [],
+          selected_option_id: null,
+          estimated_minor: "4000",
+          estimated_duration_minutes: 420,
+          overnight_kind: "ON_TRANSPORT",
+          overnight_nights: 1,
+          included_in_main_ticket: false,
+        },
+      ],
+      day_trips: [
+        {
+          day_trip_key: "nara",
+          base_stop_key: "s1",
+          city_code: "NARA",
+          country_code: "JP",
+          estimated_minor: "3000",
+          notes: "",
+        },
+      ],
+      start_boundary: {
+        location_code: "SGN",
+        country_code: "VN",
+        timezone: "Asia/Ho_Chi_Minh",
+      },
+      end_boundary: {
+        location_code: "SGN",
+        country_code: "VN",
+        timezone: "Asia/Ho_Chi_Minh",
+      },
+      cost_lines: [
+        {
+          line_key: "line-ticket-usd",
+          level: "TRIP_LEVEL",
+          source_ref_id: "trip",
+          category: "MAIN_TICKET",
+          unit_basis: "GROUP_FLAT",
+          unit_amount_minor: "1000",
+          unit_currency: "USD",
+          currency_registry_version: "iso4217-subset/v1",
+          fx_snapshot_id: "77777777-7777-4777-8777-777777777779",
+          fx_snapshot: {
+            snapshot_key: "fx-usd-jpy-offline",
+            base_currency: "USD",
+            quote_currency: "JPY",
+            rate: "150",
+            source_type: "MANUAL_OVERRIDE",
+            source_ref: "user-entered",
+            observed_at_utc: "2026-12-04T00:00:00Z",
+            rounding_mode: "ROUND_HALF_EVEN",
+            currency_registry_version: "iso4217-subset/v1",
+          },
+          days_applied: 1,
+          nights_applied: 0,
+          room_capacity: 2,
+          vehicle_capacity: 4,
+          trips_count: 1,
+          included_in_main_ticket: false,
+          country_code: null,
+          is_reentry_surcharge: false,
+          notes: "",
+        },
+      ],
+      day_budget_contexts: [
+        [1, "s1"],
+        [2, "s1"],
+        [3, "s1"],
+        [4, "s2"],
+        [5, "s2"],
+        [6, "s2"],
+      ],
+      displaced_transits_needs_review: [],
+      deleted_at: null,
+      created_at: "2026-12-04T00:00:00Z",
+      updated_at: "2026-12-04T00:00:00Z",
+    };
+
     await offlineFixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
       await store.saveAccountProfile(makeDefaultBootstrapResponse({ account_id: "acct-r1-alpha" }));
       await store.applyPullBatch({
@@ -1191,7 +1329,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           makeUpsertSyncChange(
             makeTestTripDto({
               id: offlineTripId,
-              scope_id: tripScopeId(offlineTripId),
+              scope_id: offlineScopeId,
               status: "EXPLORING",
               base_currency: "JPY",
               expected_travelers: 2,
@@ -1205,56 +1343,10 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
             entity_type: "candidate_route",
             entity_id: offlineRouteId,
             entity_version: 1,
-            scope_id: tripScopeId(offlineTripId),
+            scope_id: offlineScopeId,
             origin_operation_id: "op-off-2",
             occurred_at: "2026-12-04T00:00:00Z",
-            payload: {
-              id: offlineRouteId,
-              trip_id: offlineTripId,
-              scope_id: tripScopeId(offlineTripId),
-              title: "Offline Finalize Route",
-              notes: "",
-              is_anchor: true,
-              version: 1,
-              total_days: 3,
-              expected_travelers: 2,
-              main_stops: [
-                {
-                  stop_key: "stop-1",
-                  position: 0,
-                  city_code: "TYO",
-                  country_code: "JP",
-                  timezone: "Asia/Tokyo",
-                  nights: 2,
-                  estimated_minor: "10000",
-                  overlap_lodging_minor: "5000",
-                  spend_tier: null,
-                  notes: "",
-                },
-              ],
-              transits: [],
-              day_trips: [],
-              start_boundary: {
-                location_code: "SGN",
-                country_code: "VN",
-                timezone: "Asia/Ho_Chi_Minh",
-              },
-              end_boundary: {
-                location_code: "SGN",
-                country_code: "VN",
-                timezone: "Asia/Ho_Chi_Minh",
-              },
-              cost_lines: [],
-              day_budget_contexts: [
-                [1, "stop-1"],
-                [2, "stop-1"],
-                [3, "stop-1"],
-              ],
-              displaced_transits_needs_review: [],
-              deleted_at: null,
-              created_at: "2026-12-04T00:00:00Z",
-              updated_at: "2026-12-04T00:00:00Z",
-            },
+            payload: offlineRouteDto,
           },
         ],
       });
@@ -1269,8 +1361,8 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
 
     await waitFor(() => {
       expect(screen.getByTestId(`compare-route-card-${offlineRouteId}`)).toBeTruthy();
-      // Group total reflects 10000 + 5000 overlap lodging = 15000 JPY!
-      expect(screen.getByText(/Group total: 15000 JPY/)).toBeTruthy();
+      // 10000 + 5000 overlap + 12000 + 4000 transit + 3000 day-trip + 1500 ($10 * 150) = 35500 JPY
+      expect(screen.getByText(/Group total: 35500 JPY/)).toBeTruthy();
     });
     fireEvent.press(screen.getByTestId(`compare-finalize-button-${offlineRouteId}`));
     await waitFor(
@@ -1281,7 +1373,20 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
     );
     compareView.unmount();
 
-    // Now open TripPlanScreen on that OFFLINE-FINALIZED trip and launch InsertTripLeg -> Preview -> Apply!
+    // Capture projected offline plan & budget immediately after finalize (before structural edit)
+    let projectedOfflinePlanWire: Record<string, unknown> = {};
+    let projectedOfflineBudgetWire: Record<string, unknown> = {};
+    await offlineFixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      const p = await store.getTripPlanForTrip(offlineTripId);
+      const b = await store.getTripBudgetForTrip(offlineTripId);
+      expect(p).not.toBeNull();
+      expect(b).not.toBeNull();
+      projectedOfflinePlanWire = p!.data;
+      projectedOfflineBudgetWire = b!.data;
+    });
+
+    // Open TripPlanScreen on that OFFLINE-FINALIZED trip: verify backend-matching `leg-s1`/`leg-s2`,
+    // SET baseline = 35500 JPY (NOT 0!), and queue AddDayTrip targeting `leg-s1`!
     let launchedPlanDraft = false;
     const planView = renderWithAppProviders(
       offlineFixture,
@@ -1295,15 +1400,22 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
     );
     await waitFor(() => {
       expect(screen.getByTestId("trip-plan-screen")).toBeTruthy();
-      expect(screen.getByTestId("plan-leg-row-stop-1")).toBeTruthy();
+      expect(screen.getByTestId("plan-leg-row-leg-s1")).toBeTruthy();
+      expect(screen.getByTestId("plan-leg-row-leg-s2")).toBeTruthy();
+      expect(screen.getByTestId("plan-transit-row-ilt-tr-1")).toBeTruthy();
+      expect(screen.getByTestId("plan-daytrip-row-dt-nara")).toBeTruthy();
+      expect(screen.getByText(/Initial Target Baseline: 35500 JPY/)).toBeTruthy();
+      expect(screen.getByText(/Current Forecast: 35500 JPY/)).toBeTruthy();
     });
-    fireEvent.press(screen.getByTestId("plan-insert-leg-preview-button"));
+    fireEvent.press(screen.getByTestId("plan-daytrip-add-preview-button"));
     expect(launchedPlanDraft).toBe(true);
     const offlinePlanDraft = getPendingStructureDraft();
     expect(offlinePlanDraft).not.toBeNull();
-    // Must be a real UUID, NOT "offline-plan-..."
     expect(offlinePlanDraft!.entityId).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+    );
+    expect((offlinePlanDraft!.command.day_trip as Record<string, unknown>).base_leg_key).toBe(
+      "leg-s1"
     );
     planView.unmount();
 
@@ -1336,7 +1448,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
     );
     previewOfflineView.unmount();
 
-    // Validate BOTH suites' captured commands + structural commands against real Python backend!
+    // Validate BOTH suites' captured commands + EXECUTE offline finalization & AddDayTrip on REAL backend!
     const editorOps = await readPendingOps(fixture);
     const offlineOps = await readPendingOps(offlineFixture);
     expect(offlineOps.map((o) => o.commandType)).toEqual([
@@ -1345,6 +1457,13 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
     ]);
     assertAllPendingOperationsAcceptedByBackend(editorOps, capturedStructCommands);
     assertAllPendingOperationsAcceptedByBackend(offlineOps);
+    assertOfflineFinalizationAndQueuedEditConvergeOnBackend({
+      routeDto: offlineRouteDto,
+      tripCurrency: "JPY",
+      offlinePlanWire: projectedOfflinePlanWire,
+      offlineBudgetWire: projectedOfflineBudgetWire,
+      queuedStructureOp: offlineOps[1]!,
+    });
   });
 
   it("decodes authoritative plan/budget DTOs, exposes AddDayTrip/ScheduleDayTrip, handles DST & HardBooking materialization flows, and validates all commands on backend", async () => {
@@ -1741,8 +1860,82 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
     }
   });
 
-  it("estimates actual transit endpoints from local Places, marks missing coordinates unavailable, and sends canonical transit_key", async () => {
-    // 1. Both Tokyo and Osaka Places have canonical string coordinates -> resolves real TYO -> OSA coords!
+  it("preserves PER_PERSON pricing basis & layover-inclusive door-to-door duration on backend, estimates real endpoints, and sends canonical transit_key", async () => {
+    // 1. Ordinary option selection WITHOUT fresh estimate:
+    //    - opt-rail displays 185 min (150 seg + 5 waypoint layover + 30 buffer, NOT 180) and 29000 JPY group (14500 * 2)
+    //    - opt-bus displays 500 min and 13000 JPY group (6500 PER_PERSON * 2 travelers)
+    //    - Selecting opt-bus omits `estimated_minor` & `estimated_duration_minutes` so backend preserves PER_PERSON -> 13000
+    //    - Selecting opt-rail omits `estimated_minor` & `estimated_duration_minutes` so backend derives 185 min & 29000!
+    const pricingFixture = createTrackedFixture({ initialOffline: true });
+    const pricingWorld = await seedAuthenticatedR11World(pricingFixture);
+    const pricingView = renderWithAppProviders(
+      pricingFixture,
+      <TransitComparatorScreen tripId={pricingWorld.tripId} transitId="transit-1" />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      const railDur = String(
+        screen.getByTestId("transit-duration-opt-rail").props.children
+      ).replace(/\u200B/g, "");
+      const busCost = String(screen.getByTestId("transit-cost-opt-bus").props.children).replace(
+        /\u200B/g,
+        ""
+      );
+      expect(railDur).toBe("Duration: 185 min");
+      expect(busCost).toContain("13000 JPY");
+      expect(busCost).toContain("6500 JPY");
+    });
+    // Select opt-bus WITHOUT fresh estimate -> verify 13000 JPY & 500 min converge with backend
+    fireEvent.press(screen.getByTestId("transit-select-button-opt-bus"));
+    await waitFor(() => {
+      expect(screen.getByTestId("transit-selected-badge-opt-bus")).toBeTruthy();
+    });
+    let busOptimisticTransit: Record<string, unknown> = {};
+    await pricingFixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      const plan = await store.getTripPlanForTrip(pricingWorld.tripId);
+      const transits = (plan?.data.inter_leg_transits as Array<Record<string, unknown>>) ?? [];
+      busOptimisticTransit = transits.find((t) => t.transit_key === "transit-1") ?? {};
+    });
+    const busOps = await readPendingOps(pricingFixture);
+    expect(busOps).toHaveLength(1);
+    const busConvergence = assertTransitOptionSelectionConvergesOnBackend({
+      capturedOp: busOps[0]!,
+      expectedTravelers: 2,
+      optimisticTransitWire: busOptimisticTransit,
+    });
+    expect(busConvergence.explicitMinorProvided).toBe(false);
+    expect(busConvergence.explicitDurationProvided).toBe(false);
+    expect(busConvergence.groupTotalMinor).toBe("13000");
+    expect(busConvergence.unitBasis).toBe("PER_PERSON");
+    expect(busConvergence.doorToDoorMinutes).toBe(500);
+
+    // Re-select opt-rail WITHOUT fresh estimate -> verify 29000 JPY & 185 min (including 5 min layover!) converge with backend
+    fireEvent.press(screen.getByTestId("transit-select-button-opt-rail"));
+    await waitFor(() => {
+      expect(screen.getByTestId("transit-selected-badge-opt-rail")).toBeTruthy();
+    });
+    let railOptimisticTransit: Record<string, unknown> = {};
+    await pricingFixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      const plan = await store.getTripPlanForTrip(pricingWorld.tripId);
+      const transits = (plan?.data.inter_leg_transits as Array<Record<string, unknown>>) ?? [];
+      railOptimisticTransit = transits.find((t) => t.transit_key === "transit-1") ?? {};
+    });
+    pricingView.unmount();
+
+    const bothOps = await readPendingOps(pricingFixture);
+    expect(bothOps).toHaveLength(2);
+    const railConvergence = assertTransitOptionSelectionConvergesOnBackend({
+      capturedOp: bothOps[1]!,
+      expectedTravelers: 2,
+      optimisticTransitWire: railOptimisticTransit,
+    });
+    expect(railConvergence.explicitMinorProvided).toBe(false);
+    expect(railConvergence.explicitDurationProvided).toBe(false);
+    expect(railConvergence.groupTotalMinor).toBe("29000");
+    expect(railConvergence.doorToDoorMinutes).toBe(185);
+    assertAllPendingOperationsAcceptedByBackend(bothOps);
+
+    // 2. Both Tokyo and Osaka Places have canonical string coordinates -> resolves real TYO -> OSA coords for live estimate!
     const fixture = createTrackedFixture({ initialOffline: false });
     const world = await seedAuthenticatedR11World(fixture);
     fixture.apiClient.executeSyncCommand.mockRejectedValue(
@@ -1807,13 +2000,16 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
 
     const ops = await readPendingOps(fixture);
     expect(ops).toHaveLength(1);
-    expect(JSON.parse(ops[0]!.payloadJson)).toMatchObject({
+    const livePayload = JSON.parse(ops[0]!.payloadJson) as Record<string, unknown>;
+    expect(livePayload).toMatchObject({
       transit_key: "transit-1",
       selected_option_id: "opt-bus",
+      estimated_duration_minutes: 440,
     });
+    expect("estimated_minor" in livePayload).toBe(false);
     assertAllPendingOperationsAcceptedByBackend(ops);
 
-    // 2. When destination leg city has NO coordinates locally -> shows unavailable banner & disables estimate!
+    // 3. When destination leg city has NO coordinates locally -> shows unavailable banner & disables estimate!
     const noCoordsFixture = createTrackedFixture({ initialOffline: true });
     const noCoordsWorld = await seedAuthenticatedR11World(noCoordsFixture, async (store) => {
       await store.applyPullBatch({
@@ -2154,5 +2350,316 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
     });
 
     view.unmount();
+  });
+
+  it("routes plan.dates.materialize 409 REPREVIEW_REQUIRED through MaterializationConflictScreen, gates DST/HB resolution, and applies cleanly on backend", async () => {
+    const fixture = createTrackedFixture({ initialOffline: false });
+    const matOpId = "99999999-9999-4999-8999-999999999901";
+    const world = await seedAuthenticatedR11World(fixture, async (store) => {
+      await store.queueCommand({
+        operationId: matOpId,
+        commandType: "plan.dates.materialize",
+        entityType: "trip_plan",
+        entityId: "33333333-3333-4333-8333-333333333333",
+        scopeId: tripScopeId("11111111-1111-4111-8111-111111111111"),
+        baseVersion: 2,
+        payload: {
+          trip_start_date: "2026-11-01",
+          rule_set_version: "time-01/v1",
+          preview_input_hash: "1".repeat(64),
+          preview_token: "stale-mat-token",
+          resolutions: {},
+          confirm_hard_booking_needs_review: false,
+        },
+        clientCreatedAtIso: "2026-12-04T05:00:00Z",
+        syncProtocolVersion: 2,
+      });
+      await store.recordConflict({
+        operationId: matOpId,
+        conflictKind: "REPREVIEW_REQUIRED",
+        entityType: "trip_plan",
+        serverVersion: 3,
+        serverSnapshot: null,
+        ruleSetVersion: "time-01/v1",
+        blockingReasons: ["REPREVIEW_REQUIRED_STALE_REVISION"],
+        impactPreview: {
+          plan_id: "33333333-3333-4333-8333-333333333333",
+          base_plan_revision: 3,
+          rule_set_version: "time-01/v1",
+          trip_start_date: "2026-11-01",
+          trip_end_date: "2026-11-06",
+          tzdb_version: "2025b",
+          can_apply_directly: false,
+          preview_hash: "2".repeat(64),
+          preview_input_hash: "3".repeat(64),
+          preview_token: "conflict-mat-token-1",
+          expires_at_utc: "2026-12-09T00:00:00Z",
+          items: [
+            {
+              item_id: "sched-amb-1",
+              title: "Midnight Jazz Bar",
+              day_index: 1,
+              target_local_date: "2026-11-01",
+              local_time: "01:30:00",
+              iana_timezone: "America/New_York",
+              target_basis: "FIXED_LOCAL",
+              duration_minutes: 60,
+              is_hard_booking: false,
+              out_of_range: false,
+              dst_status: "AMBIGUOUS_LOCAL_TIME",
+              requires_resolution: true,
+            },
+          ],
+          unresolved_dst_item_ids: ["sched-amb-1"],
+          out_of_range_item_ids: [],
+          hard_booking_conflict_ids: ["hb-flight-1"],
+        },
+        detail: "Concurrent edit introduced DST ambiguity and HardBooking conflict.",
+        recordedAtIso: "2026-12-04T05:05:00Z",
+      });
+    });
+
+    fixture.apiClient.executeSyncCommand.mockRejectedValue(
+      new ApiTransportError("NETWORK_OFFLINE", "Keep re-applied op queued for backend execution test")
+    );
+    fixture.apiClient.previewMaterializeTripDates.mockResolvedValueOnce({
+      plan_id: world.planId,
+      base_plan_revision: 3,
+      rule_set_version: "time-01/v1",
+      trip_start_date: "2026-11-01",
+      trip_end_date: "2026-11-06",
+      tzdb_version: "2025b",
+      can_apply_directly: false,
+      preview_hash: "4".repeat(64),
+      preview_input_hash: "5".repeat(64),
+      preview_token: "fresh-mat-token-resolved",
+      expires_at_utc: "2026-12-09T00:00:00Z",
+      items: [
+        {
+          item_id: "sched-amb-1",
+          title: "Midnight Jazz Bar",
+          day_index: 1,
+          target_local_date: "2026-11-01",
+          local_time: "01:30:00",
+          iana_timezone: "America/New_York",
+          target_basis: "FIXED_LOCAL",
+          duration_minutes: 60,
+          is_hard_booking: false,
+          out_of_range: false,
+          dst_status: "AMBIGUOUS_LOCAL_TIME",
+          requires_resolution: false,
+        },
+      ],
+      unresolved_dst_item_ids: [],
+      out_of_range_item_ids: [],
+      hard_booking_conflict_ids: ["hb-flight-1"],
+    });
+
+    // 1. Direct StructurePreviewScreen route also delegates materialization conflicts to MaterializationConflictScreen
+    const delegatedView = renderWithAppProviders(
+      fixture,
+      <StructurePreviewScreen tripId={world.tripId} repreviewOperationId={matOpId} />,
+      { initialOffline: false }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("materialization-conflict-screen")).toBeTruthy();
+      expect(
+        screen.getByTestId("mat-conflict-reapply-button").props.accessibilityState?.disabled
+      ).toBe(true);
+    });
+    delegatedView.unmount();
+
+    // 2. SyncConflictScreen routes into MaterializationConflictScreen and completes full DST + HB resolution
+    const onResolved = jest.fn();
+    const conflictView = renderWithAppProviders(
+      fixture,
+      <SyncConflictScreen operationId={matOpId} onResolved={onResolved} />,
+      { initialOffline: false }
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("materialization-conflict-screen")).toBeTruthy();
+      expect(screen.getByTestId("materialization-conflict-dst-card")).toBeTruthy();
+      expect(screen.getByTestId("materialization-conflict-hb-card")).toBeTruthy();
+      // Blocked while unresolved_dst_item_ids is non-empty!
+      expect(
+        screen.getByTestId("mat-conflict-reapply-button").props.accessibilityState?.disabled
+      ).toBe(true);
+    });
+
+    // Choose EARLIER for the ambiguous item -> still blocked until online re-preview refreshes hash/token!
+    fireEvent.press(screen.getByTestId("mat-conflict-dst-sched-amb-1-EARLIER"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("mat-conflict-reapply-button").props.accessibilityState?.disabled
+      ).toBe(true);
+    });
+
+    // Click Re-preview with choices -> calls previewMaterializeTripDates with canonical resolutions object
+    fireEvent.press(screen.getByTestId("mat-conflict-repreview-button"));
+    await waitFor(() => {
+      expect(fixture.apiClient.previewMaterializeTripDates).toHaveBeenCalledWith(
+        world.tripId,
+        {
+          trip_start_date: "2026-11-01",
+          resolutions: {
+            "sched-amb-1": { ambiguous_policy: "EARLIER", nonexistent_policy: "REJECT" },
+          },
+        },
+        expect.any(String)
+      );
+      // Still disabled while HardBooking conflict is unconfirmed!
+      expect(
+        screen.getByTestId("mat-conflict-reapply-button").props.accessibilityState?.disabled
+      ).toBe(true);
+    });
+
+    // Confirm HardBooking Needs Review -> Re-apply becomes enabled!
+    fireEvent.press(screen.getByTestId("mat-conflict-hb-confirm-toggle"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("mat-conflict-reapply-button").props.accessibilityState?.disabled
+      ).toBe(false);
+    });
+
+    fireEvent.press(screen.getByTestId("mat-conflict-reapply-button"));
+    await waitFor(
+      () => {
+        expect(onResolved).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 4000 }
+    );
+    conflictView.unmount();
+
+    // Verify re-applied op has canonical resolutions + confirm_hard_booking_needs_review (NO `decisions`),
+    // passes canonicalizer, AND executes cleanly on real Python `apply_materialize_trip_dates`!
+    const ops = await readPendingOps(fixture);
+    expect(ops).toHaveLength(1);
+    const reappliedPayload = JSON.parse(ops[0]!.payloadJson) as Record<string, unknown>;
+    expect(reappliedPayload).toMatchObject({
+      trip_start_date: "2026-11-01",
+      preview_input_hash: "5".repeat(64),
+      preview_token: "fresh-mat-token-resolved",
+      resolutions: {
+        "sched-amb-1": { ambiguous_policy: "EARLIER", nonexistent_policy: "REJECT" },
+      },
+      confirm_hard_booking_needs_review: true,
+    });
+    expect("decisions" in reappliedPayload).toBe(false);
+    expect(ops[0]!.baseVersion).toBe(3);
+
+    assertAllPendingOperationsAcceptedByBackend(ops);
+    const applied = assertMaterializationOpAppliesOnBackend({
+      capturedOp: ops[0]!,
+      totalDays: 6,
+      relativeItems: [
+        {
+          item_id: "sched-amb-1",
+          title: "Midnight Jazz Bar",
+          day_index: 1,
+          local_time: "01:30:00",
+          duration_minutes: 60,
+          timezone: "America/New_York",
+          target_basis: "FIXED_LOCAL",
+        },
+      ],
+      existingHardBookings: [
+        {
+          event_id: "hb-flight-1",
+          title: "Return Flight",
+          utc_instant: "2026-11-15T10:00:00Z",
+          original_timezone: "America/New_York",
+          original_local_date: "2026-11-15",
+          original_local_time: "05:00:00",
+          duration_minutes: 120,
+        },
+      ],
+    });
+    expect(applied.appliedEventCount).toBe(1);
+    expect(applied.hardBookingConflictIds).toEqual(["hb-flight-1"]);
+  });
+
+  it("derives the TripPlan date-state badge from persisted Trip calendar bounds and materialized_events without synthetic time_basis keys", async () => {
+    // 1. Canonical planDto (NO time_basis / NO trip_start_date) + Trip with null dates -> RELATIVE DAY
+    const relFixture = createTrackedFixture({ initialOffline: true });
+    const relWorld = await seedAuthenticatedR11World(relFixture);
+    const relView = renderWithAppProviders(
+      relFixture,
+      <TripPlanScreen tripId={relWorld.tripId} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("plan-time-basis-chip").props.accessibilityLabel).toBe(
+        "Time basis: RELATIVE DAY"
+      );
+    });
+    relView.unmount();
+
+    // 2. Canonical planDto (STILL NO time_basis / NO trip_start_date) + persisted Trip calendar bounds
+    //    and confirmed materialized_events -> FIXED DATES!
+    const fixedFixture = createTrackedFixture({ initialOffline: true });
+    const fixedWorld = await seedAuthenticatedR11World(fixedFixture, async (store) => {
+      const existingPlan = await store.getTripPlanForTrip("11111111-1111-4111-8111-111111111111");
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:210:12",
+        changes: [
+          makeUpsertSyncChange(
+            makeTestTripDto({
+              id: "11111111-1111-4111-8111-111111111111",
+              status: "PLANNING",
+              base_currency: "JPY",
+              start_timezone: "Asia/Tokyo",
+              end_timezone: "Asia/Tokyo",
+              start_at_utc: "2026-11-01T00:00:00Z",
+              end_at_utc: "2026-11-06T14:59:59Z",
+              version: 2,
+            }),
+            11,
+            "op-mat-trip"
+          ),
+          {
+            change_seq: 12,
+            change_type: "UPSERT",
+            cursor: "v2:210:12",
+            entity_type: "trip_plan",
+            entity_id: "33333333-3333-4333-8333-333333333333",
+            entity_version: 3,
+            scope_id: tripScopeId("11111111-1111-4111-8111-111111111111"),
+            origin_operation_id: "op-mat-plan",
+            occurred_at: "2026-12-04T02:00:00Z",
+            payload: {
+              ...(existingPlan?.data ?? {}),
+              plan_revision: 3,
+              materialized_events: [
+                {
+                  item_id: "sched-1",
+                  title: "Shibuya Walk",
+                  day_index: 1,
+                  local_date: "2026-11-01",
+                  local_time: "09:00:00",
+                  tz_id: "Asia/Tokyo",
+                  time_basis: "FIXED_LOCAL",
+                  utc_instant: "2026-11-01T00:00:00Z",
+                },
+              ],
+            },
+          },
+        ],
+      });
+    });
+
+    const fixedView = renderWithAppProviders(
+      fixedFixture,
+      <TripPlanScreen tripId={fixedWorld.tripId} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("plan-time-basis-chip").props.accessibilityLabel).toBe(
+        "Time basis: FIXED DATES"
+      );
+    });
+    fixedView.unmount();
   });
 });

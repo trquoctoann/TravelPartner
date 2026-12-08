@@ -414,6 +414,14 @@ export const en = {
     materializeApplyButton: "Apply calendar dates",
     materializeDstTitle: "DST local time choices needed",
     materializeHbConflictsTitle: "HardBooking placement conflicts",
+    materializeConflictHeading: "Review Date Conflict",
+    materializeConflictSubtitle:
+      "Refresh calendar dates, resolve DST choices, and confirm HardBooking review.",
+    materializeOutOfRangeTitle: "Items out of date range",
+    materializeOutOfRangeBody:
+      "Some scheduled items fall outside the trip length and block applying these dates.",
+    materializeRepreviewRequiredNote:
+      "Re-preview online after choosing DST options before re-applying.",
     materializeOfflineNote:
       "Connect to the internet to preview authoritative DST calendar dates.",
     previewHeading: "Review Structural Impact",

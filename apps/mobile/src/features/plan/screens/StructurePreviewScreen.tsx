@@ -11,6 +11,10 @@ import {
   previewStructureChangeTs,
   ROUTE_RULE_SET_VERSION,
 } from "@/domain/route";
+import {
+  isMaterializationRepreviewConflict,
+  MaterializationConflictScreen,
+} from "@/features/plan/screens/MaterializationConflictScreen";
 import { humanizeCode, StatusChip } from "@/features/r1_1/shared";
 import {
   clearPendingStructureDraft,
@@ -152,6 +156,14 @@ export function StructurePreviewScreen({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const isMaterializationConflict = Boolean(
+    repreviewOperationId && isMaterializationRepreviewConflict(repreviewConflict, pendingOp)
+  );
+  const initializedConflictKeyRef = React.useRef<string | null>(null);
+  const conflictKey = repreviewConflict
+    ? `${repreviewConflict.operationId}:${repreviewConflict.id}:${repreviewConflict.createdAt}`
+    : null;
+
   // Interactive decision states
   const [hardBookingChoices, setHardBookingChoices] = useState<Record<string, HardBookingAction>>(
     {}
@@ -227,6 +239,13 @@ export function StructurePreviewScreen({
     if (sessionPhase === "CHECKING") {
       return;
     }
+    if (
+      repreviewOperationId &&
+      conflictKey !== null &&
+      initializedConflictKeyRef.current === conflictKey
+    ) {
+      return;
+    }
     let cancelled = false;
     setLoading(true);
     setErrorMessage(null);
@@ -234,9 +253,16 @@ export function StructurePreviewScreen({
     const run = async (): Promise<void> => {
       // Mode A: 409 REPREVIEW_REQUIRED resolution
       if (repreviewOperationId) {
-        if (!repreviewConflict) {
+        if (!repreviewConflict || conflictKey === null) {
           if (!cancelled) {
+            initializedConflictKeyRef.current = null;
             setPreview(null);
+            setLoading(false);
+          }
+          return;
+        }
+        if (isMaterializationRepreviewConflict(repreviewConflict)) {
+          if (!cancelled) {
             setLoading(false);
           }
           return;
@@ -246,6 +272,10 @@ export function StructurePreviewScreen({
           return;
         }
         setPendingOp(op);
+        if (isMaterializationRepreviewConflict(repreviewConflict, op)) {
+          setLoading(false);
+          return;
+        }
         const targetKind: "candidate_route" | "trip_plan" =
           repreviewConflict.entityType === "candidate_route" ? "candidate_route" : "trip_plan";
         const preservedDecisions =
@@ -260,6 +290,7 @@ export function StructurePreviewScreen({
             targetKind,
             repreviewConflict.entityId
           );
+          initializedConflictKeyRef.current = conflictKey;
           setPreview(normalized);
           setUsedOfflinePreview(false);
           seedDefaultsForPreview(normalized, preservedDecisions);
@@ -430,6 +461,7 @@ export function StructurePreviewScreen({
     };
   }, [
     activeDraft,
+    conflictKey,
     isOffline,
     loadCandidateRoute,
     loadPendingOperation,
@@ -567,6 +599,17 @@ export function StructurePreviewScreen({
     }
   };
 
+  if (repreviewOperationId && isMaterializationConflict) {
+    return (
+      <MaterializationConflictScreen
+        tripId={tripId}
+        repreviewOperationId={repreviewOperationId}
+        onApplied={onApplied}
+        onBack={onBack}
+      />
+    );
+  }
+
   if (loading) {
     return (
       <AdaptiveScreenContainer testID="structure-preview-loading-screen">
@@ -616,7 +659,9 @@ export function StructurePreviewScreen({
           title={t("plan.previewRepreviewBannerTitle")}
           message={t("plan.previewRepreviewBannerBody")}
           metadataLines={
-            pendingOp ? [`Draft op: ${pendingOp.commandType}`] : undefined
+            pendingOp
+              ? [`Draft op: ${humanizeCode(pendingOp.commandType.replace(/\./g, "_"))}`]
+              : undefined
           }
         />
       ) : null}

@@ -13,6 +13,10 @@ import {
   normalizeTripPlanWire,
   resolveTransitEndpointCoordinates,
 } from "@/features/r1_1/wireNormalizers";
+import {
+  computeTransitOptionDoorToDoorMinutes,
+  computeTransitOptionGroupMinor,
+} from "@/platform/sync/offlineStructure";
 import type { VisibleEntityOverlay } from "@/platform/sync/syncStore";
 import {
   ActionButton,
@@ -242,14 +246,26 @@ export function TransitComparatorScreen({
         string,
         unknown
       >[];
-      const segDuration = segments.reduce(
-        (sum, seg) =>
-          sum + (typeof seg.duration_minutes === "number" ? seg.duration_minutes : 0),
-        0
-      );
+      const layoverMinutes = segments.reduce((sum, seg) => {
+        const wps = Array.isArray(seg.waypoints)
+          ? (seg.waypoints as Record<string, unknown>[])
+          : [];
+        return (
+          sum +
+          wps.reduce(
+            (wSum, wp) =>
+              wSum + (typeof wp.layover_minutes === "number" ? wp.layover_minutes : 0),
+            0
+          )
+        );
+      }, 0);
       const buffer =
         typeof opt.door_to_door_buffer_minutes === "number" ? opt.door_to_door_buffer_minutes : 0;
 
+      // Omit `estimated_minor` so the backend preserves the option's pricing_basis
+      // (PER_PERSON / PER_VEHICLE / participant_ids) instead of treating it as a GROUP_FLAT override.
+      // Omit `estimated_duration_minutes` when no fresh estimate was requested so the backend
+      // derives the exact door-to-door total including segments, waypoint layovers, and buffer.
       await queueR11CommandLocalFirst({
         commandType: "plan.transit.select_option",
         entityType: "trip_plan",
@@ -260,10 +276,9 @@ export function TransitComparatorScreen({
           status: "SPECIFIED",
           selected_option_id: optId,
           options,
-          estimated_minor: opt.estimated_minor ?? null,
-          estimated_duration_minutes: estimate
-            ? estimate.durationMinutes + buffer
-            : segDuration + buffer,
+          ...(estimate
+            ? { estimated_duration_minutes: estimate.durationMinutes + layoverMinutes + buffer }
+            : {}),
           overnight_kind: String(opt.overnight_kind ?? "NONE"),
           overnight_nights: typeof opt.overnight_nights === "number" ? opt.overnight_nights : 0,
           included_in_main_ticket: Boolean(opt.included_in_main_ticket),
@@ -331,9 +346,11 @@ export function TransitComparatorScreen({
           string,
           unknown
         >[];
-        const segDuration = segments.reduce(
-          (sum, seg) =>
-            sum + (typeof seg.duration_minutes === "number" ? seg.duration_minutes : 0),
+        const waypoints = segments.flatMap((seg) =>
+          Array.isArray(seg.waypoints) ? (seg.waypoints as Record<string, unknown>[]) : []
+        );
+        const layoverMinutes = waypoints.reduce(
+          (sum, wp) => sum + (typeof wp.layover_minutes === "number" ? wp.layover_minutes : 0),
           0
         );
         const buffer =
@@ -342,11 +359,11 @@ export function TransitComparatorScreen({
             : 0;
         const liveEstimate = estimatesByOption[optId];
         const displayedDuration = liveEstimate
-          ? liveEstimate.durationMinutes + buffer
-          : segDuration + buffer;
-        const waypoints = segments.flatMap((seg) =>
-          Array.isArray(seg.waypoints) ? (seg.waypoints as Record<string, unknown>[]) : []
-        );
+          ? liveEstimate.durationMinutes + layoverMinutes + buffer
+          : computeTransitOptionDoorToDoorMinutes(opt);
+        const groupMinor = computeTransitOptionGroupMinor(opt, normalizedPlan.expectedTravelers);
+        const unitMinor = typeof opt.estimated_minor === "string" ? opt.estimated_minor : null;
+        const pricingBasis = String(opt.pricing_basis ?? "PER_PERSON");
 
         return (
           <SectionCard
@@ -373,14 +390,24 @@ export function TransitComparatorScreen({
             </View>
 
             {/* 4 mandatory BR-04.8 comparison criteria */}
-            <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
+            <ScalableText
+              testID={`transit-cost-${optId}`}
+              softBreak
+              style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}
+            >
               {`${t("plan.transitCriteriaCost")}: ${
                 opt.included_in_main_ticket
                   ? t("explore.transitIncludedLabel")
-                  : safeFormatMinor(opt.estimated_minor as string | null, tripCurrency)
+                  : groupMinor !== null && unitMinor !== null && groupMinor !== unitMinor
+                    ? `${safeFormatMinor(groupMinor, tripCurrency)} (${safeFormatMinor(unitMinor, tripCurrency)} ${humanizeCode(pricingBasis)})`
+                    : safeFormatMinor(groupMinor, tripCurrency)
               }`}
             </ScalableText>
-            <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
+            <ScalableText
+              testID={`transit-duration-${optId}`}
+              softBreak
+              style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}
+            >
               {`${t("plan.transitCriteriaDuration")}: ${displayedDuration} min${
                 liveEstimate ? ` (${liveEstimate.distanceKm} km)` : ""
               }`}

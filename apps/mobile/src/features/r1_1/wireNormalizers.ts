@@ -724,8 +724,43 @@ export interface NormalizedTripPlanWire {
   readonly openNeedsReview: readonly NormalizedNeedsReviewEntry[];
 }
 
+export interface TripCalendarBoundsContext {
+  readonly startAtUtc?: string | null;
+  readonly endAtUtc?: string | null;
+  readonly startTimezone?: string | null;
+}
+
+function formatUtcIsoToLocalCalendarDate(
+  utcIso: string,
+  timeZone: string | null | undefined
+): string | null {
+  const parsed = new Date(utcIso);
+  if (Number.isNaN(parsed.getTime())) {
+    return null;
+  }
+  const tz = typeof timeZone === "string" && timeZone.trim().length > 0 ? timeZone.trim() : "UTC";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(parsed);
+    const y = parts.find((p) => p.type === "year")?.value;
+    const m = parts.find((p) => p.type === "month")?.value;
+    const d = parts.find((p) => p.type === "day")?.value;
+    if (y && m && d) {
+      return `${y}-${m}-${d}`;
+    }
+  } catch {
+    // Fall back to UTC date slice when runtime lacks the requested IANA zone
+  }
+  return utcIso.slice(0, 10);
+}
+
 export function normalizeTripPlanWire(
-  wire: Readonly<Record<string, unknown>>
+  wire: Readonly<Record<string, unknown>>,
+  tripBounds?: TripCalendarBoundsContext | null
 ): NormalizedTripPlanWire {
   const rawLegs = Array.isArray(wire.legs) ? wire.legs.map(asRec) : [];
   const legs: NormalizedPlanLeg[] = [...rawLegs]
@@ -831,13 +866,56 @@ export function normalizeTripPlanWire(
     }))
     .filter((entry) => entry.resolutionStatus !== "RESOLVED");
 
+  const rawMaterializedEvents = Array.isArray(wire.materialized_events)
+    ? wire.materialized_events.map(asRec)
+    : [];
+  const hasPersistedCalendarBounds = Boolean(
+    typeof tripBounds?.startAtUtc === "string" &&
+      tripBounds.startAtUtc.trim().length > 0 &&
+      typeof tripBounds?.endAtUtc === "string" &&
+      tripBounds.endAtUtc.trim().length > 0
+  );
+  const hasConfirmedMaterializedEvents = rawMaterializedEvents.length > 0;
+  const explicitBasis =
+    typeof wire.time_basis === "string" && wire.time_basis.trim().length > 0
+      ? wire.time_basis.trim()
+      : null;
+
+  let derivedTimeBasis: string;
+  if (explicitBasis && explicitBasis !== "RELATIVE_DAY") {
+    derivedTimeBasis = "FIXED_DATES";
+  } else if (hasPersistedCalendarBounds || hasConfirmedMaterializedEvents) {
+    derivedTimeBasis = "FIXED_DATES";
+  } else {
+    derivedTimeBasis = "RELATIVE_DAY";
+  }
+
+  let derivedStartDate: string | null =
+    typeof wire.trip_start_date === "string" && wire.trip_start_date.trim().length > 0
+      ? wire.trip_start_date.trim()
+      : null;
+  if (!derivedStartDate && hasPersistedCalendarBounds && tripBounds?.startAtUtc) {
+    derivedStartDate = formatUtcIsoToLocalCalendarDate(
+      tripBounds.startAtUtc,
+      tripBounds.startTimezone
+    );
+  }
+  if (!derivedStartDate && hasConfirmedMaterializedEvents) {
+    const dayOneEvent = rawMaterializedEvents.find(
+      (ev) => ev.day_index === 1 && typeof ev.local_date === "string"
+    );
+    if (dayOneEvent && typeof dayOneEvent.local_date === "string") {
+      derivedStartDate = dayOneEvent.local_date;
+    }
+  }
+
   return {
     planId: String(wire.id ?? wire.plan_id ?? ""),
     planRevision: asInt(wire.plan_revision, 1),
     totalDays: asInt(wire.total_days, 1),
     expectedTravelers: Math.max(1, asInt(wire.expected_travelers, 1)),
-    timeBasis: String(wire.time_basis ?? "RELATIVE_DAY"),
-    tripStartDate: typeof wire.trip_start_date === "string" ? wire.trip_start_date : null,
+    timeBasis: derivedTimeBasis,
+    tripStartDate: derivedStartDate,
     legs,
     interLegTransits,
     boundaryTransits,

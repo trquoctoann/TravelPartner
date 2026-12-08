@@ -50,6 +50,7 @@ import { ExploreRoutesScreen } from "@/features/explore/screens/ExploreRoutesScr
 import { RouteCompareScreen } from "@/features/explore/screens/RouteCompareScreen";
 import { AddPlaceScreen } from "@/features/places/screens/AddPlaceScreen";
 import { TripWishlistScreen } from "@/features/places/screens/TripWishlistScreen";
+import { MaterializationConflictScreen } from "@/features/plan/screens/MaterializationConflictScreen";
 import { StructurePreviewScreen } from "@/features/plan/screens/StructurePreviewScreen";
 import { TransitComparatorScreen } from "@/features/plan/screens/TransitComparatorScreen";
 import { TripPlanScreen } from "@/features/plan/screens/TripPlanScreen";
@@ -315,8 +316,6 @@ async function seedLayoutFixture(fixture: R1TestRuntimeFixture) {
             rule_set_version: "route-rules/v1",
             total_days: 5,
             expected_travelers: 2,
-            time_basis: "RELATIVE_DAY",
-            trip_start_date: null,
             legs: [
               {
                 leg_key: "leg-1",
@@ -487,7 +486,64 @@ async function seedLayoutFixture(fixture: R1TestRuntimeFixture) {
     });
   });
 
-  return { tripId, routeId, planId };
+  const matConflictOpId = "99999999-9999-4999-8999-999999999988";
+  await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+    await store.queueCommand({
+      operationId: matConflictOpId,
+      commandType: "plan.dates.materialize",
+      entityType: "trip_plan",
+      entityId: planId,
+      scopeId,
+      baseVersion: 1,
+      payload: {
+        trip_start_date: "2026-11-01",
+        rule_set_version: "time-01/v1",
+        preview_input_hash: "1".repeat(64),
+        preview_token: "tok-layout",
+        resolutions: {},
+        confirm_hard_booking_needs_review: false,
+      },
+      clientCreatedAtIso: "2026-12-04T05:00:00Z",
+      syncProtocolVersion: 2,
+    });
+    await store.recordConflict({
+      operationId: matConflictOpId,
+      conflictKind: "REPREVIEW_REQUIRED",
+      entityType: "trip_plan",
+      serverVersion: 2,
+      serverSnapshot: null,
+      ruleSetVersion: "time-01/v1",
+      blockingReasons: ["REPREVIEW_REQUIRED_STALE_REVISION"],
+      impactPreview: {
+        plan_id: planId,
+        base_plan_revision: 2,
+        rule_set_version: "time-01/v1",
+        trip_start_date: "2026-11-01",
+        trip_end_date: "2026-11-05",
+        tzdb_version: "2025b",
+        can_apply_directly: false,
+        preview_hash: "2".repeat(64),
+        preview_input_hash: "3".repeat(64),
+        preview_token: "tok-layout-2",
+        expires_at_utc: "2026-12-09T00:00:00Z",
+        items: [
+          {
+            item_id: "sched-amb-1",
+            title: "Late Dinner",
+            day_index: 1,
+            dst_status: "AMBIGUOUS_LOCAL_TIME",
+          },
+        ],
+        unresolved_dst_item_ids: ["sched-amb-1"],
+        out_of_range_item_ids: [],
+        hard_booking_conflict_ids: ["hb-1"],
+      },
+      detail: "Date conflict for layout verification.",
+      recordedAtIso: "2026-12-04T05:05:00Z",
+    });
+  });
+
+  return { tripId, routeId, planId, matConflictOpId };
 }
 
 describe("R1.1-B6 host-side mocked 200% font-scale layout invariants across all 8 screens (360dp and 407dp)", () => {
@@ -521,7 +577,7 @@ describe("R1.1-B6 host-side mocked 200% font-scale layout invariants across all 
       mockedDimensions = { width: viewportWidthDp, height: 860, scale: 3, fontScale: 2.0 };
       const fixture = createR1TestFixture({ initialOffline: true });
       activeFixtures.push(fixture);
-      const { tripId, routeId, planId } = await seedLayoutFixture(fixture);
+      const { tripId, routeId, planId, matConflictOpId } = await seedLayoutFixture(fixture);
 
       const screens: ReadonlyArray<{
         readonly name: string;
@@ -561,6 +617,16 @@ describe("R1.1-B6 host-side mocked 200% font-scale layout invariants across all 
                 command: { type: "RemoveTripLeg", leg_key: "leg-2" },
                 summaryLabel: "Remove Osaka leg",
               }}
+            />
+          ),
+        },
+        {
+          name: "MaterializationConflictScreen",
+          readyTestId: "materialization-conflict-screen",
+          element: (
+            <MaterializationConflictScreen
+              tripId={tripId}
+              repreviewOperationId={matConflictOpId}
             />
           ),
         },

@@ -54,10 +54,15 @@ import {
   ZERO_CURSOR_V2,
 } from "./cursor";
 import {
+  computeTransitOptionDoorToDoorMinutes,
+  computeTransitOptionGroupMinor,
   evaluateOfflineCandidateRouteStructureChange,
   evaluateOfflineTripPlanStructureChange,
   type OfflineCandidateStructureResult,
+  type OfflineFinalizedPlanProjection,
   type OfflineTripPlanStructureResult,
+  projectOfflineFinalizedBudgetWire,
+  projectOfflineFinalizedPlanWire,
 } from "./offlineStructure";
 
 export const LOCAL_ACCOUNT_SCHEMA_VERSION = 2;
@@ -1415,153 +1420,25 @@ export class SyncStore {
     });
   }
 
-  private buildCanonicalWirePlanFromRoute(params: {
-    readonly planId: string;
-    readonly tripId: string;
-    readonly scopeId: string;
-    readonly sourceRouteId: string | null;
-    readonly routeWire: Readonly<Record<string, unknown>>;
-  }): Record<string, unknown> {
-    const rawStops = Array.isArray(params.routeWire.main_stops)
-      ? [...params.routeWire.main_stops]
-      : [];
-    const sortedStops = rawStops
-      .map((item, idx) => ({
-        raw: (item && typeof item === "object" ? item : {}) as Record<string, unknown>,
-        idx,
-      }))
-      .sort((a, b) => {
-        const posA = typeof a.raw.position === "number" ? a.raw.position : a.idx;
-        const posB = typeof b.raw.position === "number" ? b.raw.position : b.idx;
-        return posA - posB;
-      });
-
-    let cursorDay = 1;
-    const legs = sortedStops.map(({ raw: s }, idx) => {
-      const nights = typeof s.nights === "number" && Number.isInteger(s.nights) ? s.nights : 0;
-      const startDay = cursorDay;
-      const endDay = startDay + nights;
-      cursorDay = endDay;
-      const legKey = String(s.stop_key ?? s.stop_id ?? `leg-${idx + 1}`);
-      return {
-        leg_key: legKey,
-        position: idx,
-        city_code: String(s.city_code ?? ""),
-        country_code: String(s.country_code ?? ""),
-        timezone: String(s.timezone ?? "UTC"),
-        start_day: startDay,
-        end_day: endDay,
-        nights,
-        requires_lodging: nights > 0,
-        started: false,
-        estimated_minor: s.estimated_minor ?? null,
-        source_stop_key: legKey,
-      };
-    });
-
-    const rawTransits = Array.isArray(params.routeWire.transits)
-      ? params.routeWire.transits
-      : [];
-    const interLegTransits =
-      rawTransits.length > 0
-        ? rawTransits.map((raw, idx) => {
-            const tr = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-            return {
-              transit_key: String(tr.transit_key ?? tr.transit_id ?? `tr-${idx + 1}`),
-              position: typeof tr.position === "number" ? tr.position : idx,
-              from_leg_key: String(
-                tr.from_stop_key ?? tr.from_stop_id ?? tr.from_leg_key ?? tr.from_leg_id ?? ""
-              ),
-              to_leg_key: String(
-                tr.to_stop_key ?? tr.to_stop_id ?? tr.to_leg_key ?? tr.to_leg_id ?? ""
-              ),
-              status: String(tr.status ?? "UNSPECIFIED"),
-              options: Array.isArray(tr.options) ? tr.options : [],
-              selected_option_id:
-                typeof tr.selected_option_id === "string" ? tr.selected_option_id : null,
-              overnight_kind: String(tr.overnight_kind ?? "NONE"),
-              overnight_nights: typeof tr.overnight_nights === "number" ? tr.overnight_nights : 0,
-              departure_day: null,
-              departure_minute_of_day: null,
-              started: false,
-              estimated_minor: tr.estimated_minor ?? null,
-              estimated_duration_minutes:
-                typeof tr.estimated_duration_minutes === "number"
-                  ? tr.estimated_duration_minutes
-                  : null,
-              included_in_main_ticket: Boolean(tr.included_in_main_ticket),
-            };
-          })
-        : legs.slice(0, -1).map((fromLeg, idx) => {
-            const toLeg = legs[idx + 1]!;
-            return {
-              transit_key: `tr-${fromLeg.leg_key}-${toLeg.leg_key}`,
-              position: idx,
-              from_leg_key: fromLeg.leg_key,
-              to_leg_key: toLeg.leg_key,
-              status: "UNSPECIFIED",
-              options: [],
-              selected_option_id: null,
-              overnight_kind: "NONE",
-              overnight_nights: 0,
-              departure_day: null,
-              departure_minute_of_day: null,
-              started: false,
-              estimated_minor: null,
-              estimated_duration_minutes: null,
-              included_in_main_ticket: false,
-            };
-          });
-
-    const rawDayTrips = Array.isArray(params.routeWire.day_trips)
-      ? params.routeWire.day_trips
-      : [];
-    const dayTrips = rawDayTrips.map((raw, idx) => {
-      const dt = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-      return {
-        day_trip_key: String(dt.day_trip_key ?? dt.day_trip_id ?? `dt-${idx + 1}`),
-        base_leg_key: String(
-          dt.base_stop_key ?? dt.base_stop_id ?? dt.base_leg_key ?? dt.base_leg_id ?? ""
-        ),
-        city_code: String(dt.city_code ?? ""),
-        country_code: String(dt.country_code ?? ""),
-        scheduled_day: null,
-        return_minute_of_day: null,
-        place_ids: [],
-        estimated_minor: dt.estimated_minor ?? null,
-        notes: typeof dt.notes === "string" ? dt.notes : "",
-      };
-    });
-
-    return {
-      id: params.planId,
-      trip_id: params.tripId,
-      scope_id: params.scopeId,
-      source_candidate_route_id: params.sourceRouteId,
-      plan_revision: 1,
-      rule_set_version: ROUTE_RULE_SET_VERSION,
-      total_days:
-        typeof params.routeWire.total_days === "number"
-          ? params.routeWire.total_days
-          : Math.max(1, cursorDay),
-      expected_travelers:
-        typeof params.routeWire.expected_travelers === "number"
-          ? params.routeWire.expected_travelers
-          : 1,
-      time_basis: "RELATIVE_DAY",
-      trip_start_date: null,
-      start_boundary: params.routeWire.start_boundary ?? null,
-      end_boundary: params.routeWire.end_boundary ?? null,
-      legs,
-      inter_leg_transits: interLegTransits,
-      boundary_transits: [],
-      day_trips: dayTrips,
-      bookings: [],
-      schedule_items: [],
-      needs_review: [],
-      wishlist_place_ids: [],
-      materialized_events: [],
-    };
+  private async resolveTripCurrencyInTx(
+    tx: EncryptedSqliteAdapter,
+    tripId: string,
+    pendingOps: readonly PendingOperationRecord[]
+  ): Promise<string> {
+    const tripRow = await tx.getFirstAsync<{ base_currency: string }>(
+      "SELECT base_currency FROM server_trips WHERE id = ?",
+      tripId
+    );
+    let currency = tripRow?.base_currency ?? null;
+    for (const op of pendingOps) {
+      if (op.entityType === "trip" && op.entityId === tripId && op.status === "PENDING") {
+        const p = parseJsonRecord(op.payloadJson);
+        if (p && typeof p.base_currency === "string" && p.base_currency.trim().length === 3) {
+          currency = p.base_currency.trim().toUpperCase();
+        }
+      }
+    }
+    return currency ?? "USD";
   }
 
   private async listPendingOperationsInTx(
@@ -1654,8 +1531,11 @@ export class SyncStore {
     readonly planId: string;
     readonly tripId: string;
     readonly scopeId: string;
+    readonly tripCurrency: string;
     readonly originOp: PendingOperationRecord;
     readonly baseWire: Record<string, unknown>;
+    readonly routeWire: Record<string, unknown> | null;
+    readonly projection: OfflineFinalizedPlanProjection | null;
   } | null> {
     const pendingOps = await this.listPendingOperationsInTx(tx);
     const activeLifecycleOps = pendingOps.filter(
@@ -1683,14 +1563,20 @@ export class SyncStore {
       }
 
       const payload = parseJsonRecord(op.payloadJson) ?? {};
+      const existingServerPlanRow = await tx.getFirstAsync<{ id: string; payload_json: string }>(
+        "SELECT id, payload_json FROM server_trip_plans WHERE trip_id = ? LIMIT 1",
+        opTripId
+      );
       const planId =
-        typeof payload.plan_id === "string" && payload.plan_id.trim().length > 0
+        existingServerPlanRow?.id ??
+        (typeof payload.plan_id === "string" && payload.plan_id.trim().length > 0
           ? payload.plan_id.trim()
-          : op.operationId;
+          : op.operationId);
       if (filter.planId && planId !== filter.planId) {
         continue;
       }
 
+      const tripCurrency = await this.resolveTripCurrencyInTx(tx, opTripId, pendingOps);
       const sourceRouteId =
         typeof payload.candidate_route_id === "string" && payload.candidate_route_id.trim().length > 0
           ? payload.candidate_route_id.trim()
@@ -1701,14 +1587,25 @@ export class SyncStore {
         ? await this.getEffectiveCandidateRouteWireInTx(tx, sourceRouteId)
         : null;
       if (resolvedRoute) {
-        const baseWire = this.buildCanonicalWirePlanFromRoute({
+        const projection = projectOfflineFinalizedPlanWire({
           planId,
           tripId: opTripId,
           scopeId: op.scopeId,
           sourceRouteId,
           routeWire: resolvedRoute.wire,
+          tripCurrency,
+          existingPlanWire: parseJsonRecord(existingServerPlanRow?.payload_json ?? null),
         });
-        return { planId, tripId: opTripId, scopeId: op.scopeId, originOp: op, baseWire };
+        return {
+          planId,
+          tripId: opTripId,
+          scopeId: op.scopeId,
+          tripCurrency,
+          originOp: op,
+          baseWire: projection.wirePlan,
+          routeWire: resolvedRoute.wire,
+          projection,
+        };
       }
 
       // Legacy fallback if an older queued start_known_route payload carried inline legs.
@@ -1739,13 +1636,15 @@ export class SyncStore {
           trip_id: opTripId,
           scope_id: op.scopeId,
           plan_revision: 1,
+          plan_revision_id: `${planId}-rev-1`,
           rule_set_version: ROUTE_RULE_SET_VERSION,
           total_days:
             typeof payload.total_days === "number" ? payload.total_days : Math.max(1, cursorDay),
           expected_travelers:
             typeof payload.expected_travelers === "number" ? payload.expected_travelers : 1,
-          time_basis: "RELATIVE_DAY",
-          trip_start_date: null,
+          start_boundary: null,
+          end_boundary: null,
+          day_budget_contexts: [],
           legs,
           inter_leg_transits: Array.isArray(payload.inter_leg_transits)
             ? payload.inter_leg_transits
@@ -1760,7 +1659,16 @@ export class SyncStore {
           wishlist_place_ids: [],
           materialized_events: [],
         };
-        return { planId, tripId: opTripId, scopeId: op.scopeId, originOp: op, baseWire };
+        return {
+          planId,
+          tripId: opTripId,
+          scopeId: op.scopeId,
+          tripCurrency,
+          originOp: op,
+          baseWire,
+          routeWire: null,
+          projection: null,
+        };
       }
     }
 
@@ -4462,34 +4370,60 @@ export class SyncStore {
               const rec = (o && typeof o === "object" ? o : {}) as Record<string, unknown>;
               return rec.option_id === selectedOptionId;
             }) as Record<string, unknown> | undefined;
+            const expectedTravelers =
+              typeof next.expected_travelers === "number" &&
+              Number.isInteger(next.expected_travelers) &&
+              next.expected_travelers >= 1
+                ? next.expected_travelers
+                : 1;
+            const hasExplicitMinor = Object.prototype.hasOwnProperty.call(p, "estimated_minor");
+            const hasExplicitDuration = Object.prototype.hasOwnProperty.call(
+              p,
+              "estimated_duration_minutes"
+            );
+            const hasExplicitIncluded = Object.prototype.hasOwnProperty.call(
+              p,
+              "included_in_main_ticket"
+            );
+            const nextIncluded = hasExplicitIncluded
+              ? Boolean(p.included_in_main_ticket)
+              : matchedOpt?.included_in_main_ticket !== undefined
+                ? Boolean(matchedOpt.included_in_main_ticket)
+                : Boolean(item.included_in_main_ticket);
+            const resolvedMinor = hasExplicitMinor
+              ? nextIncluded
+                ? "0"
+                : p.estimated_minor
+              : matchedOpt
+                ? computeTransitOptionGroupMinor(matchedOpt, expectedTravelers, nextIncluded)
+                : nextIncluded
+                  ? "0"
+                  : item.estimated_minor;
+            const resolvedDuration = hasExplicitDuration
+              ? p.estimated_duration_minutes
+              : matchedOpt
+                ? computeTransitOptionDoorToDoorMinutes(matchedOpt)
+                : item.estimated_duration_minutes;
             return {
               ...item,
               options: nextOptions,
               selected_option_id: selectedOptionId ?? null,
               status: typeof p.status === "string" ? p.status : "SPECIFIED",
-              ...(matchedOpt?.estimated_minor !== undefined
-                ? { estimated_minor: matchedOpt.estimated_minor }
-                : p.estimated_minor !== undefined
-                  ? { estimated_minor: p.estimated_minor }
-                  : {}),
-              ...(p.estimated_duration_minutes !== undefined
-                ? { estimated_duration_minutes: p.estimated_duration_minutes }
+              ...(resolvedMinor !== undefined ? { estimated_minor: resolvedMinor } : {}),
+              ...(resolvedDuration !== undefined
+                ? { estimated_duration_minutes: resolvedDuration }
                 : {}),
-              ...(matchedOpt?.overnight_kind !== undefined
-                ? { overnight_kind: matchedOpt.overnight_kind }
-                : p.overnight_kind !== undefined
-                  ? { overnight_kind: p.overnight_kind }
+              ...(p.overnight_kind !== undefined
+                ? { overnight_kind: p.overnight_kind }
+                : matchedOpt?.overnight_kind !== undefined
+                  ? { overnight_kind: matchedOpt.overnight_kind }
                   : {}),
-              ...(matchedOpt?.overnight_nights !== undefined
-                ? { overnight_nights: matchedOpt.overnight_nights }
-                : p.overnight_nights !== undefined
-                  ? { overnight_nights: p.overnight_nights }
+              ...(p.overnight_nights !== undefined
+                ? { overnight_nights: p.overnight_nights }
+                : matchedOpt?.overnight_nights !== undefined
+                  ? { overnight_nights: matchedOpt.overnight_nights }
                   : {}),
-              ...(matchedOpt?.included_in_main_ticket !== undefined
-                ? { included_in_main_ticket: matchedOpt.included_in_main_ticket }
-                : p.included_in_main_ticket !== undefined
-                  ? { included_in_main_ticket: p.included_in_main_ticket }
-                  : {}),
+              included_in_main_ticket: nextIncluded,
             };
           }),
         };
@@ -5167,18 +5101,35 @@ export class SyncStore {
           op.operationId === originOp.operationId
       );
       const isFinalize = originOp.commandType === "trip.finalize_route";
-      const baseData: Record<string, unknown> = {
-        id: budgetId,
-        trip_id: tripId,
-        scope_id: scopeId,
-        trip_currency: tripRow?.base_currency ?? "USD",
-        initial_target_budget_status: isFinalize ? "SET" : "UNSET",
-        initial_target_budget_minor: isFinalize ? "0" : null,
-        forecast_revision: 1,
-        current_forecast_total_minor: "0",
-        actual_spending_total_minor: "0",
-        estimates: [],
-      };
+      const offlinePlan = await this.resolvePendingOfflinePlanInTx(this.db, { tripId });
+      const resolvedCurrency =
+        offlinePlan?.tripCurrency ??
+        tripRow?.base_currency ??
+        (await this.resolveTripCurrencyInTx(this.db, tripId, pendingOps));
+      const baseData: Record<string, unknown> =
+        offlinePlan && offlinePlan.routeWire && offlinePlan.projection
+          ? projectOfflineFinalizedBudgetWire({
+              budgetId,
+              tripId,
+              scopeId,
+              tripCurrency: resolvedCurrency,
+              routeWire: offlinePlan.routeWire,
+              projectedPlan: offlinePlan.projection,
+              isStandardFinalize: isFinalize,
+            })
+          : {
+              id: budgetId,
+              trip_id: tripId,
+              scope_id: scopeId,
+              trip_currency: resolvedCurrency,
+              currency_registry_version: DEFAULT_CURRENCY_REGISTRY_VERSION,
+              initial_target_budget_status: isFinalize ? "SET" : "UNSET",
+              initial_target_budget_minor: isFinalize ? "0" : null,
+              forecast_revision: 1,
+              current_forecast_total_minor: "0",
+              actual_spending_total_minor: "0",
+              estimates: [],
+            };
       const data = this.applyPendingBudgetOverlay(baseData, budgetOps);
       return {
         id: budgetId,

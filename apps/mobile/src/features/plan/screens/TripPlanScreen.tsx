@@ -199,7 +199,11 @@ export function TripPlanScreen({
     );
   }
 
-  const normalizedPlan = normalizeTripPlanWire(plan.data);
+  const normalizedPlan = normalizeTripPlanWire(plan.data, {
+    startAtUtc: trip?.startAtUtc,
+    endAtUtc: trip?.endAtUtc,
+    startTimezone: trip?.startTimezone,
+  });
   const { legs, interLegTransits, boundaryTransits, dayTrips, openNeedsReview, timeBasis } =
     normalizedPlan;
   const legByKey = new Map(legs.map((l) => [l.legKey, l]));

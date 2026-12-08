@@ -1474,3 +1474,880 @@ export function evaluateOfflineTripPlanStructureChange(params: {
 
   return { preview, optimisticWirePlan, commandPayload };
 }
+
+function normRouteCode(code: string): string {
+  return code.trim().toUpperCase();
+}
+
+function sameRouteDestination(
+  cityA: string,
+  countryA: string,
+  cityB: string,
+  countryB: string
+): boolean {
+  return normRouteCode(cityA) === normRouteCode(cityB) && normRouteCode(countryA) === normRouteCode(countryB);
+}
+
+function sameBoundaryPoint(a: BoundaryPointDto | null, b: BoundaryPointDto | null): boolean {
+  if (!a || !b) {
+    return a === null && b === null;
+  }
+  return sameRouteDestination(a.location_code, a.country_code, b.location_code, b.country_code);
+}
+
+function allocateUniqueId(base: string, used: Set<string>): string {
+  let candidate = base;
+  let suffix = 1;
+  while (used.has(candidate)) {
+    suffix += 1;
+    candidate = `${base}-${suffix}`;
+  }
+  used.add(candidate);
+  return candidate;
+}
+
+/**
+ * Computes exact door-to-door minutes for a `TransitOption`, mirroring backend
+ * `TransitOption.door_to_door_minutes` (`segments[].duration_minutes` +
+ * `segments[].waypoints[].layover_minutes` + `door_to_door_buffer_minutes`).
+ */
+export function computeTransitOptionDoorToDoorMinutes(
+  opt: Readonly<Record<string, unknown>>
+): number {
+  const segments = Array.isArray(opt.segments) ? opt.segments : [];
+  let segMinutes = 0;
+  let layoverMinutes = 0;
+  for (const rawSeg of segments) {
+    const seg = asRecord(rawSeg);
+    if (typeof seg.duration_minutes === "number" && Number.isFinite(seg.duration_minutes)) {
+      segMinutes += Math.trunc(seg.duration_minutes);
+    }
+    const waypoints = Array.isArray(seg.waypoints) ? seg.waypoints : [];
+    for (const rawWp of waypoints) {
+      const wp = asRecord(rawWp);
+      if (typeof wp.layover_minutes === "number" && Number.isFinite(wp.layover_minutes)) {
+        layoverMinutes += Math.trunc(wp.layover_minutes);
+      }
+    }
+  }
+  const buffer =
+    typeof opt.door_to_door_buffer_minutes === "number" &&
+    Number.isFinite(opt.door_to_door_buffer_minutes)
+      ? Math.trunc(opt.door_to_door_buffer_minutes)
+      : 0;
+  return segMinutes + layoverMinutes + buffer;
+}
+
+/**
+ * Computes exact group transit total minor units from a `TransitOption`'s `pricing_basis`,
+ * `participant_ids`, `vehicle_capacity`, `included_in_main_ticket`, and `expectedTravelers`,
+ * mirroring backend `_resolve_transit_option_pricing`.
+ */
+export function computeTransitOptionGroupMinor(
+  opt: Readonly<Record<string, unknown>>,
+  expectedTravelers: number,
+  includedInMainTicketOverride?: boolean
+): string | null {
+  const included =
+    includedInMainTicketOverride !== undefined
+      ? includedInMainTicketOverride
+      : Boolean(opt.included_in_main_ticket);
+  if (included) {
+    return "0";
+  }
+  const unitMinorStr = asMinorStrOrNull(opt.estimated_minor);
+  if (unitMinorStr === null || !/^-?\d+$/.test(unitMinorStr.trim())) {
+    return null;
+  }
+  const unitMinor = BigInt(unitMinorStr.trim());
+  const rawParticipants = Array.isArray(opt.participant_ids)
+    ? opt.participant_ids.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    : [];
+  const distinctParticipants =
+    rawParticipants.length > 0 ? new Set(rawParticipants).size : Math.max(1, expectedTravelers);
+
+  const pricingBasis = asString(opt.pricing_basis, "PER_PERSON").trim().toUpperCase();
+  if (pricingBasis === "PER_PERSON") {
+    return (unitMinor * BigInt(distinctParticipants)).toString();
+  }
+  if (pricingBasis === "GROUP_FLAT") {
+    return unitMinor.toString();
+  }
+  const capRaw = asNullableInt(opt.vehicle_capacity);
+  const cap = capRaw !== null && capRaw >= 1 ? capRaw : distinctParticipants;
+  const vehiclesNeeded = Math.floor((distinctParticipants + cap - 1) / cap);
+  return (unitMinor * BigInt(vehiclesNeeded)).toString();
+}
+
+export interface OfflineFinalizedPlanProjection {
+  readonly wirePlan: Record<string, unknown>;
+  readonly stopToLegKey: ReadonlyMap<string, string>;
+  readonly transitToPlanKey: ReadonlyMap<string, string>;
+  readonly dayTripToPlanKey: ReadonlyMap<string, string>;
+}
+
+/**
+ * Mirrors backend `finalize_candidate_route` / `start_planning_from_known_route` +
+ * `_build_reconciled_plan_topology` + `build_boundary_transits` + `StoredTripPlan.to_sync_dto()`
+ * so offline finalized plans use exact server leg/transit/boundary/day-trip identities,
+ * overnight day ranges, boundaries, and `day_budget_contexts`.
+ */
+export function projectOfflineFinalizedPlanWire(params: {
+  readonly planId: string;
+  readonly tripId: string;
+  readonly scopeId: string;
+  readonly sourceRouteId: string | null;
+  readonly routeWire: Readonly<Record<string, unknown>>;
+  readonly tripCurrency: string;
+  readonly existingPlanWire?: Readonly<Record<string, unknown>> | null;
+}): OfflineFinalizedPlanProjection {
+  const domainRoute = wireCandidateRouteToDomain(params.routeWire, params.tripCurrency);
+  const existingDomain = params.existingPlanWire
+    ? wireTripPlanToDomain(params.existingPlanWire, "PLANNING")
+    : null;
+
+  // 1. Exact _derive_leg_day_ranges with overnight_nights allocation
+  const overnightByPair = new Map<string, number>();
+  for (const tr of domainRoute.transits) {
+    overnightByPair.set(`${tr.from_stop_id}->${tr.to_stop_id}`, Math.max(0, tr.overnight_nights));
+  }
+  const ranges = new Map<string, readonly [number, number]>();
+  let cursor = 1;
+  for (let idx = 0; idx < domainRoute.main_stops.length; idx += 1) {
+    const stop = domainRoute.main_stops[idx]!;
+    const nights = Math.max(0, stop.nights);
+    const startDay = cursor;
+    const endDay = startDay + nights;
+    ranges.set(stop.stop_id, [startDay, endDay]);
+    cursor = endDay;
+    if (idx < domainRoute.main_stops.length - 1) {
+      const nextStop = domainRoute.main_stops[idx + 1]!;
+      cursor += overnightByPair.get(`${stop.stop_id}->${nextStop.stop_id}`) ?? 0;
+    }
+  }
+
+  // 2. Leg keys (`leg-${stop_id}` on fresh finalize; semantic reconciliation on refinalize)
+  const existingSourceStopByLegKey = new Map<string, string>();
+  if (params.existingPlanWire && Array.isArray(params.existingPlanWire.legs)) {
+    for (const rawLeg of params.existingPlanWire.legs) {
+      const rec = asRecord(rawLeg);
+      const lk = asString(rec.leg_key || rec.leg_id);
+      const sk = asString(rec.source_stop_key || rec.source_stop_id);
+      if (lk && sk) {
+        existingSourceStopByLegKey.set(lk, sk);
+      }
+    }
+  }
+  const usedLegIds = new Set<string>();
+  if (existingDomain) {
+    for (const oldLeg of existingDomain.legs) {
+      usedLegIds.add(oldLeg.leg_id);
+    }
+    for (const bk of existingDomain.bookings ?? []) {
+      if (bk.target_kind === "LEG") {
+        usedLegIds.add(bk.target_id);
+      }
+    }
+    for (const it of existingDomain.schedule_items ?? []) {
+      if (it.leg_id) {
+        usedLegIds.add(it.leg_id);
+      }
+    }
+  }
+  const claimedOldLegs = new Set<string>();
+  const stopToLegKey = new Map<string, string>();
+  for (const stop of domainRoute.main_stops) {
+    let matchedLegId: string | null = null;
+    if (existingDomain) {
+      for (const oldLeg of existingDomain.legs) {
+        if (claimedOldLegs.has(oldLeg.leg_id)) {
+          continue;
+        }
+        if (
+          !sameRouteDestination(
+            oldLeg.city_code,
+            oldLeg.country_code,
+            stop.city_code,
+            stop.country_code
+          )
+        ) {
+          continue;
+        }
+        const oldSourceStopId = existingSourceStopByLegKey.get(oldLeg.leg_id) ?? null;
+        if (
+          stop.stop_id === oldSourceStopId ||
+          stop.stop_id === oldLeg.leg_id ||
+          `leg-${stop.stop_id}` === oldLeg.leg_id
+        ) {
+          matchedLegId = oldLeg.leg_id;
+          break;
+        }
+      }
+    }
+    if (matchedLegId !== null) {
+      claimedOldLegs.add(matchedLegId);
+      usedLegIds.add(matchedLegId);
+      stopToLegKey.set(stop.stop_id, matchedLegId);
+    } else {
+      stopToLegKey.set(stop.stop_id, allocateUniqueId(`leg-${stop.stop_id}`, usedLegIds));
+    }
+  }
+
+  const legs = domainRoute.main_stops.map((stop, idx) => {
+    const legKey = stopToLegKey.get(stop.stop_id)!;
+    const [startDay, endDay] = ranges.get(stop.stop_id) ?? [1, 1 + Math.max(0, stop.nights)];
+    return {
+      leg_key: legKey,
+      position: idx,
+      city_code: stop.city_code,
+      country_code: stop.country_code,
+      timezone: stop.timezone,
+      start_day: startDay,
+      end_day: endDay,
+      nights: stop.nights,
+      requires_lodging: stop.nights > 0,
+      started: false,
+      estimated_minor: stop.estimated_minor,
+      source_stop_key: stop.stop_id,
+    };
+  });
+  const legByKey = new Map(legs.map((l) => [l.leg_key, l]));
+  const oldLegById = new Map((existingDomain?.legs ?? []).map((l) => [l.leg_id, l]));
+
+  // 3. Inter-leg transits (`ilt-${transit_id}` + `departure_day = ranges[from_stop_id][1]`)
+  const oldTransitByPair = new Map<string, InterLegTransitDto>();
+  const usedTransitIds = new Set<string>();
+  if (existingDomain) {
+    for (const tr of existingDomain.inter_leg_transits) {
+      oldTransitByPair.set(`${tr.from_leg_id}->${tr.to_leg_id}`, tr);
+      usedTransitIds.add(tr.transit_id);
+    }
+    for (const bk of existingDomain.bookings ?? []) {
+      if (bk.target_kind === "TRANSIT") {
+        usedTransitIds.add(bk.target_id);
+      }
+    }
+  }
+  const claimedOldTransits = new Set<string>();
+  const transitToPlanKey = new Map<string, string>();
+  const sourceTransits =
+    domainRoute.transits.length > 0
+      ? domainRoute.transits
+      : domainRoute.main_stops.slice(0, -1).map((fromStop, idx) => {
+          const toStop = domainRoute.main_stops[idx + 1]!;
+          return {
+            transit_id: `tr-${idx + 1}`,
+            from_stop_id: fromStop.stop_id,
+            to_stop_id: toStop.stop_id,
+            status: "UNSPECIFIED" as TransitStatus,
+            options: [] as readonly TransitOptionDto[],
+            selected_option_id: null,
+            estimated_minor: null,
+            estimated_duration_minutes: null,
+            overnight_kind: "NONE" as OvernightKind,
+            overnight_nights: 0,
+            included_in_main_ticket: false,
+          };
+        });
+
+  const interLegTransits = sourceTransits.map((tr, idx) => {
+    const fromLegKey = stopToLegKey.get(tr.from_stop_id) ?? `leg-${tr.from_stop_id}`;
+    const toLegKey = stopToLegKey.get(tr.to_stop_id) ?? `leg-${tr.to_stop_id}`;
+    const oldTr = oldTransitByPair.get(`${fromLegKey}->${toLegKey}`);
+    const oldFrom = oldLegById.get(fromLegKey);
+    const oldTo = oldLegById.get(toLegKey);
+    const newFrom = legByKey.get(fromLegKey);
+    const newTo = legByKey.get(toLegKey);
+    let transitKey: string;
+    let depMin: number | null = null;
+    if (
+      oldTr &&
+      !claimedOldTransits.has(oldTr.transit_id) &&
+      oldFrom &&
+      oldTo &&
+      newFrom &&
+      newTo &&
+      sameRouteDestination(oldFrom.city_code, oldFrom.country_code, newFrom.city_code, newFrom.country_code) &&
+      sameRouteDestination(oldTo.city_code, oldTo.country_code, newTo.city_code, newTo.country_code)
+    ) {
+      transitKey = oldTr.transit_id;
+      claimedOldTransits.add(transitKey);
+      usedTransitIds.add(transitKey);
+      depMin = oldTr.departure_minute_of_day ?? null;
+    } else {
+      transitKey = allocateUniqueId(`ilt-${tr.transit_id}`, usedTransitIds);
+    }
+    transitToPlanKey.set(tr.transit_id, transitKey);
+    const fromRange = ranges.get(tr.from_stop_id);
+    return {
+      transit_key: transitKey,
+      position: idx,
+      from_leg_key: fromLegKey,
+      to_leg_key: toLegKey,
+      status: tr.status,
+      options: tr.options,
+      selected_option_id: tr.selected_option_id,
+      overnight_kind: tr.overnight_kind,
+      overnight_nights: tr.overnight_nights,
+      departure_day: fromRange ? fromRange[1] : null,
+      departure_minute_of_day: depMin,
+      started: false,
+      estimated_minor: tr.estimated_minor,
+      estimated_duration_minutes: tr.estimated_duration_minutes,
+      included_in_main_ticket: tr.included_in_main_ticket,
+    };
+  });
+
+  // 4. Day-trips (`dt-${day_trip_id}` + `base_leg_key = stopToLegKey[base_stop_id]`)
+  const usedDtIds = new Set<string>();
+  if (existingDomain) {
+    for (const oldDt of existingDomain.day_trips ?? []) {
+      usedDtIds.add(oldDt.day_trip_id);
+    }
+    for (const bk of existingDomain.bookings ?? []) {
+      if (bk.target_kind === "DAY_TRIP") {
+        usedDtIds.add(bk.target_id);
+      }
+    }
+    for (const it of existingDomain.schedule_items ?? []) {
+      if (it.day_trip_id) {
+        usedDtIds.add(it.day_trip_id);
+      }
+    }
+  }
+  const claimedOldDts = new Set<string>();
+  const dayTripToPlanKey = new Map<string, string>();
+  const dayTrips = domainRoute.day_trips.map((dt) => {
+    const baseLegKey = stopToLegKey.get(dt.base_stop_id) ?? `leg-${dt.base_stop_id}`;
+    const baseLeg = legByKey.get(baseLegKey);
+    let matchedOld: DayTripDestinationDto | null = null;
+    if (existingDomain) {
+      const candidates = (existingDomain.day_trips ?? []).filter(
+        (oldDt) =>
+          !claimedOldDts.has(oldDt.day_trip_id) &&
+          oldDt.base_leg_id === baseLegKey &&
+          sameRouteDestination(oldDt.city_code, oldDt.country_code, dt.city_code, dt.country_code)
+      );
+      matchedOld =
+        candidates.find(
+          (oldDt) =>
+            dt.day_trip_id === oldDt.day_trip_id ||
+            dt.day_trip_id === `from-${oldDt.day_trip_id}` ||
+            `dt-${dt.day_trip_id}` === oldDt.day_trip_id
+        ) ??
+        candidates[0] ??
+        null;
+    }
+    if (matchedOld) {
+      claimedOldDts.add(matchedOld.day_trip_id);
+      usedDtIds.add(matchedOld.day_trip_id);
+      dayTripToPlanKey.set(dt.day_trip_id, matchedOld.day_trip_id);
+      const oldSchedDay = matchedOld.scheduled_day ?? null;
+      const preservedDay =
+        oldSchedDay !== null &&
+        baseLeg &&
+        oldSchedDay >= baseLeg.start_day &&
+        oldSchedDay <= baseLeg.end_day
+          ? oldSchedDay
+          : null;
+      return {
+        day_trip_key: matchedOld.day_trip_id,
+        base_leg_key: baseLegKey,
+        city_code: dt.city_code,
+        country_code: dt.country_code,
+        scheduled_day: preservedDay,
+        return_minute_of_day: preservedDay !== null ? (matchedOld.return_minute_of_day ?? null) : null,
+        place_ids: [...(matchedOld.place_ids ?? [])],
+        estimated_minor: dt.estimated_minor,
+        notes: dt.notes,
+      };
+    }
+    const dtKey = allocateUniqueId(`dt-${dt.day_trip_id}`, usedDtIds);
+    dayTripToPlanKey.set(dt.day_trip_id, dtKey);
+    return {
+      day_trip_key: dtKey,
+      base_leg_key: baseLegKey,
+      city_code: dt.city_code,
+      country_code: dt.country_code,
+      scheduled_day: null,
+      return_minute_of_day: null,
+      place_ids: [] as string[],
+      estimated_minor: dt.estimated_minor,
+      notes: dt.notes,
+    };
+  });
+
+  // 5. Boundary transits (`build_boundary_transits`: `bt-start-${firstLeg}` / `bt-end-${lastLeg}`)
+  const usedBtIds = new Set<string>();
+  const reusableBoundaries = new Map<"START" | "END", TripBoundaryTransitDto>();
+  if (existingDomain) {
+    for (const bt of existingDomain.boundary_transits ?? []) {
+      usedBtIds.add(bt.boundary_transit_id);
+      if (
+        bt.boundary_kind === "START" &&
+        sameBoundaryPoint(
+          existingDomain.start_boundary ?? null,
+          domainRoute.start_boundary ?? null
+        )
+      ) {
+        reusableBoundaries.set("START", bt);
+      } else if (
+        bt.boundary_kind === "END" &&
+        sameBoundaryPoint(existingDomain.end_boundary ?? null, domainRoute.end_boundary ?? null)
+      ) {
+        reusableBoundaries.set("END", bt);
+      }
+    }
+    for (const bk of existingDomain.bookings ?? []) {
+      if (bk.target_kind === "BOUNDARY_TRANSIT") {
+        usedBtIds.add(bk.target_id);
+      }
+    }
+  }
+  const boundaryTransits: Record<string, unknown>[] = [];
+  const totalDays = Math.max(domainRoute.total_days, cursor);
+  if (
+    legs.length > 0 &&
+    domainRoute.start_boundary !== null &&
+    domainRoute.start_boundary !== undefined &&
+    normRouteCode(domainRoute.start_boundary.location_code) !== normRouteCode(legs[0]!.city_code)
+  ) {
+    const firstLeg = legs[0]!;
+    const prev = reusableBoundaries.get("START");
+    if (
+      prev &&
+      normRouteCode(prev.from_location_code) === normRouteCode(domainRoute.start_boundary.location_code) &&
+      normRouteCode(prev.to_location_code) === normRouteCode(firstLeg.city_code) &&
+      prev.leg_id === firstLeg.leg_key
+    ) {
+      const prevDep = prev.departure_day ?? null;
+      boundaryTransits.push({
+        boundary_key: prev.boundary_transit_id,
+        boundary_kind: "START",
+        from_location_code: prev.from_location_code,
+        to_location_code: prev.to_location_code,
+        leg_key: prev.leg_id,
+        status: prev.status,
+        options: [],
+        selected_option_id: null,
+        departure_day: prevDep !== null && prevDep > firstLeg.start_day ? firstLeg.start_day : prevDep,
+      });
+    } else {
+      const btKey = allocateUniqueId(`bt-start-${firstLeg.leg_key}`, usedBtIds);
+      boundaryTransits.push({
+        boundary_key: btKey,
+        boundary_kind: "START",
+        from_location_code: domainRoute.start_boundary.location_code,
+        to_location_code: firstLeg.city_code,
+        leg_key: firstLeg.leg_key,
+        status: "UNSPECIFIED",
+        options: [],
+        selected_option_id: null,
+        departure_day: null,
+      });
+    }
+  }
+  if (
+    legs.length > 0 &&
+    domainRoute.end_boundary !== null &&
+    domainRoute.end_boundary !== undefined &&
+    normRouteCode(domainRoute.end_boundary.location_code) !==
+      normRouteCode(legs[legs.length - 1]!.city_code)
+  ) {
+    const lastLeg = legs[legs.length - 1]!;
+    const prev = reusableBoundaries.get("END");
+    if (
+      prev &&
+      normRouteCode(prev.from_location_code) === normRouteCode(lastLeg.city_code) &&
+      normRouteCode(prev.to_location_code) === normRouteCode(domainRoute.end_boundary.location_code) &&
+      prev.leg_id === lastLeg.leg_key
+    ) {
+      const prevDep = prev.departure_day ?? null;
+      const clampedDep =
+        prevDep !== null && (prevDep < lastLeg.end_day || prevDep > totalDays)
+          ? Math.max(lastLeg.end_day, Math.min(prevDep, totalDays))
+          : prevDep;
+      boundaryTransits.push({
+        boundary_key: prev.boundary_transit_id,
+        boundary_kind: "END",
+        from_location_code: prev.from_location_code,
+        to_location_code: prev.to_location_code,
+        leg_key: prev.leg_id,
+        status: prev.status,
+        options: [],
+        selected_option_id: null,
+        departure_day: clampedDep,
+      });
+    } else {
+      const btKey = allocateUniqueId(`bt-end-${lastLeg.leg_key}`, usedBtIds);
+      boundaryTransits.push({
+        boundary_key: btKey,
+        boundary_kind: "END",
+        from_location_code: lastLeg.city_code,
+        to_location_code: domainRoute.end_boundary.location_code,
+        leg_key: lastLeg.leg_key,
+        status: "UNSPECIFIED",
+        options: [],
+        selected_option_id: null,
+        departure_day: null,
+      });
+    }
+  }
+  boundaryTransits.sort((a, b) =>
+    String(a.boundary_kind).localeCompare(String(b.boundary_kind))
+  );
+
+  // 6. Sorted `day_budget_contexts` (exact `StoredTripPlan.to_sync_dto()` format `[[day, stopKey]]`)
+  const sortedDayBudgetContexts = [...domainRoute.day_budget_contexts]
+    .sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1].localeCompare(b[1])))
+    .map(([day, stopId]) => [day, stopId]);
+
+  const nextRev = existingDomain ? existingDomain.plan_revision + 1 : 1;
+  const wirePlan: Record<string, unknown> = {
+    id: params.planId,
+    trip_id: params.tripId,
+    scope_id: params.scopeId,
+    source_candidate_route_id: params.sourceRouteId,
+    plan_revision: nextRev,
+    plan_revision_id: `${params.planId}-rev-${nextRev}`,
+    rule_set_version: ROUTE_RULE_SET_VERSION,
+    total_days: totalDays,
+    expected_travelers: domainRoute.expected_travelers,
+    start_boundary: domainRoute.start_boundary,
+    end_boundary: domainRoute.end_boundary,
+    day_budget_contexts: sortedDayBudgetContexts,
+    legs,
+    inter_leg_transits: interLegTransits,
+    boundary_transits: boundaryTransits,
+    day_trips: dayTrips,
+    bookings: existingDomain ? params.existingPlanWire?.bookings ?? [] : [],
+    schedule_items: existingDomain ? params.existingPlanWire?.schedule_items ?? [] : [],
+    needs_review: existingDomain ? params.existingPlanWire?.needs_review ?? [] : [],
+    wishlist_place_ids: existingDomain ? params.existingPlanWire?.wishlist_place_ids ?? [] : [],
+    materialized_events: existingDomain ? params.existingPlanWire?.materialized_events ?? [] : [],
+  };
+
+  return { wirePlan, stopToLegKey, transitToPlanKey, dayTripToPlanKey };
+}
+
+/**
+ * Mirrors backend `_build_estimate_items_for_route` + `TRIP_FINALIZE_ROUTE` /
+ * `TRIP_START_KNOWN_ROUTE` budget state projection from a `CandidateRoute` wire DTO,
+ * deriving exact estimates, FX-converted minor totals, and baseline status (`SET` with
+ * computed forecast for standard finalization; `UNSET` with `null` baseline for EC-01.1).
+ */
+export function projectOfflineFinalizedBudgetWire(params: {
+  readonly budgetId: string;
+  readonly tripId: string;
+  readonly scopeId: string;
+  readonly tripCurrency: string;
+  readonly routeWire: Readonly<Record<string, unknown>>;
+  readonly projectedPlan: OfflineFinalizedPlanProjection;
+  readonly isStandardFinalize: boolean;
+  readonly existingBudgetWire?: Readonly<Record<string, unknown>> | null;
+}): Record<string, unknown> {
+  const tripCurrency = params.tripCurrency.trim().toUpperCase() || "USD";
+  const expectedTravelers = Math.max(1, asInt(params.routeWire.expected_travelers, 1));
+  const travelersBig = BigInt(expectedTravelers);
+
+  const remapSourceRef = (level: string, rawRef: string): string => {
+    if (level === "DESTINATION_MAIN_STOP") {
+      return params.projectedPlan.stopToLegKey.get(rawRef) ?? rawRef;
+    }
+    if (level === "INTERNAL_TRANSIT") {
+      return params.projectedPlan.transitToPlanKey.get(rawRef) ?? rawRef;
+    }
+    if (level === "DESTINATION_DAY_TRIP") {
+      return params.projectedPlan.dayTripToPlanKey.get(rawRef) ?? rawRef;
+    }
+    return rawRef;
+  };
+
+  const usedKeys = new Set<string>();
+  const allocKey = (base: string): string => allocateUniqueId(base, usedKeys);
+  const estimates: Record<string, unknown>[] = [];
+
+  const coveredStops = new Set<string>();
+  const coveredOverlaps = new Set<string>();
+  const coveredTransits = new Set<string>();
+  const coveredDayTrips = new Set<string>();
+
+  // 1. Explicit route.cost_lines sorted by line_key with exact FX conversion
+  const rawCostLines = Array.isArray(params.routeWire.cost_lines) ? params.routeWire.cost_lines : [];
+  const orderedLines = [...rawCostLines]
+    .map(asRecord)
+    .sort((a, b) => asString(a.line_key).localeCompare(asString(b.line_key)));
+
+  for (const line of orderedLines) {
+    const level = asString(line.level, "TRIP_LEVEL");
+    const rawSourceRef = asString(line.source_ref_id, "trip");
+    const category = asString(line.category, "OTHER");
+    const lineKey = asString(line.line_key, "line");
+    const included = Boolean(line.included_in_main_ticket);
+
+    if (level === "DESTINATION_MAIN_STOP") {
+      if (category === "OVERLAP_LODGING") {
+        coveredOverlaps.add(rawSourceRef);
+      } else {
+        coveredStops.add(rawSourceRef);
+      }
+    } else if (level === "INTERNAL_TRANSIT") {
+      coveredTransits.add(rawSourceRef);
+    } else if (level === "DESTINATION_DAY_TRIP") {
+      coveredDayTrips.add(rawSourceRef);
+    }
+
+    const unitMinorStr = asMinorStrOrNull(line.unit_amount_minor) ?? "0";
+    const unitCurrency = asString(line.unit_currency, tripCurrency).trim().toUpperCase() || tripCurrency;
+    const unitBasis = asString(line.unit_basis, "GROUP_FLAT") as UnitBasis;
+    const daysApplied = Math.max(1, asInt(line.days_applied, 1));
+    const nightsApplied = Math.max(0, asInt(line.nights_applied, 0));
+    const roomCapacity = Math.max(1, asInt(line.room_capacity, 2));
+    const vehicleCapacity = Math.max(1, asInt(line.vehicle_capacity, 4));
+    const tripsCount = Math.max(1, asInt(line.trips_count, 1));
+
+    let multiplier = 1n;
+    switch (unitBasis) {
+      case "GROUP_FLAT":
+        multiplier = 1n;
+        break;
+      case "PER_PERSON":
+        multiplier = travelersBig;
+        break;
+      case "PER_PERSON_PER_DAY":
+        multiplier = travelersBig * BigInt(daysApplied);
+        break;
+      case "PER_ROOM_PER_NIGHT": {
+        const rooms = (travelersBig + BigInt(roomCapacity) - 1n) / BigInt(roomCapacity);
+        multiplier = rooms * BigInt(nightsApplied);
+        break;
+      }
+      case "PER_VEHICLE_OR_TRIP": {
+        const vehicles = (travelersBig + BigInt(vehicleCapacity) - 1n) / BigInt(vehicleCapacity);
+        multiplier = vehicles * BigInt(tripsCount);
+        break;
+      }
+    }
+
+    const sourceTotalMinor = /^-?\d+$/.test(unitMinorStr.trim())
+      ? BigInt(unitMinorStr.trim()) * multiplier
+      : 0n;
+    const fxObj = asRecord(line.fx_snapshot);
+    const rate = asString(fxObj.rate, unitCurrency === tripCurrency ? "1" : "1");
+    const roundingRaw = asString(fxObj.rounding_mode, "ROUND_HALF_EVEN");
+    const roundingMode: RoundingMode =
+      roundingRaw === "ROUND_HALF_UP" || roundingRaw === "ROUND_DOWN"
+        ? roundingRaw
+        : "ROUND_HALF_EVEN";
+
+    let convertedMinor = sourceTotalMinor;
+    if (included) {
+      convertedMinor = 0n;
+    } else {
+      try {
+        const snap = createFxSnapshotTs({
+          snapshotId: asString(fxObj.snapshot_key || fxObj.id, `fx-${lineKey}`),
+          baseCurrency: unitCurrency,
+          quoteCurrency: tripCurrency,
+          rate,
+          roundingMode,
+        });
+        convertedMinor = convertMoneyTs(createMoneyTs(sourceTotalMinor, unitCurrency), snap)
+          .converted.amountMinor;
+      } catch {
+        convertedMinor = sourceTotalMinor;
+      }
+    }
+
+    estimates.push({
+      estimate_key: allocKey(lineKey),
+      level,
+      source_ref_id: remapSourceRef(level, rawSourceRef),
+      category,
+      unit_basis: unitBasis,
+      unit_amount_minor: unitMinorStr,
+      source_amount_minor: included ? "0" : sourceTotalMinor.toString(),
+      source_currency: unitCurrency,
+      currency_registry_version: asString(line.currency_registry_version, "iso4217-subset/v1"),
+      fx_snapshot_id: asNullableString(line.fx_snapshot_id),
+      fx_snapshot: Object.keys(fxObj).length > 0 ? fxObj : null,
+      converted_trip_minor: convertedMinor.toString(),
+      included_in_main_ticket: included,
+      country_code: asNullableString(line.country_code),
+      is_reentry_surcharge:
+        typeof line.is_reentry_surcharge === "boolean" ? line.is_reentry_surcharge : null,
+      is_active: true,
+      notes: asString(line.notes),
+    });
+  }
+
+  // 2. Uncovered aggregate estimates (stops, overlap_lodging_minor, transits, day-trips)
+  const orderedStops = [...(Array.isArray(params.routeWire.main_stops) ? params.routeWire.main_stops : [])]
+    .map((raw, idx) => ({ rec: asRecord(raw), idx }))
+    .sort((a, b) => asInt(a.rec.position, a.idx) - asInt(b.rec.position, b.idx));
+
+  for (const { rec: stop } of orderedStops) {
+    const stopKey = asString(stop.stop_key || stop.stop_id);
+    const legRef = params.projectedPlan.stopToLegKey.get(stopKey) ?? stopKey;
+    const stopEst = asMinorStrOrNull(stop.estimated_minor);
+    if (stopEst !== null && /^-?\d+$/.test(stopEst.trim()) && !coveredStops.has(stopKey)) {
+      estimates.push({
+        estimate_key: allocKey(`__agg_stop_${legRef}`),
+        level: "DESTINATION_MAIN_STOP",
+        source_ref_id: legRef,
+        category: "LODGING",
+        unit_basis: "GROUP_FLAT",
+        unit_amount_minor: stopEst.trim(),
+        source_amount_minor: stopEst.trim(),
+        source_currency: tripCurrency,
+        currency_registry_version: "iso4217-subset/v1",
+        fx_snapshot_id: null,
+        converted_trip_minor: stopEst.trim(),
+        included_in_main_ticket: false,
+        country_code: null,
+        is_reentry_surcharge: false,
+        is_active: true,
+        notes: "",
+      });
+    }
+    const overlapStr = asMinorStrOrNull(stop.overlap_lodging_minor) ?? "0";
+    if (
+      /^-?\d+$/.test(overlapStr.trim()) &&
+      BigInt(overlapStr.trim()) > 0n &&
+      !coveredOverlaps.has(stopKey)
+    ) {
+      estimates.push({
+        estimate_key: allocKey(`__agg_overlap_${legRef}`),
+        level: "DESTINATION_MAIN_STOP",
+        source_ref_id: legRef,
+        category: "OVERLAP_LODGING",
+        unit_basis: "GROUP_FLAT",
+        unit_amount_minor: overlapStr.trim(),
+        source_amount_minor: overlapStr.trim(),
+        source_currency: tripCurrency,
+        currency_registry_version: "iso4217-subset/v1",
+        fx_snapshot_id: null,
+        converted_trip_minor: overlapStr.trim(),
+        included_in_main_ticket: false,
+        country_code: null,
+        is_reentry_surcharge: false,
+        is_active: true,
+        notes: "",
+      });
+    }
+  }
+
+  const orderedTransits = [
+    ...(Array.isArray(params.routeWire.transits) ? params.routeWire.transits : []),
+  ]
+    .map((raw, idx) => ({ rec: asRecord(raw), idx }))
+    .sort((a, b) => asInt(a.rec.position, a.idx) - asInt(b.rec.position, b.idx));
+
+  for (const { rec: tr } of orderedTransits) {
+    const trKey = asString(tr.transit_key || tr.transit_id);
+    const included = Boolean(tr.included_in_main_ticket);
+    const trEst = asMinorStrOrNull(tr.estimated_minor);
+    if ((trEst !== null || included) && !coveredTransits.has(trKey)) {
+      const trRef = params.projectedPlan.transitToPlanKey.get(trKey) ?? trKey;
+      const amt = included ? "0" : (trEst?.trim() ?? "0");
+      estimates.push({
+        estimate_key: allocKey(`__agg_transit_${trRef}`),
+        level: "INTERNAL_TRANSIT",
+        source_ref_id: trRef,
+        category: "INTER_LEG_TRANSIT",
+        unit_basis: "GROUP_FLAT",
+        unit_amount_minor: amt,
+        source_amount_minor: amt,
+        source_currency: tripCurrency,
+        currency_registry_version: "iso4217-subset/v1",
+        fx_snapshot_id: null,
+        converted_trip_minor: amt,
+        included_in_main_ticket: included,
+        country_code: null,
+        is_reentry_surcharge: false,
+        is_active: true,
+        notes: "",
+      });
+    }
+  }
+
+  const orderedDts = [...(Array.isArray(params.routeWire.day_trips) ? params.routeWire.day_trips : [])]
+    .map(asRecord)
+    .sort((a, b) =>
+      asString(a.day_trip_key || a.day_trip_id).localeCompare(
+        asString(b.day_trip_key || b.day_trip_id)
+      )
+    );
+
+  for (const dt of orderedDts) {
+    const dtKey = asString(dt.day_trip_key || dt.day_trip_id);
+    const dtEst = asMinorStrOrNull(dt.estimated_minor);
+    if (dtEst !== null && /^-?\d+$/.test(dtEst.trim()) && !coveredDayTrips.has(dtKey)) {
+      const dtRef = params.projectedPlan.dayTripToPlanKey.get(dtKey) ?? dtKey;
+      estimates.push({
+        estimate_key: allocKey(`__agg_daytrip_${dtRef}`),
+        level: "DESTINATION_DAY_TRIP",
+        source_ref_id: dtRef,
+        category: "SIGHTSEEING",
+        unit_basis: "GROUP_FLAT",
+        unit_amount_minor: dtEst.trim(),
+        source_amount_minor: dtEst.trim(),
+        source_currency: tripCurrency,
+        currency_registry_version: "iso4217-subset/v1",
+        fx_snapshot_id: null,
+        converted_trip_minor: dtEst.trim(),
+        included_in_main_ticket: false,
+        country_code: null,
+        is_reentry_surcharge: false,
+        is_active: true,
+        notes: "",
+      });
+    }
+  }
+
+  let forecastTotalMinor = 0n;
+  for (const item of estimates) {
+    if (item.is_active === false || item.included_in_main_ticket === true) {
+      continue;
+    }
+    const minorStr = asMinorStrOrNull(item.converted_trip_minor) ?? "0";
+    if (/^-?\d+$/.test(minorStr)) {
+      forecastTotalMinor += BigInt(minorStr);
+    }
+  }
+
+  const existingBudget = params.existingBudgetWire ?? null;
+  const existingSet = existingBudget?.initial_target_budget_status === "SET";
+  const existingBaselineMinor = asMinorStrOrNull(existingBudget?.initial_target_budget_minor);
+  const nextForecastRev = existingBudget
+    ? asInt(existingBudget.forecast_revision, 1) + 1
+    : 1;
+
+  let baselineStatus: "SET" | "UNSET";
+  let baselineMinor: string | null;
+  if (params.isStandardFinalize) {
+    baselineStatus = "SET";
+    baselineMinor =
+      existingSet && existingBaselineMinor !== null
+        ? existingBaselineMinor
+        : forecastTotalMinor.toString();
+  } else {
+    baselineStatus = "UNSET";
+    baselineMinor = null;
+  }
+
+  return {
+    id: params.budgetId,
+    trip_id: params.tripId,
+    scope_id: params.scopeId,
+    trip_currency: tripCurrency,
+    currency_registry_version: "iso4217-subset/v1",
+    initial_target_budget_status: baselineStatus,
+    initial_target_budget_minor: baselineMinor,
+    forecast_revision: nextForecastRev,
+    current_forecast_total_minor: forecastTotalMinor.toString(),
+    actual_spending_total_minor:
+      asMinorStrOrNull(existingBudget?.actual_spending_total_minor) ?? "0",
+    estimates,
+  };
+}
