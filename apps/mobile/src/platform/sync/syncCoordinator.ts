@@ -494,6 +494,7 @@ export class SyncCoordinator {
           nextControlCursor: body.next_control_cursor,
           changes: body.changes,
           nextCursor: body.next_cursor,
+          hasMore: body.has_more,
         });
         revokedScopes.push(...applied.revokedScopeIds);
 

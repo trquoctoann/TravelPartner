@@ -267,6 +267,7 @@ export interface DayTripDestinationDto {
   readonly return_minute_of_day?: number | null;
   readonly place_ids?: readonly string[];
   readonly estimated_minor?: ExactMinorUnits | null;
+  readonly notes?: string;
 }
 
 export interface BookingRecordDto {

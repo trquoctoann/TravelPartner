@@ -41,6 +41,7 @@ import {
   isNonZeroBareV1Cursor,
   isValidBareCursor,
   isValidCursor,
+  parseCursorTuple,
   SyncChecksumError,
   tripScopeId,
   ZERO_CURSOR,
@@ -404,7 +405,17 @@ CREATE INDEX IF NOT EXISTS idx_local_preimages_entity
 
 CREATE TABLE IF NOT EXISTS reconciled_pull_origins (
   operation_id TEXT PRIMARY KEY NOT NULL,
+  seq INTEGER NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
   scope_id TEXT NOT NULL,
+  command_type TEXT NOT NULL,
+  sync_protocol_version INTEGER NOT NULL,
+  base_version INTEGER NULL,
+  payload_json TEXT NOT NULL,
+  client_created_at TEXT NOT NULL,
+  commit_xid TEXT NOT NULL,
+  reconciled_targets_json TEXT NOT NULL DEFAULT '{}',
   reconciled_at TEXT NOT NULL
 );
 
@@ -415,7 +426,17 @@ CREATE INDEX IF NOT EXISTS idx_reconciled_pull_origins_scope
 const RECONCILED_PULL_ORIGINS_DDL = `
 CREATE TABLE IF NOT EXISTS reconciled_pull_origins (
   operation_id TEXT PRIMARY KEY NOT NULL,
+  seq INTEGER NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
   scope_id TEXT NOT NULL,
+  command_type TEXT NOT NULL,
+  sync_protocol_version INTEGER NOT NULL,
+  base_version INTEGER NULL,
+  payload_json TEXT NOT NULL,
+  client_created_at TEXT NOT NULL,
+  commit_xid TEXT NOT NULL,
+  reconciled_targets_json TEXT NOT NULL DEFAULT '{}',
   reconciled_at TEXT NOT NULL
 );
 
@@ -636,6 +657,27 @@ interface RawPendingRow {
   readonly error_detail: string | null;
   readonly retry_count: number;
 }
+
+interface RawReconciledPullOriginRow {
+  readonly operation_id: string;
+  readonly seq: number;
+  readonly entity_type: SyncEntityType;
+  readonly entity_id: string;
+  readonly scope_id: string;
+  readonly command_type: SyncCommandType;
+  readonly sync_protocol_version: number;
+  readonly base_version: number | null;
+  readonly payload_json: string;
+  readonly client_created_at: string;
+  readonly commit_xid: string;
+  readonly reconciled_targets_json: string;
+  readonly reconciled_at: string;
+}
+
+const RECONCILED_ORIGIN_SELECT_COLUMNS =
+  "operation_id, seq, entity_type, entity_id, scope_id, command_type, " +
+  "sync_protocol_version, base_version, payload_json, client_created_at, " +
+  "commit_xid, reconciled_targets_json, reconciled_at";
 
 interface RawConflictRow {
   readonly id: number;
@@ -938,8 +980,15 @@ export class SyncStore {
       const currentVersion = row?.user_version ?? 0;
 
       if (currentVersion === LOCAL_ACCOUNT_SCHEMA_VERSION) {
-        for (const stmt of RECONCILED_PULL_ORIGINS_STATEMENTS) {
-          await tx.runAsync(stmt);
+        const cols = await tx.getAllAsync<{ name: string }>(
+          "PRAGMA table_info(reconciled_pull_origins)"
+        );
+        const hasReplayColumns = cols.some((c) => c.name === "reconciled_targets_json");
+        if (!hasReplayColumns) {
+          await tx.runAsync("DROP TABLE IF EXISTS reconciled_pull_origins");
+          for (const stmt of RECONCILED_PULL_ORIGINS_STATEMENTS) {
+            await tx.runAsync(stmt);
+          }
         }
         return LOCAL_ACCOUNT_SCHEMA_VERSION;
       }
@@ -1731,6 +1780,10 @@ export class SyncStore {
       );
       await tx.runAsync(
         "DELETE FROM local_structure_preimages WHERE operation_id = ?",
+        operationId
+      );
+      await tx.runAsync(
+        "DELETE FROM reconciled_pull_origins WHERE operation_id = ?",
         operationId
       );
       await tx.runAsync(
@@ -2777,18 +2830,32 @@ export class SyncStore {
     tx: EncryptedSqliteAdapter,
     entityType: SyncEntityType,
     entityId: string,
-    committedVersion: number
+    committedVersion: number,
+    excludeOperationId?: string
   ): Promise<void> {
-    const nextOp = await tx.getFirstAsync<{
-      seq: number;
-      base_version: number | null;
-      command_type: SyncCommandType;
-    }>(
-      "SELECT seq, base_version, command_type FROM pending_operations " +
-        "WHERE entity_type = ? AND entity_id = ? AND status = 'PENDING' ORDER BY seq ASC LIMIT 1",
-      entityType,
-      entityId
-    );
+    const nextOp = excludeOperationId
+      ? await tx.getFirstAsync<{
+          seq: number;
+          base_version: number | null;
+          command_type: SyncCommandType;
+        }>(
+          "SELECT seq, base_version, command_type FROM pending_operations " +
+            "WHERE entity_type = ? AND entity_id = ? AND status = 'PENDING' AND operation_id != ? " +
+            "ORDER BY seq ASC LIMIT 1",
+          entityType,
+          entityId,
+          excludeOperationId
+        )
+      : await tx.getFirstAsync<{
+          seq: number;
+          base_version: number | null;
+          command_type: SyncCommandType;
+        }>(
+          "SELECT seq, base_version, command_type FROM pending_operations " +
+            "WHERE entity_type = ? AND entity_id = ? AND status = 'PENDING' ORDER BY seq ASC LIMIT 1",
+          entityType,
+          entityId
+        );
     if (!nextOp) {
       return;
     }
@@ -2806,6 +2873,120 @@ export class SyncStore {
         nextOp.seq
       );
     }
+  }
+
+  private async finalizeReconciledPullOriginInTx(
+    tx: EncryptedSqliteAdapter,
+    row: RawReconciledPullOriginRow
+  ): Promise<void> {
+    await tx.runAsync(
+      "DELETE FROM local_structure_preimages WHERE operation_id = ?",
+      row.operation_id
+    );
+    await tx.runAsync(
+      "DELETE FROM pending_operations WHERE operation_id = ?",
+      row.operation_id
+    );
+    await tx.runAsync(
+      "DELETE FROM reconciled_pull_origins WHERE operation_id = ?",
+      row.operation_id
+    );
+
+    const targets = parseJsonRecord(row.reconciled_targets_json) ?? {};
+    for (const [key, versionVal] of Object.entries(targets)) {
+      const sep = key.indexOf(":");
+      if (
+        sep <= 0 ||
+        typeof versionVal !== "number" ||
+        !Number.isInteger(versionVal) ||
+        versionVal < 1
+      ) {
+        continue;
+      }
+      const entityType = key.slice(0, sep);
+      const entityId = key.slice(sep + 1);
+      if (isSyncEntityType(entityType) && entityId.length > 0) {
+        await this.rebaseNextPendingOpInTx(tx, entityType, entityId, versionVal);
+      }
+    }
+  }
+
+  private async finalizeReconciledPullOriginsBeforeXidInTx(
+    tx: EncryptedSqliteAdapter,
+    currentXid: bigint
+  ): Promise<void> {
+    if (currentXid <= 0n) {
+      return;
+    }
+    const rows = await tx.getAllAsync<RawReconciledPullOriginRow>(
+      `SELECT ${RECONCILED_ORIGIN_SELECT_COLUMNS} FROM reconciled_pull_origins ORDER BY seq ASC`
+    );
+    for (const row of rows) {
+      let rowXid = 0n;
+      try {
+        rowXid = BigInt(row.commit_xid);
+      } catch {
+        rowXid = 0n;
+      }
+      if (rowXid < currentXid) {
+        await this.finalizeReconciledPullOriginInTx(tx, row);
+      }
+    }
+  }
+
+  private async restoreIncompletePullOriginsAfterSnapshotInTx(
+    tx: EncryptedSqliteAdapter
+  ): Promise<void> {
+    const origins = await tx.getAllAsync<RawReconciledPullOriginRow>(
+      `SELECT ${RECONCILED_ORIGIN_SELECT_COLUMNS} FROM reconciled_pull_origins ORDER BY seq ASC`
+    );
+    for (const origin of origins) {
+      const stillPending = await tx.getFirstAsync<{ operation_id: string }>(
+        "SELECT operation_id FROM pending_operations WHERE operation_id = ?",
+        origin.operation_id
+      );
+      if (!stillPending) {
+        const reconciledTargets = parseJsonRecord(origin.reconciled_targets_json) ?? {};
+        const downstream = await tx.getAllAsync<{
+          entity_type: SyncEntityType;
+          entity_id: string;
+          base_version: number | null;
+        }>(
+          "SELECT entity_type, entity_id, base_version FROM pending_operations " +
+            "WHERE scope_id = ? AND seq > ? AND status = 'PENDING'",
+          origin.scope_id,
+          origin.seq
+        );
+        const needsReplayForDependent = downstream.some(
+          (dep) =>
+            dep.base_version === null ||
+            !Object.prototype.hasOwnProperty.call(
+              reconciledTargets,
+              `${dep.entity_type}:${dep.entity_id}`
+            )
+        );
+        if (needsReplayForDependent) {
+          await tx.runAsync(
+            "INSERT OR IGNORE INTO pending_operations " +
+              "(seq, operation_id, entity_type, entity_id, scope_id, command_type, " +
+              "sync_protocol_version, base_version, payload_json, client_created_at, " +
+              "status, error_code, error_detail, retry_count) " +
+              "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', NULL, NULL, 0)",
+            origin.seq,
+            origin.operation_id,
+            origin.entity_type,
+            origin.entity_id,
+            origin.scope_id,
+            origin.command_type,
+            origin.sync_protocol_version,
+            origin.base_version,
+            origin.payload_json,
+            origin.client_created_at
+          );
+        }
+      }
+    }
+    await tx.runAsync("DELETE FROM reconciled_pull_origins");
   }
 
   private async purgeRevokedScopeInTx(
@@ -2999,6 +3180,10 @@ export class SyncStore {
         params.operationId
       );
       await tx.runAsync(
+        "DELETE FROM reconciled_pull_origins WHERE operation_id = ?",
+        params.operationId
+      );
+      await tx.runAsync(
         "DELETE FROM pending_operations WHERE operation_id = ?",
         params.operationId
       );
@@ -3035,7 +3220,18 @@ export class SyncStore {
     readonly nextControlCursor: string;
     readonly changes: readonly SyncChangeResponseDto[];
     readonly nextCursor: string;
+    readonly hasMore?: boolean;
   }): Promise<{ readonly revokedScopeIds: string[] }> {
+    const extractCommitXid = (cursorStr: string, fallbackCursor: string): bigint => {
+      if (isValidCursor(cursorStr)) {
+        return parseCursorTuple(cursorStr)[0];
+      }
+      if (isValidCursor(fallbackCursor)) {
+        return parseCursorTuple(fallbackCursor)[0];
+      }
+      return 0n;
+    };
+
     const revokedScopeIds = await this.db.withTransactionAsync(async (tx) => {
       // 1. Entitlement / revocation control stream ALWAYS runs before domain changes.
       const revoked = await this.applyEntitlementEventsInTx(
@@ -3044,11 +3240,8 @@ export class SyncStore {
         params.nextControlCursor
       );
 
-      // Track matched origin_operation_ids across multi-entity changes in this batch so
-      // pull-before-ACK rebases EVERY affected entity emitted by one command atomically.
-      const matchedOriginOpIds = new Set<string>();
-
       // 2. Apply domain changes for non-revoked scopes across all 6 v2 entity types.
+      let touchedOrigins = false;
       for (const ch of params.changes) {
         const scope = await tx.getFirstAsync<{ status: string; key_locked: number }>(
           "SELECT status, key_locked FROM entitlement_scopes WHERE scope_id = ?",
@@ -3094,51 +3287,121 @@ export class SyncStore {
           });
         }
 
-        // Pull-before-ACK reconciliation across single- and multi-entity commands, persisted
-        // across paginated pull responses and app restarts via `reconciled_pull_origins`.
-        let matched = matchedOriginOpIds.has(ch.origin_operation_id);
-        if (!matched) {
-          const pendingMatch = await tx.getFirstAsync<{ operation_id: string }>(
-            "SELECT operation_id FROM pending_operations WHERE operation_id = ?",
+        const chXid = extractCommitXid(ch.cursor, params.nextCursor);
+        if (chXid > 0n) {
+          // PostgreSQL commits all sync_changes for one command under a single commit_xid;
+          // advancing to a strictly greater xid guarantees all earlier origins are complete.
+          await this.finalizeReconciledPullOriginsBeforeXidInTx(tx, chXid);
+        }
+
+        // Pull-before-ACK reconciliation across single- and multi-entity commands:
+        // preserve full replayable command state in `reconciled_pull_origins` (and keep the
+        // pending row in `pending_operations` while `hasMore === true`) until every affected
+        // entity reconciles or a 410 snapshot safely replays the command to obtain exact
+        // `affected_entities` committed versions.
+        const targetKey = `${ch.entity_type}:${ch.entity_id}`;
+        let matched = false;
+        const persistedOrigin = await tx.getFirstAsync<RawReconciledPullOriginRow>(
+          `SELECT ${RECONCILED_ORIGIN_SELECT_COLUMNS} FROM reconciled_pull_origins WHERE operation_id = ?`,
+          ch.origin_operation_id
+        );
+        if (persistedOrigin) {
+          matched = true;
+          touchedOrigins = true;
+          const targets = parseJsonRecord(persistedOrigin.reconciled_targets_json) ?? {};
+          targets[targetKey] = ch.entity_version;
+          await tx.runAsync(
+            "UPDATE reconciled_pull_origins SET reconciled_targets_json = ?, reconciled_at = ? " +
+              "WHERE operation_id = ?",
+            JSON.stringify(targets),
+            ch.occurred_at,
             ch.origin_operation_id
           );
-          if (pendingMatch) {
-            matched = true;
-            matchedOriginOpIds.add(ch.origin_operation_id);
-            await tx.runAsync(
-              "INSERT INTO reconciled_pull_origins (operation_id, scope_id, reconciled_at) " +
-                "VALUES (?, ?, ?) " +
-                "ON CONFLICT(operation_id) DO UPDATE SET " +
-                "scope_id = excluded.scope_id, reconciled_at = excluded.reconciled_at",
-              ch.origin_operation_id,
-              ch.scope_id,
-              ch.occurred_at
-            );
+          if (
+            ch.entity_type === persistedOrigin.entity_type &&
+            ch.entity_id === persistedOrigin.entity_id
+          ) {
             await tx.runAsync(
               "DELETE FROM local_structure_preimages WHERE operation_id = ?",
               ch.origin_operation_id
             );
+          }
+        } else {
+          const pendingMatch = await tx.getFirstAsync<RawPendingRow>(
+            `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations WHERE operation_id = ?`,
+            ch.origin_operation_id
+          );
+          if (pendingMatch) {
+            matched = true;
+            touchedOrigins = true;
+            const initialTargets = JSON.stringify({ [targetKey]: ch.entity_version });
             await tx.runAsync(
-              "DELETE FROM pending_operations WHERE operation_id = ?",
-              ch.origin_operation_id
+              "INSERT INTO reconciled_pull_origins " +
+                "(operation_id, seq, entity_type, entity_id, scope_id, command_type, " +
+                "sync_protocol_version, base_version, payload_json, client_created_at, " +
+                "commit_xid, reconciled_targets_json, reconciled_at) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+                "ON CONFLICT(operation_id) DO UPDATE SET " +
+                "commit_xid = excluded.commit_xid, " +
+                "reconciled_targets_json = excluded.reconciled_targets_json, " +
+                "reconciled_at = excluded.reconciled_at",
+              pendingMatch.operation_id,
+              pendingMatch.seq,
+              pendingMatch.entity_type,
+              pendingMatch.entity_id,
+              pendingMatch.scope_id,
+              pendingMatch.command_type,
+              pendingMatch.sync_protocol_version,
+              pendingMatch.base_version,
+              pendingMatch.payload_json,
+              pendingMatch.client_created_at,
+              chXid.toString(),
+              initialTargets,
+              ch.occurred_at
             );
-          } else {
-            const persistedMatch = await tx.getFirstAsync<{ operation_id: string }>(
-              "SELECT operation_id FROM reconciled_pull_origins WHERE operation_id = ?",
-              ch.origin_operation_id
-            );
-            if (persistedMatch) {
-              matched = true;
-              matchedOriginOpIds.add(ch.origin_operation_id);
+            if (params.hasMore === true) {
+              // Keep pending_operations intact while more pull pages remain so dependent ops
+              // stay behind the barrier and 410 snapshot recovery can replay idempotently.
+              if (
+                ch.entity_type === pendingMatch.entity_type &&
+                ch.entity_id === pendingMatch.entity_id
+              ) {
+                await tx.runAsync(
+                  "DELETE FROM local_structure_preimages WHERE operation_id = ?",
+                  ch.origin_operation_id
+                );
+              }
+            } else if (params.hasMore === undefined) {
+              await tx.runAsync(
+                "DELETE FROM local_structure_preimages WHERE operation_id = ?",
+                ch.origin_operation_id
+              );
+              await tx.runAsync(
+                "DELETE FROM pending_operations WHERE operation_id = ?",
+                ch.origin_operation_id
+              );
             }
           }
         }
         if (matched) {
-          await this.rebaseNextPendingOpInTx(tx, ch.entity_type, ch.entity_id, ch.entity_version);
+          await this.rebaseNextPendingOpInTx(
+            tx,
+            ch.entity_type,
+            ch.entity_id,
+            ch.entity_version,
+            ch.origin_operation_id
+          );
         }
       }
 
-      if (matchedOriginOpIds.size > 0) {
+      if (params.hasMore === false) {
+        const completedOrigins = await tx.getAllAsync<RawReconciledPullOriginRow>(
+          `SELECT ${RECONCILED_ORIGIN_SELECT_COLUMNS} FROM reconciled_pull_origins ORDER BY seq ASC`
+        );
+        for (const row of completedOrigins) {
+          await this.finalizeReconciledPullOriginInTx(tx, row);
+        }
+      } else if (params.hasMore === undefined && touchedOrigins) {
         await tx.runAsync(
           "DELETE FROM reconciled_pull_origins WHERE rowid NOT IN (" +
             "SELECT rowid FROM reconciled_pull_origins ORDER BY rowid DESC LIMIT 512" +
@@ -3312,7 +3575,6 @@ export class SyncStore {
     const isV2 = snapshot.protocol_version >= 2;
     const newlyRevokedScopeIds = await this.db.withTransactionAsync(async (tx) => {
       await this.clearAllStagingTablesInTx(tx);
-      await tx.runAsync("DELETE FROM reconciled_pull_origins");
 
       // 1. Stage Trips + Trip Tombstones
       for (const itemDto of snapshot.items) {
@@ -3640,7 +3902,7 @@ export class SyncStore {
       }
 
       await this.clearAllStagingTablesInTx(tx);
-      await tx.runAsync("DELETE FROM reconciled_pull_origins");
+      await this.restoreIncompletePullOriginsAfterSnapshotInTx(tx);
 
       // 5. Advance cursors & protocol upgrade state atomically.
       await this.setMeta("cursor", snapshot.snapshot_cursor, tx);

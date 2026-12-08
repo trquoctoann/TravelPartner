@@ -633,6 +633,7 @@ export function wireTripPlanToDomain(
     return_minute_of_day: asNullableInt(dt.return_minute_of_day),
     place_ids: Array.isArray(dt.place_ids) ? dt.place_ids.map((p) => asString(p)) : [],
     estimated_minor: asMinorStrOrNull(dt.estimated_minor),
+    notes: asString(dt.notes),
   }));
 
   const bookings: BookingRecordDto[] = Array.isArray(wirePlan.bookings)
@@ -694,6 +695,11 @@ function formatMinuteToIsoTime(minute: number): string {
 
 function compareCodePoint(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Matches Python `max(1, tr.estimated_duration_minutes or 60)` where `0` is treated as unspecified. */
+function resolveTransitDurationMinutes(estDur: number | null): number {
+  return Math.max(1, estDur !== null && estDur !== 0 ? estDur : 60);
 }
 
 function buildRelativeItemsFromWirePlan(
@@ -796,7 +802,7 @@ function buildRelativeItemsFromWirePlan(
       localTime: depMin !== null ? formatMinuteToIsoTime(depMin) : null,
       ianaTimezone: legTz.get(fromKey) ?? defaultTz,
       targetBasis: "FIXED_INSTANT",
-      durationMinutes: Math.max(1, estDur ?? 60),
+      durationMinutes: resolveTransitDurationMinutes(estDur),
       isHardBooking: activeHardTransits.has(trKey),
     });
   }
@@ -942,7 +948,7 @@ function resolveParkedHardBookingMetaWire(
     }
     return {
       title: `Transit ${fromKey} -> ${toKey}`,
-      durationMinutes: Math.max(1, asNullableInt(tr.estimated_duration_minutes) ?? 60),
+      durationMinutes: resolveTransitDurationMinutes(asNullableInt(tr.estimated_duration_minutes)),
     };
   }
 
@@ -1153,9 +1159,14 @@ export function domainTripPlanToWire(
         country_code: dt.country_code,
         scheduled_day: dt.scheduled_day ?? null,
         return_minute_of_day: dt.return_minute_of_day ?? null,
-        place_ids: prev && Array.isArray(prev.place_ids) ? prev.place_ids : (dt.place_ids ?? []),
+        place_ids:
+          dt.place_ids !== undefined
+            ? [...dt.place_ids]
+            : prev && Array.isArray(prev.place_ids)
+              ? prev.place_ids
+              : [],
         estimated_minor: asMinorStrOrNull(dt.estimated_minor),
-        notes: prev ? asString(prev.notes) : "",
+        notes: dt.notes !== undefined ? dt.notes : prev ? asString(prev.notes) : "",
       };
     }),
     bookings: updated.bookings ?? [],
@@ -1223,7 +1234,9 @@ export function wirePlanCommandToDomain(
         country_code: asString(dt.country_code),
         scheduled_day: asNullableInt(dt.scheduled_day),
         return_minute_of_day: asNullableInt(dt.return_minute_of_day),
+        place_ids: Array.isArray(dt.place_ids) ? dt.place_ids.map((p) => asString(p)) : [],
         estimated_minor: asMinorStrOrNull(dt.estimated_minor),
+        notes: asString(dt.notes),
       },
     };
   }
