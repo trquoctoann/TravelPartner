@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -1014,6 +1015,110 @@ def build_relative_items_from_plan(plan: StoredTripPlan) -> tuple[RelativeDayIte
     return tuple(items)
 
 
+@dataclass(frozen=True, slots=True)
+class PlanTemporalMaterializationInputs:
+    """Partitioned temporal inputs for preview/apply of TripPlan date materialization."""
+
+    relative_items: tuple[RelativeDayItem, ...]
+    existing_hard_bookings: tuple[ScheduledTimelineEvent, ...]
+    preserved_hard_booking_events: tuple[StoredMaterializedEvent, ...]
+
+
+def stored_materialized_event_to_domain(
+    ev: StoredMaterializedEvent,
+) -> ScheduledTimelineEvent | None:
+    """Reconstruct a TIME-01 ScheduledTimelineEvent from a persisted StoredMaterializedEvent."""
+    if (
+        ev.utc_instant is None
+        or ev.local_time is None
+        or ev.offset_at_confirmation_seconds is None
+        or ev.time_basis not in {"FIXED_INSTANT", "FIXED_LOCAL"}
+    ):
+        return None
+    ev_date = date.fromisoformat(ev.local_date)
+    ev_time = time.fromisoformat(ev.local_time)
+    ev_utc = datetime.fromisoformat(ev.utc_instant.replace("Z", "+00:00"))
+    if ev.time_basis == "FIXED_INSTANT":
+        return FixedInstantEvent(
+            event_id=ev.item_id,
+            title=ev.title,
+            utc_instant=ev_utc,
+            iana_timezone=ev.iana_timezone,
+            original_local_date=ev_date,
+            original_local_time=ev_time,
+            offset_at_confirmation_seconds=ev.offset_at_confirmation_seconds,
+            tzdb_version=ev.tzdb_version,
+            is_hard_booking=ev.is_hard_booking,
+        )
+    disamb: AmbiguousPolicy = ev.disambiguation if ev.disambiguation is not None else "EARLIER"
+    fold_val: Literal[0, 1] = ev.fold if ev.fold is not None else 0
+    return FixedLocalEvent(
+        event_id=ev.item_id,
+        title=ev.title,
+        local_date=ev_date,
+        local_time=ev_time,
+        iana_timezone=ev.iana_timezone,
+        disambiguation=disamb,
+        fold=fold_val,
+        offset_at_confirmation_seconds=ev.offset_at_confirmation_seconds,
+        derived_utc_instant=ev_utc,
+        tzdb_version=ev.tzdb_version,
+        duration_minutes=max(1, ev.duration_minutes or 60),
+        is_hard_booking=ev.is_hard_booking,
+    )
+
+
+def partition_plan_temporal_inputs(
+    plan: StoredTripPlan,
+    *,
+    trip_start_date: date,
+    explicit_resolutions: Mapping[str, LocalTimeResolutionChoice] | None = None,
+) -> PlanTemporalMaterializationInputs:
+    """Split active plan items into relative items vs already-fixed HardBooking events.
+
+    Already-materialized HardBookings (`is_hard_booking=True` with an authoritative UTC instant)
+    are NOT silently re-materialized as relative items when `trip_start_date` changes; instead they
+    are passed to `preview_materialize_trip_dates` / `apply_materialize_trip_dates` via
+    `existing_hard_bookings` so out-of-range conflicts are surfaced and authoritative instants are
+    preserved verbatim.
+    """
+    explicit = explicit_resolutions or {}
+    all_relative = build_relative_items_from_plan(plan)
+    rel_by_id = {it.item_id: it for it in all_relative}
+
+    preserved_events: list[StoredMaterializedEvent] = []
+    existing_hbs: list[ScheduledTimelineEvent] = []
+    preserved_ids: set[str] = set()
+
+    for ev in sorted(plan.materialized_events, key=lambda item: item.item_id):
+        if not ev.is_hard_booking:
+            continue
+        rel = rel_by_id.get(ev.item_id)
+        if rel is None or not rel.is_hard_booking:
+            continue
+        target_date = trip_start_date + timedelta(days=rel.day_index - 1)
+        if ev.item_id in explicit and target_date.isoformat() == ev.local_date:
+            continue
+        refreshed_ev = replace(
+            ev,
+            title=rel.title,
+            duration_minutes=rel.duration_minutes,
+        )
+        domain_hb = stored_materialized_event_to_domain(refreshed_ev)
+        if domain_hb is None:
+            continue
+        preserved_ids.add(ev.item_id)
+        preserved_events.append(refreshed_ev)
+        existing_hbs.append(domain_hb)
+
+    remaining_relative = tuple(it for it in all_relative if it.item_id not in preserved_ids)
+    return PlanTemporalMaterializationInputs(
+        relative_items=remaining_relative,
+        existing_hard_bookings=tuple(existing_hbs),
+        preserved_hard_booking_events=tuple(preserved_events),
+    )
+
+
 def merge_persisted_materialization_resolutions(
     plan: StoredTripPlan,
     *,
@@ -1070,10 +1175,13 @@ def build_stored_materialized_events(
     materialized_events: tuple[ScheduledTimelineEvent | CalendarDateOnly, ...],
     preview: MaterializationPreview,
     effective_resolutions: Mapping[str, LocalTimeResolutionChoice],
+    preserved_hard_booking_events: tuple[StoredMaterializedEvent, ...] = (),
 ) -> tuple[StoredMaterializedEvent, ...]:
     """Convert TIME-01 materialized events into lossless persisted StoredMaterializedEvent rows."""
     preview_by_id = {it.item_id: it for it in preview.items}
-    stored: list[StoredMaterializedEvent] = []
+    stored_by_id: dict[str, StoredMaterializedEvent] = {
+        ev.item_id: ev for ev in preserved_hard_booking_events
+    }
     for rel, ev in zip(relative_items, materialized_events, strict=True):
         it_prev = preview_by_id.get(rel.item_id)
         choice = effective_resolutions.get(rel.item_id, LocalTimeResolutionChoice())
@@ -1093,72 +1201,69 @@ def build_stored_materialized_events(
                     if cand.utc_instant == ev.utc_instant:
                         fold_val = cand.fold
                         break
-            stored.append(
-                StoredMaterializedEvent(
-                    item_id=ev.event_id,
-                    title=ev.title,
-                    time_basis="FIXED_INSTANT",
-                    day_index=rel.day_index,
-                    local_date=ev.original_local_date.isoformat(),
-                    local_time=ev.original_local_time.isoformat(),
-                    iana_timezone=ev.iana_timezone,
-                    utc_instant=utc_iso,
-                    offset_at_confirmation_seconds=ev.offset_at_confirmation_seconds,
-                    fold=fold_val,
-                    disambiguation=amb_val,
-                    nonexistent_policy=nonex_val,
-                    duration_minutes=rel.duration_minutes,
-                    is_hard_booking=ev.is_hard_booking,
-                    tzdb_version=ev.tzdb_version,
-                )
+            stored_by_id[ev.event_id] = StoredMaterializedEvent(
+                item_id=ev.event_id,
+                title=ev.title,
+                time_basis="FIXED_INSTANT",
+                day_index=rel.day_index,
+                local_date=ev.original_local_date.isoformat(),
+                local_time=ev.original_local_time.isoformat(),
+                iana_timezone=ev.iana_timezone,
+                utc_instant=utc_iso,
+                offset_at_confirmation_seconds=ev.offset_at_confirmation_seconds,
+                fold=fold_val,
+                disambiguation=amb_val,
+                nonexistent_policy=nonex_val,
+                duration_minutes=rel.duration_minutes,
+                is_hard_booking=ev.is_hard_booking,
+                tzdb_version=ev.tzdb_version,
             )
         elif isinstance(ev, FixedLocalEvent):
-            stored.append(
-                StoredMaterializedEvent(
-                    item_id=ev.event_id,
-                    title=ev.title,
-                    time_basis="FIXED_LOCAL",
-                    day_index=rel.day_index,
-                    local_date=ev.local_date.isoformat(),
-                    local_time=ev.local_time.isoformat(),
-                    iana_timezone=ev.iana_timezone,
-                    utc_instant=format_utc_iso(ev.derived_utc_instant),
-                    offset_at_confirmation_seconds=ev.offset_at_confirmation_seconds,
-                    fold=ev.fold,
-                    disambiguation=ev.disambiguation
-                    if dst_status == "AMBIGUOUS_LOCAL_TIME"
-                    else None,
-                    nonexistent_policy=nonex_val,
-                    duration_minutes=ev.duration_minutes,
-                    is_hard_booking=ev.is_hard_booking,
-                    tzdb_version=ev.tzdb_version,
-                )
+            stored_by_id[ev.event_id] = StoredMaterializedEvent(
+                item_id=ev.event_id,
+                title=ev.title,
+                time_basis="FIXED_LOCAL",
+                day_index=rel.day_index,
+                local_date=ev.local_date.isoformat(),
+                local_time=ev.local_time.isoformat(),
+                iana_timezone=ev.iana_timezone,
+                utc_instant=format_utc_iso(ev.derived_utc_instant),
+                offset_at_confirmation_seconds=ev.offset_at_confirmation_seconds,
+                fold=ev.fold,
+                disambiguation=ev.disambiguation if dst_status == "AMBIGUOUS_LOCAL_TIME" else None,
+                nonexistent_policy=nonex_val,
+                duration_minutes=ev.duration_minutes,
+                is_hard_booking=ev.is_hard_booking,
+                tzdb_version=ev.tzdb_version,
             )
         else:
-            stored.append(
-                StoredMaterializedEvent(
-                    item_id=rel.item_id,
-                    title=ev.label,
-                    time_basis="CALENDAR_DATE_ONLY",
-                    day_index=rel.day_index,
-                    local_date=ev.calendar_date.isoformat(),
-                    local_time=None,
-                    iana_timezone=rel.iana_timezone,
-                    utc_instant=None,
-                    offset_at_confirmation_seconds=None,
-                    fold=None,
-                    disambiguation=None,
-                    nonexistent_policy=None,
-                    duration_minutes=rel.duration_minutes,
-                    is_hard_booking=rel.is_hard_booking,
-                    tzdb_version=preview.tzdb_version,
-                )
+            stored_by_id[rel.item_id] = StoredMaterializedEvent(
+                item_id=rel.item_id,
+                title=ev.label,
+                time_basis="CALENDAR_DATE_ONLY",
+                day_index=rel.day_index,
+                local_date=ev.calendar_date.isoformat(),
+                local_time=None,
+                iana_timezone=rel.iana_timezone,
+                utc_instant=None,
+                offset_at_confirmation_seconds=None,
+                fold=None,
+                disambiguation=None,
+                nonexistent_policy=None,
+                duration_minutes=rel.duration_minutes,
+                is_hard_booking=rel.is_hard_booking,
+                tzdb_version=preview.tzdb_version,
             )
-    return tuple(sorted(stored, key=lambda item: item.item_id))
+    return tuple(sorted(stored_by_id.values(), key=lambda item: item.item_id))
 
 
 def prune_stale_materialized_events(plan: StoredTripPlan) -> tuple[StoredMaterializedEvent, ...]:
-    """Keep persisted materialized events whose source item still matches day/time/timezone."""
+    """Keep persisted materialized events whose source item still matches day/time/timezone/basis.
+
+    Refreshes non-instant metadata (`title`, `duration_minutes`, `is_hard_booking`) in place when
+    the anchored start day, start wall time, timezone, and time basis are unchanged so plan reads
+    and sync snapshots stay consistent after duration-only edits.
+    """
     if not plan.materialized_events:
         return ()
     current_by_id = {it.item_id: it for it in build_relative_items_from_plan(plan)}
@@ -1168,13 +1273,22 @@ def prune_stale_materialized_events(plan: StoredTripPlan) -> tuple[StoredMateria
         if rel is None:
             continue
         rel_time_iso = rel.local_time.isoformat() if rel.local_time is not None else None
+        expected_basis = "CALENDAR_DATE_ONLY" if rel.local_time is None else rel.target_basis
         if (
             rel.day_index != ev.day_index
             or rel_time_iso != ev.local_time
             or rel.iana_timezone != ev.iana_timezone
+            or ev.time_basis != expected_basis
         ):
             continue
-        kept.append(ev)
+        kept.append(
+            replace(
+                ev,
+                title=rel.title,
+                duration_minutes=rel.duration_minutes,
+                is_hard_booking=rel.is_hard_booking,
+            )
+        )
     return tuple(sorted(kept, key=lambda item: item.item_id))
 
 

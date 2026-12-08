@@ -24,12 +24,12 @@ from travel_partner.modules.exploration.domain.entities import (
 )
 from travel_partner.modules.itinerary.application.ports import ItineraryReadUnitOfWorkFactory
 from travel_partner.modules.itinerary.application.structure_codec import (
-    build_relative_items_from_plan,
     compute_plan_materialization_input_hash,
     merge_persisted_materialization_resolutions,
     parse_and_canonicalize_materialize_resolutions,
     parse_and_canonicalize_plan_structure_command,
     parse_iso_calendar_date,
+    partition_plan_temporal_inputs,
     serialize_materialization_preview,
     serialize_plan_preview,
 )
@@ -321,11 +321,15 @@ class ItineraryService:
 
         now = self._clock.now()
         expires_at = now + timedelta(seconds=DEFAULT_PREVIEW_TTL_SECONDS)
-        relative_items = build_relative_items_from_plan(plan)
+        temporal_inputs = partition_plan_temporal_inputs(
+            plan,
+            trip_start_date=start_date,
+            explicit_resolutions=resolutions,
+        )
         effective_resolutions = merge_persisted_materialization_resolutions(
             plan,
             trip_start_date=start_date,
-            relative_items=relative_items,
+            relative_items=temporal_inputs.relative_items,
             explicit_resolutions=resolutions,
             tz_provider=self._tz_provider,
         )
@@ -333,7 +337,8 @@ class ItineraryService:
             mat_preview = preview_materialize_trip_dates(
                 trip_start_date=start_date,
                 total_days=plan.total_days,
-                relative_items=relative_items,
+                relative_items=temporal_inputs.relative_items,
+                existing_hard_bookings=temporal_inputs.existing_hard_bookings,
                 resolutions=effective_resolutions,
                 tz_provider=self._tz_provider,
                 rule_set_version=self._time_rule_set_version,

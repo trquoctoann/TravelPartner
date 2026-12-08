@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
@@ -62,7 +62,6 @@ from travel_partner.modules.finance.domain.records import (
     StoredTripBudgetState,
 )
 from travel_partner.modules.itinerary.application.structure_codec import (
-    build_relative_items_from_plan,
     build_stored_materialized_events,
     compute_plan_materialization_input_hash,
     merge_persisted_materialization_resolutions,
@@ -70,6 +69,7 @@ from travel_partner.modules.itinerary.application.structure_codec import (
     parse_and_canonicalize_plan_decisions,
     parse_and_canonicalize_plan_structure_command,
     parse_iso_calendar_date,
+    partition_plan_temporal_inputs,
     prune_stale_materialized_events,
     serialize_materialization_preview,
     serialize_plan_preview,
@@ -82,6 +82,7 @@ from travel_partner.modules.itinerary.domain.entities import (
 from travel_partner.modules.itinerary.domain.records import (
     StoredDayTripDestination,
     StoredInterLegTransit,
+    StoredMaterializedEvent,
     StoredNeedsReviewEntry,
     StoredTripBoundaryTransit,
     StoredTripLeg,
@@ -2038,11 +2039,15 @@ async def execute_r1_1_b3_sync_command(
         req_token = cast(str | None, canonical_payload["preview_token"])
         confirm_hb = bool(canonical_payload["confirm_hard_booking_needs_review"])
 
-        relative_items = build_relative_items_from_plan(existing_plan)
+        temporal_inputs = partition_plan_temporal_inputs(
+            existing_plan,
+            trip_start_date=start_date,
+            explicit_resolutions=resolutions,
+        )
         effective_resolutions = merge_persisted_materialization_resolutions(
             existing_plan,
             trip_start_date=start_date,
-            relative_items=relative_items,
+            relative_items=temporal_inputs.relative_items,
             explicit_resolutions=resolutions,
             tz_provider=tz_provider,
         )
@@ -2050,7 +2055,8 @@ async def execute_r1_1_b3_sync_command(
             fresh_mat = preview_materialize_trip_dates(
                 trip_start_date=start_date,
                 total_days=existing_plan.total_days,
-                relative_items=relative_items,
+                relative_items=temporal_inputs.relative_items,
+                existing_hard_bookings=temporal_inputs.existing_hard_bookings,
                 resolutions=effective_resolutions,
                 tz_provider=tz_provider,
                 rule_set_version=time_rule_set_version,
@@ -2117,8 +2123,9 @@ async def execute_r1_1_b3_sync_command(
             materialized_events = apply_materialize_trip_dates(
                 trip_start_date=start_date,
                 total_days=existing_plan.total_days,
-                relative_items=relative_items,
+                relative_items=temporal_inputs.relative_items,
                 preview=fresh_mat,
+                existing_hard_bookings=temporal_inputs.existing_hard_bookings,
                 resolutions=effective_resolutions,
                 confirm_hard_booking_needs_review=confirm_hb,
                 tz_provider=tz_provider,
@@ -2146,11 +2153,65 @@ async def execute_r1_1_b3_sync_command(
                 required_decisions=req_dec or None,
             ) from exc
 
+        # Recompute day_index for in-range preserved HardBookings only when their authoritative
+        # local_date remains within their owning leg/transit/day-trip day bounds; NEVER move their
+        # authoritative UTC instant or local_date.
+        leg_by_key = {leg.leg_key: leg for leg in existing_plan.legs}
+        dt_by_key = {dt.day_trip_key: dt for dt in existing_plan.day_trips}
+        sched_by_id = {sched.item_id: sched for sched in existing_plan.schedule_items}
+        tr_by_key = {tr.transit_key: tr for tr in existing_plan.inter_leg_transits}
+        hb_day_reassignments: dict[str, int] = {}
+        preserved_hbs: list[StoredMaterializedEvent] = []
+        for hb_ev in temporal_inputs.preserved_hard_booking_events:
+            shifted_day = (date.fromisoformat(hb_ev.local_date) - start_date).days + 1
+            if 1 <= shifted_day <= existing_plan.total_days and shifted_day != hb_ev.day_index:
+                can_shift_day = False
+                if hb_ev.item_id in sched_by_id:
+                    sched_item = sched_by_id[hb_ev.item_id]
+                    if sched_item.leg_id is not None and sched_item.leg_id in leg_by_key:
+                        owner_leg = leg_by_key[sched_item.leg_id]
+                        can_shift_day = owner_leg.start_day <= shifted_day <= owner_leg.end_day
+                    elif sched_item.day_trip_id is not None and sched_item.day_trip_id in dt_by_key:
+                        base_leg = leg_by_key.get(dt_by_key[sched_item.day_trip_id].base_leg_key)
+                        can_shift_day = (
+                            base_leg is not None
+                            and base_leg.start_day <= shifted_day <= base_leg.end_day
+                        )
+                    else:
+                        can_shift_day = True
+                elif hb_ev.item_id.startswith("transit:"):
+                    tr_key_hb = hb_ev.item_id.removeprefix("transit:")
+                    tr_item = tr_by_key.get(tr_key_hb)
+                    if tr_item is not None:
+                        from_leg = leg_by_key.get(tr_item.from_leg_key)
+                        to_leg = leg_by_key.get(tr_item.to_leg_key)
+                        can_shift_day = (
+                            from_leg is not None
+                            and to_leg is not None
+                            and from_leg.start_day <= shifted_day <= from_leg.end_day
+                            and shifted_day + tr_item.overnight_nights <= to_leg.start_day
+                        )
+                elif hb_ev.item_id.startswith("day_trip:"):
+                    dt_key_hb = hb_ev.item_id.removeprefix("day_trip:")
+                    dt_item = dt_by_key.get(dt_key_hb)
+                    if dt_item is not None:
+                        base_leg = leg_by_key.get(dt_item.base_leg_key)
+                        can_shift_day = (
+                            base_leg is not None
+                            and base_leg.start_day <= shifted_day <= base_leg.end_day
+                        )
+                if can_shift_day:
+                    hb_day_reassignments[hb_ev.item_id] = shifted_day
+                    preserved_hbs.append(replace(hb_ev, day_index=shifted_day))
+                    continue
+            preserved_hbs.append(hb_ev)
+
         stored_mat_events = build_stored_materialized_events(
-            relative_items=relative_items,
+            relative_items=temporal_inputs.relative_items,
             materialized_events=materialized_events,
             preview=fresh_mat,
             effective_resolutions=effective_resolutions,
+            preserved_hard_booking_events=tuple(preserved_hbs),
         )
 
         # Apply any DST-adjusted local times (NEXT_VALID / SHIFT_FORWARD) cleanly onto plan items.
@@ -2165,35 +2226,79 @@ async def execute_r1_1_b3_sync_command(
 
         updated_schedule_items = []
         for sched in existing_plan.schedule_items:
-            if sched.item_id in adjusted_minutes and sched.status == "SCHEDULED":
-                new_start = adjusted_minutes[sched.item_id]
-                dur = max(1, sched.end_minute - sched.start_minute)
+            next_sched = sched
+            if next_sched.item_id in hb_day_reassignments and next_sched.status == "SCHEDULED":
+                next_sched = replace(next_sched, day_index=hb_day_reassignments[next_sched.item_id])
+            if next_sched.item_id in adjusted_minutes and next_sched.status == "SCHEDULED":
+                new_start = adjusted_minutes[next_sched.item_id]
+                dur = max(1, next_sched.end_minute - next_sched.start_minute)
                 new_end = min(1440, new_start + dur)
-                updated_schedule_items.append(
-                    replace(sched, start_minute=new_start, end_minute=new_end)
-                )
-            else:
-                updated_schedule_items.append(sched)
+                next_sched = replace(next_sched, start_minute=new_start, end_minute=new_end)
+            updated_schedule_items.append(next_sched)
 
         updated_transits = []
         for tr in existing_plan.inter_leg_transits:
             key_id = f"transit:{tr.transit_key}"
-            if key_id in adjusted_minutes and tr.departure_minute_of_day is not None:
-                updated_transits.append(
-                    replace(tr, id=uuid4(), departure_minute_of_day=adjusted_minutes[key_id])
+            next_tr_day = hb_day_reassignments.get(key_id, tr.departure_day)
+            next_tr_min = (
+                adjusted_minutes[key_id]
+                if key_id in adjusted_minutes and tr.departure_minute_of_day is not None
+                else tr.departure_minute_of_day
+            )
+            updated_transits.append(
+                replace(
+                    tr,
+                    id=uuid4(),
+                    departure_day=next_tr_day,
+                    departure_minute_of_day=next_tr_min,
                 )
-            else:
-                updated_transits.append(replace(tr, id=uuid4()))
+            )
 
         updated_day_trips = []
         for dt in existing_plan.day_trips:
             key_id = f"day_trip:{dt.day_trip_key}"
-            if key_id in adjusted_minutes and dt.return_minute_of_day is not None:
-                updated_day_trips.append(
-                    replace(dt, id=uuid4(), return_minute_of_day=adjusted_minutes[key_id])
+            next_dt_day = hb_day_reassignments.get(key_id, dt.scheduled_day)
+            next_dt_min = (
+                adjusted_minutes[key_id]
+                if key_id in adjusted_minutes and dt.return_minute_of_day is not None
+                else dt.return_minute_of_day
+            )
+            updated_day_trips.append(
+                replace(
+                    dt,
+                    id=uuid4(),
+                    scheduled_day=next_dt_day,
+                    return_minute_of_day=next_dt_min,
                 )
+            )
+
+        # Record explicit NeedsReview entries for confirmed out-of-range HardBookings and resolve
+        # prior materialization-range entries once a HardBooking returns inside trip dates.
+        conflict_hb_set = set(fresh_mat.hard_booking_conflict_ids)
+        nr_by_key: dict[str, StoredNeedsReviewEntry] = {}
+        for nr in existing_plan.needs_review:
+            if (
+                nr.reason == "HARD_BOOKING_OUTSIDE_MATERIALIZED_DATES"
+                and nr.source_id not in conflict_hb_set
+                and nr.resolution_status != "RESOLVED"
+            ):
+                nr_by_key[nr.entry_key] = replace(nr, resolution_status="RESOLVED", resolved_at=now)
             else:
-                updated_day_trips.append(replace(dt, id=uuid4()))
+                nr_by_key[nr.entry_key] = nr
+        for hb_id in fresh_mat.hard_booking_conflict_ids:
+            entry_key = f"mat-hb-{hb_id}"[:96]
+            prev_nr = nr_by_key.get(entry_key)
+            nr_by_key[entry_key] = StoredNeedsReviewEntry(
+                id=prev_nr.id if prev_nr is not None else uuid4(),
+                plan_id=existing_plan.id,
+                entry_key=entry_key,
+                source_kind="HARD_BOOKING",
+                source_id=hb_id[:96],
+                reason="HARD_BOOKING_OUTSIDE_MATERIALIZED_DATES",
+                original_target_id=hb_id[:96],
+                resolution_status="OPEN",
+                resolved_at=None,
+            )
 
         next_plan_rev = existing_plan.plan_revision + 1
         updated_stored_plan = replace(
@@ -2207,9 +2312,11 @@ async def execute_r1_1_b3_sync_command(
                 replace(bt, id=uuid4()) for bt in existing_plan.boundary_transits
             ),
             day_trips=tuple(updated_day_trips),
+            needs_review=tuple(sorted(nr_by_key.values(), key=lambda entry: entry.entry_key)),
             materialized_events=stored_mat_events,
             updated_at=now,
         )
+        assert_plan_invariants(updated_stored_plan.to_domain(trip_state=trip_state))
         saved_plan = await domain_uow.itinerary.upsert_plan_snapshot(
             updated_stored_plan, retired_at=now
         )
@@ -2459,14 +2566,13 @@ async def execute_r1_1_b3_sync_command(
                     blocking_reasons=["SELECTED_OPTION_NOT_FOUND"],
                 )
 
-        next_included: bool = (
-            bool(canonical_payload["included_in_main_ticket"])
-            if "included_in_main_ticket" in provided
-            else (
-                selected_opt.included_in_main_ticket
-                if selected_opt is not None
-                else target_tr.included_in_main_ticket
+        prev_selected_opt = (
+            next(
+                (o for o in target_tr.options if o.option_id == target_tr.selected_option_id),
+                None,
             )
+            if target_tr.selected_option_id is not None
+            else None
         )
         explicit_est_provided = "estimated_minor" in provided
         explicit_est_val: int | None = None
@@ -2474,12 +2580,47 @@ async def execute_r1_1_b3_sync_command(
             raw_est = canonical_payload["estimated_minor"]
             explicit_est_val = int(raw_est) if raw_est is not None else None
 
-        if (
+        selected_option_changed = "selected_option_id" in provided and (
+            next_selected != target_tr.selected_option_id
+            or (not explicit_est_provided and next_selected is not None)
+        )
+        selected_option_pricing_changed = (
+            "options" in provided
+            and selected_opt is not None
+            and (
+                prev_selected_opt is None
+                or prev_selected_opt.option_id != selected_opt.option_id
+                or prev_selected_opt.estimated_minor != selected_opt.estimated_minor
+                or prev_selected_opt.pricing_basis != selected_opt.pricing_basis
+                or prev_selected_opt.participant_ids != selected_opt.participant_ids
+                or prev_selected_opt.vehicle_capacity != selected_opt.vehicle_capacity
+                or prev_selected_opt.included_in_main_ticket != selected_opt.included_in_main_ticket
+            )
+        )
+        included_changed = (
+            "included_in_main_ticket" in provided
+            and bool(canonical_payload["included_in_main_ticket"])
+            != target_tr.included_in_main_ticket
+        )
+        next_included: bool = (
+            bool(canonical_payload["included_in_main_ticket"])
+            if "included_in_main_ticket" in provided
+            else (
+                selected_opt.included_in_main_ticket
+                if (selected_option_changed or selected_option_pricing_changed)
+                and selected_opt is not None
+                else target_tr.included_in_main_ticket
+            )
+        )
+        pricing_recalc_needed = (
             explicit_est_provided
-            or selected_opt is not None
+            or selected_option_changed
+            or selected_option_pricing_changed
             or ("selected_option_id" in provided and next_selected is None)
-            or ("included_in_main_ticket" in provided)
-        ):
+            or included_changed
+        )
+
+        if pricing_recalc_needed:
             tr_pricing = _resolve_transit_option_pricing(
                 selected_opt=selected_opt,
                 explicit_minor=explicit_est_val,
@@ -2498,9 +2639,12 @@ async def execute_r1_1_b3_sync_command(
                 included_in_main_ticket=next_included,
             )
 
+        option_attrs_changed = selected_option_changed or (
+            "options" in provided and selected_opt is not None and prev_selected_opt != selected_opt
+        )
         if "estimated_duration_minutes" in provided:
             next_dur: int | None = canonical_payload["estimated_duration_minutes"]
-        elif selected_opt is not None:
+        elif option_attrs_changed and selected_opt is not None:
             next_dur = selected_opt.door_to_door_minutes
         else:
             next_dur = target_tr.estimated_duration_minutes
@@ -2524,7 +2668,7 @@ async def execute_r1_1_b3_sync_command(
             if "overnight_kind" in provided
             else (
                 selected_opt.overnight_kind
-                if selected_opt is not None
+                if option_attrs_changed and selected_opt is not None
                 else target_tr.overnight_kind
             )
         )
@@ -2533,7 +2677,7 @@ async def execute_r1_1_b3_sync_command(
             if "overnight_nights" in provided
             else (
                 selected_opt.overnight_nights
-                if selected_opt is not None
+                if option_attrs_changed and selected_opt is not None
                 else target_tr.overnight_nights
             )
         )
@@ -2649,13 +2793,7 @@ async def execute_r1_1_b3_sync_command(
                 if (tr_pricing.group_total_minor is not None or tr_pricing.included_in_main_ticket)
                 else []
             )
-            cost_inputs_touched = (
-                explicit_est_provided
-                or "options" in provided
-                or "selected_option_id" in provided
-                or "included_in_main_ticket" in provided
-            )
-            if cost_inputs_touched and prior_tr_sig != desired_tr_sig:
+            if pricing_recalc_needed and prior_tr_sig != desired_tr_sig:
                 identity_fx = await _ensure_identity_fx_snapshot(domain_uow, trip=trip, now=now)
                 kept_est = [
                     replace(it, id=uuid4(), updated_at=now)

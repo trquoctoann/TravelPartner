@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -979,3 +980,419 @@ async def test_migration_0006_reversibility_twice_and_zero_alembic_diff(
 
     chk = _run_alembic(migrator_db_url, "check")
     assert chk.returncode == 0, f"Unexpected autogenerate diff: {chk.stdout}\n{chk.stderr}"
+
+
+async def test_r1_1_b3_postgres_fixed_hb_duration_refresh_and_manual_transit_override(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    """Real Postgres 17 regression test for fixed HardBookings, duration refresh & transit price."""
+    assert _run_alembic(migrator_db_url, "upgrade", "head").returncode == 0
+    await _cleanup_all_tables(migrator_db_url)
+
+    now = datetime(2026, 12, 8, 9, 20, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+    signer = PreviewTokenSigner.generate()
+
+    try:
+        with _running_ec_jwks() as (jwks_server, ec_priv):
+            settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                auth_enabled=True,
+                auth_issuer=jwks_server.issuer,
+                auth_audience=("authenticated",),
+                auth_jwks_url=jwks_server.jwks_url,
+                auth_algorithms=(AuthAlgorithm.ES256,),
+            )
+            app = create_app(settings, clock=clock, preview_token_signer=signer)
+            tok = _sign_es256(
+                ec_priv,
+                issuer=jwks_server.issuer,
+                subject="pg-b3-reg2-alpha",
+                session_id="sess-pg-b3-reg2-alpha",
+                iat=now,
+                exp=now + timedelta(hours=2),
+            )
+            trip_id = uuid4()
+            route_id = uuid4()
+            plan_id = uuid4()
+            budget_id = uuid4()
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                await _bootstrap_user(
+                    client,
+                    token=tok,
+                    device_id="dev-b3-reg2",
+                    display_name="PG B3 Reg2 Alpha",
+                    preferred_currency="USD",
+                )
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-reg2-t1",
+                        command_type="trip.create",
+                        entity_id=trip_id,
+                        now=clock.now(),
+                        payload={
+                            "title": "PG 4-Pax US",
+                            "destination_summary": "NYC & BOS",
+                            "base_currency": "USD",
+                            "expected_travelers": 4,
+                        },
+                    )
+                ).status_code == 201
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-reg2-r1",
+                        command_type="route.create",
+                        entity_id=route_id,
+                        now=clock.now(),
+                        payload={
+                            "trip_id": str(trip_id),
+                            "title": "PG NYC BOS",
+                            "total_days": 4,
+                            "expected_travelers": 4,
+                            "start_boundary": {
+                                "location_code": "SFO",
+                                "country_code": "US",
+                                "timezone": "America/Los_Angeles",
+                            },
+                            "end_boundary": {
+                                "location_code": "SFO",
+                                "country_code": "US",
+                                "timezone": "America/Los_Angeles",
+                            },
+                            "day_budget_contexts": [
+                                [1, "s-nyc"],
+                                [2, "s-nyc"],
+                                [3, "s-bos"],
+                                [4, "s-bos"],
+                            ],
+                            "main_stops": [
+                                {
+                                    "stop_key": "s-nyc",
+                                    "city_code": "NYC",
+                                    "country_code": "US",
+                                    "timezone": "America/New_York",
+                                    "nights": 2,
+                                    "estimated_minor": "10",
+                                },
+                                {
+                                    "stop_key": "s-bos",
+                                    "city_code": "BOS",
+                                    "country_code": "US",
+                                    "timezone": "America/New_York",
+                                    "nights": 1,
+                                    "estimated_minor": "0",
+                                },
+                            ],
+                            "transits": [
+                                {
+                                    "transit_key": "tr-nb",
+                                    "from_stop_key": "s-nyc",
+                                    "to_stop_key": "s-bos",
+                                    "status": "SPECIFIED",
+                                    "estimated_minor": "0",
+                                    "estimated_duration_minutes": 60,
+                                }
+                            ],
+                        },
+                    )
+                ).status_code == 201
+                r_fin = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-reg2-fin",
+                    command_type="trip.finalize_route",
+                    entity_id=trip_id,
+                    base_version=1,
+                    now=clock.now(),
+                    payload={
+                        "candidate_route_id": str(route_id),
+                        "plan_id": str(plan_id),
+                        "budget_id": str(budget_id),
+                    },
+                )
+                assert r_fin.status_code == 200, r_fin.text
+                plan_snap = next(
+                    e["snapshot"]
+                    for e in r_fin.json()["affected_entities"]
+                    if e["entity_type"] == "trip_plan"
+                )
+                leg_nyc = plan_snap["legs"][0]["leg_key"]
+                tr_key = plan_snap["inter_leg_transits"][0]["transit_key"]
+
+                # Seed HardBooking + flexible ScheduleItem on PostgreSQL trip_plans row.
+                seeded_schedule = [
+                    {
+                        "item_id": "hb-flight",
+                        "title": "Confirmed Flight",
+                        "leg_id": leg_nyc,
+                        "day_trip_id": None,
+                        "day_index": 1,
+                        "start_minute": 600,
+                        "end_minute": 660,
+                        "fixity": "HARD_BOOKING",
+                        "status": "SCHEDULED",
+                        "participants": ["p1"],
+                    },
+                    {
+                        "item_id": "flex-museum",
+                        "title": "Museum Visit",
+                        "leg_id": leg_nyc,
+                        "day_trip_id": None,
+                        "day_index": 1,
+                        "start_minute": 720,
+                        "end_minute": 780,
+                        "fixity": "FLEXIBLE",
+                        "status": "SCHEDULED",
+                        "participants": ["p1"],
+                    },
+                ]
+                mig_engine = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine.begin() as conn:
+                        await conn.execute(
+                            text(
+                                "UPDATE public.trip_plans "
+                                "SET schedule_items_json = CAST(:sched AS jsonb) "
+                                "WHERE id = :plan_id"
+                            ),
+                            {"sched": json.dumps(seeded_schedule), "plan_id": plan_id},
+                        )
+                finally:
+                    await mig_engine.dispose()
+
+                # 1. Materialize on 2026-10-10 -> hb-flight anchored at 2026-10-10T14:00:00Z.
+                p_10 = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                        json={"trip_start_date": "2026-10-10"},
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-reg2-mat10",
+                        command_type="plan.dates.materialize",
+                        entity_id=plan_id,
+                        base_version=1,
+                        now=clock.now(),
+                        payload={
+                            "trip_start_date": "2026-10-10",
+                            "rule_set_version": p_10["rule_set_version"],
+                            "preview_input_hash": p_10["preview_input_hash"],
+                            "preview_token": p_10["preview_token"],
+                        },
+                    )
+                ).status_code == 200
+
+                # 2. Shift start to 2026-10-11 -> conflict surfaced, blocked without confirmation.
+                p_11 = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                        json={"trip_start_date": "2026-10-11"},
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                assert p_11["can_apply_directly"] is False
+                assert p_11["hard_booking_conflict_ids"] == ["hb-flight"]
+
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-reg2-mat11-no",
+                        command_type="plan.dates.materialize",
+                        entity_id=plan_id,
+                        base_version=2,
+                        now=clock.now(),
+                        payload={
+                            "trip_start_date": "2026-10-11",
+                            "rule_set_version": p_11["rule_set_version"],
+                            "preview_input_hash": p_11["preview_input_hash"],
+                            "preview_token": p_11["preview_token"],
+                        },
+                    )
+                ).status_code == 422
+
+                r_mat11 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-reg2-mat11-ok",
+                    command_type="plan.dates.materialize",
+                    entity_id=plan_id,
+                    base_version=2,
+                    now=clock.now(),
+                    payload={
+                        "trip_start_date": "2026-10-11",
+                        "rule_set_version": p_11["rule_set_version"],
+                        "preview_input_hash": p_11["preview_input_hash"],
+                        "preview_token": p_11["preview_token"],
+                        "confirm_hard_booking_needs_review": True,
+                    },
+                )
+                assert r_mat11.status_code == 200, r_mat11.text
+
+                # 3. Extend flexible item 12:00-13:00 -> 12:00-14:00 (120 min) via schedule edit.
+                ext_cmd = {
+                    "type": "ApplyScheduleProposal",
+                    "proposals": [
+                        {
+                            "item_id": "flex-museum",
+                            "new_day_index": 1,
+                            "new_start_minute": 720,
+                            "new_end_minute": 840,
+                        }
+                    ],
+                }
+                p_ext = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/structure/preview",
+                        json={"command": ext_cmd},
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-reg2-ext",
+                        command_type="plan.structure.apply",
+                        entity_id=plan_id,
+                        base_version=3,
+                        now=clock.now(),
+                        payload={
+                            "command": ext_cmd,
+                            "rule_set_version": p_ext["rule_set_version"],
+                            "preview_input_hash": p_ext["preview_input_hash"],
+                            "preview_token": p_ext["preview_token"],
+                        },
+                    )
+                ).status_code == 200
+
+                # 4. Transit option 100/pax (4 pax) + manual override 300, then duration-only edit!
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-reg2-tr-ov",
+                        command_type="plan.transit.select_option",
+                        entity_id=plan_id,
+                        base_version=4,
+                        now=clock.now(),
+                        payload={
+                            "transit_key": tr_key,
+                            "options": [
+                                {
+                                    "option_id": "opt-acela",
+                                    "mode": "TRAIN",
+                                    "label": "Acela Express",
+                                    "pricing_basis": "PER_PERSON",
+                                    "estimated_minor": "100",
+                                    "included_in_main_ticket": False,
+                                    "overnight_kind": "NONE",
+                                    "overnight_nights": 0,
+                                    "segments": [
+                                        {
+                                            "segment_id": "seg-acela",
+                                            "origin_code": "NYC",
+                                            "destination_code": "BOS",
+                                            "mode": "TRAIN",
+                                            "duration_minutes": 60,
+                                        }
+                                    ],
+                                }
+                            ],
+                            "selected_option_id": "opt-acela",
+                            "estimated_minor": "300",
+                        },
+                    )
+                ).status_code == 200
+
+                r_dur = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-reg2-tr-dur",
+                    command_type="plan.transit.select_option",
+                    entity_id=plan_id,
+                    base_version=5,
+                    now=clock.now(),
+                    payload={
+                        "transit_key": tr_key,
+                        "estimated_duration_minutes": 95,
+                    },
+                )
+                assert r_dur.status_code == 200, r_dur.text
+                assert [e["entity_type"] for e in r_dur.json()["affected_entities"]] == [
+                    "trip_plan"
+                ]
+
+                # 5. Verify live Postgres /plan, /budget, and /sync/snapshot?protocol_version=2!
+                r_plan = (
+                    await client.get(
+                        f"/api/v1/trips/{trip_id}/plan",
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                ev_map = {ev["item_id"]: ev for ev in r_plan["materialized_events"]}
+                assert ev_map["hb-flight"]["utc_instant"] == "2026-10-10T14:00:00Z"
+                assert ev_map["hb-flight"]["local_date"] == "2026-10-10"
+                assert ev_map["flex-museum"]["utc_instant"] == "2026-10-11T16:00:00Z"
+                assert ev_map["flex-museum"]["duration_minutes"] == 120
+                assert r_plan["inter_leg_transits"][0]["estimated_minor"] == "300"
+                assert r_plan["inter_leg_transits"][0]["estimated_duration_minutes"] == 95
+                assert any(
+                    nr["source_kind"] == "HARD_BOOKING"
+                    and nr["source_id"] == "hb-flight"
+                    and nr["resolution_status"] == "OPEN"
+                    for nr in r_plan["needs_review"]
+                )
+
+                r_bud = (
+                    await client.get(
+                        f"/api/v1/trips/{trip_id}/budget",
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                assert r_bud["current_forecast"]["total_minor"] == "310"
+
+                r_snap = (
+                    await client.get(
+                        "/api/v1/sync/snapshot?protocol_version=2",
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                ).json()
+                expected_csum = compute_snapshot_checksum_v2(
+                    snapshot_cursor=r_snap["snapshot_cursor"],
+                    authorized_scopes=r_snap["authorized_scopes"],
+                    items=r_snap["items"],
+                    tombstones=r_snap["tombstones"],
+                    candidate_routes=r_snap["candidate_routes"],
+                    candidate_route_tombstones=r_snap["candidate_route_tombstones"],
+                    trip_plans=r_snap["trip_plans"],
+                    trip_budgets=r_snap["trip_budgets"],
+                )
+                assert r_snap["checksum_sha256"] == expected_csum
+                snap_ev_map = {
+                    ev["item_id"]: ev for ev in r_snap["trip_plans"][0]["materialized_events"]
+                }
+                assert snap_ev_map["hb-flight"]["utc_instant"] == "2026-10-10T14:00:00Z"
+                assert snap_ev_map["flex-museum"]["duration_minutes"] == 120
+    finally:
+        await _cleanup_all_tables(migrator_db_url)
