@@ -120,12 +120,13 @@ $SERIAL = "<SELECTED_SERIAL>"
    $env:TP_AUTH_ALGORITHMS = "ES256"
    $env:TP_HTTP_HOST = "127.0.0.1"
    $env:TP_HTTP_PORT = "8000"
-   $env:TP_MAP_PROVIDER = "none"          # Switch to "photon" for zero-key live search or "geoapify" when local key is supplied
-   $env:TP_ROUTING_PROVIDER = "haversine" # Deterministic offline-safe routing baseline
+   $env:TP_MAP_PROVIDER = "none"          # Accepted: none | photon | nominatim | geoapify (switch to "photon" for zero-key live search)
+   $env:TP_ROUTING_PROVIDER = "none"      # Accepted: none | geoapify | ors ("none" activates deterministic Haversine fallback)
    $env:TP_LOG_FILE_PATH = "..\.local\r1-1-b7-e2e\fastapi-b7.jsonl"
    .\.venv\Scripts\travel-partner-api.exe
    Pop-Location
    ```
+   *(How Haversine fallback is exercised: `RoutingProvider` in `backend/src/travel_partner/bootstrap/config.py` accepts strictly `none`, `geoapify`, or `ors`. Setting `TP_ROUTING_PROVIDER=none` wires `DisabledRoutingEstimator`, so `POST /api/v1/routing/estimate` with `allow_offline_fallback=true` routes through `estimate_haversine_route` and returns `provider_status = "FALLBACK_HAVERSINE"` / `source_type = "HAVERSINE_OFFLINE"`. Non-road modes `PLANE`, `FERRY`, and `TRAIN` always use calibrated Haversine estimation regardless of provider, and mobile offline mode computes the matching Haversine fallback locally.)*
 4. **Install Standalone-Offline APK & Verify Readiness**:
    ```powershell
    Invoke-RestMethod http://127.0.0.1:8000/health/ready
@@ -146,7 +147,7 @@ Use strictly synthetic non-PII test data (never real personal documents, emails,
 | Secondary Device Simulator (Host `curl`/Python) | Same `Alpha` JWT via `dev_supabase_auth_stub.py`, `device_id = "host-second-device"` | Triggers genuine concurrent server edits for `409 REPREVIEW_REQUIRED` (Category 4) and `410` cursor compaction (Category 5) |
 | Primary Trip | Title: `Japan Autumn Loop`, Base Currency: `JPY`, Travelers: `2` | Multi-leg route `Tokyo (3n) -> Kamakura (0n) -> Kyoto (2n)` + Day-Trip `Nikko` on `Tokyo` + `JP -> KR -> JP` re-entry variant |
 | Re-Finalization Plan Fixture | Existing finalized `Tokyo -> Osaka` plan with active `HardBooking` on `Osaka` hotel + standalone fixed `HARD_BOOKING` item | Exercises re-finalization to `Tokyo -> Kyoto` and explicit `HardBooking` disposition (Categories 2 & 3) |
-| Vietnamese & Unicode Place Fixture | `Phố cổ Hội An` (`15.8771, 108.3287`), `Chợ Bến Thành` (`10.7725, 106.6980`), `京都市` (`35.0116, 135.7681`), duplicate probe `Hoi An Old Town` within `45m` (`15.8774, 108.3289`) | Exercises manual fallback, Unicode preservation, `100m` soft duplicate, and repeated-city Wishlist (Category 6) |
+| Vietnamese & Unicode Place Fixture | `Phố cổ Hội An` (`15.8771, 108.3287`), `Chợ Bến Thành` (`10.7725, 106.6980`), `京都市` (`35.0116, 135.7681`), duplicate probe **`Pho co Hoi An`** (diacritic-stripped equivalent, backend similarity `1.0000 >= 0.72`; or `Pho Co Hoi An - Central`, similarity `0.8500 >= 0.72`) at `15.8774, 108.3289` (`39.63m <= 100.0m`) | Exercises manual fallback, Unicode preservation, `100m` soft duplicate (`BR-03.5`), and repeated-city Wishlist (Category 6) |
 
 ---
 
@@ -214,24 +215,59 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
 
 ### Category 5 — Partial Pull -> `410` Snapshot -> Deferred Replay -> Offline Edit Convergence
 
-- **Preconditions**: Synced trip with Candidate Route ready to finalize; ability to advance `sync_watermarks` on isolated `travel_partner_test` (`tp_migrator`) past the phone's stored cursor.
+- **Why Deterministic Seeding & Fault Injection Are Required**: Production `SyncCoordinator` pulls pages of **`DEFAULT_PULL_PAGE_LIMIT = 50`** (`apps/mobile/src/platform/sync/syncCoordinator.ts`) and runs `pullOnce() -> pushPending() -> pullOnce()` in one cycle. A standalone `trip.finalize_route` emits only `3` `sync_changes` rows (`trip`, `trip_plan`, `trip_budget`), so without deterministic page-boundary seeding it fits on Page 1, and manually toggling Airplane Mode cannot reliably intercept `pushPending()` between snapshot catch-up and replay.
+- **Deterministic Setup**:
+  1. Start FastAPI temporarily on loopback port **`127.0.0.1:8010`** (keeping `adb reverse tcp:8000 tcp:8000` pointed at port `8000`).
+  2. Run a tiny local Python HTTP fault-injection proxy on **`127.0.0.1:8000 -> 127.0.0.1:8010`** (stored strictly in gitignored `.local/r1-1-b7-e2e/b7_fault_proxy.py`) controlled by a phase file (`.local/r1-1-b7-e2e/proxy_phase.txt`) supporting 4 deterministic modes:
+     - `PASSTHROUGH`: forwards all requests unmodified.
+     - `SEED_AND_DROP_FINALIZE_ACK`: passes initial `GET /api/v1/sync/changes` (`0` changes at baseline cursor `C0`), then upon receiving `POST /api/v1/sync/commands` for `trip.finalize_route`: (a) first commits **`48` filler `sync_changes` rows** on an auxiliary trip (`B7 Page Boundary Filler`: `1` `trip.create` + `47` `trip.update` calls via `127.0.0.1:8010` using `Alpha`'s JWT and `device_id = "host-second-device"`), (b) forwards the phone's `trip.finalize_route` to `127.0.0.1:8010` (committing rows **#49 `trip`**, **#50 `trip_plan` rev 1**, and **#51 `trip_budget` v1** in one `xid8` transaction), and (c) returns HTTP `503` to the phone so the ACK is dropped while `trip.finalize_route` stays `PENDING` on-device and the phone's cursor stays at `C0`.
+     - `HOLD_PAGE_2`: passes the **first** `GET /api/v1/sync/changes` (`limit=50`, returning rows #1..#50 with `has_more = true`), then immediately returns HTTP `503` on the **second** `GET /api/v1/sync/changes` (Page 2), halting `pullOnce()` cleanly at the exact Page 1 / Page 2 split before `trip_budget` (#51) or `pushPending()` runs.
+     - `ALLOW_410_AND_SNAPSHOT_HOLD_PUSH`: passes `GET /api/v1/sync/changes` (`410`), `GET /api/v1/sync/snapshot` (`200`), and the post-snapshot catch-up `GET /api/v1/sync/changes` (`200`, `changes: []`), then returns HTTP `503` for `POST /api/v1/sync/commands` so deferred replay is held deterministically.
 - **Procedure**:
-  1. Trigger a multi-entity lifecycle operation (`trip.finalize_route` or `plan.transit.select_option`) whose server changes span pages (or simulate interrupted pull after page 1 caches the committed `trip_plan` while the pending operation remains for replay).
-  2. Advance `public.sync_watermarks` (`min_retained_xid`, `min_retained_seq`) strictly below `pg_snapshot_xmin(pg_current_snapshot())` past the device's stored `v2` cursor so the next pull returns **`410 SYNC_CURSOR_EXPIRED`**.
-  3. Let the phone fetch `GET /api/v1/sync/snapshot?protocol_version=2`, verify JCS SHA-256 checksum, and atomically swap staging tables while retaining unacknowledged pending ops and committed-lifecycle markers.
-  4. Immediately cut network (**deferred replay** — before upload resumes), inspect the cached plan revision and budget version (confirming neither was double-incremented to revision `2`), and queue a dependent offline structural or budget edit.
-  5. Restore connectivity -> confirm idempotent replay + dependent offline edit converge cleanly with zero `409 VERSION_CONFLICT` or `422` errors.
-- **Expected Outcome**: Committed lifecycle state is never double-projected across `410` snapshot recovery, and offline follow-up edits bind to the exact committed server revision.
+  1. Start with `Japan Autumn Loop` synced at cursor `C0` (`EXPLORING`, Candidate Route A ready to finalize, `0` unpulled server changes). Record `C0` from Diagnostics or `sync_changes` max `(commit_xid, change_seq)`.
+  2. Set `proxy_phase.txt` to **`SEED_AND_DROP_FINALIZE_ACK`**, then tap **Finalize** on Candidate Route A on the phone.
+  3. **Verify Page-Boundary Seeding in PostgreSQL (`travel_partner_test`)**:
+     ```sql
+     SELECT row_number() OVER (ORDER BY commit_xid, change_seq) AS pos,
+            commit_xid::text, change_seq, entity_type, entity_version, origin_operation_id
+     FROM public.sync_changes
+     WHERE (commit_xid, change_seq) > ('<C0_XID>'::xid8, <C0_SEQ>)
+     ORDER BY commit_xid, change_seq;
+     ```
+     Confirm **51** rows exist with `pos = 49` (`trip`), `pos = 50` (`trip_plan`, `entity_version = 1`), and `pos = 51` (`trip_budget`, `entity_version = 1`). Record `(X50, S50)` from row `pos = 50` (the Page 1 boundary cursor).
+  4. Set `proxy_phase.txt` to **`HOLD_PAGE_2`** and tap **Sync now** on the phone -> verify proxy logs show Page 1 `GET /sync/changes` returned `200` (`50` changes, `has_more = true`, caching committed `trip_plan` rev `1` while retaining `trip.finalize_route` as `PENDING`) and Page 2 returned `503`.
+  5. Advance `public.sync_watermarks` strictly past the Page 1 cursor `(X50, S50)` and strictly below `pg_snapshot_xmin(pg_current_snapshot())` as `tp_migrator` on isolated `travel_partner_test`:
+     ```sql
+     -- Ensure a newer committed xid exists strictly below safe_xmin, then advance past (X50, S50):
+     UPDATE public.sync_watermarks
+     SET min_retained_xid = (SELECT commit_xid FROM public.sync_changes WHERE change_seq = <S51>),
+         min_retained_seq = <S51>,
+         updated_at = NOW()
+     WHERE id = 1
+       AND (SELECT commit_xid FROM public.sync_changes WHERE change_seq = <S51>)
+           < pg_snapshot_xmin(pg_current_snapshot());
+     ```
+     Confirm `UPDATE 1` before continuing.
+  6. Set `proxy_phase.txt` to **`ALLOW_410_AND_SNAPSHOT_HOLD_PUSH`** and tap **Sync now** on the phone -> verify proxy logs show exact sequence: `GET /sync/changes` -> **`410`**, `GET /sync/snapshot?protocol_version=2` -> **`200`**, catch-up `GET /sync/changes` -> **`200`** (`changes: []`), followed by `POST /sync/commands` -> **`503`** (deferred replay held).
+  7. **Pre-Replay Assertions (Zero Double-Projection)**:
+     - Open **Trip Plan** and **Budget** on-device while replay is held: confirm `TripPlan` displays committed revision `1` (NOT double-projected to revision `2`), `TripBudget` displays committed version `1` (NOT version `2`), and `trip.finalize_route` remains queued without duplicating legs or budget items.
+     - While `POST /sync/commands` is still held (or in Airplane Mode), queue a dependent offline edit (e.g., `AddDayTrip` on `leg-*` and/or `budget.estimate.upsert`).
+  8. **Convergence Assertions**: Set `proxy_phase.txt` to **`PASSTHROUGH`**, tap **Sync now**, and verify proxy/FastAPI logs show:
+     - `trip.finalize_route` returns `200` with `replayed: true` (idempotent replay, zero duplicate server state),
+     - Dependent offline edit uploads with exact `base_version = 1` and returns `200` (advancing plan/budget to version `2`), with **`0`** `409 VERSION_CONFLICT` and **`0`** `422` errors,
+     - PostgreSQL `trip_plans` / `trip_budget_states` match the on-device UI (`Synced` badge).
+  9. **Mandatory Cleanup**: Stop `b7_fault_proxy.py`, restart FastAPI directly on `127.0.0.1:8000` for subsequent categories, reset `public.sync_watermarks` (`UPDATE public.sync_watermarks SET min_retained_xid = '0'::xid8, min_retained_seq = 0, updated_at = NOW() WHERE id = 1;`) on `travel_partner_test`, and soft-delete the auxiliary `B7 Page Boundary Filler` trip.
+- **Expected Outcome**: Committed lifecycle state is never double-projected across `partial pull -> 410 snapshot -> deferred replay`, and subsequent offline edits bind to the exact committed revision (`base_version = 1`) and converge cleanly.
 - **Evidence Capture (`PENDING_DEVICE`)**:
   - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | Captures / `psql` Proof: `____`
+  - Executed At (`+07:00`): `____` | Proxy Sequence Log (`410`/`200`/`503`/`200 replayed`): `____` | `psql` Proof: `____`
 
 ### Category 6 — Manual Place Entry, Provider Fallback, 100m Duplicates & Wishlist
 
-- **Preconditions**: FastAPI started with `TP_MAP_PROVIDER=none` (or offline/simulated `503`), then optionally with `TP_MAP_PROVIDER=photon` (zero-key).
+- **Preconditions**: FastAPI started with `TP_MAP_PROVIDER=none` and `TP_ROUTING_PROVIDER=none` (confirming `FALLBACK_HAVERSINE` routing), then optionally with `TP_MAP_PROVIDER=photon` (zero-key).
 - **Procedure**:
   1. Open **Add Place** while offline (and under `503`/`none` degraded banner) -> verify non-blocking manual fallback CTA; create `Phố cổ Hội An` (`15.8771, 108.3287`, `Unverified` private badge) and `京都市` (`35.0116, 135.7681`), verifying verbatim Vietnamese diacritics and Kanji preservation.
-  2. Attempt adding `Hoi An Old Town` at `15.8774, 108.3289` (`~45m` away) -> verify `100m` soft-duplicate modal appears offering `Use existing` vs `Create new anyway`; verify a similarly named place in a different city (`> 100m`) does NOT falsely collide.
+  2. Attempt adding **`Pho co Hoi An`** (diacritic-stripped equivalent; backend `compute_name_similarity` = **`1.0000 >= 0.72`**) — or **`Pho Co Hoi An - Central`** (similarity **`0.8500 >= 0.72`**) — at `15.8774, 108.3289` (`39.63m <= 100.0m`) -> verify the `100m` soft-duplicate modal appears offering `Use existing` vs `Create new anyway`. *(Note: a distinct English translation such as `Hoi An Old Town` scores `0.4286 < 0.72` unless seeded as `native_name`/alternate display name, and proximity alone intentionally does not trigger a duplicate warning.)* Also verify a matching name in a different city (`> 100m`) does NOT falsely collide.
   3. Open **Trip Wishlist** on a repeated-city trip (`Tokyo -> Kyoto -> Tokyo`) -> verify leg filtering by `leg_key`, shared city wishlist visibility across both `Tokyo` legs with independent per-leg scheduled status, **Expand Day-Trip search** toggle, priority toggle (`Must-go` / `Backup`), opening-hours note override, and item removal (`TOMBSTONE` after reconnect).
   4. Verify optional live search debounce (`>= 400ms`, `>= 3` chars) and attribution display when `TP_MAP_PROVIDER=photon` (or `geoapify` if local key available).
 - **Expected Outcome**: Manual place creation and Wishlist work 100% offline with exact Unicode fidelity, accurate `100m` deduplication, and clean server sync.

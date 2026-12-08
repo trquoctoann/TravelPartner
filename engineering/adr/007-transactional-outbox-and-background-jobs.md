@@ -48,18 +48,23 @@
   - When a Trip's boundaries change (`BR-ST08`), returns to `Exploring` (`BR-ST04`), or is `CANCELLED` (`BR-ST05`), the same domain UoW marks prior `PENDING` boundary jobs `CANCELLED` AND enqueues the replacement intent.
   - As defense-in-depth, every lifecycle handler locks the target `Trip` row (`SELECT ... FOR UPDATE`) and re-evaluates `compute_effective_trip_state(stored_state, start_boundary, end_boundary, now_utc)` before mutating — any stale or already-applied intent commits cleanly as an idempotent no-op.
 
-### 3.2. Least-Privilege Worker DB Access Under `ADR-003` RLS `[UNVERIFIED — PENDING JOB-01]`
+### 3.2. Least-Privilege Worker Credential, `DbActorContext` & RLS Strategy `[UNVERIFIED — PENDING JOB-01]`
 
-`tp_app` enforces fail-closed `app.account_id` RLS and intentionally sees `0` rows when `DbActorContext.system()` runs (`app.account_id = ""`). Two least-privilege candidates will be tested and decided in `EXP-JOB-01`:
+`DbActorContext` (`backend/src/travel_partner/platform/uow.py:67-71`) explicitly enforces separation between user and system identities (`ActorType.SYSTEM` rejects any non-null `account_id` and requires `actor_id` with prefix `sys:`). Furthermore, running the worker as `tp_app` with an account-scoped `DbActorContext` would grant access to every table readable by `tp_app` under that account (`places`, `account_sessions`, `trip_wishlist_items`, and future `vault_*`), violating private-table isolation.
 
-- **Candidate 1 (Preferred — Scoped `SECURITY DEFINER` Discovery + Per-Account `DbActorContext`)**:
-  - Worker stays on a non-`BYPASSRLS` role (`tp_app` or dedicated `tp_worker` without DDL).
-  - A narrow, `tp_migrator`-owned `SECURITY DEFINER` function (`SET search_path = pg_catalog, public`) returns **strictly non-PII discovery tuples** `(trip_id, owner_account_id)` for due transitions (`WHERE status IN ('PLANNING','ACTIVE') AND deleted_at IS NULL AND ((status='PLANNING' AND start_at_utc <= now()) OR (status='ACTIVE' AND end_at_utc <= now())) LIMIT :batch`).
-  - For each discovered `(trip_id, owner_account_id)`, the worker opens a short per-trip `SqlAlchemyUnitOfWork` with `DbActorContext(account_id=owner_account_id)` under normal `tp_app` RLS, locks the single `trips` row `FOR UPDATE`, applies the validated state transition, emits `sync_changes` (`origin_operation_id = 'sys:trip.lifecycle:...'`), and writes an immutable `audit_events` row (`actor_type = 'system'`, `actor_id = 'sys:trip_lifecycle_worker'`).
-  - Compaction calls a separate `SECURITY DEFINER` function that validates `new_min_xid < pg_snapshot_xmin(pg_current_snapshot())` and preserves tombstone retention before updating `sync_watermarks`.
-- **Candidate 2 (Dedicated `tp_worker` Role with Explicit `TO tp_worker` RLS Policies)**:
-  - Provisions a third non-superuser, non-DDL role `tp_worker` granted narrow `SELECT/UPDATE` on `trips` (status/version only), `INSERT` on `sync_changes` & `audit_events`, and `UPDATE` on `sync_watermarks`, while explicitly denied access to `places`, `account_sessions`, and future `vault_*` tables.
-- **Decision Gate**: `EXP-JOB-01` must verify security boundaries, migration complexity, and testability of Candidate 1 vs Candidate 2 before selecting one in `ADR-007` `v1.0`.
+Therefore, `ADR-007` mandates a **dedicated third PostgreSQL runtime role `tp_worker`** (`LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS`, configured via its own worker DB credential — never `tp_app` and never `tp_migrator`) with **zero `ALTER DEFAULT PRIVILEGES` catch-all grants** and **zero table grants on private/auth/Vault tables** (`places`, `account_sessions`, `accounts`, `trip_wishlist_items`, or future `vault_*`). Every worker transaction binds strictly **`DbActorContext.system(component="<worker_component>")`** (`app.actor_type = 'system'`, `app.actor_id = 'sys:<component>'`, `app.account_id = ''`) and records `audit_events` with `actor_type = 'system'` and `actor_id = 'sys:<component>'`.
+
+Two allowlist-only database enforcement models for `tp_worker` will be empirically benchmarked and negative-tested in `EXP-JOB-01`:
+
+- **Candidate 1 (Preferred — `tp_worker` + `tp_migrator`-Owned Narrow `SECURITY DEFINER` SQL Functions)**:
+  - `tp_worker` holds explicit table DML **only** on queue/schedule/audit tables (`SELECT, INSERT, UPDATE` on `outbox_messages`, `job_records`, `job_schedules`; append-only `SELECT, INSERT` on `audit_events`; `SELECT` on `alembic_version`) and **zero direct table privileges** on `trips`, `sync_changes`, `sync_watermarks`, `places`, `account_sessions`, `accounts`, `trip_wishlist_items`, or future `vault_*`.
+  - `tp_worker` holds `EXECUTE` **only** on narrowly scoped, `tp_migrator`-owned `SECURITY DEFINER` functions (`SET search_path = pg_catalog, public`; `REVOKE ALL ON FUNCTION ... FROM PUBLIC, tp_app`; each verifying `current_setting('app.actor_type', true) = 'system'` and `current_setting('app.actor_id', true) LIKE 'sys:%'`):
+    1. `worker_discover_due_trip_transitions(p_now timestamptz, p_limit int)` — returns strictly non-PII tuples `(trip_id, owner_account_id, scope_id, status, start_at_utc, end_at_utc, version)` for active, non-deleted trips whose boundary elapsed.
+    2. `worker_apply_trip_lifecycle_transition(p_trip_id uuid, p_expected_version int, p_new_status text, p_origin_op_id text, p_now timestamptz, p_actor_id text)` — locks `public.trips FOR UPDATE`, re-verifies non-deleted active ownership and valid transition (`PLANNING -> ACTIVE`, `ACTIVE -> COMPLETED`, or outage catch-up `PLANNING -> COMPLETED`), increments `trips.version`, appends `sync_changes` (`entity_type = 'trip'`, `origin_operation_id = p_origin_op_id`), and inserts an immutable `audit_events` row (`actor_type = 'system'`, `actor_id = p_actor_id`) atomically.
+    3. `worker_compact_sync_changes(p_retention_cutoff timestamptz)` — validates `new_min_xid < pg_snapshot_xmin(pg_current_snapshot())`, enforces the `ADR-004` tombstone retention invariant, and advances `sync_watermarks`.
+- **Candidate 2 (`tp_worker` + Explicit Allowlisted Column Grants & `TO tp_worker` RLS Policies)**:
+  - `tp_worker` receives explicit allowlisted column/table grants and narrow `TO tp_worker` RLS policies **only** on `trips` (excluding `notes`), `sync_changes` (`INSERT` + bounded compaction), `sync_watermarks` (`SELECT, UPDATE`), and `trip_plans` (`materialized_events_json` read-only for `tzdb` audit), while retaining **`REVOKE ALL` (zero privileges)** on `places`, `account_sessions`, `accounts`, `trip_wishlist_items`, and future `vault_*`.
+- **Mandatory Negative-Test Gate (`EXP-JOB-01`)**: Under whichever candidate is selected, `EXP-JOB-01` must prove that `tp_worker` receives PostgreSQL `42501 insufficient_privilege` when querying private tables (`places`, `account_sessions`, `trip_wishlist_items` — plus direct `trips`/`sync_changes` under Candidate 1) **both unscoped AND after explicitly setting `SET LOCAL app.account_id = '<victim_account_uuid>'; SET LOCAL app.actor_type = 'account'`**, AND that `tp_app` has `0` `EXECUTE` grants on worker `SECURITY DEFINER` functions and `0` `BYPASSRLS` attributes.
 
 ### 3.3. Periodic Sweeper & Outage Catch-Up Coordination `[UNVERIFIED — PENDING JOB-01]`
 
@@ -78,12 +83,17 @@
 
 ### 3.5. Notification & Reminder Deduplication Seam (`R1.3` / `R2` Contract) `[UNVERIFIED — DESIGN CONTRACT]`
 
-- **Deterministic Deduplication Key (`BR-08.7`, `AC-08.6`)**:
-  `notify:<channel>:<recipient_account_id>:<source_entity_type>:<source_entity_id>:<milestone_kind>:<occurrence_utc_iso>`
+- **Generation-Aware Deterministic Deduplication Key (`BR-08.7`, `AC-08.6`)**:
+  `notify:<channel>:<recipient_account_id>:<source_entity_type>:<source_entity_id>:<milestone_kind>:<occurrence_utc_iso>:gen<schedule_generation>`
+  - `schedule_generation` is a monotonic positive integer derived from the source aggregate's authoritative version or explicit `reminder_schedule_generation` counter incremented on every schedule/date/deadline edit.
+  - **Rescheduling (`A -> B -> A`) Safety**: Because `OutboxWriter.enqueue()` uses append-only `INSERT ... ON CONFLICT (dedup_key) DO NOTHING`, omitting a generation discriminator would cause moving a milestone from `A` (`gen1`) -> `B` (`gen2`, cancelling `gen1`) -> back to `A` (`gen3`) to collide silently with the `CANCELLED` `gen1` row and suppress the replacement notification. Including `:gen<schedule_generation>` ensures:
+    1. Duplicate retries of the **same** source mutation carry the identical `:gen<N>` and still deduplicate cleanly (`0` double notifications),
+    2. Returning to a previously cancelled timestamp `A` emits a fresh `:gen3` row without mutating or deleting historical `CANCELLED` outbox/job rows, and
+    3. Any stale in-flight handler verifies `current_source_generation == payload.schedule_generation` before delivery so superseded generations always no-op safely.
 - **Mutation & Cancellation Rules (`BR-08.3`, `BR-08.9`, `AC-08.2`, `AC-08.3`)**:
-  - Any edit to a trip boundary, checklist due date/completion, or booking time cancels pending superseded notification jobs in the same domain UoW and schedules only strictly future milestones (`occurrence_utc > server_now`, zero back-firing of past `T-30`/`T-7` milestones).
+  - Any edit to a trip boundary, checklist due date/completion, or booking time marks prior `PENDING` outbox/job rows `CANCELLED` in the same domain UoW and schedules only strictly future milestones (`occurrence_utc > server_now`, zero back-firing of past `T-30`/`T-7` milestones).
 - **Zero-PII Payload Rule (`BR-08.6`, `NFR-32`)**:
-  - Outbox/job notification payloads carry only opaque IDs, milestone kind, and safe localized template keys — never passport numbers, confirmation codes, personal notes, or sensitive filenames.
+  - Outbox/job notification payloads carry only opaque IDs, `schedule_generation`, milestone kind, and safe localized template keys — never passport numbers, confirmation codes, personal notes, or sensitive filenames.
 
 ### 3.6. Operational DLQ Tooling & Standing Visibility `[UNVERIFIED — PENDING JOB-01]`
 
@@ -96,9 +106,9 @@
 
 Do **not** change this ADR's status to `Accepted` until every item below is backed by observed local PostgreSQL 17 execution evidence in `engineering/spikes/job-01-evidence.md`:
 
-- [ ] **Worker DB RLS Mechanism (`EXP-JOB-01`)**: Candidate 1 (`SECURITY DEFINER` discovery + per-account `DbActorContext`) vs Candidate 2 (`tp_worker` role) empirically benchmarked and negative-tested against private table access.
+- [ ] **Worker Credential, `DbActorContext.system` & Private-Table Denial (`EXP-JOB-01`)**: Dedicated `tp_worker` role under Candidate 1 (`SECURITY DEFINER` SQL functions) vs Candidate 2 (allowlisted column grants + `TO tp_worker` RLS) empirically verified, including `42501 insufficient_privilege` negative tests **both unscoped and with `SET LOCAL app.account_id = '<victim_uuid>'`** plus zero `tp_app` `EXECUTE` / `BYPASSRLS` grants.
 - [ ] **Retry, Backoff & Poison-Pill Non-Blocking (`EXP-JOB-02`)**: Verified under mixed failure workload with sanitized error summaries (`0` credential/PII leaks).
-- [ ] **Reschedule Superseding, Cancellation & Notification Dedup Key (`EXP-JOB-03`)**: Verified across repeated Trip date shifts, `CancelTrip`, and duplicate notification intents.
+- [ ] **Reschedule Superseding (`A -> B -> A`), Cancellation & Generation-Aware Notification Dedup (`EXP-JOB-03`)**: Verified across `A -> B -> A` date/deadline shifts for **both** trip lifecycle boundary jobs and `:gen<schedule_generation>` notification/reminder intents (proving `gen3` at time `A` is not suppressed by cancelled `gen1`), `CancelTrip`, and duplicate same-generation retries.
 - [ ] **Delayed Future Job Isolation (`EXP-JOB-04`)**: Verified with `500` future jobs + `20` due jobs causing zero starvation and zero false-positive stale-queue alerts.
 - [ ] **Audited DLQ CLI Replay & Terminal Discard (`EXP-JOB-05`)**: Verified fail-closed unauthorized rejection + atomic `audit_events` recording on replay and discard.
 - [ ] **Multi-Process `SIGKILL` + Lease Heartbeat + `SIGTERM` Drain (`EXP-JOB-06`)**: Verified across 2 real OS worker processes with handler duration `> 2x lease_seconds` and abrupt termination.
