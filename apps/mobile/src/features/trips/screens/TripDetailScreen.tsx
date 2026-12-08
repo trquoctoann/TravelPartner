@@ -80,6 +80,9 @@ export interface TripDetailScreenProps {
   readonly onBack?: () => void;
   readonly onDeleted?: () => void;
   readonly onOpenConflict?: (operationId: string) => void;
+  readonly onOpenExplore?: () => void;
+  readonly onOpenPlan?: () => void;
+  readonly onOpenWishlist?: () => void;
 }
 
 export function TripDetailScreen({
@@ -87,13 +90,17 @@ export function TripDetailScreen({
   onBack,
   onDeleted,
   onOpenConflict,
+  onOpenExplore,
+  onOpenPlan,
+  onOpenWishlist,
 }: TripDetailScreenProps): React.JSX.Element {
   const { t } = useTranslation();
   const metrics = useAdaptiveFontLayout();
   const { trips, conflicts, updateTripLocalFirst, deleteTripLocalFirst } = useAppRuntime();
 
   const trip = trips.find((item) => item.id === tripId) ?? null;
-  const openConflict = conflicts.find((c) => c.entityId === tripId) ?? null;
+  const openConflict =
+    conflicts.find((c) => c.entityId === tripId || (trip && c.scopeId === trip.scopeId)) ?? null;
 
   const initialSnapshot = tripToFormSnapshot(trip);
   const [form, setForm] = useState<TripFormSnapshot>(initialSnapshot);
@@ -483,6 +490,39 @@ export function TripDetailScreen({
           {`${t("trips.updatedMetaLabel")}: ${trip.updatedAt}`}
         </ScalableText>
       </SectionCard>
+
+      {onOpenExplore || onOpenPlan || onOpenWishlist ? (
+        <SectionCard
+          title={t("tripEntry.workspaceSectionTitle")}
+          testID="trip-detail-workspace-card"
+        >
+          <View style={styles.actionsBlock}>
+            {onOpenExplore ? (
+              <ActionButton
+                testID="trip-detail-open-explore"
+                label={t("tripEntry.openExploreButton")}
+                onPress={onOpenExplore}
+              />
+            ) : null}
+            {onOpenPlan ? (
+              <ActionButton
+                testID="trip-detail-open-plan"
+                variant="secondary"
+                label={t("tripEntry.openPlanButton")}
+                onPress={onOpenPlan}
+              />
+            ) : null}
+            {onOpenWishlist ? (
+              <ActionButton
+                testID="trip-detail-open-wishlist"
+                variant="secondary"
+                label={t("tripEntry.openWishlistButton")}
+                onPress={onOpenWishlist}
+              />
+            ) : null}
+          </View>
+        </SectionCard>
+      ) : null}
 
       <SectionCard testID="trip-detail-form-card">
         <FormField

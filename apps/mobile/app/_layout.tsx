@@ -33,7 +33,42 @@ export default function RootLayout(): React.JSX.Element {
           />
           <Stack.Screen name="trips/index" options={{ title: en.navigation.tripsTitle }} />
           <Stack.Screen name="trips/create" options={{ title: en.navigation.createTripTitle }} />
-          <Stack.Screen name="trips/[tripId]" options={{ title: en.navigation.tripDetailTitle }} />
+          <Stack.Screen
+            name="trips/[tripId]/index"
+            options={{ title: en.navigation.tripDetailTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/explore/index"
+            options={{ title: en.navigation.exploreRoutesTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/explore/[routeId]"
+            options={{ title: en.navigation.routeEditorTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/explore/compare"
+            options={{ title: en.navigation.routeCompareTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/plan/index"
+            options={{ title: en.navigation.tripPlanTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/plan/structure-preview"
+            options={{ title: en.navigation.structurePreviewTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/plan/transit/[transitId]"
+            options={{ title: en.navigation.transitComparatorTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/wishlist/index"
+            options={{ title: en.navigation.wishlistTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/places/add"
+            options={{ title: en.navigation.addPlaceTitle }}
+          />
           <Stack.Screen
             name="trips/conflict/[operationId]"
             options={{ title: en.navigation.syncConflictTitle }}

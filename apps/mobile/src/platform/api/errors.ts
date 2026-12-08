@@ -42,6 +42,22 @@ export type StructureImpactPreviewResponseDto =
   components["schemas"]["StructureImpactPreviewResponse"];
 export type MaterializationPreviewResponseDto =
   components["schemas"]["MaterializationPreviewResponse"];
+export type PreviewCandidateRouteStructureRequestDto =
+  components["schemas"]["PreviewCandidateRouteStructureRequest"];
+export type PreviewPlanStructureRequestDto =
+  components["schemas"]["PreviewPlanStructureRequest"];
+export type PreviewMaterializeDatesRequestDto =
+  components["schemas"]["PreviewMaterializeDatesRequest"];
+export type PlaceCandidateResponseDto = components["schemas"]["PlaceCandidateResponse"];
+export type DuplicateCandidateResponseDto = components["schemas"]["DuplicateCandidateResponse"];
+export type PlaceSearchItemResponseDto = components["schemas"]["PlaceSearchItemResponse"];
+export type PlaceSearchResponseDto = components["schemas"]["PlaceSearchResponse"];
+export type ReverseGeocodeRequestDto = components["schemas"]["ReverseGeocodeRequest"];
+export type ReverseGeocodeResponseDto = components["schemas"]["ReverseGeocodeResponse"];
+export type RoutingEstimateRequestDto = components["schemas"]["RoutingEstimateRequest"];
+export type RouteDurationEstimateResponseDto =
+  components["schemas"]["RouteDurationEstimateResponse"];
+export type RoutingEstimateResponseDto = components["schemas"]["RoutingEstimateResponse"];
 
 export interface ServerBundleDto {
   readonly trip?: TripResponseDto | null;
@@ -510,6 +526,99 @@ export function isSyncSnapshotPayload(value: unknown): value is SyncSnapshotResp
     isOptionalTombstoneArray(value.wishlist_item_tombstones) &&
     typeof value.checksum_sha256 === "string" &&
     typeof value.generated_at === "string"
+  );
+}
+
+export function isPlaceSearchPayload(value: unknown): value is PlaceSearchResponseDto {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    Array.isArray(value.items) &&
+    typeof value.provider_status === "string" &&
+    typeof value.attribution_text === "string" &&
+    typeof value.cache_hit === "boolean" &&
+    typeof value.manual_fallback_available === "boolean"
+  );
+}
+
+export function isReverseGeocodePayload(value: unknown): value is ReverseGeocodeResponseDto {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    Array.isArray(value.duplicate_matches) &&
+    typeof value.provider_status === "string" &&
+    typeof value.attribution_text === "string" &&
+    typeof value.cache_hit === "boolean" &&
+    typeof value.manual_fallback_available === "boolean"
+  );
+}
+
+export function isRoutingEstimatePayload(value: unknown): value is RoutingEstimateResponseDto {
+  if (!isPlainRecord(value) || !isPlainRecord(value.estimate)) {
+    return false;
+  }
+  return (
+    typeof value.provider_status === "string" &&
+    typeof value.cache_hit === "boolean" &&
+    typeof value.estimate.distance_km === "number" &&
+    typeof value.estimate.duration_minutes === "number" &&
+    typeof value.estimate.source_type === "string" &&
+    typeof value.estimate.attribution_text === "string"
+  );
+}
+
+export function isCandidateRouteImpactPreviewPayload(
+  value: unknown
+): value is CandidateRouteImpactPreviewResponseDto {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    typeof value.command_type === "string" &&
+    typeof value.route_id === "string" &&
+    typeof value.base_route_revision === "number" &&
+    typeof value.rule_set_version === "string" &&
+    typeof value.preview_input_hash === "string" &&
+    typeof value.preview_token === "string" &&
+    Array.isArray(value.blocking_reasons) &&
+    typeof value.can_proceed_with_decisions === "boolean"
+  );
+}
+
+export function isStructureImpactPreviewPayload(
+  value: unknown
+): value is StructureImpactPreviewResponseDto {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    typeof value.command_type === "string" &&
+    typeof value.plan_id === "string" &&
+    typeof value.base_plan_revision === "number" &&
+    typeof value.rule_set_version === "string" &&
+    typeof value.preview_input_hash === "string" &&
+    typeof value.preview_token === "string" &&
+    Array.isArray(value.blocking_reasons) &&
+    typeof value.can_proceed_with_decisions === "boolean"
+  );
+}
+
+export function isMaterializationPreviewPayload(
+  value: unknown
+): value is MaterializationPreviewResponseDto {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  return (
+    typeof value.plan_id === "string" &&
+    typeof value.base_plan_revision === "number" &&
+    typeof value.rule_set_version === "string" &&
+    typeof value.preview_input_hash === "string" &&
+    typeof value.preview_token === "string" &&
+    typeof value.can_apply_directly === "boolean" &&
+    Array.isArray(value.items)
   );
 }
 

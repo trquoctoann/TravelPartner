@@ -48,6 +48,16 @@ export class RealSqliteBridgeAdapter implements EncryptedSqliteAdapter {
   private closing = false;
   private closed = false;
   private stderrChunks: string[] = [];
+  private opQueue: Promise<void> = Promise.resolve();
+
+  private enqueueOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.opQueue.then(fn, fn);
+    this.opQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
 
   private constructor(readonly dbPath: string, pythonBin: string) {
     const bridgeScript = path.join(__dirname, "sqlite_bridge.py");
@@ -130,39 +140,73 @@ export class RealSqliteBridgeAdapter implements EncryptedSqliteAdapter {
   }
 
   async execAsync(source: string): Promise<void> {
-    await this.send("exec", source);
+    await this.enqueueOp(async () => {
+      await this.send("exec", source);
+    });
   }
 
   async getFirstAsync<T>(source: string, ...params: unknown[]): Promise<T | null> {
-    const res = await this.send("first", source, params);
-    return (res as T | null) ?? null;
+    return this.enqueueOp(async () => {
+      const res = await this.send("first", source, params);
+      return (res as T | null) ?? null;
+    });
   }
 
   async getAllAsync<T>(source: string, ...params: unknown[]): Promise<T[]> {
-    const res = await this.send("all", source, params);
-    return (res as T[]) ?? [];
+    return this.enqueueOp(async () => {
+      const res = await this.send("all", source, params);
+      return (res as T[]) ?? [];
+    });
   }
 
   async runAsync(source: string, ...params: unknown[]): Promise<unknown> {
-    return this.send("run", source, params);
+    return this.enqueueOp(() => this.send("run", source, params));
   }
 
   async withTransactionAsync<T>(fn: (tx: EncryptedSqliteAdapter) => Promise<T>): Promise<T> {
-    await this.send("begin");
-    try {
-      const value = await fn(this);
-      await this.send("commit");
-      return value;
-    } catch (error) {
-      if (!this.closed) {
-        try {
-          await this.send("rollback");
-        } catch {
-          // Ignore rollback failure if connection already died.
+    return this.enqueueOp(async () => {
+      const txHandle: EncryptedSqliteAdapter = {
+        execAsync: async (source: string) => {
+          await this.send("exec", source);
+        },
+        getFirstAsync: async <R,>(source: string, ...params: unknown[]) => {
+          const res = await this.send("first", source, params);
+          return (res as R | null) ?? null;
+        },
+        getAllAsync: async <R,>(source: string, ...params: unknown[]) => {
+          const res = await this.send("all", source, params);
+          return (res as R[]) ?? [];
+        },
+        runAsync: (source: string, ...params: unknown[]) => this.send("run", source, params),
+        withTransactionAsync: async <R,>(nestedFn: (nestedTx: EncryptedSqliteAdapter) => Promise<R>) =>
+          nestedFn(txHandle),
+        integrityCheck: async () => {
+          const row = (await this.send("first", "PRAGMA integrity_check")) as
+            | { integrity_check?: string }
+            | null;
+          return row?.integrity_check ?? "unknown";
+        },
+        closeAsync: async () => {
+          throw new Error("Cannot close database directly from a transaction handle.");
+        },
+      };
+
+      await this.send("begin");
+      try {
+        const value = await fn(txHandle);
+        await this.send("commit");
+        return value;
+      } catch (error) {
+        if (!this.closed) {
+          try {
+            await this.send("rollback");
+          } catch {
+            // Ignore rollback failure if connection already died.
+          }
         }
+        throw error;
       }
-      throw error;
-    }
+    });
   }
 
   async integrityCheck(): Promise<string> {

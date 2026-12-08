@@ -514,6 +514,116 @@ export function createR1TestFixture(options?: {
     }),
     pullSyncChanges: jest.fn(async () => emptyChanges),
     getSyncSnapshot: jest.fn(async () => emptySnapshot),
+    searchPlaces: jest.fn<
+      ReturnType<TravelPartnerApiClient["searchPlaces"]>,
+      Parameters<TravelPartnerApiClient["searchPlaces"]>
+    >(async () => ({
+      items: [],
+      provider_status: "OK" as const,
+      attribution_text: "© OpenStreetMap contributors",
+      cache_hit: false,
+      manual_fallback_available: true,
+    })),
+    reverseGeocodePlace: jest.fn<
+      ReturnType<TravelPartnerApiClient["reverseGeocodePlace"]>,
+      Parameters<TravelPartnerApiClient["reverseGeocodePlace"]>
+    >(async () => ({
+      candidate: null,
+      duplicate_matches: [],
+      provider_status: "OK" as const,
+      attribution_text: "© OpenStreetMap contributors",
+      cache_hit: false,
+      manual_fallback_available: true,
+    })),
+    estimateTransitDuration: jest.fn<
+      ReturnType<TravelPartnerApiClient["estimateTransitDuration"]>,
+      Parameters<TravelPartnerApiClient["estimateTransitDuration"]>
+    >(async (body) => ({
+      estimate: {
+        mode: body.mode,
+        distance_km: 120,
+        duration_minutes: 95,
+        source_type: "HAVERSINE_OFFLINE" as const,
+        source_ref: "haversine:v1",
+        observed_at_utc: "2026-12-04T06:00:00Z",
+        expires_at_utc: null,
+        attribution_text: "Offline Haversine distance estimate",
+        is_fallback: true,
+      },
+      provider_status: "FALLBACK_HAVERSINE" as const,
+      cache_hit: false,
+    })),
+    previewCandidateRouteStructureChange: jest.fn<
+      ReturnType<TravelPartnerApiClient["previewCandidateRouteStructureChange"]>,
+      Parameters<TravelPartnerApiClient["previewCandidateRouteStructureChange"]>
+    >(async (_tripId, routeId) => ({
+      command_type: "CandidateInsertStop",
+      route_id: routeId,
+      base_route_revision: 1,
+      rule_set_version: "route-rules/v1",
+      preview_input_hash: "mock-hash-route",
+      preview_token: "mock-token-route",
+      expires_at_utc: "2026-12-04T07:00:00Z",
+      resulting_stop_count: 2,
+      resulting_total_days: 5,
+      blocking_reasons: [],
+      broken_transits_with_data_ids: [],
+      reusable_broken_transit_ids: [],
+      orphaned_day_trip_ids: [],
+      adjacent_merge_pairs: [],
+      country_reentry_warnings: [],
+      resulting_estimate_status: "COMPLETE" as const,
+      can_proceed_with_decisions: true,
+    })),
+    previewStructureChange: jest.fn<
+      ReturnType<TravelPartnerApiClient["previewStructureChange"]>,
+      Parameters<TravelPartnerApiClient["previewStructureChange"]>
+    >(async (tripId) => ({
+      command_type: "InsertTripLeg",
+      plan_id: tripId,
+      base_plan_revision: 1,
+      rule_set_version: "route-rules/v1",
+      preview_input_hash: "mock-hash-plan",
+      preview_token: "mock-token-plan",
+      expires_at_utc: "2026-12-04T07:00:00Z",
+      resulting_leg_count: 2,
+      resulting_total_days: 5,
+      blocking_reasons: [],
+      affected_hard_booking_ids: [],
+      affected_hard_booking_item_ids: [],
+      preserved_hard_booking_ids_on_original_slot: [],
+      affected_soft_booking_ids: [],
+      broken_transits_with_data_ids: [],
+      reusable_broken_transit_ids: [],
+      orphaned_day_trip_ids: [],
+      adjacent_merge_pairs: [],
+      boundaries_changed: [],
+      unscheduled_item_ids: [],
+      red_conflict_item_ids: [],
+      visa_reentry_warnings: [],
+      budget_forecast_revision_needed: false,
+      can_proceed_with_decisions: true,
+    })),
+    previewMaterializeTripDates: jest.fn<
+      ReturnType<TravelPartnerApiClient["previewMaterializeTripDates"]>,
+      Parameters<TravelPartnerApiClient["previewMaterializeTripDates"]>
+    >(async (tripId, body) => ({
+      plan_id: tripId,
+      base_plan_revision: 1,
+      rule_set_version: "route-rules/v1",
+      trip_start_date: body.trip_start_date,
+      trip_end_date: body.trip_start_date,
+      tzdb_version: "2025b",
+      items: [],
+      unresolved_dst_item_ids: [],
+      out_of_range_item_ids: [],
+      hard_booking_conflict_ids: [],
+      can_apply_directly: true,
+      preview_hash: "mock-mat-hash",
+      preview_input_hash: "mock-mat-input-hash",
+      preview_token: "mock-mat-token",
+      expires_at_utc: "2026-12-04T07:00:00Z",
+    })),
   };
 
   let openCallCount = 0;

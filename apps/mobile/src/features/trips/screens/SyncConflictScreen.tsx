@@ -3,6 +3,8 @@ import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
 import { useAppRuntime } from "@/bootstrap/providers";
+import { StructurePreviewScreen } from "@/features/plan/screens/StructurePreviewScreen";
+import { extractTripIdFromScopeId } from "@/platform/sync/cursor";
 import {
   ActionButton,
   AdaptiveScreenContainer,
@@ -45,6 +47,18 @@ export function SyncConflictScreen({
           onAction={onBack}
         />
       </AdaptiveScreenContainer>
+    );
+  }
+
+  if (conflict.conflictKind === "REPREVIEW_REQUIRED") {
+    const resolvedTripId = extractTripIdFromScopeId(conflict.scopeId) ?? conflict.entityId;
+    return (
+      <StructurePreviewScreen
+        tripId={resolvedTripId}
+        repreviewOperationId={conflict.operationId}
+        onApplied={onResolved}
+        onBack={onBack}
+      />
     );
   }
 

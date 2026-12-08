@@ -363,6 +363,12 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
       executeSyncCommand: notUsed,
       pullSyncChanges: notUsed,
       getSyncSnapshot: notUsed,
+      searchPlaces: notUsed,
+      reverseGeocodePlace: notUsed,
+      estimateTransitDuration: notUsed,
+      previewCandidateRouteStructureChange: notUsed,
+      previewStructureChange: notUsed,
+      previewMaterializeTripDates: notUsed,
     };
   }
 

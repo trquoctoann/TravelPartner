@@ -23,11 +23,22 @@ import {
 import { mobileI18n } from "../i18n";
 import {
   createTravelPartnerApiClient,
+  type SearchPlacesQuery,
   type TravelPartnerApiClient,
 } from "../platform/api/client";
 import type {
   AccountSessionListResponseDto,
+  CandidateRouteImpactPreviewResponseDto,
+  MaterializationPreviewResponseDto,
+  PlaceSearchResponseDto,
+  PreviewMaterializeDatesRequestDto,
+  ReverseGeocodeRequestDto,
+  ReverseGeocodeResponseDto,
   RevokeSessionResponseDto,
+  RoutingEstimateRequestDto,
+  RoutingEstimateResponseDto,
+  StructureImpactPreviewResponseDto,
+  SyncEntityType,
   SyncTripCommandPayloadDto,
 } from "../platform/api/errors";
 import {
@@ -77,12 +88,20 @@ import {
   type SyncCycleResult,
   type SyncOnceOptions,
 } from "../platform/sync/syncCoordinator";
+import { tripScopeId } from "../platform/sync/cursor";
+import type {
+  OfflineCandidateStructureResult,
+  OfflineTripPlanStructureResult,
+} from "../platform/sync/offlineStructure";
 import {
   type LocalAccountProfile,
+  type PendingOperationRecord,
   type SyncAuthState,
+  type SyncCommandType,
   type SyncConflictRecord,
   type SyncProtocolState,
   SyncStore,
+  type VisibleEntityOverlay,
   type VisibleTripView,
 } from "../platform/sync/syncStore";
 import { travelPartnerTheme } from "../shared/ui/theme";
@@ -193,6 +212,84 @@ export interface AppRuntimeContextValue {
     operationId: string,
     updatedPayload?: SyncTripCommandPayloadDto
   ) => Promise<void>;
+
+  // R1.1 local-first SQLCipher read overlays & mutation queue (strictly local SQLCipher SSoT)
+  readonly localDataRevision: number;
+  readonly loadTripCandidateRoutes: (tripId: string) => Promise<readonly VisibleEntityOverlay[]>;
+  readonly loadCandidateRoute: (routeId: string) => Promise<VisibleEntityOverlay | null>;
+  readonly loadTripPlan: (tripId: string) => Promise<VisibleEntityOverlay | null>;
+  readonly loadTripBudget: (tripId: string) => Promise<VisibleEntityOverlay | null>;
+  readonly loadTripWishlist: (tripId: string) => Promise<readonly VisibleEntityOverlay[]>;
+  readonly loadLocalPlaces: () => Promise<readonly VisibleEntityOverlay[]>;
+  readonly loadPendingOperation: (operationId: string) => Promise<PendingOperationRecord | null>;
+  readonly queueR11CommandLocalFirst: (params: {
+    readonly commandType: SyncCommandType;
+    readonly entityType?: SyncEntityType;
+    readonly entityId?: string;
+    readonly tripId?: string;
+    readonly scopeId?: string;
+    readonly baseVersion?: number | null;
+    readonly payload: Record<string, unknown>;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<{ readonly entityId: string; readonly operationId: string }>;
+  readonly queueCandidateRouteStructureLocalFirst: (params: {
+    readonly routeId: string;
+    readonly command: Readonly<Record<string, unknown>>;
+    readonly decisions?: Readonly<Record<string, unknown>>;
+    readonly ruleSetVersion?: string;
+    readonly onlinePreviewToken?: string | null;
+  }) => Promise<{
+    readonly operationId: string;
+    readonly evaluation: OfflineCandidateStructureResult;
+  }>;
+  readonly queueTripPlanStructureLocalFirst: (params: {
+    readonly planId: string;
+    readonly command: Readonly<Record<string, unknown>>;
+    readonly decisions?: Readonly<Record<string, unknown>>;
+    readonly ruleSetVersion?: string;
+    readonly onlinePreviewToken?: string | null;
+    readonly expectedVersions?: Readonly<Record<string, number>>;
+  }) => Promise<{
+    readonly operationId: string;
+    readonly evaluation: OfflineTripPlanStructureResult;
+  }>;
+  readonly resolveRepreviewReapplyLocalFirst: (params: {
+    readonly operationId: string;
+    readonly updatedCommand?: Readonly<Record<string, unknown>>;
+    readonly updatedDecisions?: Readonly<Record<string, unknown>>;
+    readonly updatedResolutions?: Readonly<Record<string, unknown>>;
+    readonly confirmHardBookingNeedsReview?: boolean;
+    readonly updatedPreviewInputHash?: string;
+    readonly updatedPreviewToken?: string | null;
+    readonly updatedRuleSetVersion?: string;
+    readonly updatedBaseVersion?: number;
+    readonly updatedExpectedVersions?: Readonly<Record<string, number>>;
+  }) => Promise<void>;
+  readonly resolveRepreviewDiscardLocalFirst: (operationId: string) => Promise<void>;
+
+  // R1.1 authorized transient online endpoints (strictly non-domain-cache queries/previews)
+  readonly searchPlacesOnline: (
+    query: SearchPlacesQuery
+  ) => Promise<AuthorizedApiCallOutcome<PlaceSearchResponseDto>>;
+  readonly reverseGeocodeOnline: (
+    body: ReverseGeocodeRequestDto
+  ) => Promise<AuthorizedApiCallOutcome<ReverseGeocodeResponseDto>>;
+  readonly estimateTransitDurationOnline: (
+    body: RoutingEstimateRequestDto
+  ) => Promise<AuthorizedApiCallOutcome<RoutingEstimateResponseDto>>;
+  readonly previewCandidateRouteStructureOnline: (
+    tripId: string,
+    routeId: string,
+    command: Record<string, unknown>
+  ) => Promise<AuthorizedApiCallOutcome<CandidateRouteImpactPreviewResponseDto>>;
+  readonly previewTripPlanStructureOnline: (
+    tripId: string,
+    command: Record<string, unknown>
+  ) => Promise<AuthorizedApiCallOutcome<StructureImpactPreviewResponseDto>>;
+  readonly previewMaterializeTripDatesOnline: (
+    tripId: string,
+    body: PreviewMaterializeDatesRequestDto
+  ) => Promise<AuthorizedApiCallOutcome<MaterializationPreviewResponseDto>>;
 
   // Online trusted-session actions
   readonly fetchAccountSessions: () => Promise<
@@ -398,6 +495,7 @@ export function AppProviders({
   const [accountProfile, setAccountProfile] = useState<LocalAccountProfile | null>(null);
   const [trips, setTrips] = useState<readonly VisibleTripView[]>([]);
   const [conflicts, setConflicts] = useState<readonly SyncConflictRecord[]>([]);
+  const [localDataRevision, setLocalDataRevision] = useState<number>(0);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [lastSyncResult, setLastSyncResult] = useState<SyncCycleResult | null>(null);
@@ -484,6 +582,7 @@ export function AppProviders({
     setAccountProfile(null);
     setTrips([]);
     setConflicts([]);
+    setLocalDataRevision((prev) => prev + 1);
     setLastSyncedAt(null);
     setLastSyncResult(null);
     setProtocolState("OK");
@@ -519,6 +618,7 @@ export function AppProviders({
     }
     setTrips(visible);
     setConflicts(openConflicts);
+    setLocalDataRevision((prev) => prev + 1);
     setAccountProfile(profile);
     if (storedAuthState) {
       setAuthSyncState(storedAuthState);
@@ -1246,6 +1346,316 @@ export function AppProviders({
     [mintUuidV4, refreshLocalTrips, syncNow]
   );
 
+  const loadTripCandidateRoutes = useCallback(
+    async (tripId: string): Promise<readonly VisibleEntityOverlay[]> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        return [];
+      }
+      return active.store.listCandidateRoutesForTrip(tripId);
+    },
+    []
+  );
+
+  const loadCandidateRoute = useCallback(
+    async (routeId: string): Promise<VisibleEntityOverlay | null> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        return null;
+      }
+      return active.store.getCandidateRoute(routeId);
+    },
+    []
+  );
+
+  const loadTripPlan = useCallback(
+    async (tripId: string): Promise<VisibleEntityOverlay | null> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        return null;
+      }
+      return active.store.getTripPlanForTrip(tripId);
+    },
+    []
+  );
+
+  const loadTripBudget = useCallback(
+    async (tripId: string): Promise<VisibleEntityOverlay | null> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        return null;
+      }
+      return active.store.getTripBudgetForTrip(tripId);
+    },
+    []
+  );
+
+  const loadTripWishlist = useCallback(
+    async (tripId: string): Promise<readonly VisibleEntityOverlay[]> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        return [];
+      }
+      return active.store.listWishlistItemsForTrip(tripId);
+    },
+    []
+  );
+
+  const loadLocalPlaces = useCallback(async (): Promise<readonly VisibleEntityOverlay[]> => {
+    const active = activeStorageRef.current;
+    if (!active) {
+      return [];
+    }
+    return active.store.listPlaces();
+  }, []);
+
+  const loadPendingOperation = useCallback(
+    async (operationId: string): Promise<PendingOperationRecord | null> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        return null;
+      }
+      return active.store.getPendingOperation(operationId);
+    },
+    []
+  );
+
+  const queueR11CommandLocalFirst = useCallback(
+    async (params: {
+      readonly commandType: SyncCommandType;
+      readonly entityType?: SyncEntityType;
+      readonly entityId?: string;
+      readonly tripId?: string;
+      readonly scopeId?: string;
+      readonly baseVersion?: number | null;
+      readonly payload: Record<string, unknown>;
+      readonly skipAutoSync?: boolean;
+    }): Promise<{ readonly entityId: string; readonly operationId: string }> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        throw new Error("Encrypted account storage is not unlocked.");
+      }
+      const operationId = await mintUuidV4();
+      const entityId = params.entityId ?? (await mintUuidV4());
+      const resolvedScopeId =
+        params.scopeId ??
+        (params.tripId ? tripScopeId(params.tripId) : `account:${active.accountId}`);
+      await active.store.queueCommand({
+        operationId,
+        commandType: params.commandType,
+        entityType: params.entityType,
+        entityId,
+        scopeId: resolvedScopeId,
+        baseVersion: params.baseVersion,
+        payload: params.payload,
+        clientCreatedAtIso: new Date().toISOString(),
+        syncProtocolVersion: 2,
+      });
+      if (!params.skipAutoSync) {
+        await refreshLocalTrips();
+        if (!isOfflineRef.current) {
+          void syncNow({ trigger: "mutation" }).catch(() => undefined);
+        }
+      }
+      return { entityId, operationId };
+    },
+    [mintUuidV4, refreshLocalTrips, syncNow]
+  );
+
+  const queueCandidateRouteStructureLocalFirst = useCallback(
+    async (params: {
+      readonly routeId: string;
+      readonly command: Readonly<Record<string, unknown>>;
+      readonly decisions?: Readonly<Record<string, unknown>>;
+      readonly ruleSetVersion?: string;
+      readonly onlinePreviewToken?: string | null;
+    }): Promise<{
+      readonly operationId: string;
+      readonly evaluation: OfflineCandidateStructureResult;
+    }> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        throw new Error("Encrypted account storage is not unlocked.");
+      }
+      const operationId = await mintUuidV4();
+      const { evaluation } = await active.store.queueOfflineCandidateRouteStructureChange({
+        operationId,
+        routeId: params.routeId,
+        command: params.command,
+        decisions: params.decisions,
+        clientCreatedAtIso: new Date().toISOString(),
+        ruleSetVersion: params.ruleSetVersion,
+        onlinePreviewToken: params.onlinePreviewToken,
+      });
+      await refreshLocalTrips();
+      if (!isOfflineRef.current) {
+        void syncNow({ trigger: "mutation" }).catch(() => undefined);
+      }
+      return { operationId, evaluation };
+    },
+    [mintUuidV4, refreshLocalTrips, syncNow]
+  );
+
+  const queueTripPlanStructureLocalFirst = useCallback(
+    async (params: {
+      readonly planId: string;
+      readonly command: Readonly<Record<string, unknown>>;
+      readonly decisions?: Readonly<Record<string, unknown>>;
+      readonly ruleSetVersion?: string;
+      readonly onlinePreviewToken?: string | null;
+      readonly expectedVersions?: Readonly<Record<string, number>>;
+    }): Promise<{
+      readonly operationId: string;
+      readonly evaluation: OfflineTripPlanStructureResult;
+    }> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        throw new Error("Encrypted account storage is not unlocked.");
+      }
+      const operationId = await mintUuidV4();
+      const { evaluation } = await active.store.queueOfflineTripPlanStructureChange({
+        operationId,
+        planId: params.planId,
+        command: params.command,
+        decisions: params.decisions,
+        clientCreatedAtIso: new Date().toISOString(),
+        ruleSetVersion: params.ruleSetVersion,
+        onlinePreviewToken: params.onlinePreviewToken,
+        expectedVersions: params.expectedVersions,
+      });
+      await refreshLocalTrips();
+      if (!isOfflineRef.current) {
+        void syncNow({ trigger: "mutation" }).catch(() => undefined);
+      }
+      return { operationId, evaluation };
+    },
+    [mintUuidV4, refreshLocalTrips, syncNow]
+  );
+
+  const resolveRepreviewReapplyLocalFirst = useCallback(
+    async (params: {
+      readonly operationId: string;
+      readonly updatedCommand?: Readonly<Record<string, unknown>>;
+      readonly updatedDecisions?: Readonly<Record<string, unknown>>;
+      readonly updatedResolutions?: Readonly<Record<string, unknown>>;
+      readonly confirmHardBookingNeedsReview?: boolean;
+      readonly updatedPreviewInputHash?: string;
+      readonly updatedPreviewToken?: string | null;
+      readonly updatedRuleSetVersion?: string;
+      readonly updatedBaseVersion?: number;
+      readonly updatedExpectedVersions?: Readonly<Record<string, number>>;
+    }): Promise<void> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        throw new Error("Encrypted account storage is not unlocked.");
+      }
+      const replacementOperationId = await mintUuidV4();
+      await active.store.resolveRepreviewReapply({
+        ...params,
+        replacementOperationId,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await refreshLocalTrips();
+      if (!isOfflineRef.current) {
+        void syncNow({ trigger: "mutation" }).catch(() => undefined);
+      }
+    },
+    [mintUuidV4, refreshLocalTrips, syncNow]
+  );
+
+  const resolveRepreviewDiscardLocalFirst = useCallback(
+    async (operationId: string): Promise<void> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        throw new Error("Encrypted account storage is not unlocked.");
+      }
+      await active.store.resolveRepreviewDiscard(operationId);
+      await refreshLocalTrips();
+      if (!isOfflineRef.current) {
+        void syncNow({ trigger: "mutation" }).catch(() => undefined);
+      }
+    },
+    [refreshLocalTrips, syncNow]
+  );
+
+  const searchPlacesOnline = useCallback(
+    async (query: SearchPlacesQuery) => {
+      const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
+        apiClient.searchPlaces(query, accessToken)
+      );
+      if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      return outcome;
+    },
+    [apiClient, authSessionManager, enterLockedProtectedState]
+  );
+
+  const reverseGeocodeOnline = useCallback(
+    async (body: ReverseGeocodeRequestDto) => {
+      const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
+        apiClient.reverseGeocodePlace(body, accessToken)
+      );
+      if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      return outcome;
+    },
+    [apiClient, authSessionManager, enterLockedProtectedState]
+  );
+
+  const estimateTransitDurationOnline = useCallback(
+    async (body: RoutingEstimateRequestDto) => {
+      const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
+        apiClient.estimateTransitDuration(body, accessToken)
+      );
+      if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      return outcome;
+    },
+    [apiClient, authSessionManager, enterLockedProtectedState]
+  );
+
+  const previewCandidateRouteStructureOnline = useCallback(
+    async (tripId: string, routeId: string, command: Record<string, unknown>) => {
+      const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
+        apiClient.previewCandidateRouteStructureChange(tripId, routeId, { command }, accessToken)
+      );
+      if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      return outcome;
+    },
+    [apiClient, authSessionManager, enterLockedProtectedState]
+  );
+
+  const previewTripPlanStructureOnline = useCallback(
+    async (tripId: string, command: Record<string, unknown>) => {
+      const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
+        apiClient.previewStructureChange(tripId, { command }, accessToken)
+      );
+      if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      return outcome;
+    },
+    [apiClient, authSessionManager, enterLockedProtectedState]
+  );
+
+  const previewMaterializeTripDatesOnline = useCallback(
+    async (tripId: string, body: PreviewMaterializeDatesRequestDto) => {
+      const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
+        apiClient.previewMaterializeTripDates(tripId, body, accessToken)
+      );
+      if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      return outcome;
+    },
+    [apiClient, authSessionManager, enterLockedProtectedState]
+  );
+
   const fetchAccountSessions = useCallback(async () => {
     const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
       apiClient.listAccountSessions(accessToken)
@@ -1318,6 +1728,25 @@ export function AppProviders({
       deleteTripLocalFirst,
       resolveConflictKeepServer,
       resolveConflictKeepLocalAsNewEdit,
+      localDataRevision,
+      loadTripCandidateRoutes,
+      loadCandidateRoute,
+      loadTripPlan,
+      loadTripBudget,
+      loadTripWishlist,
+      loadLocalPlaces,
+      loadPendingOperation,
+      queueR11CommandLocalFirst,
+      queueCandidateRouteStructureLocalFirst,
+      queueTripPlanStructureLocalFirst,
+      resolveRepreviewReapplyLocalFirst,
+      resolveRepreviewDiscardLocalFirst,
+      searchPlacesOnline,
+      reverseGeocodeOnline,
+      estimateTransitDurationOnline,
+      previewCandidateRouteStructureOnline,
+      previewTripPlanStructureOnline,
+      previewMaterializeTripDatesOnline,
       fetchAccountSessions,
       revokeRemoteAccountSession,
       inspectHardwareKeystore,
@@ -1342,6 +1771,7 @@ export function AppProviders({
       accountProfile,
       trips,
       conflicts,
+      localDataRevision,
       lastSyncedAt,
       isSyncing,
       lastSyncResult,
@@ -1365,6 +1795,24 @@ export function AppProviders({
       deleteTripLocalFirst,
       resolveConflictKeepServer,
       resolveConflictKeepLocalAsNewEdit,
+      loadTripCandidateRoutes,
+      loadCandidateRoute,
+      loadTripPlan,
+      loadTripBudget,
+      loadTripWishlist,
+      loadLocalPlaces,
+      loadPendingOperation,
+      queueR11CommandLocalFirst,
+      queueCandidateRouteStructureLocalFirst,
+      queueTripPlanStructureLocalFirst,
+      resolveRepreviewReapplyLocalFirst,
+      resolveRepreviewDiscardLocalFirst,
+      searchPlacesOnline,
+      reverseGeocodeOnline,
+      estimateTransitDurationOnline,
+      previewCandidateRouteStructureOnline,
+      previewTripPlanStructureOnline,
+      previewMaterializeTripDatesOnline,
       fetchAccountSessions,
       revokeRemoteAccountSession,
       inspectHardwareKeystore,

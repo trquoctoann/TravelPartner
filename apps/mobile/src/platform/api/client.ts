@@ -10,25 +10,42 @@ import {
   ApiTransportError,
   type BootstrapAccountRequestDto,
   type BootstrapAccountResponseDto,
+  type CandidateRouteImpactPreviewResponseDto,
   type ExecuteSyncCommandRequestDto,
   isAccountProfilePayload,
   isAccountSessionListPayload,
   isBootstrapAccountPayload,
+  isCandidateRouteImpactPreviewPayload,
   isCurrentPrincipalPayload,
   isLivenessPayload,
+  isMaterializationPreviewPayload,
+  isPlaceSearchPayload,
   isReadinessPayload,
+  isReverseGeocodePayload,
   isRevokeAllSessionsPayload,
   isRevokeSessionPayload,
+  isRoutingEstimatePayload,
   isSessionStatusPayload,
+  isStructureImpactPreviewPayload,
   isSyncChangesPayload,
   isSyncCommandPayload,
   isSyncSnapshotPayload,
   isTripListPayload,
   isTripPayload,
   mapErrorResponseToApiError,
+  type MaterializationPreviewResponseDto,
+  type PlaceSearchResponseDto,
+  type PreviewCandidateRouteStructureRequestDto,
+  type PreviewMaterializeDatesRequestDto,
+  type PreviewPlanStructureRequestDto,
+  type ReverseGeocodeRequestDto,
+  type ReverseGeocodeResponseDto,
   type RevokeAllSessionsResponseDto,
   type RevokeSessionResponseDto,
+  type RoutingEstimateRequestDto,
+  type RoutingEstimateResponseDto,
   type SessionStatusResponseDto,
+  type StructureImpactPreviewResponseDto,
   type SyncChangesResponseDto,
   type SyncCommandResponseDto,
   type SyncSnapshotResponseDto,
@@ -66,6 +83,15 @@ export interface PullSyncChangesQuery {
 
 export interface GetSyncSnapshotQuery {
   readonly protocolVersion?: number;
+}
+
+export interface SearchPlacesQuery {
+  readonly q: string;
+  readonly limit?: number;
+  readonly countryBias?: string | null;
+  readonly language?: string | null;
+  readonly nearLat?: number | null;
+  readonly nearLon?: number | null;
 }
 
 export interface TravelPartnerApiClientOptions {
@@ -116,6 +142,36 @@ export interface TravelPartnerApiClient {
     query?: GetSyncSnapshotQuery,
     accessTokenOverride?: string
   ): Promise<SyncSnapshotResponseDto>;
+
+  // R1.1 Transient Online Endpoints (Search, Reverse Geocode, Routing Estimate, Phase-1 Previews)
+  searchPlaces(
+    query: SearchPlacesQuery,
+    accessTokenOverride?: string
+  ): Promise<PlaceSearchResponseDto>;
+  reverseGeocodePlace(
+    body: ReverseGeocodeRequestDto,
+    accessTokenOverride?: string
+  ): Promise<ReverseGeocodeResponseDto>;
+  estimateTransitDuration(
+    body: RoutingEstimateRequestDto,
+    accessTokenOverride?: string
+  ): Promise<RoutingEstimateResponseDto>;
+  previewCandidateRouteStructureChange(
+    tripId: string,
+    routeId: string,
+    body: PreviewCandidateRouteStructureRequestDto,
+    accessTokenOverride?: string
+  ): Promise<CandidateRouteImpactPreviewResponseDto>;
+  previewStructureChange(
+    tripId: string,
+    body: PreviewPlanStructureRequestDto,
+    accessTokenOverride?: string
+  ): Promise<StructureImpactPreviewResponseDto>;
+  previewMaterializeTripDates(
+    tripId: string,
+    body: PreviewMaterializeDatesRequestDto,
+    accessTokenOverride?: string
+  ): Promise<MaterializationPreviewResponseDto>;
 }
 
 const CORRELATION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -518,6 +574,116 @@ export function createTravelPartnerApiClient(
     return data;
   }
 
+  async function searchPlaces(
+    query: SearchPlacesQuery,
+    accessTokenOverride?: string
+  ): Promise<PlaceSearchResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.GET("/api/v1/places/search", {
+          headers,
+          params: {
+            query: {
+              q: query.q,
+              ...(query.limit !== undefined ? { limit: query.limit } : {}),
+              ...(query.countryBias !== undefined ? { country_bias: query.countryBias } : {}),
+              ...(query.language !== undefined ? { language: query.language } : {}),
+              ...(query.nearLat !== undefined ? { near_lat: query.nearLat } : {}),
+              ...(query.nearLon !== undefined ? { near_lon: query.nearLon } : {}),
+            },
+          },
+        }),
+      isPlaceSearchPayload,
+      "/api/v1/places/search"
+    );
+    return data;
+  }
+
+  async function reverseGeocodePlace(
+    body: ReverseGeocodeRequestDto,
+    accessTokenOverride?: string
+  ): Promise<ReverseGeocodeResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () => client.POST("/api/v1/places/reverse", { headers, body }),
+      isReverseGeocodePayload,
+      "/api/v1/places/reverse"
+    );
+    return data;
+  }
+
+  async function estimateTransitDuration(
+    body: RoutingEstimateRequestDto,
+    accessTokenOverride?: string
+  ): Promise<RoutingEstimateResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () => client.POST("/api/v1/routing/estimate", { headers, body }),
+      isRoutingEstimatePayload,
+      "/api/v1/routing/estimate"
+    );
+    return data;
+  }
+
+  async function previewCandidateRouteStructureChange(
+    tripId: string,
+    routeId: string,
+    body: PreviewCandidateRouteStructureRequestDto,
+    accessTokenOverride?: string
+  ): Promise<CandidateRouteImpactPreviewResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.POST("/api/v1/trips/{trip_id}/routes/{route_id}/structure/preview", {
+          headers,
+          params: { path: { trip_id: tripId, route_id: routeId } },
+          body,
+        }),
+      isCandidateRouteImpactPreviewPayload,
+      "/api/v1/trips/{trip_id}/routes/{route_id}/structure/preview"
+    );
+    return data;
+  }
+
+  async function previewStructureChange(
+    tripId: string,
+    body: PreviewPlanStructureRequestDto,
+    accessTokenOverride?: string
+  ): Promise<StructureImpactPreviewResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.POST("/api/v1/trips/{trip_id}/structure/preview", {
+          headers,
+          params: { path: { trip_id: tripId } },
+          body,
+        }),
+      isStructureImpactPreviewPayload,
+      "/api/v1/trips/{trip_id}/structure/preview"
+    );
+    return data;
+  }
+
+  async function previewMaterializeTripDates(
+    tripId: string,
+    body: PreviewMaterializeDatesRequestDto,
+    accessTokenOverride?: string
+  ): Promise<MaterializationPreviewResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.POST("/api/v1/trips/{trip_id}/dates/materialize/preview", {
+          headers,
+          params: { path: { trip_id: tripId } },
+          body,
+        }),
+      isMaterializationPreviewPayload,
+      "/api/v1/trips/{trip_id}/dates/materialize/preview"
+    );
+    return data;
+  }
+
   return {
     checkLiveness,
     checkReadiness,
@@ -536,5 +702,11 @@ export function createTravelPartnerApiClient(
     executeSyncCommand,
     pullSyncChanges,
     getSyncSnapshot,
+    searchPlaces,
+    reverseGeocodePlace,
+    estimateTransitDuration,
+    previewCandidateRouteStructureChange,
+    previewStructureChange,
+    previewMaterializeTripDates,
   };
 }

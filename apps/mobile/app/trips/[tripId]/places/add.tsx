@@ -2,22 +2,19 @@ import React from "react";
 import { useLocalSearchParams, useRouter } from "expo-router";
 
 import { ProtectedRouteGate } from "@/features/auth/components/ProtectedRouteGate";
-import { TripDetailScreen } from "@/features/trips/screens/TripDetailScreen";
+import { AddPlaceScreen } from "@/features/places/screens/AddPlaceScreen";
 
-export default function TripDetailRoute(): React.JSX.Element {
+export default function AddPlaceRoute(): React.JSX.Element {
   const router = useRouter();
   const params = useLocalSearchParams<{ tripId?: string | string[] }>();
   const tripId = Array.isArray(params.tripId) ? (params.tripId[0] ?? "") : (params.tripId ?? "");
 
   return (
     <ProtectedRouteGate>
-      <TripDetailScreen
+      <AddPlaceScreen
         tripId={tripId}
+        onSaved={() => router.back()}
         onBack={() => router.back()}
-        onDeleted={() => router.replace("/")}
-        onOpenConflict={(operationId) =>
-          router.push(`/trips/conflict/${encodeURIComponent(operationId)}`)
-        }
       />
     </ProtectedRouteGate>
   );

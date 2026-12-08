@@ -1,0 +1,466 @@
+import React, { useEffect, useState } from "react";
+import { StyleSheet, View } from "react-native";
+import { useTranslation } from "react-i18next";
+
+import { useAppRuntime } from "@/bootstrap/providers";
+import {
+  estimateHaversineOffline,
+  humanizeCode,
+  safeFormatMinor,
+  StatusChip,
+} from "@/features/r1_1/shared";
+import type { VisibleEntityOverlay } from "@/platform/sync/syncStore";
+import {
+  ActionButton,
+  AdaptiveScreenContainer,
+  ScalableText,
+  SectionCard,
+  useAdaptiveFontLayout,
+} from "@/shared/ui/fontLayout";
+import { StateBanner } from "@/shared/ui/StateBanner";
+import { colors, spacing } from "@/shared/ui/tokens";
+
+export interface TransitComparatorScreenProps {
+  readonly tripId: string;
+  readonly transitId: string;
+  readonly onSelected?: () => void;
+  readonly onBack?: () => void;
+}
+
+interface DurationEstimateView {
+  readonly distanceKm: number;
+  readonly durationMinutes: number;
+  readonly sourceType: string;
+  readonly attributionText: string;
+  readonly isFallback: boolean;
+}
+
+const DEFAULT_ESTIMATE_COORDS = {
+  originLat: 35.6812,
+  originLon: 139.7671,
+  destLat: 34.9858,
+  destLon: 135.7588,
+};
+
+function normalizeRoutingMode(
+  raw: string
+): "CAR" | "BUS" | "TRAIN" | "PLANE" | "FERRY" | "WALK" | "BIKE" {
+  const upper = raw.toUpperCase();
+  if (
+    upper === "CAR" ||
+    upper === "BUS" ||
+    upper === "TRAIN" ||
+    upper === "PLANE" ||
+    upper === "FERRY" ||
+    upper === "WALK" ||
+    upper === "BIKE"
+  ) {
+    return upper;
+  }
+  return "TRAIN";
+}
+
+export function TransitComparatorScreen({
+  tripId,
+  transitId,
+  onSelected,
+  onBack,
+}: TransitComparatorScreenProps): React.JSX.Element {
+  const { t } = useTranslation();
+  const metrics = useAdaptiveFontLayout();
+  const {
+    sessionPhase,
+    trips,
+    isOffline,
+    localDataRevision,
+    loadTripPlan,
+    queueR11CommandLocalFirst,
+    estimateTransitDurationOnline,
+  } = useAppRuntime();
+
+  const trip = trips.find((item) => item.id === tripId) ?? null;
+  const tripCurrency = trip?.baseCurrency ?? "USD";
+
+  const [plan, setPlan] = useState<VisibleEntityOverlay | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [estimatingOptionId, setEstimatingOptionId] = useState<string | null>(null);
+  const [estimatesByOption, setEstimatesByOption] = useState<
+    Record<string, DurationEstimateView>
+  >({});
+  const [selectingOptionId, setSelectingOptionId] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (sessionPhase === "CHECKING") {
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    void loadTripPlan(tripId)
+      .then((loaded) => {
+        if (!cancelled) {
+          setPlan(loaded);
+          setLoading(false);
+        }
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) {
+          setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadTripPlan, localDataRevision, sessionPhase, t, tripId]);
+
+  if (loading) {
+    return (
+      <AdaptiveScreenContainer testID="transit-comparator-loading-screen">
+        <SectionCard>
+          <ScalableText style={[styles.metaText, { fontSize: metrics.bodyFontSize }]}>
+            {t("common.loading")}
+          </ScalableText>
+        </SectionCard>
+      </AdaptiveScreenContainer>
+    );
+  }
+
+  const rawTransits = (
+    plan && Array.isArray(plan.data.inter_leg_transits) ? plan.data.inter_leg_transits : []
+  ) as Record<string, unknown>[];
+  const transit =
+    rawTransits.find(
+      (item) => String(item.transit_id ?? item.transit_key ?? "") === transitId
+    ) ?? null;
+
+  if (!plan || !transit) {
+    return (
+      <AdaptiveScreenContainer testID="transit-comparator-not-found-screen">
+        <StateBanner
+          testID="transit-not-found-banner"
+          tone="warning"
+          title={t("plan.transitNotFoundTitle")}
+          message={t("plan.transitNotFoundBody")}
+          actionLabel={onBack ? t("common.back") : undefined}
+          onAction={onBack}
+        />
+      </AdaptiveScreenContainer>
+    );
+  }
+
+  const options = (Array.isArray(transit.options) ? transit.options : []) as Record<
+    string,
+    unknown
+  >[];
+  const selectedOptionId =
+    typeof transit.selected_option_id === "string" ? transit.selected_option_id : null;
+
+  const handleEstimateOption = async (opt: Record<string, unknown>): Promise<void> => {
+    const optId = String(opt.option_id ?? "");
+    const mode = normalizeRoutingMode(String(opt.mode ?? "TRAIN"));
+    setErrorMessage(null);
+    setEstimatingOptionId(optId);
+    try {
+      if (!isOffline) {
+        const outcome = await estimateTransitDurationOnline({
+          origin_latitude: DEFAULT_ESTIMATE_COORDS.originLat,
+          origin_longitude: DEFAULT_ESTIMATE_COORDS.originLon,
+          destination_latitude: DEFAULT_ESTIMATE_COORDS.destLat,
+          destination_longitude: DEFAULT_ESTIMATE_COORDS.destLon,
+          mode,
+          allow_offline_fallback: true,
+        });
+        if (outcome.ok) {
+          setEstimatesByOption((prev) => ({
+            ...prev,
+            [optId]: {
+              distanceKm: outcome.data.estimate.distance_km,
+              durationMinutes: outcome.data.estimate.duration_minutes,
+              sourceType: outcome.data.estimate.source_type,
+              attributionText: outcome.data.estimate.attribution_text,
+              isFallback: outcome.data.estimate.is_fallback,
+            },
+          }));
+          return;
+        }
+      }
+      // Graceful offline or provider-degraded fallback
+      const fallback = estimateHaversineOffline({
+        ...DEFAULT_ESTIMATE_COORDS,
+        mode,
+      });
+      setEstimatesByOption((prev) => ({
+        ...prev,
+        [optId]: {
+          distanceKm: fallback.distanceKm,
+          durationMinutes: fallback.durationMinutes,
+          sourceType: fallback.sourceType,
+          attributionText: fallback.attributionText,
+          isFallback: true,
+        },
+      }));
+    } catch {
+      const fallback = estimateHaversineOffline({
+        ...DEFAULT_ESTIMATE_COORDS,
+        mode,
+      });
+      setEstimatesByOption((prev) => ({
+        ...prev,
+        [optId]: {
+          distanceKm: fallback.distanceKm,
+          durationMinutes: fallback.durationMinutes,
+          sourceType: fallback.sourceType,
+          attributionText: fallback.attributionText,
+          isFallback: true,
+        },
+      }));
+    } finally {
+      setEstimatingOptionId(null);
+    }
+  };
+
+  const handleSelectOption = async (opt: Record<string, unknown>): Promise<void> => {
+    const optId = String(opt.option_id ?? "");
+    setErrorMessage(null);
+    setSelectingOptionId(optId);
+    try {
+      const estimate = estimatesByOption[optId];
+      const segments = (Array.isArray(opt.segments) ? opt.segments : []) as Record<
+        string,
+        unknown
+      >[];
+      const segDuration = segments.reduce(
+        (sum, seg) =>
+          sum + (typeof seg.duration_minutes === "number" ? seg.duration_minutes : 0),
+        0
+      );
+      const buffer =
+        typeof opt.door_to_door_buffer_minutes === "number" ? opt.door_to_door_buffer_minutes : 0;
+
+      await queueR11CommandLocalFirst({
+        commandType: "plan.transit.select_option",
+        entityType: "trip_plan",
+        entityId: plan.id,
+        tripId,
+        payload: {
+          transit_id: transitId,
+          selected_option_id: optId,
+          options,
+          estimated_minor: opt.estimated_minor ?? null,
+          estimated_duration_minutes: estimate
+            ? estimate.durationMinutes + buffer
+            : segDuration + buffer,
+        },
+      });
+      onSelected?.();
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
+    } finally {
+      setSelectingOptionId(null);
+    }
+  };
+
+  const anyFallback = Object.values(estimatesByOption).some((e) => e.isFallback);
+
+  return (
+    <AdaptiveScreenContainer testID="transit-comparator-screen">
+      <View style={styles.headerBlock}>
+        <ScalableText style={[styles.heading, { fontSize: metrics.headingFontSize }]}>
+          {t("plan.transitHeading")}
+        </ScalableText>
+        <ScalableText softBreak style={[styles.subtitle, { fontSize: metrics.subheadingFontSize }]}>
+          {`${String(transit.from_leg_id ?? "")} -> ${String(transit.to_leg_id ?? "")} · ${t("plan.transitSubtitle")}`}
+        </ScalableText>
+        {isOffline ? (
+          <View style={styles.chipRow}>
+            <StatusChip tone="warning" label={t("explore.offlineBadge")} />
+          </View>
+        ) : null}
+      </View>
+
+      {anyFallback ? (
+        <StateBanner
+          testID="transit-offline-fallback-banner"
+          tone="warning"
+          title={t("plan.transitOfflineFallbackTitle")}
+          message={t("plan.transitOfflineFallbackBody")}
+        />
+      ) : null}
+
+      {errorMessage ? (
+        <StateBanner
+          testID="transit-error-banner"
+          tone="error"
+          title={t("shell.errorTitle")}
+          message={errorMessage}
+        />
+      ) : null}
+
+      {options.map((opt, idx) => {
+        const optId = String(opt.option_id ?? `opt-${idx + 1}`);
+        const isSelected = selectedOptionId === optId;
+        const segments = (Array.isArray(opt.segments) ? opt.segments : []) as Record<
+          string,
+          unknown
+        >[];
+        const segDuration = segments.reduce(
+          (sum, seg) =>
+            sum + (typeof seg.duration_minutes === "number" ? seg.duration_minutes : 0),
+          0
+        );
+        const buffer =
+          typeof opt.door_to_door_buffer_minutes === "number"
+            ? opt.door_to_door_buffer_minutes
+            : 0;
+        const liveEstimate = estimatesByOption[optId];
+        const displayedDuration = liveEstimate
+          ? liveEstimate.durationMinutes + buffer
+          : segDuration + buffer;
+        const waypoints = segments.flatMap((seg) =>
+          Array.isArray(seg.waypoints) ? (seg.waypoints as Record<string, unknown>[]) : []
+        );
+
+        return (
+          <SectionCard
+            key={optId}
+            title={String(opt.label ?? `Option ${idx + 1}`)}
+            testID={`transit-option-card-${optId}`}
+          >
+            <View style={styles.chipRow}>
+              <StatusChip tone="info" label={String(opt.mode ?? "TRAIN")} />
+              {isSelected ? (
+                <StatusChip
+                  testID={`transit-selected-badge-${optId}`}
+                  tone="success"
+                  label={t("plan.transitSelectedBadge")}
+                />
+              ) : null}
+              {liveEstimate ? (
+                <StatusChip
+                  testID={`transit-source-chip-${optId}`}
+                  tone={liveEstimate.isFallback ? "warning" : "info"}
+                  label={humanizeCode(liveEstimate.sourceType)}
+                />
+              ) : null}
+            </View>
+
+            {/* 4 mandatory BR-04.8 comparison criteria */}
+            <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
+              {`${t("plan.transitCriteriaCost")}: ${
+                opt.included_in_main_ticket
+                  ? t("explore.transitIncludedLabel")
+                  : safeFormatMinor(opt.estimated_minor as string | null, tripCurrency)
+              }`}
+            </ScalableText>
+            <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
+              {`${t("plan.transitCriteriaDuration")}: ${displayedDuration} min${
+                liveEstimate ? ` (${liveEstimate.distanceKm} km)` : ""
+              }`}
+            </ScalableText>
+            <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
+              {`${t("plan.transitCriteriaComfort")}: ${Math.max(0, segments.length - 1)} transfer(s), ${buffer} min door-to-door buffer`}
+            </ScalableText>
+            <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
+              {`${t("plan.transitCriteriaOvernight")}: ${humanizeCode(String(opt.overnight_kind ?? "NONE"))} (${typeof opt.overnight_nights === "number" ? opt.overnight_nights : 0} night)`}
+            </ScalableText>
+
+            {waypoints.length > 0 ? (
+              <View testID={`transit-waypoints-${optId}`} style={styles.subItem}>
+                <ScalableText style={[styles.itemTitle, { fontSize: metrics.captionFontSize }]}>
+                  {t("plan.transitWaypointsLabel")}
+                </ScalableText>
+                {waypoints.map((wp, wpIdx) => (
+                  <ScalableText
+                    key={String(wp.waypoint_id ?? wpIdx)}
+                    softBreak
+                    style={[styles.metaText, { fontSize: metrics.captionFontSize }]}
+                  >
+                    {`${String(wp.city_code ?? "")} (${String(wp.country_code ?? "")}) · layover ${typeof wp.layover_minutes === "number" ? wp.layover_minutes : 0} min${wp.transit_hotel_night ? " · transit hotel" : ""}`}
+                  </ScalableText>
+                ))}
+              </View>
+            ) : null}
+
+            {liveEstimate ? (
+              <ScalableText softBreak style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
+                {liveEstimate.attributionText}
+              </ScalableText>
+            ) : null}
+
+            <View style={styles.actionsStack}>
+              <ActionButton
+                testID={`transit-estimate-button-${optId}`}
+                variant="secondary"
+                label={
+                  estimatingOptionId === optId
+                    ? t("plan.transitEstimating")
+                    : t("plan.transitEstimateButton")
+                }
+                loading={estimatingOptionId === optId}
+                onPress={() => {
+                  void handleEstimateOption(opt);
+                }}
+              />
+              <ActionButton
+                testID={`transit-select-button-${optId}`}
+                label={t("plan.transitSelectOptionButton")}
+                disabled={isSelected || selectingOptionId !== null}
+                loading={selectingOptionId === optId}
+                onPress={() => {
+                  void handleSelectOption(opt);
+                }}
+              />
+            </View>
+          </SectionCard>
+        );
+      })}
+
+      {onBack ? (
+        <ActionButton
+          testID="transit-back-button"
+          variant="secondary"
+          label={t("common.back")}
+          onPress={onBack}
+        />
+      ) : null}
+    </AdaptiveScreenContainer>
+  );
+}
+
+const styles = StyleSheet.create({
+  headerBlock: {
+    gap: 8,
+  },
+  heading: {
+    fontWeight: "700",
+    color: colors.textPrimary,
+  },
+  subtitle: {
+    color: colors.textSecondary,
+  },
+  chipRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: spacing.sm,
+  },
+  subItem: {
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    paddingTop: spacing.sm,
+    gap: spacing.xs,
+  },
+  itemTitle: {
+    fontWeight: "600",
+    color: colors.textSecondary,
+  },
+  bodyText: {
+    color: colors.textPrimary,
+  },
+  metaText: {
+    color: colors.textSecondary,
+  },
+  actionsStack: {
+    gap: spacing.sm,
+  },
+});
