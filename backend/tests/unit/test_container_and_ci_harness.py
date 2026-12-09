@@ -107,7 +107,7 @@ def test_docker_compose_preserves_postgres_default_and_hardens_app_profile() -> 
                 f"Service {name} port {port_entry!r} must bind to 127.0.0.1 only"
             )
 
-    # Strict role separation: migrator uses tp_migrator only; API and worker use tp_app only.
+    # Strict role separation: migrator uses tp_migrator, API uses tp_app, worker uses tp_worker.
     migrate_env = services["migrate"]["environment"]
     migrate_parsed = urlparse(str(migrate_env["TP_DB_MIGRATOR_URL"]))
     assert migrate_parsed.username == "tp_migrator"
@@ -115,10 +115,11 @@ def test_docker_compose_preserves_postgres_default_and_hardens_app_profile() -> 
     assert services["migrate"]["restart"] == "no"
     assert services["migrate"]["healthcheck"] == {"disable": True}
 
-    for runtime_name in ("api", "worker"):
+    expected_runtime_users = {"api": "tp_app", "worker": "tp_worker"}
+    for runtime_name, expected_user in expected_runtime_users.items():
         env = services[runtime_name]["environment"]
         runtime_parsed = urlparse(str(env["TP_DATABASE_URL"]))
-        assert runtime_parsed.username == "tp_app"
+        assert runtime_parsed.username == expected_user
         assert "TP_DB_MIGRATOR_URL" not in env
         assert str(env["TP_LOG_FILE_PATH"]) == f"/var/log/travel-partner/{runtime_name}.jsonl"
         assert "tp_app_logs:/var/log/travel-partner" in services[runtime_name]["volumes"]

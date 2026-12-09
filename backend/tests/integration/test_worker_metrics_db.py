@@ -53,6 +53,7 @@ def _sample_value(
 
 async def test_worker_metrics_queue_snapshots_staleness_and_private_http_scrape(
     app_db_url: str,
+    worker_db_url: str,
 ) -> None:
     """Verify real PostgreSQL queue gauges, future-job exclusion, staleness, and HTTP /metrics."""
     base_time = datetime(2026, 11, 17, 10, 0, 0, tzinfo=UTC)
@@ -272,7 +273,7 @@ async def test_worker_metrics_queue_snapshots_staleness_and_private_http_scrape(
         worker_settings = load_worker_settings(
             env_file=None,
             database_enabled=True,
-            database_url=app_db_url,
+            database_url=worker_db_url,
             metrics_enabled=True,
             worker_metrics_host="127.0.0.1",
             worker_batch_size=10,

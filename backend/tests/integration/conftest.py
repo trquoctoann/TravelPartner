@@ -18,6 +18,9 @@ DEFAULT_LOCAL_APP_DB_URL = (
 DEFAULT_LOCAL_MIGRATOR_DB_URL = (
     "postgresql+psycopg://tp_migrator:tp_migrator_local_dev@127.0.0.1:5432/travel_partner_test"
 )
+DEFAULT_LOCAL_WORKER_DB_URL = (
+    "postgresql+psycopg://tp_worker:tp_worker_local_dev@127.0.0.1:5432/travel_partner_test"
+)
 _ALLOWED_DRIVERS: frozenset[str] = frozenset({"postgresql+psycopg", "postgresql"})
 _LOCAL_SAFE_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -122,6 +125,16 @@ def assert_safe_test_database_url(url: str, *, allow_remote: bool = False) -> No
         )
 
 
+def assert_safe_worker_test_database_url(url: str, *, allow_remote: bool = False) -> None:
+    """Validate that a worker integration test URL targets a safe test DB as tp_worker."""
+    assert_safe_test_database_url(url, allow_remote=allow_remote)
+    parsed = make_url(url.strip())
+    if parsed.username != "tp_worker":
+        raise ValueError(
+            "Refusing to run worker integration tests without dedicated 'tp_worker' credentials."
+        )
+
+
 @pytest.fixture(scope="session")
 def app_db_url() -> str:
     assert_no_unsafe_pg_env_overrides()
@@ -138,6 +151,17 @@ def migrator_db_url() -> str:
     assert_no_unsafe_pg_env_overrides()
     url = os.environ.get("TP_TEST_MIGRATOR_URL", DEFAULT_LOCAL_MIGRATOR_DB_URL)
     assert_safe_test_database_url(
+        url,
+        allow_remote=os.environ.get("TP_ALLOW_REMOTE_TEST_DB") == "1",
+    )
+    return url
+
+
+@pytest.fixture(scope="session")
+def worker_db_url() -> str:
+    assert_no_unsafe_pg_env_overrides()
+    url = os.environ.get("TP_TEST_WORKER_URL", DEFAULT_LOCAL_WORKER_DB_URL)
+    assert_safe_worker_test_database_url(
         url,
         allow_remote=os.environ.get("TP_ALLOW_REMOTE_TEST_DB") == "1",
     )

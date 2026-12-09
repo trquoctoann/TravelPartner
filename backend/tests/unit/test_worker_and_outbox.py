@@ -93,7 +93,7 @@ async def test_worker_module_import_is_pure_and_lifespan_requires_database() -> 
     settings = load_worker_settings(
         env_file=None,
         database_enabled=False,
-        database_url="postgresql+psycopg://tp_app:super_secret@127.0.0.1:5432/travel_partner_test",
+        database_url="postgresql+psycopg://tp_worker:super_secret@127.0.0.1:5432/travel_partner_test",
     )
     summary = settings.redacted_summary()
     assert "super_secret" not in str(summary)

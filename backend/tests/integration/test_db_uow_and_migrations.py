@@ -134,6 +134,7 @@ async def test_alembic_migration_from_clean_state_and_readonly_version_table(
         "places",
         "trip_wishlist_items",
         "map_provider_cache",
+        "job_schedules",
     ):
         assert f"CREATE TABLE {r1_1_table}" in offline_up.stdout
 

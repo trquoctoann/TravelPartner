@@ -59,7 +59,7 @@ services:
       TP_HTTP_PORT: "8000"
       TP_TRUSTED_HOSTS: "localhost,127.0.0.1,host.docker.internal,api"
       TP_DATABASE_ENABLED: "true"
-      # Least-privilege runtime role only (NOSUPERUSER, NOBYPASSRLS, no DDL).
+      # Least-privilege runtime API role only (NOSUPERUSER, NOBYPASSRLS, no DDL).
       TP_DATABASE_URL: "postgresql+psycopg://tp_app:tp_app_local_dev@postgres:5432/travel_partner"
       TP_METRICS_ENABLED: "true"
       TP_LOG_FILE_PATH: /var/log/travel-partner/api.jsonl
@@ -94,8 +94,8 @@ services:
     environment:
       TP_ENVIRONMENT: local
       TP_DATABASE_ENABLED: "true"
-      # Least-privilege runtime role only (NOSUPERUSER, NOBYPASSRLS, no DDL).
-      TP_DATABASE_URL: "postgresql+psycopg://tp_app:tp_app_local_dev@postgres:5432/travel_partner"
+      # Dedicated least-privilege worker role (NOSUPERUSER, NOBYPASSRLS, zero default grants).
+      TP_DATABASE_URL: "postgresql+psycopg://tp_worker:tp_worker_local_dev@postgres:5432/travel_partner"
       TP_METRICS_ENABLED: "true"
       TP_WORKER_METRICS_HOST: "0.0.0.0"
       TP_WORKER_METRICS_PORT: "9101"

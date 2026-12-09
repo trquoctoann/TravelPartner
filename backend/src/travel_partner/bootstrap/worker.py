@@ -21,6 +21,7 @@ from travel_partner.platform.observability import (
     log_event,
 )
 from travel_partner.platform.outbox import JobHandlerRegistry, JobRunner, OutboxDispatcher
+from travel_partner.platform.worker_db import validate_worker_database_role
 
 
 def default_worker_id() -> str:
@@ -106,6 +107,14 @@ class WorkerRuntime:
             max_overflow=self._settings.db_max_overflow,
             connect_timeout_seconds=self._settings.db_connect_timeout_seconds,
         )
+        try:
+            await validate_worker_database_role(
+                db_engine,
+                expected_role=self._settings.worker_db_role,
+            )
+        except BaseException:
+            await db_engine.dispose()
+            raise
         session_factory = create_session_factory(db_engine)
         dispatcher = OutboxDispatcher(
             session_factory,

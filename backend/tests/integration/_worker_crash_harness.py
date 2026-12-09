@@ -12,6 +12,7 @@ from pathlib import Path
 from sqlalchemy import Column, Integer, MetaData, String, Table
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from tests.integration.conftest import assert_safe_worker_test_database_url
 from travel_partner.bootstrap.config import load_worker_settings
 from travel_partner.bootstrap.worker import create_worker_runtime
 from travel_partner.core.ports import JobContext
@@ -25,7 +26,11 @@ def _write_ready_marker(path: str, payload: str) -> None:
 
 
 async def _run(args: argparse.Namespace) -> None:
-    db_url = os.environ["TP_TEST_DATABASE_URL"]
+    db_url = os.environ["TP_TEST_WORKER_URL"]
+    assert_safe_worker_test_database_url(
+        db_url,
+        allow_remote=os.environ.get("TP_ALLOW_REMOTE_TEST_DB") == "1",
+    )
     settings = load_worker_settings(
         env_file=None,
         database_enabled=True,

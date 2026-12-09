@@ -28,9 +28,11 @@ _MIGRATOR_DSN = (
     "postgresql+psycopg://tp_migrator:tp_migrator_local_dev@postgres:5432/travel_partner"
 )
 _APP_DSN = "postgresql+psycopg://tp_app:tp_app_local_dev@postgres:5432/travel_partner"
+_WORKER_DSN = "postgresql+psycopg://tp_worker:tp_worker_local_dev@postgres:5432/travel_partner"
 _FORBIDDEN_LOG_SECRETS = (
     "tp_app_local_dev",
     "tp_migrator_local_dev",
+    "tp_worker_local_dev",
     _POSTGRES_SUPERUSER_PASSWORD,
 )
 _HARDENED_RUN_FLAGS: tuple[str, ...] = (
@@ -211,7 +213,27 @@ def _wait_for_postgres_roles(
             check=False,
         )
         if probe.returncode == 0 and probe.stdout.strip():
-            return
+            worker_probe = _run_docker(
+                docker_bin,
+                [
+                    "exec",
+                    "-e",
+                    "PGPASSWORD=tp_worker_local_dev",
+                    container,
+                    "psql",
+                    "-h",
+                    "127.0.0.1",
+                    "-U",
+                    "tp_worker",
+                    "-d",
+                    "travel_partner",
+                    "-tAc",
+                    "SELECT current_user",
+                ],
+                check=False,
+            )
+            if worker_probe.returncode == 0 and worker_probe.stdout.strip() == "tp_worker":
+                return
         time.sleep(1.0)
     logs = _run_docker(docker_bin, ["logs", container], check=False)
     raise RuntimeError(
@@ -634,7 +656,7 @@ def verify_container_stack(
                 "-e",
                 "TP_DATABASE_ENABLED=true",
                 "-e",
-                f"TP_DATABASE_URL={_APP_DSN}",
+                f"TP_DATABASE_URL={_WORKER_DSN}",
                 "-e",
                 "TP_METRICS_ENABLED=true",
                 "-e",

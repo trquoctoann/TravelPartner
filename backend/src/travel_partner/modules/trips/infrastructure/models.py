@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -17,6 +18,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from travel_partner.platform.models import Base
@@ -53,7 +55,18 @@ class TripModel(Base):
             "NOT (status = 'ACTIVE' AND deleted_at IS NOT NULL)",
             name="no_delete_while_active",
         ),
+        CheckConstraint(
+            "previous_status IS NULL OR previous_status IN ('COMPLETED', 'CANCELLED')",
+            name="previous_status_valid",
+        ),
         Index("ix_trips_owner_all", "owner_account_id"),
+        Index(
+            "ix_trips_lifecycle_due",
+            "status",
+            "start_at_utc",
+            "end_at_utc",
+            postgresql_where=sa.text("deleted_at IS NULL AND status IN ('PLANNING', 'ACTIVE')"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
@@ -73,6 +86,7 @@ class TripModel(Base):
         nullable=False,
         server_default=sa.text("'EXPLORING'"),
     )
+    previous_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
     title: Mapped[str] = mapped_column(String(160), nullable=False)
     destination_summary: Mapped[str] = mapped_column(String(160), nullable=False)
     notes: Mapped[str] = mapped_column(
@@ -99,6 +113,11 @@ class TripModel(Base):
     end_timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
     start_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     end_at_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    alert_settings_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=sa.text("'{}'::jsonb"),
+    )
     version: Mapped[int] = mapped_column(
         Integer,
         nullable=False,

@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import Column, Integer, MetaData, String, Table, delete, insert, select
+from sqlalchemy import Column, Integer, MetaData, String, Table, delete, insert, select, text
 
 from travel_partner.core.auth import (
     AuthorizationDecision,
@@ -684,6 +684,7 @@ def _spawn_worker_process(
 async def test_two_os_worker_processes_hard_crash_and_lease_recovery(
     app_db_url: str,
     migrator_db_url: str,
+    worker_db_url: str,
     tmp_path: Path,
 ) -> None:
     """Spawn two real worker OS processes, hard-kill Worker 1, and verify Worker 2 recovers."""
@@ -717,7 +718,9 @@ async def test_two_os_worker_processes_hard_crash_and_lease_recovery(
         for k, v in os.environ.items()
         if not k.startswith("TP_") and not k.upper().startswith("PG")
     }
-    clean_env["TP_TEST_DATABASE_URL"] = app_db_url
+    clean_env["TP_TEST_WORKER_URL"] = worker_db_url
+    if os.environ.get("TP_ALLOW_REMOTE_TEST_DB") == "1":
+        clean_env["TP_ALLOW_REMOTE_TEST_DB"] = "1"
 
     proc1: subprocess.Popen[str] | None = None
     proc2: subprocess.Popen[str] | None = None
@@ -725,6 +728,10 @@ async def test_two_os_worker_processes_hard_crash_and_lease_recovery(
     try:
         async with migrator_engine.begin() as mig_conn:
             await mig_conn.run_sync(metadata.create_all)
+            # tp_worker has zero default table grants; grant only this test effect table.
+            await mig_conn.execute(
+                text(f"GRANT SELECT, INSERT ON TABLE public.{effect_table_name} TO tp_worker")
+            )
 
         async with SqlAlchemyUnitOfWork(session_factory) as uow:
             await writer.enqueue(

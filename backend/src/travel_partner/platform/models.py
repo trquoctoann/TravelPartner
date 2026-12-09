@@ -6,6 +6,7 @@ from uuid import UUID
 
 import sqlalchemy as sa
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -127,10 +128,14 @@ class OutboxMessageModel(Base):
     __tablename__ = "outbox_messages"
     __table_args__ = (
         UniqueConstraint("dedup_key", name="uq_outbox_messages_dedup_key"),
-        CheckConstraint("status IN ('PENDING', 'DISPATCHED')", name="status_valid"),
         CheckConstraint(
-            "(status = 'PENDING' AND dispatched_at IS NULL) OR "
-            "(status = 'DISPATCHED' AND dispatched_at IS NOT NULL)",
+            "status IN ('PENDING', 'DISPATCHED', 'CANCELLED')",
+            name="status_valid",
+        ),
+        CheckConstraint(
+            "(status = 'PENDING' AND dispatched_at IS NULL AND cancelled_at IS NULL) OR "
+            "(status = 'DISPATCHED' AND dispatched_at IS NOT NULL AND cancelled_at IS NULL) OR "
+            "(status = 'CANCELLED' AND dispatched_at IS NULL AND cancelled_at IS NOT NULL)",
             name="state_invariants",
         ),
         Index(
@@ -138,6 +143,11 @@ class OutboxMessageModel(Base):
             "available_at",
             "created_at",
             postgresql_where=sa.text("status = 'PENDING'"),
+        ),
+        Index(
+            "ix_outbox_messages_aggregate",
+            "aggregate_type",
+            "aggregate_id",
         ),
     )
 
@@ -154,6 +164,7 @@ class OutboxMessageModel(Base):
     available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class JobRecordModel(Base):
@@ -163,23 +174,35 @@ class JobRecordModel(Base):
     __table_args__ = (
         UniqueConstraint("dedup_key", name="uq_job_records_dedup_key"),
         CheckConstraint(
-            "status IN ('PENDING', 'LEASED', 'SUCCEEDED', 'DEAD_LETTER')",
+            "status IN ('PENDING', 'LEASED', 'SUCCEEDED', 'DEAD_LETTER', 'CANCELLED', 'DISCARDED')",
             name="status_valid",
         ),
         CheckConstraint("attempt_count >= 0 AND max_attempts >= 1", name="attempts_valid"),
         CheckConstraint(
             "(status = 'LEASED' AND lease_token IS NOT NULL AND leased_by IS NOT NULL "
             "AND leased_at IS NOT NULL AND lease_expires_at IS NOT NULL "
-            "AND completed_at IS NULL AND dead_lettered_at IS NULL) OR "
+            "AND completed_at IS NULL AND dead_lettered_at IS NULL "
+            "AND cancelled_at IS NULL AND resolved_at IS NULL) OR "
             "(status = 'PENDING' AND lease_token IS NULL AND leased_by IS NULL "
             "AND leased_at IS NULL AND lease_expires_at IS NULL "
-            "AND completed_at IS NULL AND dead_lettered_at IS NULL) OR "
+            "AND completed_at IS NULL AND dead_lettered_at IS NULL "
+            "AND cancelled_at IS NULL AND resolved_at IS NULL) OR "
             "(status = 'SUCCEEDED' AND lease_token IS NULL AND leased_by IS NULL "
             "AND leased_at IS NULL AND lease_expires_at IS NULL "
-            "AND completed_at IS NOT NULL AND dead_lettered_at IS NULL) OR "
+            "AND completed_at IS NOT NULL AND dead_lettered_at IS NULL "
+            "AND cancelled_at IS NULL AND resolved_at IS NULL) OR "
             "(status = 'DEAD_LETTER' AND lease_token IS NULL AND leased_by IS NULL "
             "AND leased_at IS NULL AND lease_expires_at IS NULL "
-            "AND completed_at IS NULL AND dead_lettered_at IS NOT NULL)",
+            "AND completed_at IS NULL AND dead_lettered_at IS NOT NULL "
+            "AND cancelled_at IS NULL AND resolved_at IS NULL) OR "
+            "(status = 'CANCELLED' AND lease_token IS NULL AND leased_by IS NULL "
+            "AND leased_at IS NULL AND lease_expires_at IS NULL "
+            "AND completed_at IS NULL AND dead_lettered_at IS NULL "
+            "AND cancelled_at IS NOT NULL AND resolved_at IS NULL) OR "
+            "(status = 'DISCARDED' AND lease_token IS NULL AND leased_by IS NULL "
+            "AND leased_at IS NULL AND lease_expires_at IS NULL "
+            "AND completed_at IS NULL AND dead_lettered_at IS NOT NULL "
+            "AND cancelled_at IS NULL AND resolved_at IS NOT NULL)",
             name="state_invariants",
         ),
         Index(
@@ -197,6 +220,11 @@ class JobRecordModel(Base):
             "ix_job_records_dead_letter",
             "dead_lettered_at",
             postgresql_where=sa.text("status = 'DEAD_LETTER'"),
+        ),
+        Index(
+            "ix_job_records_source_outbox",
+            "source_outbox_id",
+            postgresql_where=sa.text("source_outbox_id IS NOT NULL"),
         ),
     )
 
@@ -233,4 +261,63 @@ class JobRecordModel(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     dead_lettered_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class JobScheduleModel(Base):
+    """Leader-safe periodic schedule definitions polled strictly by tp_worker."""
+
+    __tablename__ = "job_schedules"
+    __table_args__ = (
+        CheckConstraint("btrim(schedule_key) <> ''", name="schedule_key_non_blank"),
+        CheckConstraint("btrim(job_type) <> ''", name="job_type_non_blank"),
+        CheckConstraint("interval_seconds >= 1", name="interval_positive"),
+        CheckConstraint("max_attempts >= 1", name="max_attempts_positive"),
+        CheckConstraint(
+            "(lease_token IS NULL AND lease_expires_at IS NULL) OR "
+            "(lease_token IS NOT NULL AND lease_expires_at IS NOT NULL)",
+            name="lease_pair",
+        ),
+        Index(
+            "ix_job_schedules_enabled_next_run",
+            "next_run_at",
+            postgresql_where=sa.text("enabled = true"),
+        ),
+    )
+
+    schedule_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    job_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    next_run_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_token: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=sa.text("false"),
+    )
+    payload_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=sa.text("'{}'::jsonb"),
+    )
+    max_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=sa.text("5"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.text("now()"),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.text("now()"),
     )

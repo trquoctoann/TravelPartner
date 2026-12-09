@@ -121,6 +121,7 @@ jobs:
         env:
           TP_TEST_DATABASE_URL: postgresql+psycopg://tp_app:tp_app_local_dev@127.0.0.1:5432/travel_partner_test
           TP_TEST_MIGRATOR_URL: postgresql+psycopg://tp_migrator:tp_migrator_local_dev@127.0.0.1:5432/travel_partner_test
+          TP_TEST_WORKER_URL: postgresql+psycopg://tp_worker:tp_worker_local_dev@127.0.0.1:5432/travel_partner_test
         run: uv run --no-sync pytest -m integration -v
 
   backend-container-and-security:

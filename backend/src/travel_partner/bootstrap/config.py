@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
@@ -41,6 +42,9 @@ _SECRET_FIELD_NAMES: frozenset[str] = frozenset(
         "ors_api_key",
     }
 )
+_PG_ROLE_IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_FORBIDDEN_WORKER_DB_ROLES: frozenset[str] = frozenset({"tp_app", "tp_migrator", "postgres"})
+_FORBIDDEN_API_DB_ROLES: frozenset[str] = frozenset({"tp_worker", "tp_migrator", "postgres"})
 
 
 class Environment(StrEnum):
@@ -230,6 +234,21 @@ def _validate_http_url(
     if origin_only and (path not in {"", "/"} or query or fragment):
         raise ValueError(f"{field_name} entries must be origin URLs without path or query.")
     return cleaned.rstrip("/") if origin_only else cleaned
+
+
+def _extract_postgres_dsn_username(secret_dsn: SecretStr, *, field_name: str) -> str | None:
+    """Return the DSN username without exposing credentials if parsing fails."""
+    raw = secret_dsn.get_secret_value().strip()
+    parse_failed = False
+    username: str | None = None
+    try:
+        parsed = urlparse(raw)
+        username = parsed.username
+    except ValueError:
+        parse_failed = True
+    if parse_failed:
+        raise ValueError(f"{field_name} must be a valid PostgreSQL DSN.")
+    return username
 
 
 def _validate_postgres_dsn(secret_dsn: SecretStr, *, field_name: str) -> None:
@@ -620,6 +639,17 @@ class AppSettings(_RuntimeSharedSettings):
         ):
             raise ValueError("TP_ORS_API_KEY is required when TP_ROUTING_PROVIDER=ors.")
 
+        if self.database_url is not None:
+            api_db_user = _extract_postgres_dsn_username(
+                self.database_url,
+                field_name="TP_DATABASE_URL",
+            )
+            if api_db_user is not None and api_db_user in _FORBIDDEN_API_DB_ROLES:
+                raise ValueError(
+                    "TP_DATABASE_URL for API must not authenticate as tp_worker, "
+                    "tp_migrator, or postgres."
+                )
+
         return self
 
     def redacted_summary(self) -> dict[str, Any]:
@@ -666,6 +696,7 @@ class _EnvIsolatedAppSettings(AppSettings):
 class WorkerSettings(_RuntimeSharedSettings):
     """Typed configuration contract for the background worker process."""
 
+    worker_db_role: str = Field(default="tp_worker", min_length=1, max_length=63)
     worker_poll_seconds: float = Field(default=2.0, gt=0)
     worker_batch_size: int = Field(default=10, ge=1)
     worker_lease_seconds: int = Field(default=60, ge=1)
@@ -674,6 +705,13 @@ class WorkerSettings(_RuntimeSharedSettings):
     worker_backoff_max_seconds: float = Field(default=300.0, gt=0)
     worker_metrics_host: str = Field(default="127.0.0.1", min_length=1)
     worker_metrics_port: int | None = Field(default=None, ge=1, le=65535)
+
+    @field_validator("worker_db_role", mode="before")
+    @classmethod
+    def _strip_worker_db_role(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        return value
 
     @field_validator("worker_metrics_host", mode="before")
     @classmethod
@@ -691,6 +729,28 @@ class WorkerSettings(_RuntimeSharedSettings):
 
     @model_validator(mode="after")
     def _validate_worker_backoff(self) -> WorkerSettings:
+        if (
+            not _PG_ROLE_IDENTIFIER_RE.fullmatch(self.worker_db_role)
+            or self.worker_db_role in _FORBIDDEN_WORKER_DB_ROLES
+        ):
+            raise ValueError(
+                "TP_WORKER_DB_ROLE must be a dedicated worker PostgreSQL role name "
+                "(not tp_app, tp_migrator, or postgres)."
+            )
+        if self.database_url is not None:
+            worker_db_user = _extract_postgres_dsn_username(
+                self.database_url,
+                field_name="TP_DATABASE_URL",
+            )
+            if (
+                worker_db_user is None
+                or worker_db_user in _FORBIDDEN_WORKER_DB_ROLES
+                or worker_db_user != self.worker_db_role
+            ):
+                raise ValueError(
+                    "TP_DATABASE_URL for worker must authenticate as the configured dedicated "
+                    "worker role, not tp_app, tp_migrator, or postgres."
+                )
         if self.worker_backoff_max_seconds < self.worker_backoff_base_seconds:
             raise ValueError(
                 "TP_WORKER_BACKOFF_MAX_SECONDS must be greater than or equal to "
@@ -709,6 +769,7 @@ class WorkerSettings(_RuntimeSharedSettings):
             "worker_metrics_port": self.worker_metrics_port,
             "database_enabled": self.database_enabled,
             "database_url_configured": self.database_url is not None,
+            "worker_db_role": self.worker_db_role,
             "worker_poll_seconds": self.worker_poll_seconds,
             "worker_batch_size": self.worker_batch_size,
             "worker_lease_seconds": self.worker_lease_seconds,
