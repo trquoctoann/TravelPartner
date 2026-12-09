@@ -240,8 +240,19 @@ Following review of `2204b39`, all four functional defects above were fixed stri
 | Backend architecture & ops tests | `11:20:00`–`11:20:02` | `pytest tests/architecture tests/unit/test_operational_handoff.py -v` (from `backend/`) | **PASS** (**`10 passed`** in `1.52s`) |
 | Repo hygiene & diff guards | `11:20:02` | `check_repo_hygiene.py`, `git ls-files docs .local`, `git diff --check` | **PASS** (`0` issues; `docs/` & `.local/` untracked) |
 
+- **Review Follow-Up Fixes (`88d0e57`, `2026-12-09 11:45`–`11:46 +07:00`)**:
+  - Following review of `8f07b1b` / `3e50f00`, three remaining P2 issues were fixed (`88d0e57`, `8` files under `apps/mobile/`, zero backend/schema/contract changes):
+    1. **Dirty-field draft preservation (`CandidateRouteEditorScreen.tsx`)**: per-field dirty tracking with edit-sequence snapshots preserves unsaved stop, transit, day-context, boundary, and metadata edits across both sibling form saves and unrelated `localDataRevision` sync refreshes while cleanly hydrating unmodified fields.
+    2. **Transactional effective trip-state guard (`syncStore.ts`, `providers.tsx`, `StructurePreviewScreen.tsx`)**: enforces effective `EXPLORING` trip status transactionally inside `queueCommand`, `queueOfflineCandidateRouteStructureChange`, and `resolveRepreviewReapply` (honoring reconciled partial-pull states and pending `trip.return_to_exploring` transitions) and preserves submission error banners across background refreshes.
+    3. **Manual transit override parity (`syncStore.ts`, `offlineStructure.ts`)**: mirrors backend `r1_1_b3_handlers.py` `plan.transit.select_option` recalculation conditions so timing-only and non-pricing option edits preserve manual cost/duration overrides, and aligns `wireTripPlanToDomain` sorting of hashed `boundary_transits` and `day_trips` with `StoredTripPlan.to_domain()`.
+  - **Fresh Verification (`88d0e57`, `2026-12-09 11:45:33`–`11:46:58 +07:00`)**:
+    - `typecheck`, `check:api-drift`, `check:expo-deps`: **PASS** (`0` errors, contracts & Expo deps up to date).
+    - `corepack pnpm --dir apps/mobile run test`: **PASS** (**`19 suites / 168 tests`** in `37.373s`, `0` `act()` warnings, adding regression coverage for both refresh triggers, UUID-await race conditions, transactional queue boundaries, and real Python `execute_r1_1_b3_sync_command` cross-language structural hash parity).
+    - `corepack pnpm --dir apps/mobile run check:bundle:android`: **PASS** (`1266` modules, `entry-8b516bb9863bcc06ad97524e671f4d7c.hbc`, `4,683,553` bytes).
+    - Backend architecture/operational tests (`10 passed` in `1.69s`), `check_repo_hygiene.py`, `git ls-files docs .local` (`<empty>`), and `git diff --check`: **PASS**.
+
 - **Remaining Gates (Pending Review & Rebuild)**:
-  - **APK Rebuild**: Prebuilt APKs in `.local/r1-1-b7-apk/` remain at `0209fee` (now drifted from `8f07b1b`) and must be cleanly rebuilt after review of this batch.
+  - **APK Rebuild**: Prebuilt APKs in `.local/r1-1-b7-apk/` remain at `0209fee` (drifted from `88d0e57`) and must be cleanly rebuilt after review of this batch.
   - **Targeted Physical Retest Scope (`PENDING_DEVICE` after review & rebuild)**:
     1. Category 1 complete unseeded mobile UI journey (Explore -> Route Editor -> Compare -> Finalize -> stacked Plan edits).
     2. Affected Category 2, 4, and 5 revision, `409 REPREVIEW_REQUIRED` conflict, and partial-pull / `410` snapshot replay paths.
