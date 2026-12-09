@@ -1520,3 +1520,206 @@ def test_500_sequence_property_invariants_for_candidate_route_and_trip_plan() ->
                 assert len(updated_plan.inter_leg_transits) == len(updated_plan.legs) - 1
                 assert_plan_invariants(updated_plan)
                 plan = updated_plan
+
+
+def test_remove_leg_and_day_trip_emit_needs_review_entries_for_standalone_hard_bookings() -> None:
+    """RemoveTripLeg and RemoveDayTrip must emit deduplicated NeedsReviewEntry rows."""
+    plan = TripPlan(
+        plan_id="plan-rm-hb",
+        plan_revision=1,
+        plan_revision_id="plan-rm-hb-rev-1",
+        trip_state="PLANNING",
+        total_days=7,
+        expected_travelers=2,
+        legs=(
+            TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", 1, 3, 2, estimated_minor=40000),
+            TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", 3, 5, 2, estimated_minor=30000),
+            TripLeg("leg-osa", "OSA", "JP", "Asia/Tokyo", 5, 7, 2, estimated_minor=30000),
+        ),
+        inter_leg_transits=(
+            InterLegTransit("tr-1", "leg-tyo", "leg-kyo", "SPECIFIED", departure_day=3),
+            InterLegTransit("tr-2", "leg-kyo", "leg-osa", "SPECIFIED", departure_day=5),
+        ),
+        day_trips=(
+            DayTripDestination(
+                day_trip_id="dt-nara",
+                base_leg_id="leg-osa",
+                city_code="NAR",
+                country_code="JP",
+                scheduled_day=6,
+                return_minute_of_day=1080,
+                place_ids=("pl-todaiji",),
+            ),
+            DayTripDestination(
+                day_trip_id="dt-kobe",
+                base_leg_id="leg-osa",
+                city_code="UKB",
+                country_code="JP",
+                scheduled_day=7,
+                return_minute_of_day=1140,
+                place_ids=("pl-harborland",),
+            ),
+        ),
+        schedule_items=(
+            ScheduleItemRecord(
+                item_id="hb-leg-osa-dinner",
+                title="Osaka Kaiseki",
+                leg_id="leg-osa",
+                day_trip_id=None,
+                day_index=6,
+                start_minute=1140,
+                end_minute=1260,
+                fixity="HARD_BOOKING",
+                status="SCHEDULED",
+                booking_id=None,
+            ),
+            ScheduleItemRecord(
+                item_id="hb-dt-nara-tea",
+                title="Nara Tea Ceremony",
+                leg_id=None,
+                day_trip_id="dt-nara",
+                day_index=6,
+                start_minute=600,
+                end_minute=720,
+                fixity="HARD_BOOKING",
+                status="SCHEDULED",
+                booking_id=None,
+            ),
+            ScheduleItemRecord(
+                item_id="hb-dt-kobe-beef",
+                title="Kobe Teppanyaki",
+                leg_id="leg-osa",
+                day_trip_id="dt-kobe",
+                day_index=7,
+                start_minute=780,
+                end_minute=900,
+                fixity="HARD_BOOKING",
+                status="SCHEDULED",
+                booking_id=None,
+            ),
+        ),
+    )
+
+    # 1. RemoveDayTrip(dt-nara): requires explicit decision & creates NeedsReviewEntry.
+    rm_dt_cmd = RemoveDayTripCommand(day_trip_id="dt-nara")
+    rm_dt_prev = preview_structure_change(plan, rm_dt_cmd, now_utc=NOW)
+    assert rm_dt_prev.affected_hard_booking_item_ids == ("hb-dt-nara-tea",)
+
+    with pytest.raises(HardBookingProtectionError) as exc_missing_dt:
+        apply_structure_change(plan, rm_dt_cmd, rm_dt_prev, now_utc=NOW)
+    assert exc_missing_dt.value.code == "HARD_BOOKING_DECISION_REQUIRED"
+
+    with pytest.raises(HardBookingProtectionError) as exc_reattach_dt:
+        apply_structure_change(
+            plan,
+            rm_dt_cmd,
+            rm_dt_prev,
+            decisions=StructureChangeDecisions(
+                hard_booking_actions=(("hb-dt-nara-tea", "REATTACH_IF_VALID"),)
+            ),
+            now_utc=NOW,
+        )
+    assert exc_reattach_dt.value.code == "HARD_BOOKING_REATTACH_INVALID"
+
+    after_rm_dt = apply_structure_change(
+        plan,
+        rm_dt_cmd,
+        rm_dt_prev,
+        decisions=StructureChangeDecisions(
+            hard_booking_actions=(("hb-dt-nara-tea", "KEEP_IN_NEEDS_REVIEW"),)
+        ),
+        now_utc=NOW,
+    )
+    dt_item_after = next(it for it in after_rm_dt.schedule_items if it.item_id == "hb-dt-nara-tea")
+    assert dt_item_after.status == "NEEDS_REVIEW"
+    dt_nr = [nr for nr in after_rm_dt.needs_review if nr.source_id == "hb-dt-nara-tea"]
+    assert dt_nr == [
+        NeedsReviewEntry(
+            entry_id="nr-hb-item-hb-dt-nara-tea",
+            source_kind="SCHEDULE_ITEM",
+            source_id="hb-dt-nara-tea",
+            reason="STRUCTURAL_ROUTE_CHANGE",
+            original_target_id="dt-nara",
+        )
+    ]
+    assert_plan_invariants(after_rm_dt)
+
+    # 2. RemoveTripLeg(leg-osa): covers direct leg item, removed orphaned day-trip item
+    #    (leg_id=None), and reassigned orphaned day-trip item (deduplicated out-of-range).
+    rm_leg_cmd = RemoveTripLegCommand(leg_id="leg-osa")
+    rm_leg_prev = preview_structure_change(plan, rm_leg_cmd, now_utc=NOW)
+    assert set(rm_leg_prev.affected_hard_booking_item_ids) == {
+        "hb-leg-osa-dinner",
+        "hb-dt-nara-tea",
+        "hb-dt-kobe-beef",
+    }
+
+    with pytest.raises(HardBookingProtectionError) as exc_missing_leg:
+        apply_structure_change(
+            plan,
+            rm_leg_cmd,
+            rm_leg_prev,
+            decisions=StructureChangeDecisions(
+                day_trip_actions=(
+                    ("dt-nara", DayTripDecision("REMOVE")),
+                    ("dt-kobe", DayTripDecision("REASSIGN_LEG", target_leg_id="leg-kyo")),
+                ),
+                transit_data_actions=(("tr-2", "KEEP_IN_NEEDS_REVIEW"),),
+                hard_booking_actions=(
+                    ("hb-leg-osa-dinner", "KEEP_IN_NEEDS_REVIEW"),
+                    ("hb-dt-kobe-beef", "KEEP_IN_NEEDS_REVIEW"),
+                ),
+            ),
+            now_utc=NOW,
+        )
+    assert exc_missing_leg.value.code == "HARD_BOOKING_DECISION_REQUIRED"
+
+    after_rm_leg = apply_structure_change(
+        plan,
+        rm_leg_cmd,
+        rm_leg_prev,
+        decisions=StructureChangeDecisions(
+            day_trip_actions=(
+                ("dt-nara", DayTripDecision("REMOVE")),
+                ("dt-kobe", DayTripDecision("REASSIGN_LEG", target_leg_id="leg-kyo")),
+            ),
+            transit_data_actions=(("tr-2", "KEEP_IN_NEEDS_REVIEW"),),
+            hard_booking_actions=(
+                ("hb-leg-osa-dinner", "KEEP_IN_NEEDS_REVIEW"),
+                ("hb-dt-nara-tea", "KEEP_IN_NEEDS_REVIEW"),
+                ("hb-dt-kobe-beef", "KEEP_IN_NEEDS_REVIEW"),
+            ),
+        ),
+        now_utc=NOW,
+    )
+    items_by_id = {it.item_id: it for it in after_rm_leg.schedule_items}
+    assert items_by_id["hb-leg-osa-dinner"].status == "NEEDS_REVIEW"
+    assert items_by_id["hb-dt-nara-tea"].status == "NEEDS_REVIEW"
+    assert items_by_id["hb-dt-kobe-beef"].status == "NEEDS_REVIEW"
+    assert items_by_id["hb-dt-kobe-beef"].leg_id == "leg-kyo"
+
+    nr_by_id = {nr.entry_id: nr for nr in after_rm_leg.needs_review}
+    # Zero duplicate entry_ids even though hb-dt-kobe-beef is also outside leg-kyo's window.
+    assert len(nr_by_id) == len(after_rm_leg.needs_review)
+    assert nr_by_id["nr-hb-item-hb-leg-osa-dinner"] == NeedsReviewEntry(
+        entry_id="nr-hb-item-hb-leg-osa-dinner",
+        source_kind="SCHEDULE_ITEM",
+        source_id="hb-leg-osa-dinner",
+        reason="STRUCTURAL_ROUTE_CHANGE",
+        original_target_id="leg-osa",
+    )
+    assert nr_by_id["nr-hb-item-hb-dt-nara-tea"] == NeedsReviewEntry(
+        entry_id="nr-hb-item-hb-dt-nara-tea",
+        source_kind="SCHEDULE_ITEM",
+        source_id="hb-dt-nara-tea",
+        reason="STRUCTURAL_ROUTE_CHANGE",
+        original_target_id="dt-nara",
+    )
+    assert nr_by_id["nr-hb-item-hb-dt-kobe-beef"] == NeedsReviewEntry(
+        entry_id="nr-hb-item-hb-dt-kobe-beef",
+        source_kind="SCHEDULE_ITEM",
+        source_id="hb-dt-kobe-beef",
+        reason="STRUCTURAL_ROUTE_CHANGE",
+        original_target_id="dt-kobe",
+    )
+    assert_plan_invariants(after_rm_leg)

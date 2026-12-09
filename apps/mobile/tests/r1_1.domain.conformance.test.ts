@@ -16,6 +16,7 @@ import {
   type ThreeViewBudgetInputTs,
   type TripPlanDto,
   addMoneyTs,
+  applyStructureChangeTs,
   canonicalizeJcs,
   computeJcsSha256,
   convertMoneyTs,
@@ -520,5 +521,207 @@ describe("R1.1-B1 Promoted Domain — Money BigInt Conformance", () => {
         expect(rep.progressAlertStatus).toBe(vec.expected!.progress_alert_status);
       }
     }
+  });
+
+  it("emits deduplicated NeedsReviewEntry for standalone HARD_BOOKING items on RemoveTripLeg and RemoveDayTrip", () => {
+    const plan: TripPlanDto = {
+      plan_id: "plan-rm-hb-ts",
+      plan_revision: 1,
+      trip_state: "PLANNING",
+      total_days: 7,
+      expected_travelers: 2,
+      legs: [
+        {
+          leg_id: "leg-tyo",
+          city_code: "TYO",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          start_day: 1,
+          end_day: 3,
+          nights: 2,
+          estimated_minor: "40000",
+        },
+        {
+          leg_id: "leg-kyo",
+          city_code: "KYO",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          start_day: 3,
+          end_day: 5,
+          nights: 2,
+          estimated_minor: "30000",
+        },
+        {
+          leg_id: "leg-osa",
+          city_code: "OSA",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          start_day: 5,
+          end_day: 7,
+          nights: 2,
+          estimated_minor: "30000",
+        },
+      ],
+      inter_leg_transits: [
+        {
+          transit_id: "tr-1",
+          from_leg_id: "leg-tyo",
+          to_leg_id: "leg-kyo",
+          status: "SPECIFIED",
+          overnight_kind: "NONE",
+          overnight_nights: 0,
+          departure_day: 3,
+        },
+        {
+          transit_id: "tr-2",
+          from_leg_id: "leg-kyo",
+          to_leg_id: "leg-osa",
+          status: "SPECIFIED",
+          overnight_kind: "NONE",
+          overnight_nights: 0,
+          departure_day: 5,
+        },
+      ],
+      day_trips: [
+        {
+          day_trip_id: "dt-nara",
+          base_leg_id: "leg-osa",
+          city_code: "NAR",
+          country_code: "JP",
+          scheduled_day: 6,
+          return_minute_of_day: 1080,
+          place_ids: ["pl-todaiji"],
+        },
+        {
+          day_trip_id: "dt-kobe",
+          base_leg_id: "leg-osa",
+          city_code: "UKB",
+          country_code: "JP",
+          scheduled_day: 7,
+          return_minute_of_day: 1140,
+          place_ids: ["pl-harborland"],
+        },
+      ],
+      schedule_items: [
+        {
+          item_id: "hb-leg-osa-dinner",
+          title: "Osaka Kaiseki",
+          leg_id: "leg-osa",
+          day_trip_id: null,
+          day_index: 6,
+          start_minute: 1140,
+          end_minute: 1260,
+          fixity: "HARD_BOOKING",
+          status: "SCHEDULED",
+          booking_id: null,
+        },
+        {
+          item_id: "hb-dt-nara-tea",
+          title: "Nara Tea Ceremony",
+          leg_id: null,
+          day_trip_id: "dt-nara",
+          day_index: 6,
+          start_minute: 600,
+          end_minute: 720,
+          fixity: "HARD_BOOKING",
+          status: "SCHEDULED",
+          booking_id: null,
+        },
+        {
+          item_id: "hb-dt-kobe-beef",
+          title: "Kobe Teppanyaki",
+          leg_id: "leg-osa",
+          day_trip_id: "dt-kobe",
+          day_index: 7,
+          start_minute: 780,
+          end_minute: 900,
+          fixity: "HARD_BOOKING",
+          status: "SCHEDULED",
+          booking_id: null,
+        },
+      ],
+    };
+
+    const nowUtc = "2026-12-08T12:00:00Z";
+
+    // 1. RemoveDayTrip(dt-nara)
+    const rmDtCmd: StructureCommandDto = { type: "RemoveDayTrip", day_trip_id: "dt-nara" };
+    const rmDtPrev = previewStructureChangeTs(plan, rmDtCmd, { now_utc: nowUtc });
+    expect(rmDtPrev.affected_hard_booking_item_ids).toEqual(["hb-dt-nara-tea"]);
+
+    expect(() => applyStructureChangeTs(plan, rmDtCmd, rmDtPrev, { now_utc: nowUtc })).toThrow(
+      RouteDomainErrorTs
+    );
+    const afterDt = applyStructureChangeTs(plan, rmDtCmd, rmDtPrev, {
+      now_utc: nowUtc,
+      decisions: { hard_booking_actions: [["hb-dt-nara-tea", "MOVE_TO_NEEDS_REVIEW"]] },
+    });
+    expect(
+      (afterDt.schedule_items ?? []).find((it) => it.item_id === "hb-dt-nara-tea")?.status
+    ).toBe("NEEDS_REVIEW");
+    expect(afterDt.needs_review).toEqual([
+      {
+        entry_id: "nr-hb-item-hb-dt-nara-tea",
+        source_kind: "SCHEDULE_ITEM",
+        source_id: "hb-dt-nara-tea",
+        reason: "STRUCTURAL_ROUTE_CHANGE",
+        original_target_id: "dt-nara",
+      },
+    ]);
+
+    // 2. RemoveTripLeg(leg-osa)
+    const rmLegCmd: StructureCommandDto = { type: "RemoveTripLeg", leg_id: "leg-osa" };
+    const rmLegPrev = previewStructureChangeTs(plan, rmLegCmd, { now_utc: nowUtc });
+    expect([...rmLegPrev.affected_hard_booking_item_ids].sort()).toEqual([
+      "hb-dt-kobe-beef",
+      "hb-dt-nara-tea",
+      "hb-leg-osa-dinner",
+    ]);
+
+    const afterLeg = applyStructureChangeTs(plan, rmLegCmd, rmLegPrev, {
+      now_utc: nowUtc,
+      decisions: {
+        day_trip_actions: [
+          ["dt-nara", { action: "REMOVE" }],
+          ["dt-kobe", { action: "REASSIGN_LEG", target_leg_id: "leg-kyo" }],
+        ],
+        transit_data_actions: [["tr-2", "KEEP_IN_NEEDS_REVIEW"]],
+        hard_booking_actions: [
+          ["hb-leg-osa-dinner", "MOVE_TO_NEEDS_REVIEW"],
+          ["hb-dt-nara-tea", "MOVE_TO_NEEDS_REVIEW"],
+          ["hb-dt-kobe-beef", "MOVE_TO_NEEDS_REVIEW"],
+        ],
+      },
+    });
+    const byId = new Map((afterLeg.schedule_items ?? []).map((it) => [it.item_id, it]));
+    expect(byId.get("hb-leg-osa-dinner")?.status).toBe("NEEDS_REVIEW");
+    expect(byId.get("hb-dt-nara-tea")?.status).toBe("NEEDS_REVIEW");
+    expect(byId.get("hb-dt-kobe-beef")?.status).toBe("NEEDS_REVIEW");
+    expect(byId.get("hb-dt-kobe-beef")?.leg_id).toBe("leg-kyo");
+
+    const nrEntries = afterLeg.needs_review ?? [];
+    const nrById = new Map(nrEntries.map((nr) => [nr.entry_id, nr]));
+    expect(nrById.size).toBe(nrEntries.length);
+    expect(nrById.get("nr-hb-item-hb-leg-osa-dinner")).toEqual({
+      entry_id: "nr-hb-item-hb-leg-osa-dinner",
+      source_kind: "SCHEDULE_ITEM",
+      source_id: "hb-leg-osa-dinner",
+      reason: "STRUCTURAL_ROUTE_CHANGE",
+      original_target_id: "leg-osa",
+    });
+    expect(nrById.get("nr-hb-item-hb-dt-nara-tea")).toEqual({
+      entry_id: "nr-hb-item-hb-dt-nara-tea",
+      source_kind: "SCHEDULE_ITEM",
+      source_id: "hb-dt-nara-tea",
+      reason: "STRUCTURAL_ROUTE_CHANGE",
+      original_target_id: "dt-nara",
+    });
+    expect(nrById.get("nr-hb-item-hb-dt-kobe-beef")).toEqual({
+      entry_id: "nr-hb-item-hb-dt-kobe-beef",
+      source_kind: "SCHEDULE_ITEM",
+      source_id: "hb-dt-kobe-beef",
+      reason: "STRUCTURAL_ROUTE_CHANGE",
+      original_target_id: "dt-kobe",
+    });
   });
 });

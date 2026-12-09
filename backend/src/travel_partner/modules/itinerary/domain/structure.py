@@ -1038,11 +1038,16 @@ def _collect_timeline_deltas(
             ):
                 shifted_day_trip_ids.add(dt.day_trip_id)
 
+    orphaned_dt_ids: set[str] = {
+        dt.day_trip_id for dt in plan.day_trips if dt.base_leg_id in removed_leg_ids
+    }
     out_of_window_hard_items: set[str] = set()
     for it in plan.schedule_items:
         if it.fixity != "HARD_BOOKING" or it.status != "SCHEDULED":
             continue
-        if it.leg_id in removed_leg_ids:
+        if it.leg_id in removed_leg_ids or (
+            it.day_trip_id is not None and it.day_trip_id in orphaned_dt_ids
+        ):
             out_of_window_hard_items.add(it.item_id)
             continue
         if it.leg_id is None or it.day_index is None:
@@ -1446,8 +1451,12 @@ def preview_structure_change(
             orphaned_day_trips = sorted(
                 dt.day_trip_id for dt in plan.day_trips if dt.base_leg_id == command.leg_id
             )
+            orphaned_dt_set = set(orphaned_day_trips)
             for item in plan.schedule_items:
-                if item.leg_id == command.leg_id and item.fixity != "HARD_BOOKING":
+                if (
+                    item.leg_id == command.leg_id
+                    or (item.day_trip_id is not None and item.day_trip_id in orphaned_dt_set)
+                ) and item.fixity != "HARD_BOOKING":
                     unscheduled_items.append(item.item_id)
 
             reusable_for_proj = _compute_reusable_broken_transits(
@@ -2104,6 +2113,13 @@ def apply_structure_change(
         )
 
     new_review = list(plan.needs_review)
+    existing_review_ids = {entry.entry_id for entry in new_review}
+
+    def _append_review(entry: NeedsReviewEntry) -> None:
+        if entry.entry_id not in existing_review_ids:
+            new_review.append(entry)
+            existing_review_ids.add(entry.entry_id)
+
     new_legs = plan.legs
     new_day_trips = list(plan.day_trips)
     new_items = list(plan.schedule_items)
@@ -2146,6 +2162,7 @@ def apply_structure_change(
         promoted_from_removed: list[TripLeg] = []
         reassigned_day_trip_targets: dict[str, str] = {}
         promoted_dt_scheduled_day: dict[str, int | None] = {}
+        removed_orphaned_dt_ids: set[str] = set()
         for dt in new_day_trips:
             if dt.base_leg_id != command.leg_id:
                 rebuilt_day_trips.append(dt)
@@ -2187,11 +2204,12 @@ def apply_structure_change(
                     )
                 )
             elif dt_decision.action == "MOVE_PLACES_TO_WISHLIST":
+                removed_orphaned_dt_ids.add(dt.day_trip_id)
                 for pid in dt.place_ids:
                     if pid not in new_wishlist:
                         new_wishlist.append(pid)
             elif dt_decision.action == "REMOVE":
-                pass
+                removed_orphaned_dt_ids.add(dt.day_trip_id)
         new_day_trips = rebuilt_day_trips
 
         if promoted_from_removed:
@@ -2232,15 +2250,35 @@ def apply_structure_change(
                 if item.fixity == "HARD_BOOKING":
                     if item.status == "SCHEDULED":
                         removed_day_trip_hard_items.append(item)
+                    _append_review(
+                        NeedsReviewEntry(
+                            entry_id=f"nr-hb-item-{item.item_id}",
+                            source_kind="SCHEDULE_ITEM",
+                            source_id=item.item_id,
+                            reason="STRUCTURAL_ROUTE_CHANGE",
+                            original_target_id=item.day_trip_id or item.leg_id or command.leg_id,
+                        )
+                    )
                     updated_items.append(replace(item, leg_id=resolved_base, status="NEEDS_REVIEW"))
                 else:
                     updated_items.append(
                         replace(item, leg_id=resolved_base, day_index=None, status="UNSCHEDULED")
                     )
-            elif item.leg_id == command.leg_id:
+            elif item.leg_id == command.leg_id or (
+                item.day_trip_id is not None and item.day_trip_id in removed_orphaned_dt_ids
+            ):
                 if item.fixity == "HARD_BOOKING":
                     if item.status == "SCHEDULED":
                         removed_day_trip_hard_items.append(item)
+                    _append_review(
+                        NeedsReviewEntry(
+                            entry_id=f"nr-hb-item-{item.item_id}",
+                            source_kind="SCHEDULE_ITEM",
+                            source_id=item.item_id,
+                            reason="STRUCTURAL_ROUTE_CHANGE",
+                            original_target_id=item.day_trip_id or item.leg_id or command.leg_id,
+                        )
+                    )
                     updated_items.append(replace(item, status="NEEDS_REVIEW"))
                 else:
                     updated_items.append(
@@ -2308,6 +2346,15 @@ def apply_structure_change(
                 if it.fixity == "HARD_BOOKING":
                     if it.status == "SCHEDULED":
                         removed_day_trip_hard_items.append(it)
+                    _append_review(
+                        NeedsReviewEntry(
+                            entry_id=f"nr-hb-item-{it.item_id}",
+                            source_kind="SCHEDULE_ITEM",
+                            source_id=it.item_id,
+                            reason="STRUCTURAL_ROUTE_CHANGE",
+                            original_target_id=it.day_trip_id or it.leg_id or command.day_trip_id,
+                        )
+                    )
                     updated_dt_items.append(replace(it, status="NEEDS_REVIEW"))
                 else:
                     updated_dt_items.append(
@@ -2545,7 +2592,7 @@ def apply_structure_change(
                     if it.status == "SCHEDULED":
                         out_of_window_hard_items.append(it)
                     reconciled_items.append(replace(it, status="NEEDS_REVIEW"))
-                    new_review.append(
+                    _append_review(
                         NeedsReviewEntry(
                             entry_id=f"nr-hb-item-{it.item_id}",
                             source_kind="SCHEDULE_ITEM",

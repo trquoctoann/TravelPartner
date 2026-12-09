@@ -529,7 +529,7 @@ async def test_r1_1_b3_postgres_e2e_structure_dst_materialization_expiry_upgrade
                         "budget_id": str(budget_id),
                     },
                 )
-                assert r_fin.status_code == 200
+                assert r_fin.status_code == 200, r_fin.text
                 plan_snap = next(
                     e["snapshot"]
                     for e in r_fin.json()["affected_entities"]
@@ -1836,5 +1836,403 @@ async def test_r1_1_b3_postgres_fixed_hb_duration_refresh_and_manual_transit_ove
                     nr["source_id"] == "hb-pg-qns-tour" and nr["resolution_status"] == "OPEN"
                     for nr in r_dt_plan["needs_review"]
                 )
+    finally:
+        await _cleanup_all_tables(migrator_db_url)
+
+
+async def test_postgres_remove_leg_and_day_trip_standalone_hard_booking_review_and_replay(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    """Real PG17: RemoveDayTrip & RemoveTripLeg persist OPEN NeedsReviewEntry & replay cleanly."""
+    assert _run_alembic(migrator_db_url, "upgrade", "head").returncode == 0
+    await _cleanup_all_tables(migrator_db_url)
+
+    now = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+    signer = PreviewTokenSigner.generate()
+
+    try:
+        with _running_ec_jwks() as (jwks_server, ec_priv):
+            settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                auth_enabled=True,
+                auth_issuer=jwks_server.issuer,
+                auth_audience=("authenticated",),
+                auth_jwks_url=jwks_server.jwks_url,
+                auth_algorithms=(AuthAlgorithm.ES256,),
+            )
+            app = create_app(settings, clock=clock, preview_token_signer=signer)
+            tok = _sign_es256(
+                ec_priv,
+                issuer=jwks_server.issuer,
+                subject="pg-rm-hb-alpha",
+                session_id="pg-rm-hb-sess-1",
+                iat=now,
+                exp=now + timedelta(hours=2),
+            )
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                await _bootstrap_user(
+                    client,
+                    token=tok,
+                    device_id="dev-rm-hb-alpha",
+                    display_name="Alpha",
+                    preferred_currency="JPY",
+                )
+                headers = {"Authorization": f"Bearer {tok}"}
+
+                trip_id = uuid4()
+                route_id = uuid4()
+                plan_id = uuid4()
+                budget_id = uuid4()
+
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-rmhb-trip",
+                        command_type="trip.create",
+                        entity_id=trip_id,
+                        now=clock.now(),
+                        payload={
+                            "title": "Japan Remove HB Test",
+                            "destination_summary": "TYO - KYO - OSA",
+                            "base_currency": "JPY",
+                            "expected_travelers": 2,
+                        },
+                    )
+                ).status_code == 201
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-rmhb-route",
+                        command_type="route.create",
+                        entity_id=route_id,
+                        now=clock.now(),
+                        payload={
+                            "trip_id": str(trip_id),
+                            "title": "TYO-KYO-OSA",
+                            "total_days": 7,
+                            "expected_travelers": 2,
+                            "start_boundary": {
+                                "location_code": "SGN",
+                                "country_code": "VN",
+                                "timezone": "Asia/Ho_Chi_Minh",
+                            },
+                            "end_boundary": {
+                                "location_code": "SGN",
+                                "country_code": "VN",
+                                "timezone": "Asia/Ho_Chi_Minh",
+                            },
+                            "day_budget_contexts": [
+                                [1, "s-tyo"],
+                                [2, "s-tyo"],
+                                [3, "s-kyo"],
+                                [4, "s-kyo"],
+                                [5, "s-osa"],
+                                [6, "s-osa"],
+                                [7, "s-osa"],
+                            ],
+                            "main_stops": [
+                                {
+                                    "stop_key": "s-tyo",
+                                    "city_code": "TYO",
+                                    "country_code": "JP",
+                                    "timezone": "Asia/Tokyo",
+                                    "nights": 2,
+                                    "estimated_minor": "40000",
+                                },
+                                {
+                                    "stop_key": "s-kyo",
+                                    "city_code": "KYO",
+                                    "country_code": "JP",
+                                    "timezone": "Asia/Tokyo",
+                                    "nights": 2,
+                                    "estimated_minor": "35000",
+                                },
+                                {
+                                    "stop_key": "s-osa",
+                                    "city_code": "OSA",
+                                    "country_code": "JP",
+                                    "timezone": "Asia/Tokyo",
+                                    "nights": 2,
+                                    "estimated_minor": "35000",
+                                },
+                            ],
+                            "transits": [
+                                {
+                                    "transit_key": "ct-1",
+                                    "from_stop_key": "s-tyo",
+                                    "to_stop_key": "s-kyo",
+                                    "status": "SPECIFIED",
+                                    "estimated_minor": "14000",
+                                    "estimated_duration_minutes": 135,
+                                },
+                                {
+                                    "transit_key": "ct-2",
+                                    "from_stop_key": "s-kyo",
+                                    "to_stop_key": "s-osa",
+                                    "status": "SPECIFIED",
+                                    "estimated_minor": "4000",
+                                    "estimated_duration_minutes": 45,
+                                },
+                            ],
+                            "day_trips": [
+                                {
+                                    "day_trip_key": "dt-nara",
+                                    "base_stop_key": "s-kyo",
+                                    "city_code": "NAR",
+                                    "country_code": "JP",
+                                    "estimated_minor": "5000",
+                                }
+                            ],
+                        },
+                    )
+                ).status_code == 201
+                r_fin = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-rmhb-fin",
+                    command_type="trip.finalize_route",
+                    entity_id=trip_id,
+                    base_version=1,
+                    now=clock.now(),
+                    payload={
+                        "candidate_route_id": str(route_id),
+                        "plan_id": str(plan_id),
+                        "budget_id": str(budget_id),
+                    },
+                )
+                assert r_fin.status_code == 200, r_fin.text
+                plan_snap = next(
+                    e["snapshot"]
+                    for e in r_fin.json()["affected_entities"]
+                    if e["entity_type"] == "trip_plan"
+                )
+                leg_kyo = next(
+                    lg["leg_key"] for lg in plan_snap["legs"] if lg["city_code"] == "KYO"
+                )
+                leg_osa = next(
+                    lg["leg_key"] for lg in plan_snap["legs"] if lg["city_code"] == "OSA"
+                )
+                dt_nara = plan_snap["day_trips"][0]["day_trip_key"]
+
+                # Attach standalone HARD_BOOKING items (booking_id=None) on day-trip and leg.
+                sched_items = [
+                    {
+                        "item_id": "hb-pg-nara-tea",
+                        "title": "Nara Tea Ceremony",
+                        "leg_id": leg_kyo,
+                        "day_trip_id": dt_nara,
+                        "day_index": 4,
+                        "start_minute": 600,
+                        "end_minute": 720,
+                        "fixity": "HARD_BOOKING",
+                        "status": "SCHEDULED",
+                        "booking_id": None,
+                        "participants": ["p1"],
+                    },
+                    {
+                        "item_id": "hb-pg-osa-kaiseki",
+                        "title": "Osaka Kaiseki",
+                        "leg_id": leg_osa,
+                        "day_trip_id": None,
+                        "day_index": 6,
+                        "start_minute": 1140,
+                        "end_minute": 1260,
+                        "fixity": "HARD_BOOKING",
+                        "status": "SCHEDULED",
+                        "booking_id": None,
+                        "participants": ["p1"],
+                    },
+                ]
+                mig_engine = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine.begin() as conn:
+                        await conn.execute(
+                            text(
+                                "UPDATE public.trip_plans "
+                                "SET schedule_items_json = CAST(:sched AS jsonb) "
+                                "WHERE id = :plan_id"
+                            ),
+                            {"sched": json.dumps(sched_items), "plan_id": plan_id},
+                        )
+                finally:
+                    await mig_engine.dispose()
+
+                # 1. RemoveDayTrip(dt_nara): preview surfaces standalone item; apply creates OPEN
+                #    NeedsReviewEntry and replays idempotently without duplicates.
+                rm_dt_cmd = {"type": "RemoveDayTrip", "day_trip_key": dt_nara}
+                p_rm_dt = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/structure/preview",
+                        json={"command": rm_dt_cmd},
+                        headers=headers,
+                    )
+                ).json()
+                assert p_rm_dt["affected_hard_booking_item_ids"] == ["hb-pg-nara-tea"]
+
+                r_dt_block = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-rmhb-dt-block",
+                    command_type="plan.structure.apply",
+                    entity_id=plan_id,
+                    base_version=1,
+                    now=clock.now(),
+                    payload={
+                        "command": rm_dt_cmd,
+                        "rule_set_version": p_rm_dt["rule_set_version"],
+                        "preview_input_hash": p_rm_dt["preview_input_hash"],
+                        "preview_token": p_rm_dt["preview_token"],
+                        "decisions": {},
+                    },
+                )
+                assert r_dt_block.status_code == 422
+
+                rm_dt_payload = {
+                    "command": rm_dt_cmd,
+                    "rule_set_version": p_rm_dt["rule_set_version"],
+                    "preview_input_hash": p_rm_dt["preview_input_hash"],
+                    "preview_token": p_rm_dt["preview_token"],
+                    "decisions": {
+                        "hard_booking_actions": [["hb-pg-nara-tea", "MOVE_TO_NEEDS_REVIEW"]]
+                    },
+                }
+                r_dt_ok = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-rmhb-dt-ok",
+                    command_type="plan.structure.apply",
+                    entity_id=plan_id,
+                    base_version=1,
+                    now=clock.now(),
+                    payload=rm_dt_payload,
+                )
+                assert r_dt_ok.status_code == 200
+                assert r_dt_ok.json()["replayed"] is False
+                assert r_dt_ok.json()["version"] == 2
+
+                # Idempotent replay of exact same RemoveDayTrip operation_id.
+                r_dt_replay = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-rmhb-dt-ok",
+                    command_type="plan.structure.apply",
+                    entity_id=plan_id,
+                    base_version=1,
+                    now=clock.now(),
+                    payload=rm_dt_payload,
+                )
+                assert r_dt_replay.status_code == 200
+                assert r_dt_replay.json()["replayed"] is True
+                assert r_dt_replay.json()["version"] == 2
+
+                # 2. RemoveTripLeg(leg_osa): preview surfaces standalone item; apply creates OPEN
+                #    NeedsReviewEntry and replays idempotently without duplicates.
+                rm_leg_cmd = {"type": "RemoveTripLeg", "leg_key": leg_osa}
+                p_rm_leg = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/structure/preview",
+                        json={"command": rm_leg_cmd},
+                        headers=headers,
+                    )
+                ).json()
+                assert p_rm_leg["affected_hard_booking_item_ids"] == ["hb-pg-osa-kaiseki"]
+                transit_actions = [
+                    [tk, "KEEP_IN_NEEDS_REVIEW"] for tk in p_rm_leg["broken_transits_with_data_ids"]
+                ]
+                rm_leg_payload = {
+                    "command": rm_leg_cmd,
+                    "rule_set_version": p_rm_leg["rule_set_version"],
+                    "preview_input_hash": p_rm_leg["preview_input_hash"],
+                    "preview_token": p_rm_leg["preview_token"],
+                    "decisions": {
+                        "hard_booking_actions": [["hb-pg-osa-kaiseki", "MOVE_TO_NEEDS_REVIEW"]],
+                        "transit_data_actions": transit_actions,
+                    },
+                }
+                r_leg_ok = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-rmhb-leg-ok",
+                    command_type="plan.structure.apply",
+                    entity_id=plan_id,
+                    base_version=2,
+                    now=clock.now(),
+                    payload=rm_leg_payload,
+                )
+                assert r_leg_ok.status_code == 200
+                assert r_leg_ok.json()["replayed"] is False
+                assert r_leg_ok.json()["version"] == 3
+
+                r_leg_replay = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-rmhb-leg-ok",
+                    command_type="plan.structure.apply",
+                    entity_id=plan_id,
+                    base_version=2,
+                    now=clock.now(),
+                    payload=rm_leg_payload,
+                )
+                assert r_leg_replay.status_code == 200
+                assert r_leg_replay.json()["replayed"] is True
+                assert r_leg_replay.json()["version"] == 3
+
+                # Verify persisted GET /plan, /sync/changes, and /sync/snapshot all show BOTH OPEN
+                # entries with zero duplicates.
+                plan_after = (
+                    await client.get(f"/api/v1/trips/{trip_id}/plan", headers=headers)
+                ).json()
+                assert plan_after["plan_revision"] == 3
+                nr_by_key = {nr["entry_key"]: nr for nr in plan_after["needs_review"]}
+                assert len(nr_by_key) == len(plan_after["needs_review"])
+                assert nr_by_key["nr-hb-item-hb-pg-nara-tea"]["source_kind"] == "SCHEDULE_ITEM"
+                assert nr_by_key["nr-hb-item-hb-pg-nara-tea"]["source_id"] == "hb-pg-nara-tea"
+                assert nr_by_key["nr-hb-item-hb-pg-nara-tea"]["reason"] == "STRUCTURAL_ROUTE_CHANGE"
+                assert nr_by_key["nr-hb-item-hb-pg-nara-tea"]["resolution_status"] == "OPEN"
+                assert nr_by_key["nr-hb-item-hb-pg-osa-kaiseki"]["source_kind"] == "SCHEDULE_ITEM"
+                assert nr_by_key["nr-hb-item-hb-pg-osa-kaiseki"]["source_id"] == "hb-pg-osa-kaiseki"
+                assert (
+                    nr_by_key["nr-hb-item-hb-pg-osa-kaiseki"]["reason"] == "STRUCTURAL_ROUTE_CHANGE"
+                )
+                assert nr_by_key["nr-hb-item-hb-pg-osa-kaiseki"]["resolution_status"] == "OPEN"
+
+                snap = (
+                    await client.get("/api/v1/sync/snapshot?protocol_version=2", headers=headers)
+                ).json()
+                snap_plan = next(p for p in snap["trip_plans"] if p["id"] == str(plan_id))
+                snap_nr_keys = [nr["entry_key"] for nr in snap_plan["needs_review"]]
+                assert "nr-hb-item-hb-pg-nara-tea" in snap_nr_keys
+                assert "nr-hb-item-hb-pg-osa-kaiseki" in snap_nr_keys
+                assert len(snap_nr_keys) == len(set(snap_nr_keys))
+
+                changes = (
+                    await client.get(
+                        "/api/v1/sync/changes?protocol_version=2&cursor=v2:0:0", headers=headers
+                    )
+                ).json()
+                latest_plan_change = [
+                    ch
+                    for ch in changes["changes"]
+                    if ch["entity_type"] == "trip_plan" and ch["entity_id"] == str(plan_id)
+                ][-1]
+                ch_nr_keys = [
+                    nr["entry_key"] for nr in latest_plan_change["payload"]["needs_review"]
+                ]
+                assert "nr-hb-item-hb-pg-nara-tea" in ch_nr_keys
+                assert "nr-hb-item-hb-pg-osa-kaiseki" in ch_nr_keys
     finally:
         await _cleanup_all_tables(migrator_db_url)

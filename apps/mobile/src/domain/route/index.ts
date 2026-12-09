@@ -1751,10 +1751,16 @@ function projectProposedTimelineImpact(
     }
   }
 
+  const orphanedDtIds = new Set(
+    (plan.day_trips ?? []).filter((dt) => removedLegIds.has(dt.base_leg_id)).map((dt) => dt.day_trip_id)
+  );
   const hardItems = new Set<string>();
   for (const it of plan.schedule_items ?? []) {
     if (it.fixity !== "HARD_BOOKING" || it.status !== "SCHEDULED") continue;
-    if (it.leg_id !== null && removedLegIds.has(it.leg_id)) {
+    if (
+      (it.leg_id !== null && removedLegIds.has(it.leg_id)) ||
+      (it.day_trip_id !== null && orphanedDtIds.has(it.day_trip_id))
+    ) {
       hardItems.add(it.item_id);
       continue;
     }
@@ -2148,8 +2154,13 @@ export function previewStructureChangeTs(
       orphanedDayTrips = sortedUnique(
         (plan.day_trips ?? []).filter((dt) => dt.base_leg_id === command.leg_id).map((dt) => dt.day_trip_id)
       );
+      const orphanedDtSet = new Set(orphanedDayTrips);
       for (const it of plan.schedule_items ?? []) {
-        if (it.leg_id === command.leg_id && it.fixity !== "HARD_BOOKING") {
+        if (
+          (it.leg_id === command.leg_id ||
+            (it.day_trip_id !== null && orphanedDtSet.has(it.day_trip_id))) &&
+          it.fixity !== "HARD_BOOKING"
+        ) {
           unscheduledItems.push(it.item_id);
         }
       }
@@ -3405,6 +3416,13 @@ export function applyStructureChangeTs(
 
   const pairKey = (a: string, b: string): string => `${a}\u0000${b}`;
   const reviewEntries: NeedsReviewEntryDto[] = [...(plan.needs_review ?? [])];
+  const existingReviewIds = new Set(reviewEntries.map((entry) => entry.entry_id));
+  const appendReview = (entry: NeedsReviewEntryDto): void => {
+    if (!existingReviewIds.has(entry.entry_id)) {
+      reviewEntries.push(entry);
+      existingReviewIds.add(entry.entry_id);
+    }
+  };
   const wishlistPlaceIds: string[] = [...(plan.wishlist_place_ids ?? [])];
   let newLegs: readonly TripLegDto[] = plan.legs;
   const newTotalDays = fresh.resulting_total_days;
@@ -3440,6 +3458,7 @@ export function applyStructureChangeTs(
     const promotedFromRemoved: TripLegDto[] = [];
     const reassignedDayTripTargets = new Map<string, string>();
     const promotedDtScheduledDay = new Map<string, number | null>();
+    const removedOrphanedDtIds = new Set<string>();
     for (const dt of newDayTrips) {
       if (dt.base_leg_id !== command.leg_id) {
         rebuiltDayTrips.push(dt);
@@ -3477,11 +3496,14 @@ export function applyStructureChangeTs(
           estimated_minor: dt.estimated_minor ?? null,
         });
       } else if (dtDec.action === "MOVE_PLACES_TO_WISHLIST") {
+        removedOrphanedDtIds.add(dt.day_trip_id);
         for (const pid of dt.place_ids ?? []) {
           if (!wishlistPlaceIds.includes(pid)) {
             wishlistPlaceIds.push(pid);
           }
         }
+      } else if (dtDec.action === "REMOVE") {
+        removedOrphanedDtIds.add(dt.day_trip_id);
       }
     }
     newDayTrips = rebuiltDayTrips;
@@ -3526,6 +3548,13 @@ export function applyStructureChangeTs(
           if (item.status === "SCHEDULED") {
             removedDayTripHardItems.push(item);
           }
+          appendReview({
+            entry_id: `nr-hb-item-${item.item_id}`,
+            source_kind: "SCHEDULE_ITEM",
+            source_id: item.item_id,
+            reason: "STRUCTURAL_ROUTE_CHANGE",
+            original_target_id: item.day_trip_id || item.leg_id || command.leg_id,
+          });
           updatedItems.push({ ...item, leg_id: resolvedBase, status: "NEEDS_REVIEW" });
         } else {
           updatedItems.push({
@@ -3535,11 +3564,21 @@ export function applyStructureChangeTs(
             status: "UNSCHEDULED",
           });
         }
-      } else if (item.leg_id === command.leg_id) {
+      } else if (
+        item.leg_id === command.leg_id ||
+        (item.day_trip_id !== null && removedOrphanedDtIds.has(item.day_trip_id))
+      ) {
         if (item.fixity === "HARD_BOOKING") {
           if (item.status === "SCHEDULED") {
             removedDayTripHardItems.push(item);
           }
+          appendReview({
+            entry_id: `nr-hb-item-${item.item_id}`,
+            source_kind: "SCHEDULE_ITEM",
+            source_id: item.item_id,
+            reason: "STRUCTURAL_ROUTE_CHANGE",
+            original_target_id: item.day_trip_id || item.leg_id || command.leg_id,
+          });
           updatedItems.push({ ...item, status: "NEEDS_REVIEW" });
         } else {
           updatedItems.push({
@@ -3603,6 +3642,13 @@ export function applyStructureChangeTs(
         if (it.status === "SCHEDULED") {
           removedDayTripHardItems.push(it);
         }
+        appendReview({
+          entry_id: `nr-hb-item-${it.item_id}`,
+          source_kind: "SCHEDULE_ITEM",
+          source_id: it.item_id,
+          reason: "STRUCTURAL_ROUTE_CHANGE",
+          original_target_id: it.day_trip_id || it.leg_id || command.day_trip_id,
+        });
         return { ...it, status: "NEEDS_REVIEW" as const };
       }
       return { ...it, day_trip_id: null, day_index: null, status: "UNSCHEDULED" as const };
@@ -4013,7 +4059,7 @@ export function applyStructureChangeTs(
             outOfWindowHardItems.push(it);
           }
           reconciledItems.push({ ...it, status: "NEEDS_REVIEW" });
-          reviewEntries.push({
+          appendReview({
             entry_id: `nr-hb-item-${it.item_id}`,
             source_kind: "SCHEDULE_ITEM",
             source_id: it.item_id,

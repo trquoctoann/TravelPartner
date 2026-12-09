@@ -5387,6 +5387,371 @@ describe("R1.1-B5 Sync v2 protocol, JCS parity, offline structural preview, and 
     }
   });
 
+  it("projects and converges NeedsReviewEntry for standalone HARD_BOOKING items on RemoveDayTrip and RemoveTripLeg offline apply and replay", async () => {
+    const tripId = "99999999-1111-4111-8111-111111111111";
+    const scopeId = tripScopeId(tripId);
+    const planId = "99999999-2222-4222-8222-222222222222";
+    const routeId = "99999999-3333-4333-8333-333333333333";
+
+    const initialPlanWire = makeWirePlan({
+      id: planId,
+      trip_id: tripId,
+      scope_id: scopeId,
+      plan_revision: 1,
+      plan_revision_id: `${planId}-rev-1`,
+      total_days: 7,
+      source_candidate_route_id: routeId,
+      legs: [
+        {
+          leg_key: "leg-tyo",
+          position: 0,
+          city_code: "TYO",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          start_day: 1,
+          end_day: 3,
+          nights: 2,
+          requires_lodging: true,
+          started: false,
+          estimated_minor: "40000",
+          source_stop_key: "s-tyo",
+        },
+        {
+          leg_key: "leg-kyo",
+          position: 1,
+          city_code: "KYO",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          start_day: 3,
+          end_day: 5,
+          nights: 2,
+          requires_lodging: true,
+          started: false,
+          estimated_minor: "35000",
+          source_stop_key: "s-kyo",
+        },
+        {
+          leg_key: "leg-osa",
+          position: 2,
+          city_code: "OSA",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          start_day: 5,
+          end_day: 7,
+          nights: 2,
+          requires_lodging: true,
+          started: false,
+          estimated_minor: "35000",
+          source_stop_key: "s-osa",
+        },
+      ],
+      inter_leg_transits: [
+        {
+          transit_key: "tr-1",
+          position: 0,
+          from_leg_key: "leg-tyo",
+          to_leg_key: "leg-kyo",
+          status: "SPECIFIED",
+          options: [],
+          selected_option_id: null,
+          departure_day: 3,
+          departure_minute_of_day: 600,
+          estimated_duration_minutes: 135,
+          estimated_minor: "14000",
+          overnight_kind: "NONE",
+          overnight_nights: 0,
+          started: false,
+        },
+        {
+          transit_key: "tr-2",
+          position: 1,
+          from_leg_key: "leg-kyo",
+          to_leg_key: "leg-osa",
+          status: "SPECIFIED",
+          options: [],
+          selected_option_id: null,
+          departure_day: 5,
+          departure_minute_of_day: 660,
+          estimated_duration_minutes: 45,
+          estimated_minor: "4000",
+          overnight_kind: "NONE",
+          overnight_nights: 0,
+          started: false,
+        },
+      ],
+      day_trips: [
+        {
+          day_trip_key: "dt-nara",
+          base_leg_key: "leg-kyo",
+          city_code: "NAR",
+          country_code: "JP",
+          scheduled_day: 4,
+          return_minute_of_day: 1080,
+          estimated_minor: "5000",
+          place_ids: ["pl-todaiji"],
+        },
+      ],
+      schedule_items: [
+        {
+          item_id: "hb-item-nara-tea",
+          title: "Nara Tea Ceremony",
+          leg_id: "leg-kyo",
+          day_trip_id: "dt-nara",
+          day_index: 4,
+          start_minute: 600,
+          end_minute: 720,
+          fixity: "HARD_BOOKING",
+          status: "SCHEDULED",
+          booking_id: null,
+          participants: ["p1"],
+        },
+        {
+          item_id: "hb-item-osa-kaiseki",
+          title: "Osaka Kaiseki",
+          leg_id: "leg-osa",
+          day_trip_id: null,
+          day_index: 6,
+          start_minute: 1140,
+          end_minute: 1260,
+          fixity: "HARD_BOOKING",
+          status: "SCHEDULED",
+          booking_id: null,
+          participants: ["p1"],
+        },
+      ],
+      needs_review: [],
+    });
+
+    let serverPlanWire = initialPlanWire;
+    let changeSeq = 10;
+    const processedOps = new Map<string, Record<string, unknown>>();
+    let failFirstLegAckOnce = true;
+    let replayedCount = 0;
+
+    const apiFetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { url, bodyText } = await readFetchCall(input, init);
+      const parsedBody = bodyText ? JSON.parse(bodyText) : undefined;
+
+      if (url.pathname === "/api/v1/sync/commands") {
+        const req = parsedBody as {
+          operation_id: string;
+          command_type: string;
+          entity_id: string;
+          base_version: number | null;
+          payload: {
+            command: Record<string, unknown>;
+            decisions?: Record<string, unknown>;
+          };
+        };
+        const existingResp = processedOps.get(req.operation_id);
+        if (existingResp) {
+          replayedCount += 1;
+          return jsonResponse(200, { ...existingResp, replayed: true });
+        }
+        const evalRes = evaluateOfflineTripPlanStructureChange({
+          wirePlan: serverPlanWire,
+          tripState: "PLANNING",
+          wireCommand: req.payload.command,
+          wireDecisions: req.payload.decisions,
+          nowUtcIso: "2026-12-08T10:01:00Z",
+        });
+        serverPlanWire = evalRes.optimisticWirePlan;
+        const rev = Number(serverPlanWire.plan_revision);
+        changeSeq += 1;
+        const respBody = {
+          operation_id: req.operation_id,
+          replayed: false,
+          entity_type: "trip_plan",
+          entity_id: planId,
+          scope_id: scopeId,
+          version: rev,
+          change_seq: changeSeq,
+          server_trip: makeTripDto({ id: tripId, version: 1, status: "PLANNING" }),
+          affected_entities: [
+            {
+              entity_type: "trip_plan",
+              entity_id: planId,
+              scope_id: scopeId,
+              committed_version: rev,
+              change_seq: changeSeq,
+              deleted_at: null,
+              snapshot: serverPlanWire,
+            },
+          ],
+          applied_at: "2026-12-08T12:01:00Z",
+        } satisfies SyncCommandResponseDto;
+        processedOps.set(req.operation_id, respBody);
+
+        // Simulate dropped response on the second command so SyncCoordinator replays it.
+        if (req.operation_id === "op-rm-leg-osa" && failFirstLegAckOnce) {
+          failFirstLegAckOnce = false;
+          return jsonResponse(503, { code: "TEMPORARY_UNAVAILABLE", message: "Lost ACK" });
+        }
+        return jsonResponse(200, respBody);
+      }
+
+      if (url.pathname === "/api/v1/sync/changes") {
+        const cur = url.searchParams.get("cursor") ?? "v2:100:10";
+        const lastSeq = Number(cur.split(":").pop() ?? "10");
+        if (lastSeq < changeSeq && replayedCount >= 1) {
+          return jsonResponse(200, {
+            protocol_version: 2,
+            entitlement_events: [],
+            next_control_cursor: ZERO_CURSOR,
+            changes: [
+              {
+                change_seq: changeSeq,
+                cursor: `v2:100:${changeSeq}`,
+                scope_id: scopeId,
+                entity_type: "trip_plan",
+                entity_id: planId,
+                change_type: "UPSERT",
+                entity_version: Number(serverPlanWire.plan_revision),
+                origin_operation_id: "op-rm-leg-osa",
+                payload: serverPlanWire,
+                occurred_at: "2026-12-08T12:01:00Z",
+              },
+            ],
+            next_cursor: `v2:100:${changeSeq}`,
+            has_more: false,
+            server_time: "2026-12-08T12:01:01Z",
+          } satisfies SyncChangesResponseDto);
+        }
+        return jsonResponse(200, {
+          protocol_version: 2,
+          entitlement_events: [],
+          next_control_cursor: ZERO_CURSOR,
+          changes: [],
+          next_cursor: cur,
+          has_more: false,
+          server_time: "2026-12-08T12:01:02Z",
+        } satisfies SyncChangesResponseDto);
+      }
+
+      throw new Error(`Unexpected path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    const h = await createB5Harness({ apiFetch });
+    try {
+      await h.store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:100:10",
+        hasMore: false,
+        changes: [
+          {
+            change_seq: 9,
+            cursor: "v2:100:9",
+            scope_id: scopeId,
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: 1,
+            origin_operation_id: "seed-rmhb-trip",
+            payload: makeTripDto({ id: tripId, version: 1, status: "PLANNING" }),
+            occurred_at: "2026-12-08T12:00:00Z",
+          },
+          {
+            change_seq: 10,
+            cursor: "v2:100:10",
+            scope_id: scopeId,
+            entity_type: "trip_plan",
+            entity_id: planId,
+            change_type: "UPSERT",
+            entity_version: 1,
+            origin_operation_id: "seed-rmhb-plan",
+            payload: initialPlanWire,
+            occurred_at: "2026-12-08T12:00:00Z",
+          },
+        ],
+      });
+
+      // 1. Offline RemoveDayTrip(dt-nara) immediately exposes OPEN NeedsReviewEntry in SQLite.
+      const qDt = await h.store.queueOfflineTripPlanStructureChange({
+        operationId: "op-rm-dt-nara",
+        planId,
+        command: { type: "RemoveDayTrip", day_trip_key: "dt-nara" },
+        decisions: { hard_booking_actions: [["hb-item-nara-tea", "MOVE_TO_NEEDS_REVIEW"]] },
+        clientCreatedAtIso: "2026-12-08T12:00:10Z",
+      });
+      expect(qDt.operation.baseVersion).toBe(1);
+      const offlineAfterDt = (await h.store.getTripPlanForTrip(tripId))!.data;
+      const nrAfterDt = offlineAfterDt.needs_review as Array<Record<string, unknown>>;
+      expect(nrAfterDt).toEqual([
+        expect.objectContaining({
+          entry_key: "nr-hb-item-hb-item-nara-tea",
+          source_kind: "SCHEDULE_ITEM",
+          source_id: "hb-item-nara-tea",
+          reason: "STRUCTURAL_ROUTE_CHANGE",
+          resolution_status: "OPEN",
+        }),
+      ]);
+
+      // 2. Offline RemoveTripLeg(leg-osa) stacks cleanly onto rev 2 and exposes both OPEN entries.
+      const qLeg = await h.store.queueOfflineTripPlanStructureChange({
+        operationId: "op-rm-leg-osa",
+        planId,
+        command: { type: "RemoveTripLeg", leg_key: "leg-osa" },
+        decisions: {
+          hard_booking_actions: [["hb-item-osa-kaiseki", "MOVE_TO_NEEDS_REVIEW"]],
+          transit_data_actions: [["tr-2", "KEEP_IN_NEEDS_REVIEW"]],
+        },
+        clientCreatedAtIso: "2026-12-08T12:00:20Z",
+      });
+      expect(qLeg.operation.baseVersion).toBe(2);
+      const offlineAfterLeg = (await h.store.getTripPlanForTrip(tripId))!.data;
+      const nrOfflineKeys = (offlineAfterLeg.needs_review as Array<Record<string, unknown>>).map(
+        (nr) => String(nr.entry_key)
+      );
+      expect(nrOfflineKeys).toEqual(
+        expect.arrayContaining(["nr-hb-item-hb-item-nara-tea", "nr-hb-item-hb-item-osa-kaiseki"])
+      );
+      expect(nrOfflineKeys.length).toBe(new Set(nrOfflineKeys).size);
+
+      // 3. First sync hits simulated lost ACK on op-rm-leg-osa; second sync replays op-rm-leg-osa
+      //    (replayed=true) after backoff elapses and converges cleanly with zero duplicates.
+      let nowMs = Date.parse("2026-12-08T10:01:00Z");
+      const replayCoord = new SyncCoordinator({
+        apiClient: h.apiClient,
+        authSessionManager: h.authSessionManager,
+        store: h.store,
+        deviceId: "device-rm-hb",
+        nowMs: () => nowMs,
+        jitterRandom: () => 0.5,
+      });
+      const firstSync = await replayCoord.syncOnce();
+      expect(firstSync.status).toBe("OFFLINE");
+      expect(firstSync.pushedCount).toBe(1);
+      expect((await h.store.listAllPendingOperations()).length).toBe(1);
+      nowMs += 60_000;
+      const secondSync = await replayCoord.syncOnce();
+      expect(secondSync.status).toBe("OK");
+      expect(secondSync.replayedCount).toBe(1);
+      expect(replayedCount).toBe(1);
+      expect((await h.store.listAllPendingOperations()).length).toBe(0);
+
+      const finalPlan = (await h.store.getTripPlanForTrip(tripId))!.data;
+      expect(finalPlan.plan_revision).toBe(3);
+      const finalNr = finalPlan.needs_review as Array<Record<string, unknown>>;
+      const finalNrByKey = new Map(finalNr.map((nr) => [String(nr.entry_key), nr]));
+      expect(finalNrByKey.size).toBe(finalNr.length);
+      expect(finalNrByKey.get("nr-hb-item-hb-item-nara-tea")).toMatchObject({
+        source_kind: "SCHEDULE_ITEM",
+        source_id: "hb-item-nara-tea",
+        reason: "STRUCTURAL_ROUTE_CHANGE",
+        resolution_status: "OPEN",
+      });
+      expect(finalNrByKey.get("nr-hb-item-hb-item-osa-kaiseki")).toMatchObject({
+        source_kind: "SCHEDULE_ITEM",
+        source_id: "hb-item-osa-kaiseki",
+        reason: "STRUCTURAL_ROUTE_CHANGE",
+        resolution_status: "OPEN",
+      });
+    } finally {
+      await h.cleanup();
+    }
+  });
+
   it("enforces zero node:* built-in imports and zero Buffer usages across apps/mobile/src (Hermes-safe)", () => {
     const srcRoot = path.resolve(__dirname, "../src");
     const violations: string[] = [];
