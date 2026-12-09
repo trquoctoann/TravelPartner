@@ -4,9 +4,9 @@
 | --- | --- |
 | Scope | Reproducible continuation procedure for the deferred device-dependent portion of **`R1.1-B7`** (`B7-B`), governed by [R1.1 Explore & Plan Implementation Plan](r1-1-explore-and-plan-implementation-plan.md) and tracked in [R1.1 Verification Evidence](r1-1-explore-and-plan-evidence.md) |
 | Target Android Application | Production `com.travelpartner.mobile` (`arm64-v8a`, SQLCipher `4.6.0`, KeyMint/TEE `TravelPartnerCryptoModule`, `FLAG_SECURE`, `allowBackup="false"`, list-first `ADR-008` `v1.2` without MapLibre) |
-| Recorded APK Build Commit | **`00c8dd4d09c85924a883c81c2caf80dff5f20fc1`** (zero diff in `apps/mobile/app/`, `apps/mobile/src/`, `apps/mobile/plugins/`, `apps/mobile/app.json`, `apps/mobile/package.json`, `backend/src/`, or `contracts/` vs locally accepted `R1.1-B6` `a74e39f`) |
-| Recorded Standalone-Offline APK | `.local/r1-1-b7-apk/app-debug-standalone-offline.apk` (`59,084,594` bytes, SHA-256 `f7666bd4b17057fcb020e9d99ee512763c1460d1aec189be1feaf32649da5c99`) |
-| Recorded Standard Dev APK | `.local/r1-1-b7-apk/app-debug.apk` (`56,969,291` bytes, SHA-256 `a7ab31a29cd57ffc359c9594e74f5a2aa838970de4e8b3077be4c512ab2d6eb4`) |
+| Recorded APK Build Commit | **`0209fee197e8acb66297bc19c8ad21710811e36c`** (rebuilt cleanly after `11e6c35` standalone `HARD_BOOKING` removal `NeedsReviewEntry` fix in Python & TypeScript and `0209fee` fixture-helper API-to-DB binding guard; supersedes historical `00c8dd4`) |
+| Recorded Standalone-Offline APK | `.local/r1-1-b7-apk/app-debug-standalone-offline.apk` (`59,084,962` bytes, SHA-256 `98cb3314ad73c48b317ecc85021759630fbb31086f0a2fbed8d486521cce3024`) |
+| Recorded Standard Dev APK | `.local/r1-1-b7-apk/app-debug.apk` (`56,969,291` bytes, SHA-256 `c896f9fb119ba82714a725a94e017a6384d0b3b8655df0e53ecd18519d39dd94`) |
 | Backend Schema Target | Alembic revision **`20261209_0007`** on isolated **`travel_partner_test`** (never touch `travel_partner` dev DB or any production DB) |
 | Current Physical Verification State | **`PENDING_DEVICE`** — do **not** mark any category passed without executing it on real Android hardware |
 
@@ -21,7 +21,7 @@
 
 ## 1. Mandatory Pre-Test Build Provenance & Build-Drift Detection Gate
 
-Before touching the device, confirm whether `HEAD` or mobile/contract source files have drifted from the recorded `B7-A` APK build commit **`00c8dd4`**.
+Before touching the device, confirm whether `HEAD` or mobile/contract source files have drifted from the recorded APK build commit **`0209fee`**.
 
 ```powershell
 Set-Location D:\Project\TravelPartner
@@ -31,26 +31,26 @@ $CURRENT_HEAD = git rev-parse HEAD
 Write-Output "CURRENT_HEAD: $CURRENT_HEAD"
 git status --short --untracked-files=no
 
-# 2. Detect ANY code/config/contract drift since the recorded APK build commit 00c8dd4
-$DRIFT = git diff --name-only 00c8dd4..HEAD -- `
+# 2. Detect ANY code/config/contract drift since the recorded APK build commit 0209fee
+$DRIFT = git diff --name-only 0209fee..HEAD -- `
   apps/mobile/app apps/mobile/src apps/mobile/plugins `
   apps/mobile/app.json apps/mobile/package.json apps/mobile/pnpm-lock.yaml `
   contracts/generated contracts/conformance
 if ($DRIFT) {
-  Write-Warning "BUILD DRIFT DETECTED in mobile/contract paths since 00c8dd4:"
+  Write-Warning "BUILD DRIFT DETECTED in mobile/contract paths since 0209fee:"
   $DRIFT
   Write-Warning "You MUST rebuild both APKs cleanly before starting B7-B!"
 } else {
-  Write-Output "Zero mobile/contract drift since 00c8dd4; prebuilt APKs may be verified by SHA-256."
+  Write-Output "Zero mobile/contract drift since 0209fee; prebuilt APKs may be verified by SHA-256."
 }
 
-# 3. Verify host APK SHA-256 against recorded B7-A build-summary JSONs
+# 3. Verify host APK SHA-256 against recorded build-summary JSONs
 Get-FileHash .local\r1-1-b7-apk\app-debug-standalone-offline.apk -Algorithm SHA256
 Get-FileHash .local\r1-1-b7-apk\app-debug.apk -Algorithm SHA256
 ```
 
 **Drift Rule**:
-- If `$DRIFT` is non-empty, `git status --short --untracked-files=no` is non-empty, OR host SHA-256 differs from `f7666bd4b17057fcb020e9d99ee512763c1460d1aec189be1feaf32649da5c99`, **rebuild cleanly** before physical testing and record the new commit SHA and APK SHA-256 in [r1-1-explore-and-plan-evidence.md](r1-1-explore-and-plan-evidence.md):
+- If `$DRIFT` is non-empty, `git status --short --untracked-files=no` is non-empty, OR host SHA-256 differs from `98cb3314ad73c48b317ecc85021759630fbb31086f0a2fbed8d486521cce3024`, **rebuild cleanly** before physical testing and record the new commit SHA and APK SHA-256 in [r1-1-explore-and-plan-evidence.md](r1-1-explore-and-plan-evidence.md):
   ```powershell
   node apps/mobile/scripts/build-r1-android-apk.mjs --abi=arm64-v8a --output-dir=.local/r1-1-b7-apk
   node apps/mobile/scripts/build-r1-android-apk.mjs --abi=arm64-v8a --standalone-offline --output-dir=.local/r1-1-b7-apk
@@ -139,7 +139,7 @@ $SERIAL = "<SELECTED_SERIAL>"
 
 ## 3. Reproducible Test Fixtures & Disposable Account Prerequisites
 
-Use strictly synthetic non-PII test data (never real personal documents, emails, or credentials). All B7-B fixture commands fail closed unless targeting isolated local PostgreSQL `travel_partner_test` at Alembic revision `20261209_0007` plus loopback API (`127.0.0.1:8000`) and GoTrue stub (`127.0.0.1:8001`).
+Use strictly synthetic non-PII test data (never real personal documents, emails, or credentials). All B7-B fixture commands (`seed`, `inspect`, `compete`, `cleanup`) fail closed unless targeting isolated local PostgreSQL `travel_partner_test` at Alembic revision `20261209_0007` plus loopback API (`127.0.0.1:8000`) and GoTrue stub (`127.0.0.1:8001`), **and** before issuing `POST /api/v1/account/bootstrap` or any mutating API call, `b7_fixtures.py` executes a strictly read-only ephemeral `GET /api/v1/account` probe proving the loopback API is actively backed by that exact verified `travel_partner_test` database (aborting with zero API mutations if pointed at any other DB).
 
 ### 3.1. Account & Bootstrap Prerequisites
 
@@ -262,7 +262,7 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
      - Test **`Cancel Operation`** -> tap **Confirm & apply change** -> verify clean cancellation with zero mutation.
      - Test fail-closed **`Reattach If Valid`** on `hb-struct-osaka-dinner` (keeping `bk-struct-osaka-hotel` on `Move To Needs Review` and both broken transits on `Keep In Needs Review`) -> tap **Confirm & apply change** -> verify fail-closed rejection (`HARD_BOOKING_REATTACH_INVALID`) because Day `6` falls outside shifted `leg-s-osa` Day `3–5`!
      - Switch both `bk-struct-osaka-hotel` and `hb-struct-osaka-dinner` to **`Move To Needs Review`** (and both broken transits to **`Keep In Needs Review`**) -> tap **Confirm & apply change** -> sync -> confirm `leg-s-osa` moves cleanly to Day `3–5` while both HardBooking/item details are preserved in `needs_review_entries` (`resolution_status = OPEN`) and `hb-struct-tyo-flight` keeps `2026-10-10T01:00:00Z` verbatim.
-     - *(Known baseline defect noted for triage — do not conflate with `MoveTripLeg`: on `RemoveTripLeg`/`RemoveDayTrip`, `structure.py:2240-2244` & `apps/mobile/src/domain/route/index.ts:3538-3543` set standalone `HARD_BOOKING` `schedule_items.status = "NEEDS_REVIEW"` and require explicit `MOVE_TO_NEEDS_REVIEW`, but omit appending a `NeedsReviewEntry` row for that standalone item.)*
+     - *(Note: as fixed in `11e6c35` and included in the rebuilt `0209fee` APKs, `RemoveTripLeg` and `RemoveDayTrip` also emit deduplicated `OPEN` `NeedsReviewEntry` rows (`nr-hb-item-<item_id>`) for affected standalone `HARD_BOOKING` schedule items in both Python and mobile TypeScript, so removing a leg or day-trip with a standalone `HARD_BOOKING` surfaces the same review banner as `MoveTripLeg`.)*
   3. **Part 3C — Valid Materialized Fixed-Instant & DST-Boundary Verification (`[B7-FIX-DST-REF]`)**:
      - Run `b7_fixtures.py inspect` (and open `[B7-FIX-DST-REF]` on-device) to confirm:
        - `cat3_refinalize` & `cat3_structural` retain `hb-item-tyo-arrival` / `hb-struct-tyo-flight` (`FIXED_INSTANT`, `2026-10-10T01:00:00Z`) and `OPEN` `needs_review` entries for the displaced Osaka records.
@@ -491,13 +491,31 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
      - **Trigger detection on the phone**: with the phone online, tap **Sync now** (or open **Account & Sessions**) to issue a protected request -> confirm server responds `401 SESSION_REVOKED`, `SessionManager` immediately locks protected UI, invokes `EncryptedAccountVault.wipeAccount("REMOTE_SESSION_REVOKED")` (full cryptographic wipe of local SQLCipher DB files and Hardware Keystore key material), clears tokens, and transitions to `SignInScreen` (`SIGNED_OUT`) displaying the `REVOKED_SESSION` notice with zero R1.1 Route/Plan/Place PII visible.
      - Verify via `& $ADB -s $SERIAL shell run-as com.travelpartner.mobile ls -la files/ databases/` that zero residual account SQLCipher DB or vault key files remain on disk after the wipe completes.
   4. **Scenario 9B — Expired but Unrevoked Offline Session (`REAUTH_REQUIRED_OFFLINE` -> `LOCKED_REAUTH_REQUIRED` with Encrypted Data Preserved)**:
-     - Restart `dev_supabase_auth_stub.py` with a short access-token TTL (`--access-token-ttl 30`), sign back in on the phone as `b7-alpha@example.com`, create a local draft while offline (Airplane Mode), and wait `> 30s` so the `access_token` expires while the backend `account_sessions` row remains **`ACTIVE`** (NOT revoked!).
-     - **9B-1 (Still Offline)**: confirm protected sync returns `REAUTH_REQUIRED_OFFLINE` (`"Sign in again when back online"` banner) while local encrypted SQLCipher data and the pending draft remain **readable and preserved**.
-     - **9B-2 (Online Terminal Refresh Rejection Without Revocation)**: from a separate host session, invalidate the phone's GoTrue refresh token via `POST /auth/v1/logout?scope=others` (leaving the FastAPI `account_sessions` row `ACTIVE`, so `POST /api/v1/account/session-status` returns `200 EXPIRED_NOT_REVOKED`!). Re-enable connectivity on the phone and tap **Sync now** -> confirm `SessionManager` writes `auth_lock_marker.json`, deletes `refresh_token`, closes SQLCipher, and transitions `ProtectedRouteGate` to **`LOCKED_REAUTH_REQUIRED` (`LockedReauthScreen`)** with **zero cached PII visible on screen**, while `run-as` confirms the encrypted SQLCipher DB file remains **preserved on disk** (NOT wiped).
-     - **9B-3 (Owner Re-Sign-In Unlock)**: sign back in on `LockedReauthScreen` as `b7-alpha@example.com` (matching `account_id` and `session_epoch`) -> confirm `UNLOCKED_PRESERVED_DRAFTS` unlocks the preserved SQLCipher DB and the pending offline draft syncs cleanly.
-     - *(Restore `dev_supabase_auth_stub.py` to default TTL afterward if continuing other runs.)*
+     - **Account-Identity Continuity Rule**: Restarting `dev_supabase_auth_stub.py` clears all in-memory users, refresh tokens, and its ES256 signing key. **Never** restart the stub mid-scenario or attempt to sign in with the pre-restart `b7-alpha@example.com` user (sign-in will fail with `invalid_credentials`, and re-registering the same email would create a different `user_id`/`account_id`). Execute Scenario 9B cleanly **after** Scenario 9A completes (when the phone is already wiped and on `SignInScreen`):
+       1. Stop `dev_supabase_auth_stub.py` in Terminal 2 and start a fresh short-TTL instance (`--access-token-ttl 30`):
+          ```powershell
+          Push-Location backend
+          .\.venv\Scripts\python.exe scripts/dev_supabase_auth_stub.py --host 127.0.0.1 --port 8001 --access-token-ttl 30
+          Pop-Location
+          ```
+          *(FastAPI's `JwksTokenVerifier` auto-refreshes the new ES256 `kid` from `/.well-known/jwks.json`; if you prefer a fresh API process too, restart `travel-partner-api` pointing at `travel_partner_test` before continuing.)*
+       2. Register and bootstrap a **fresh disposable account dedicated to Scenario 9B** on this running short-TTL stub — **`b7-alpha-9b@example.com`** / `B7-Synthetic-Pass-2026!` — directly via the phone's **Sign up** screen (which calls `POST /auth/v1/signup` and `POST /api/v1/account/bootstrap`, establishing a clean `account_id`, `session_epoch = 1`, and `ACTIVE` session on `travel_partner_test`). **Keep this exact running short-TTL stub process and `b7-alpha-9b@example.com` account alive untouched through all of 9B-1, 9B-2, and 9B-3.**
+     - **9B-1 (Still Offline)**: while signed in as `b7-alpha-9b@example.com`, enable **Airplane Mode**, create a local trip draft on the phone (e.g., `Scenario 9B Offline Draft`), and wait `> 30s` so the phone's `access_token` expires while its backend `account_sessions` row remains **`ACTIVE`** (NOT revoked!). Trigger sync -> confirm protected sync returns `REAUTH_REQUIRED_OFFLINE` (`"Sign in again when back online"` banner) while local encrypted SQLCipher data and the pending draft remain **readable and preserved**.
+     - **9B-2 (Online Terminal Refresh Rejection Without Revocation)**: from a separate host PowerShell session signed into the **same** running short-TTL stub as the **same** `b7-alpha-9b@example.com`, invalidate ONLY the phone's refresh token at the GoTrue stub via `POST /auth/v1/logout?scope=others` (leaving the FastAPI `account_sessions` row **`ACTIVE`**, so `POST /api/v1/account/session-status` returns `200 EXPIRED_NOT_REVOKED`!):
+       ```powershell
+       $AUTH = "http://127.0.0.1:8001"
+       $PUB_KEY = "local-dev-publishable-key"
+       $host9b = Invoke-RestMethod -Method Post "$AUTH/auth/v1/token?grant_type=password" `
+         -Headers @{ apikey = $PUB_KEY; "Content-Type" = "application/json" } `
+         -Body '{"email":"b7-alpha-9b@example.com","password":"B7-Synthetic-Pass-2026!"}'
+       Invoke-RestMethod -Method Post "$AUTH/auth/v1/logout?scope=others" `
+         -Headers @{ apikey = $PUB_KEY; Authorization = "Bearer $($host9b.access_token)" }
+       ```
+       Re-enable connectivity on the phone and tap **Sync now** -> confirm `SessionManager` writes `auth_lock_marker.json`, deletes `refresh_token`, closes SQLCipher, and transitions `ProtectedRouteGate` to **`LOCKED_REAUTH_REQUIRED` (`LockedReauthScreen`)** with **zero cached PII visible on screen**, while `run-as` confirms the encrypted SQLCipher DB file remains **preserved on disk** (NOT wiped).
+     - **9B-3 (Owner Re-Sign-In Unlock)**: on `LockedReauthScreen`, sign back in as the **same** `b7-alpha-9b@example.com` / `B7-Synthetic-Pass-2026!` against that **same** running short-TTL stub (matching the exact `account_id` and `session_epoch = 1`) -> confirm `UNLOCKED_PRESERVED_DRAFTS` unlocks the preserved SQLCipher DB and the pending offline draft (`Scenario 9B Offline Draft`) syncs cleanly.
+     - *(Restore `dev_supabase_auth_stub.py` to default TTL afterward if continuing additional runs.)*
   5. **Zero-Leak `logcat` & Server Log Audit**:
-     - Dump app-scoped logcat (`adb -s $SERIAL logcat -d --uid=<APP_UID> > .local\r1-1-b7-e2e\b7-app-logcat.txt`) and scan BOTH `b7-app-logcat.txt` and `.local\r1-1-b7-e2e\fastapi-b7.jsonl` for `Bearer `, `eyJ`, `B7-Synthetic-Pass-2026!`, `b7-alpha@example.com`, `Phố cổ Hội An`, and raw SQL/DSN strings -> must return **`0` matches**.
+     - Dump app-scoped logcat (`adb -s $SERIAL logcat -d --uid=<APP_UID> > .local\r1-1-b7-e2e\b7-app-logcat.txt`) and scan BOTH `b7-app-logcat.txt` and `.local\r1-1-b7-e2e\fastapi-b7.jsonl` for `Bearer `, `eyJ`, `B7-Synthetic-Pass-2026!`, `b7-alpha@example.com`, `b7-alpha-9b@example.com`, `Phố cổ Hội An`, and raw SQL/DSN strings -> must return **`0` matches**.
 - **Expected Outcome**: `FLAG_SECURE` active, `allowBackup=false`, encrypted SQLCipher at rest, Scenario 9A confirmed `SESSION_REVOKED` executes full local data/key wipe upon online protected request/sync, Scenario 9B expired unrevoked offline session preserves readable offline drafts and locks cleanly (`LOCKED_REAUTH_REQUIRED`) preserving encrypted disk data across terminal refresh rejection until owner re-authentication, and `0` log/disk leaks.
 - **Evidence Capture (`PENDING_DEVICE`)**:
   - Status: `PENDING_DEVICE`
