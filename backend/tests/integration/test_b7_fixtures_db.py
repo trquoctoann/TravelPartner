@@ -612,6 +612,87 @@ async def test_b7_fixtures_end_to_end_seed_sync_conflicts_and_scoped_cleanup_on_
             )
             assert noop_clean["soft_deleted_fixture_trip_ids"] == []
             assert noop_clean["hard_deleted_fixture_trip_ids"] == []
+            assert noop_clean["api_db_binding"]["verified"] is True
+    finally:
+        await mig_engine.dispose()
+        await _cleanup_all_tables(migrator_db_url)
+
+
+async def test_b7_fixtures_rejects_mismatched_api_with_zero_api_mutations_and_cleans_probe(
+    migrator_db_url: str,
+) -> None:
+    """Real PG17: mismatched loopback API fails closed with zero API mutations & 0 probe rows."""
+    assert _run_alembic(migrator_db_url, "upgrade", "head").returncode == 0
+    await _cleanup_all_tables(migrator_db_url)
+
+    fixtures_mod = _load_script_module("b7_fixtures_mismatch_pg", FIXTURES_SCRIPT)
+    auth_mod = _load_script_module("dev_auth_stub_mismatch_pg", AUTH_STUB_SCRIPT)
+
+    auth_app, _auth_state = auth_mod.create_dev_auth_stub_app(
+        issuer="http://127.0.0.1:8001/auth/v1",
+        publishable_key=fixtures_mod.DEFAULT_PUBLISHABLE_KEY,
+    )
+    auth_transport = httpx.ASGITransport(app=auth_app)
+
+    recorded_api_requests: list[tuple[str, str]] = []
+
+    def _other_db_api_handler(request: httpx.Request) -> httpx.Response:
+        recorded_api_requests.append((request.method, request.url.path))
+        if request.method == "GET" and request.url.path == "/health/ready":
+            return httpx.Response(200, json={"status": "ready"})
+        if request.method == "GET" and request.url.path == "/api/v1/account":
+            # Simulates another local API wired to a different database (e.g. travel_partner).
+            return httpx.Response(
+                403,
+                json={
+                    "code": "FORBIDDEN",
+                    "detail": "Account bootstrap is required before accessing this resource.",
+                },
+            )
+        raise AssertionError(
+            f"Mutating or unexpected request sent to mismatched API: "
+            f"{request.method} {request.url.path}"
+        )
+
+    mismatched_api_transport = httpx.MockTransport(_other_db_api_handler)
+    config = fixtures_mod.build_validated_config(
+        api_url="http://127.0.0.1:8000",
+        auth_url="http://127.0.0.1:8001",
+        migrator_db_url=migrator_db_url,
+        env={},
+    )
+
+    mig_engine = create_async_db_engine(
+        migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+    )
+    try:
+        for fn in (
+            fixtures_mod.seed_fixtures,
+            fixtures_mod.inspect_fixtures,
+            fixtures_mod.commit_competing_edits,
+            fixtures_mod.cleanup_fixtures,
+        ):
+            recorded_api_requests.clear()
+            with pytest.raises(RuntimeError, match="API-to-database binding verification failed"):
+                await fn(
+                    config,
+                    api_transport=mismatched_api_transport,
+                    auth_transport=auth_transport,
+                )
+            # Zero POST/PUT/PATCH/DELETE mutations sent to api_url.
+            assert recorded_api_requests == [
+                ("GET", "/health/ready"),
+                ("GET", "/api/v1/account"),
+            ]
+
+        # Real PostgreSQL 17 travel_partner_test has ZERO residual probe rows.
+        async with mig_engine.connect() as conn:
+            acct_cnt = (await conn.execute(text("SELECT COUNT(*) FROM public.accounts"))).scalar()
+            sess_cnt = (
+                await conn.execute(text("SELECT COUNT(*) FROM public.account_sessions"))
+            ).scalar()
+            assert acct_cnt == 0
+            assert sess_cnt == 0
     finally:
         await mig_engine.dispose()
         await _cleanup_all_tables(migrator_db_url)

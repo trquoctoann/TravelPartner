@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -42,6 +43,10 @@ from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from travel_partner.core.auth import (
+    derive_external_identity_hash,
+    derive_external_session_hash,
+)
 from travel_partner.modules.sync.domain.entities import compute_snapshot_checksum_v2
 from travel_partner.platform.database import create_async_db_engine
 
@@ -270,6 +275,160 @@ async def verify_live_database_target(engine: AsyncEngine) -> dict[str, str]:
             "user": current_user,
             "alembic_version": versions[0],
         }
+
+
+def _decode_jwt_payload_unverified(token: str) -> dict[str, Any]:
+    """Decode compact JWS payload claims locally for read-only DB-binding verification."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise RuntimeError("Auth stub probe access_token is not a valid 3-segment JWT.")
+    padded = parts[1] + ("=" * ((4 - (len(parts[1]) % 4)) % 4))
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        claims = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Failed to decode probe JWT payload: {exc}") from None
+    if not isinstance(claims, dict):
+        raise RuntimeError("Decoded probe JWT payload is not a JSON object.")
+    return claims
+
+
+async def verify_api_bound_to_verified_database(
+    *,
+    engine: AsyncEngine,
+    api_client: httpx.AsyncClient,
+    auth_client: httpx.AsyncClient,
+    publishable_key: str,
+) -> dict[str, Any]:
+    """Prove `api_client` is backed by the exact verified `travel_partner_test` DB before mutations.
+
+    Issues strictly read-only API requests (`GET /health/ready` and `GET /api/v1/account`) against
+    a short-lived ephemeral account/session probe inserted into the already-verified
+    `travel_partner_test` database and always deleted in `finally`. If `api_client` points to any
+    other database (such as development `travel_partner`) or another auth issuer, this fails closed
+    before `POST /api/v1/account/bootstrap` or any mutating API call is ever sent.
+    """
+    ready_resp = await api_client.get("/health/ready")
+    if ready_resp.status_code != 200:
+        raise RuntimeError(
+            f"API readiness check failed ({ready_resp.status_code}) before DB-binding probe: "
+            f"{_extract_problem_detail(ready_resp)}"
+        )
+
+    probe_hex = uuid4().hex[:12]
+    probe_email = f"b7-db-bind-{probe_hex}@example.com"
+    signup_resp = await auth_client.post(
+        "/auth/v1/signup",
+        json={"email": probe_email, "password": DEFAULT_SYNTHETIC_PASS},
+        headers={"apikey": publishable_key, "Content-Type": "application/json"},
+    )
+    if signup_resp.status_code != 200:
+        raise RuntimeError(
+            f"Auth stub probe signup failed ({signup_resp.status_code}): "
+            f"{_extract_problem_detail(signup_resp)}"
+        )
+    probe_token = str(signup_resp.json().get("access_token") or "")
+    if not probe_token:
+        raise RuntimeError("Auth stub probe signup did not return an access_token.")
+
+    claims = _decode_jwt_payload_unverified(probe_token)
+    issuer = str(claims.get("iss") or "").strip()
+    subject = str(claims.get("sub") or "").strip()
+    session_claim = str(claims.get("session_id") or claims.get("sid") or "").strip()
+    if not issuer or not subject or not session_claim:
+        raise RuntimeError("Probe JWT is missing required iss, sub, or session_id claim.")
+
+    ext_identity_hash = derive_external_identity_hash(issuer, subject)
+    ext_session_hash = derive_external_session_hash(issuer, session_claim)
+    probe_account_id = uuid4()
+    probe_session_id = uuid4()
+    probe_nonce = f"B7-DB-BIND-{uuid4().hex[:16]}"
+    now = datetime.now(UTC)
+
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO public.accounts ("
+                "id, issuer, external_subject, external_identity_hash, display_name, "
+                "preferred_locale, preferred_currency, home_timezone, status, "
+                "session_epoch, version, created_at, updated_at"
+                ") VALUES ("
+                ":id, :issuer, :sub, :ext_id_hash, :display_name, "
+                "'en', 'USD', 'UTC', 'ACTIVE', 1, 1, :now, :now"
+                ")"
+            ),
+            {
+                "id": probe_account_id,
+                "issuer": issuer,
+                "sub": subject,
+                "ext_id_hash": ext_identity_hash,
+                "display_name": probe_nonce,
+                "now": now,
+            },
+        )
+        await conn.execute(
+            text(
+                "INSERT INTO public.account_sessions ("
+                "id, account_id, external_session_id_hash, device_id, device_label, "
+                "status, last_seen_at, created_at, updated_at"
+                ") VALUES ("
+                ":sid, :aid, :ext_sid_hash, :device_id, 'B7 DB Binding Probe', "
+                "'ACTIVE', :now, :now, :now"
+                ")"
+            ),
+            {
+                "sid": probe_session_id,
+                "aid": probe_account_id,
+                "ext_sid_hash": ext_session_hash,
+                "device_id": f"b7-db-bind-{probe_hex}",
+                "now": now,
+            },
+        )
+
+    try:
+        acct_resp = await api_client.get(
+            "/api/v1/account",
+            headers={"Authorization": f"Bearer {probe_token}"},
+        )
+        if acct_resp.status_code != 200:
+            raise RuntimeError(
+                "API-to-database binding verification failed: read-only GET /api/v1/account "
+                f"returned {acct_resp.status_code} ({_extract_problem_detail(acct_resp)}). "
+                "Refusing to run because the target API is not demonstrably connected to the "
+                f"verified {EXPECTED_DB_NAME!r} database (or uses a different auth issuer)."
+            )
+        try:
+            body = acct_resp.json()
+        except ValueError:
+            raise RuntimeError(
+                "API-to-database binding verification failed: GET /api/v1/account returned "
+                "non-JSON content."
+            ) from None
+        if (
+            not isinstance(body, dict)
+            or body.get("account_id") != str(probe_account_id)
+            or body.get("current_session_id") != str(probe_session_id)
+            or body.get("display_name") != probe_nonce
+        ):
+            raise RuntimeError(
+                "API-to-database binding verification failed: GET /api/v1/account did not match "
+                f"the ephemeral probe inserted into verified {EXPECTED_DB_NAME!r}."
+            )
+        return {
+            "verified": True,
+            "method": "read_only_ephemeral_account_probe",
+            "database": EXPECTED_DB_NAME,
+        }
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM public.account_sessions WHERE id = :sid AND account_id = :aid"),
+                {"sid": probe_session_id, "aid": probe_account_id},
+            )
+            await conn.execute(
+                text("DELETE FROM public.accounts WHERE id = :aid"),
+                {"aid": probe_account_id},
+            )
 
 
 def _now_iso() -> str:
@@ -1721,6 +1880,12 @@ async def seed_fixtures(
     )
     try:
         db_info = await verify_live_database_target(engine)
+        api_db_binding = await verify_api_bound_to_verified_database(
+            engine=engine,
+            api_client=api_client,
+            auth_client=auth_client,
+            publishable_key=config.publishable_key,
+        )
         session = await authenticate_and_bootstrap(
             auth_client=auth_client,
             api_client=api_client,
@@ -1848,6 +2013,7 @@ async def seed_fixtures(
             "action": "seed",
             "executed_at_utc": _now_iso(),
             "database": db_info,
+            "api_db_binding": api_db_binding,
             "account": {
                 "account_id": session.account_id,
                 "email": session.email,
@@ -1888,6 +2054,12 @@ async def inspect_fixtures(
     )
     try:
         db_info = await verify_live_database_target(engine)
+        api_db_binding = await verify_api_bound_to_verified_database(
+            engine=engine,
+            api_client=api_client,
+            auth_client=auth_client,
+            publishable_key=config.publishable_key,
+        )
         session = await authenticate_and_bootstrap(
             auth_client=auth_client,
             api_client=api_client,
@@ -2025,6 +2197,7 @@ async def inspect_fixtures(
             "action": "inspect",
             "executed_at_utc": _now_iso(),
             "database": db_info,
+            "api_db_binding": api_db_binding,
             "account": {
                 "account_id": session.account_id,
                 "email": session.email,
@@ -2060,6 +2233,12 @@ async def commit_competing_edits(
     )
     try:
         db_info = await verify_live_database_target(engine)
+        api_db_binding = await verify_api_bound_to_verified_database(
+            engine=engine,
+            api_client=api_client,
+            auth_client=auth_client,
+            publishable_key=config.publishable_key,
+        )
         session = await authenticate_and_bootstrap(
             auth_client=auth_client,
             api_client=api_client,
@@ -2179,6 +2358,7 @@ async def commit_competing_edits(
             "action": "compete",
             "executed_at_utc": _now_iso(),
             "database": db_info,
+            "api_db_binding": api_db_binding,
             "device_id": COMPETE_DEVICE_ID,
             "updates": updates,
         }
@@ -2207,6 +2387,12 @@ async def cleanup_fixtures(
     )
     try:
         db_info = await verify_live_database_target(engine)
+        api_db_binding = await verify_api_bound_to_verified_database(
+            engine=engine,
+            api_client=api_client,
+            auth_client=auth_client,
+            publishable_key=config.publishable_key,
+        )
         session = await authenticate_and_bootstrap(
             auth_client=auth_client,
             api_client=api_client,
@@ -2234,6 +2420,7 @@ async def cleanup_fixtures(
             "action": "cleanup",
             "executed_at_utc": _now_iso(),
             "database": db_info,
+            "api_db_binding": api_db_binding,
             "account_id": session.account_id,
             "soft_deleted_fixture_trip_ids": soft_deleted_ids,
             "hard_deleted_fixture_trip_ids": hard_deleted_ids,
