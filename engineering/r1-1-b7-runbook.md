@@ -8,7 +8,7 @@
 | Recorded Standalone-Offline APK | `.local/r1-1-b7-apk/app-debug-standalone-offline.apk` (`59,084,962` bytes, SHA-256 `98cb3314ad73c48b317ecc85021759630fbb31086f0a2fbed8d486521cce3024`) |
 | Recorded Standard Dev APK | `.local/r1-1-b7-apk/app-debug.apk` (`56,969,291` bytes, SHA-256 `c896f9fb119ba82714a725a94e017a6384d0b3b8655df0e53ecd18519d39dd94`) |
 | Backend Schema Target | Alembic revision **`20261209_0007`** on isolated **`travel_partner_test`** (never touch `travel_partner` dev DB or any production DB) |
-| Current Physical Verification State | **`EXECUTED (2026-12-09) — REMEDIATION REQUIRED`** — Categories `2, 3, 4, 5, 6, 7, 8 [OEM max 1.45], 9` **PASS**, Category `1` **FAIL** (`DEFECT-B7B-02` P1, `DEFECT-B7B-03` P2; plus `DEFECT-B7B-01` P2 & `DEFECT-B7B-04` P3). Prototype retirement & final `R1.1` sign-off remain **BLOCKED** pending remediation, APK rebuild, and re-verification |
+| Current Physical Verification State | **`EXECUTED (2026-12-09) — REMEDIATION REQUIRED`** — Category `1` **FAIL** (`DEFECT-B7B-02` P1, `DEFECT-B7B-03` P2); Categories `2, 3, 5, 6, 8 [OEM max 1.45], 9` **PASS**; Categories `4` and `7` passed conflict-recovery and force-stop/reboot persistence subchecks **with open findings** (`DEFECT-B7B-01` P2 in Cat 4; `DEFECT-B7B-04` P3 in Cat 7) requiring post-fix reconciliation. Functional remediation is prepared locally for review; APK rebuild, targeted physical retesting (Cat 1 unseeded flow, Cat 2/4/5 revision/conflict/replay, Cat 7 reconnect/state guards, Cat 9A/9B auth after connectivity changes, and large-text checks for changed screens), prototype retirement, and final `R1.1` sign-off remain **BLOCKED** |
 
 > [!CAUTION]
 > **Safety & Evidence Invariants**:
@@ -324,9 +324,9 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
      ```
      *(Sync phone afterward so tombstones remove `[B7-FIX-*]` trips cleanly while preserving `Japan Autumn Loop` and all other non-fixture trips.)*
 - **Expected Outcome**: Both structural (`plan.structure.apply`) and materialization (`plan.dates.materialize`) paths genuinely hit `409 REPREVIEW_REQUIRED` with zero silent overwrite or lost draft intent; **Re-apply** converges cleanly to `R + 2` keeping both competing and re-applied changes, while **Discard draft** restores authoritative server state at `R + 1` with zero server mutation.
-- **Evidence Capture (`PASS` — `DEFECT-B7B-01` Observed on Reconnect)**:
-  - Status: **`PASS`** *(conflict resolution verified; reproduced intermittent `DEFECT-B7B-01` [P2] offline-lock after Airplane Mode off)*
-  - Executed At (`+07:00`): `2026-12-09 09:00`–`09:13` | `CAT4A` (`Re-apply`) / `CAT4B` (`Discard`) Proof: `cat4_05`/`cat4_10`/`cat4_12` (online `AMBIGUOUS_LOCAL_TIME` & `NONEXISTENT_LOCAL_TIME` + `NEXT_VALID` re-preview); genuine Airplane Mode queued both trips; `b7_fixtures.py compete --target both` advanced `CAT4A` `1 -> 2` & `CAT4B` `3 -> 4`; reconnect hit 2x `409 REPREVIEW_REQUIRED` (`02:09:27.982Z`, `02:09:28.236Z`); `cat4_40_cat4a_synced.xml` (`CAT4A` Re-apply -> PG `plan_revision = 5`, both host `dt-host-hue-1` & phone `HAN -> DAD -> SGN` intact); `cat4_30_cat4b_discarded.xml` (`CAT4B` Discard -> PG `plan_revision = 4`, `0` server mutation); `cat4_15`–`cat4_17` & `defect_01_after_bg_fg.xml` (`DEFECT-B7B-01` proof).
+- **Evidence Capture (`PARTIAL / OPEN FINDING` — Conflict Subchecks Passed; `DEFECT-B7B-01` Open)**:
+  - Status: **`PASS (Conflict Subchecks) — OPEN FINDING (`DEFECT-B7B-01` [P2])`** *(reconciliation & targeted physical retest required after connectivity-recovery fix and APK rebuild)*
+  - Executed At (`+07:00`): `2026-12-09 09:00`–`09:13` | `CAT4A` (`Re-apply`) / `CAT4B` (`Discard`) Proof: `cat4_05`/`cat4_10`/`cat4_12` (online `AMBIGUOUS_LOCAL_TIME` & `NONEXISTENT_LOCAL_TIME` + `NEXT_VALID` re-preview); genuine Airplane Mode queued both trips; `b7_fixtures.py compete --target both` advanced `CAT4A` `1 -> 2` & `CAT4B` `3 -> 4`; reconnect hit 2x `409 REPREVIEW_REQUIRED` (`02:09:27.982Z`, `02:09:28.236Z`); `cat4_40_cat4a_synced.xml` (`CAT4A` Re-apply -> PG `plan_revision = 5`, both host `dt-host-hue-1` & phone `HAN -> DAD -> SGN` intact); `cat4_30_cat4b_discarded.xml` (`CAT4B` Discard -> PG `plan_revision = 4`, `0` server mutation); `cat4_15`–`cat4_17` & `defect_01_after_bg_fg.xml` (`DEFECT-B7B-01` stale cached offline state recovery failure proof).
 
 ### Category 5 — Partial Pull -> `410` Snapshot -> Deferred Replay -> Offline Edit Convergence
 
@@ -429,8 +429,8 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
   3. Perform a **genuine physical device reboot** (`adb reboot` or hardware power cycle), wait for unlock, verify `BOOT_COUNT` incremented (`N -> N + 1`), launch in Airplane Mode -> confirm all local R1.1 data and pending ops remain intact.
   4. Re-enable connectivity, re-establish ADB reverse (`tcp:8000`, `tcp:8001`), sync -> confirm zero duplicate operations (`UNIQUE(actor_id, operation_id)`) and full PostgreSQL convergence.
 - **Expected Outcome**: Zero data loss, zero key reprovisioning, zero duplicate writes across both `am force-stop` and full cold reboot.
-- **Evidence Capture (`PASS` — Minor `DEFECT-B7B-04` Observed)**:
-  - Status: **`PASS`** *(zero data loss, zero key reprovisioning, zero duplicate writes across force-stop and genuine physical reboot; minor `DEFECT-B7B-04` [P3] noted on `CandidateRouteEditorScreen` allowing route-meta edit on finalized `PLANNING` trip)*
+- **Evidence Capture (`PARTIAL / OPEN FINDING` — Persistence Subchecks Passed; `DEFECT-B7B-04` Open)**:
+  - Status: **`PASS (Persistence Subchecks) — OPEN FINDING (`DEFECT-B7B-04` [P3])`** *(zero data loss, zero key reprovisioning, zero duplicate writes across force-stop and genuine physical reboot; `DEFECT-B7B-04` [P3] allowed queueing `route.update_meta` on finalized `PLANNING` trip — reconciliation & targeted physical retest required after state-guard fix and APK rebuild)*
   - Executed At (`+07:00`): `2026-12-09 10:03`–`10:14` | `BOOT_COUNT`: **`97 -> 98`** | Captures / `psql` Proof: `cat7_02_after_fg.xml`; PG confirmed `Phố cổ Hội An` & `Toshogu Shrine` (`MUST_GO`) converged cleanly after genuine Airplane Mode `Force stop` + cold physical reboot with `156/156` unique `(actor_id, operation_id)` idempotency records.
 
 ### Category 8 — Physical Font Scaling & Accessibility Across All 9 `R1.1` Screens
