@@ -4,11 +4,11 @@
 | --- | --- |
 | Scope | Reproducible continuation procedure for the deferred device-dependent portion of **`R1.1-B7`** (`B7-B`), governed by [R1.1 Explore & Plan Implementation Plan](r1-1-explore-and-plan-implementation-plan.md) and tracked in [R1.1 Verification Evidence](r1-1-explore-and-plan-evidence.md) |
 | Target Android Application | Production `com.travelpartner.mobile` (`arm64-v8a`, SQLCipher `4.6.0`, KeyMint/TEE `TravelPartnerCryptoModule`, `FLAG_SECURE`, `allowBackup="false"`, list-first `ADR-008` `v1.2` without MapLibre) |
-| Recorded APK Build Commit | **`0209fee197e8acb66297bc19c8ad21710811e36c`** (rebuilt cleanly after `11e6c35` standalone `HARD_BOOKING` removal `NeedsReviewEntry` fix in Python & TypeScript and `0209fee` fixture-helper API-to-DB binding guard; supersedes historical `00c8dd4`) |
-| Recorded Standalone-Offline APK | `.local/r1-1-b7-apk/app-debug-standalone-offline.apk` (`59,084,962` bytes, SHA-256 `98cb3314ad73c48b317ecc85021759630fbb31086f0a2fbed8d486521cce3024`) |
-| Recorded Standard Dev APK | `.local/r1-1-b7-apk/app-debug.apk` (`56,969,291` bytes, SHA-256 `c896f9fb119ba82714a725a94e017a6384d0b3b8655df0e53ecd18519d39dd94`) |
+| Recorded APK Build Commit | **`d468b1a`** (rebuilt cleanly `2026-12-09 13:53`–`14:00 +07:00` after accepted `B7-B` functional remediation commits `8f07b1b` and `88d0e57`; supersedes historical `0209fee` and `00c8dd4`) |
+| Recorded Standalone-Offline APK | `.local/r1-1-b7-apk/app-debug-standalone-offline.apk` (`59,105,150` bytes, SHA-256 `713372796d3563c618ebe79ee2bad8297bcdd559e18181a48c91ef05015fd196`) |
+| Recorded Standard Dev APK | `.local/r1-1-b7-apk/app-debug.apk` (`56,969,291` bytes, SHA-256 `4ac44713de28423dfb006b0017adc8aed43333bf25c29e90bd541b0e88c3cd52`) |
 | Backend Schema Target | Alembic revision **`20261209_0007`** on isolated **`travel_partner_test`** (never touch `travel_partner` dev DB or any production DB) |
-| Current Physical Verification State | **`EXECUTED (2026-12-09) — REMEDIATION REQUIRED`** — Category `1` **FAIL** (`DEFECT-B7B-02` P1, `DEFECT-B7B-03` P2); Categories `2, 3, 5, 6, 8 [OEM max 1.45], 9` **PASS**; Categories `4` and `7` passed conflict-recovery and force-stop/reboot persistence subchecks **with open findings** (`DEFECT-B7B-01` P2 in Cat 4; `DEFECT-B7B-04` P3 in Cat 7) requiring post-fix reconciliation. Functional remediation is prepared locally for review; APK rebuild, targeted physical retesting (Cat 1 unseeded flow, Cat 2/4/5 revision/conflict/replay, Cat 7 reconnect/state guards, Cat 9A/9B auth after connectivity changes, and large-text checks for changed screens), prototype retirement, and final `R1.1` sign-off remain **BLOCKED** |
+| Current Physical Verification State | **`RETEST EXECUTED (2026-12-09) — PENDING REVIEW`** — Initial run on `52e5016` / APK `0209fee` passed Categories `2, 3, 5, 6, 8 [OEM max 1.45], 9` and reproduced `DEFECT-B7B-01`..`04`. Following review acceptance of remediation commits `8f07b1b` and `88d0e57`, both APKs were cleanly rebuilt at `d468b1a` and the targeted physical retest on Xiaomi Redmi Note 13 Pro+ 5G (`23090RA98G`, Android 16 / SDK 36) **PASSED** across Categories `1, 2, 4, 5, 7, 8 [OEM max 1.45], 9A/9B` (see [r1-1-explore-and-plan-evidence.md §6.5](r1-1-explore-and-plan-evidence.md)). Independent review of retest evidence, `spike_route_time_01` prototype retirement, final `R1.1` sign-off, and production `R1.2` implementation remain **PENDING** |
 
 > [!CAUTION]
 > **Safety & Evidence Invariants**:
@@ -21,7 +21,7 @@
 
 ## 1. Mandatory Pre-Test Build Provenance & Build-Drift Detection Gate
 
-Before touching the device, confirm whether `HEAD` or mobile/contract source files have drifted from the recorded APK build commit **`0209fee`**.
+Before touching the device, confirm whether `HEAD` or mobile/contract source files have drifted from the recorded APK build commit **`d468b1a`**.
 
 ```powershell
 Set-Location D:\Project\TravelPartner
@@ -31,17 +31,17 @@ $CURRENT_HEAD = git rev-parse HEAD
 Write-Output "CURRENT_HEAD: $CURRENT_HEAD"
 git status --short --untracked-files=no
 
-# 2. Detect ANY code/config/contract drift since the recorded APK build commit 0209fee
-$DRIFT = git diff --name-only 0209fee..HEAD -- `
+# 2. Detect ANY code/config/contract drift since the recorded APK build commit d468b1a
+$DRIFT = git diff --name-only d468b1a..HEAD -- `
   apps/mobile/app apps/mobile/src apps/mobile/plugins `
   apps/mobile/app.json apps/mobile/package.json apps/mobile/pnpm-lock.yaml `
   contracts/generated contracts/conformance
 if ($DRIFT) {
-  Write-Warning "BUILD DRIFT DETECTED in mobile/contract paths since 0209fee:"
+  Write-Warning "BUILD DRIFT DETECTED in mobile/contract paths since d468b1a:"
   $DRIFT
   Write-Warning "You MUST rebuild both APKs cleanly before starting B7-B!"
 } else {
-  Write-Output "Zero mobile/contract drift since 0209fee; prebuilt APKs may be verified by SHA-256."
+  Write-Output "Zero mobile/contract drift since d468b1a; prebuilt APKs may be verified by SHA-256."
 }
 
 # 3. Verify host APK SHA-256 against recorded build-summary JSONs
@@ -50,7 +50,7 @@ Get-FileHash .local\r1-1-b7-apk\app-debug.apk -Algorithm SHA256
 ```
 
 **Drift Rule**:
-- If `$DRIFT` is non-empty, `git status --short --untracked-files=no` is non-empty, OR host SHA-256 differs from `98cb3314ad73c48b317ecc85021759630fbb31086f0a2fbed8d486521cce3024`, **rebuild cleanly** before physical testing and record the new commit SHA and APK SHA-256 in [r1-1-explore-and-plan-evidence.md](r1-1-explore-and-plan-evidence.md):
+- If `$DRIFT` is non-empty, `git status --short --untracked-files=no` is non-empty, OR host SHA-256 differs from `713372796d3563c618ebe79ee2bad8297bcdd559e18181a48c91ef05015fd196`, **rebuild cleanly** before physical testing and record the new commit SHA and APK SHA-256 in [r1-1-explore-and-plan-evidence.md](r1-1-explore-and-plan-evidence.md):
   ```powershell
   node apps/mobile/scripts/build-r1-android-apk.mjs --abi=arm64-v8a --output-dir=.local/r1-1-b7-apk
   node apps/mobile/scripts/build-r1-android-apk.mjs --abi=arm64-v8a --standalone-offline --output-dir=.local/r1-1-b7-apk
