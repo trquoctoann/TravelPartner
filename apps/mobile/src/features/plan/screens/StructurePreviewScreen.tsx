@@ -519,8 +519,12 @@ export function StructurePreviewScreen({
     };
   };
 
+  const isRouteMutationBlockedByTripState =
+    preview?.targetKind === "candidate_route" && trip !== null && trip.status !== "EXPLORING";
+
   const canSubmitApply =
     preview !== null &&
+    !isRouteMutationBlockedByTripState &&
     preview.blockingReasons.length === 0 &&
     preview.canProceedWithDecisions &&
     (preview.adjacentMergePairs.length === 0 || confirmMerge) &&
@@ -528,6 +532,12 @@ export function StructurePreviewScreen({
 
   const handleConfirmApply = async (): Promise<void> => {
     if (!preview || !activeDraft) {
+      return;
+    }
+    if (isRouteMutationBlockedByTripState) {
+      setErrorMessage(
+        t("explore.nonExploringBody", { status: humanizeCode(trip?.status ?? "PLANNING") })
+      );
       return;
     }
     setErrorMessage(null);
@@ -562,6 +572,12 @@ export function StructurePreviewScreen({
 
   const handleRepreviewReapply = async (): Promise<void> => {
     if (!repreviewOperationId || !preview) {
+      return;
+    }
+    if (isRouteMutationBlockedByTripState) {
+      setErrorMessage(
+        t("explore.nonExploringBody", { status: humanizeCode(trip?.status ?? "PLANNING") })
+      );
       return;
     }
     setErrorMessage(null);
@@ -672,6 +688,15 @@ export function StructurePreviewScreen({
           tone="warning"
           title={t("plan.previewOfflineBannerTitle")}
           message={t("plan.previewOfflineBannerBody")}
+        />
+      ) : null}
+
+      {isRouteMutationBlockedByTripState && trip ? (
+        <StateBanner
+          testID="structure-preview-non-exploring-banner"
+          tone="info"
+          title={t("explore.nonExploringTitle")}
+          message={t("explore.nonExploringBody", { status: humanizeCode(trip.status) })}
         />
       ) : null}
 

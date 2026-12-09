@@ -2687,7 +2687,7 @@ function allocateUniqueBoundaryId(base: string, used: Set<string>): string {
   return candidate;
 }
 
-function buildBoundaryTransitsTs(
+export function buildBoundaryTransitsTs(
   legs: readonly TripLegDto[],
   startBoundary: BoundaryPointDto | null | undefined,
   endBoundary: BoundaryPointDto | null | undefined,

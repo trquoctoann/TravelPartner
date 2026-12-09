@@ -135,6 +135,7 @@ export function MaterializationConflictScreen({
     sessionPhase,
     conflicts,
     isOffline,
+    refreshConnectivity,
     loadPendingOperation,
     previewMaterializeTripDatesOnline,
     resolveRepreviewReapplyLocalFirst,
@@ -256,7 +257,7 @@ export function MaterializationConflictScreen({
     if (!startDate) {
       return;
     }
-    if (isOffline) {
+    if (await refreshConnectivity()) {
       setErrorMessage(t("plan.materializeOfflineNote"));
       return;
     }
@@ -497,7 +498,7 @@ export function MaterializationConflictScreen({
             testID="mat-conflict-repreview-button"
             variant="secondary"
             label={t("plan.materializeRepreviewButton")}
-            disabled={isOffline || repreviewing}
+            disabled={repreviewing}
             loading={repreviewing}
             onPress={() => {
               void handleRefreshPreview();

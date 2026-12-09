@@ -36,6 +36,63 @@ export interface CandidateRouteEditorScreenProps {
   readonly onBack?: () => void;
 }
 
+interface StopDraft {
+  readonly nights: string;
+  readonly estimatedMinor: string;
+  readonly overlapLodgingMinor: string;
+}
+
+interface TransitDraft {
+  readonly estimatedMinor: string;
+  readonly durationMinutes: string;
+  readonly includedInMainTicket: boolean;
+}
+
+function readBoundaryFields(raw: unknown): {
+  readonly code: string;
+  readonly country: string;
+  readonly timezone: string;
+} {
+  if (!raw || typeof raw !== "object") {
+    return { code: "", country: "", timezone: "" };
+  }
+  const rec = raw as Record<string, unknown>;
+  return {
+    code: typeof rec.location_code === "string" ? rec.location_code : "",
+    country: typeof rec.country_code === "string" ? rec.country_code : "",
+    timezone: typeof rec.timezone === "string" ? rec.timezone : "",
+  };
+}
+
+function parseOptionalBoundaryInput(
+  codeRaw: string,
+  countryRaw: string,
+  timezoneRaw: string
+):
+  | {
+      readonly ok: true;
+      readonly value: {
+        readonly location_code: string;
+        readonly country_code: string;
+        readonly timezone: string;
+      } | null;
+    }
+  | { readonly ok: false } {
+  const code = codeRaw.trim().toUpperCase();
+  const country = countryRaw.trim().toUpperCase();
+  const timezone = timezoneRaw.trim();
+  if (!code && !country && !timezone) {
+    return { ok: true, value: null };
+  }
+  if (!code || country.length !== 2 || !timezone) {
+    return { ok: false };
+  }
+  return {
+    ok: true,
+    value: { location_code: code, country_code: country, timezone },
+  };
+}
+
 export function CandidateRouteEditorScreen({
   tripId,
   routeId,
@@ -56,6 +113,8 @@ export function CandidateRouteEditorScreen({
 
   const trip = trips.find((item) => item.id === tripId) ?? null;
   const tripCurrency = trip?.baseCurrency ?? "USD";
+  const isTripExploring = trip?.status === "EXPLORING";
+  const isReadOnlyNonExploring = trip !== null && !isTripExploring;
 
   const [route, setRoute] = useState<VisibleEntityOverlay | null>(null);
   const [loading, setLoading] = useState(true);
@@ -64,19 +123,31 @@ export function CandidateRouteEditorScreen({
   const [titleInput, setTitleInput] = useState("");
   const [totalDaysInput, setTotalDaysInput] = useState("5");
   const [travelersInput, setTravelersInput] = useState("1");
+  const [startBoundaryCode, setStartBoundaryCode] = useState("");
+  const [startBoundaryCountry, setStartBoundaryCountry] = useState("");
+  const [startBoundaryTz, setStartBoundaryTz] = useState("");
+  const [endBoundaryCode, setEndBoundaryCode] = useState("");
+  const [endBoundaryCountry, setEndBoundaryCountry] = useState("");
+  const [endBoundaryTz, setEndBoundaryTz] = useState("");
+
+  const [dayContextsDraft, setDayContextsDraft] = useState<Record<number, string>>({});
+  const [stopDrafts, setStopDrafts] = useState<Record<string, StopDraft>>({});
+  const [transitDrafts, setTransitDrafts] = useState<Record<string, TransitDraft>>({});
 
   const [insertCity, setInsertCity] = useState("OSA");
   const [insertCountry, setInsertCountry] = useState("JP");
   const [insertTimezone, setInsertTimezone] = useState("Asia/Tokyo");
   const [insertNights, setInsertNights] = useState("2");
+  const [insertEstimate, setInsertEstimate] = useState("");
+  const [insertOverlap, setInsertOverlap] = useState("");
 
   const [dayTripBaseStop, setDayTripBaseStop] = useState("");
   const [dayTripCity, setDayTripCity] = useState("NARA");
   const [dayTripCountry, setDayTripCountry] = useState("JP");
-  const [dayTripEstimate, setDayTripEstimate] = useState("5000");
+  const [dayTripEstimate, setDayTripEstimate] = useState("");
 
   const [costCategory, setCostCategory] = useState("MAIN_TICKET");
-  const [costAmountMinor, setCostAmountMinor] = useState("10000");
+  const [costAmountMinor, setCostAmountMinor] = useState("");
   const [costCurrency, setCostCurrency] = useState(tripCurrency);
   const [costFxRate, setCostFxRate] = useState("1");
 
@@ -99,11 +170,85 @@ export function CandidateRouteEditorScreen({
             setTitleInput(String(item.data.title ?? ""));
             setTotalDaysInput(String(item.data.total_days ?? 1));
             setTravelersInput(String(item.data.expected_travelers ?? 1));
-            const stops = Array.isArray(item.data.main_stops) ? item.data.main_stops : [];
-            if (stops.length > 0) {
-              const first = stops[0] as Record<string, unknown>;
-              setDayTripBaseStop(String(first.stop_key ?? first.stop_id ?? ""));
+
+            const sb = readBoundaryFields(item.data.start_boundary);
+            setStartBoundaryCode(sb.code);
+            setStartBoundaryCountry(sb.country);
+            setStartBoundaryTz(sb.timezone);
+
+            const eb = readBoundaryFields(item.data.end_boundary);
+            setEndBoundaryCode(eb.code);
+            setEndBoundaryCountry(eb.country);
+            setEndBoundaryTz(eb.timezone);
+
+            const loadedStops = (
+              Array.isArray(item.data.main_stops) ? item.data.main_stops : []
+            ) as Record<string, unknown>[];
+            const nextStopDrafts: Record<string, StopDraft> = {};
+            const validStopKeys = new Set<string>();
+            for (let idx = 0; idx < loadedStops.length; idx += 1) {
+              const s = loadedStops[idx]!;
+              const sKey = String(s.stop_key ?? s.stop_id ?? `stop-${idx + 1}`);
+              validStopKeys.add(sKey);
+              nextStopDrafts[sKey] = {
+                nights: String(typeof s.nights === "number" ? s.nights : 0),
+                estimatedMinor:
+                  s.estimated_minor !== null && s.estimated_minor !== undefined
+                    ? String(s.estimated_minor)
+                    : "",
+                overlapLodgingMinor:
+                  s.overlap_lodging_minor !== null && s.overlap_lodging_minor !== undefined
+                    ? String(s.overlap_lodging_minor)
+                    : "0",
+              };
             }
+            setStopDrafts(nextStopDrafts);
+
+            if (loadedStops.length > 0) {
+              const firstKey = String(
+                loadedStops[0]!.stop_key ?? loadedStops[0]!.stop_id ?? "stop-1"
+              );
+              setDayTripBaseStop((prev) =>
+                prev && validStopKeys.has(prev) ? prev : firstKey
+              );
+            }
+
+            const loadedTransits = (
+              Array.isArray(item.data.transits) ? item.data.transits : []
+            ) as Record<string, unknown>[];
+            const nextTransitDrafts: Record<string, TransitDraft> = {};
+            for (let idx = 0; idx < loadedTransits.length; idx += 1) {
+              const tr = loadedTransits[idx]!;
+              const tKey = String(tr.transit_key ?? tr.transit_id ?? `tr-${idx + 1}`);
+              nextTransitDrafts[tKey] = {
+                estimatedMinor:
+                  tr.estimated_minor !== null && tr.estimated_minor !== undefined
+                    ? String(tr.estimated_minor)
+                    : "",
+                durationMinutes:
+                  typeof tr.estimated_duration_minutes === "number"
+                    ? String(tr.estimated_duration_minutes)
+                    : "",
+                includedInMainTicket: Boolean(tr.included_in_main_ticket),
+              };
+            }
+            setTransitDrafts(nextTransitDrafts);
+
+            const loadedContexts: Record<number, string> = {};
+            if (Array.isArray(item.data.day_budget_contexts)) {
+              for (const entry of item.data.day_budget_contexts) {
+                if (
+                  Array.isArray(entry) &&
+                  typeof entry[0] === "number" &&
+                  Number.isInteger(entry[0]) &&
+                  typeof entry[1] === "string" &&
+                  validStopKeys.has(entry[1])
+                ) {
+                  loadedContexts[entry[0]] = entry[1];
+                }
+              }
+            }
+            setDayContextsDraft(loadedContexts);
           }
           setLoading(false);
         }
@@ -148,6 +293,10 @@ export function CandidateRouteEditorScreen({
 
   const summary = evaluateCandidateRouteLocally(route.data, tripCurrency);
   const isAnchor = route.data.is_anchor === true;
+  const routeTotalDays =
+    typeof route.data.total_days === "number" && Number.isInteger(route.data.total_days)
+      ? Math.max(1, route.data.total_days)
+      : 1;
   const stops = (Array.isArray(route.data.main_stops) ? route.data.main_stops : []) as Record<
     string,
     unknown
@@ -165,7 +314,21 @@ export function CandidateRouteEditorScreen({
     unknown
   >[];
 
+  const guardExploringTrip = (): boolean => {
+    if (!isTripExploring) {
+      setActionError(
+        t("explore.nonExploringBody", { status: humanizeCode(trip?.status ?? "PLANNING") })
+      );
+      return false;
+    }
+    return true;
+  };
+
   const launchStructuralPreview = (command: Record<string, unknown>, label: string): void => {
+    setActionError(null);
+    if (!guardExploringTrip()) {
+      return;
+    }
     setPendingStructureDraft({
       targetKind: "candidate_route",
       tripId,
@@ -178,12 +341,38 @@ export function CandidateRouteEditorScreen({
 
   const handleSaveMeta = async (): Promise<void> => {
     setActionError(null);
+    if (!guardExploringTrip()) {
+      return;
+    }
     const days = Number.parseInt(totalDaysInput.trim(), 10);
     const travelers = Number.parseInt(travelersInput.trim(), 10);
-    if (!titleInput.trim() || !Number.isInteger(days) || days < 1 || !Number.isInteger(travelers) || travelers < 1) {
+    if (
+      !titleInput.trim() ||
+      !Number.isInteger(days) ||
+      days < 1 ||
+      days > 90 ||
+      !Number.isInteger(travelers) ||
+      travelers < 1 ||
+      travelers > 20
+    ) {
       setActionError(t("explore.validationRequired"));
       return;
     }
+    const startBoundaryParsed = parseOptionalBoundaryInput(
+      startBoundaryCode,
+      startBoundaryCountry,
+      startBoundaryTz
+    );
+    const endBoundaryParsed = parseOptionalBoundaryInput(
+      endBoundaryCode,
+      endBoundaryCountry,
+      endBoundaryTz
+    );
+    if (!startBoundaryParsed.ok || !endBoundaryParsed.ok) {
+      setActionError(t("explore.boundaryPartialError"));
+      return;
+    }
+
     try {
       await queueR11CommandLocalFirst({
         commandType: "route.update_meta",
@@ -194,6 +383,8 @@ export function CandidateRouteEditorScreen({
           title: titleInput.trim(),
           total_days: days,
           expected_travelers: travelers,
+          start_boundary: startBoundaryParsed.value,
+          end_boundary: endBoundaryParsed.value,
         },
       });
     } catch (error) {
@@ -201,8 +392,116 @@ export function CandidateRouteEditorScreen({
     }
   };
 
-  const handleUpdateStopEstimate = async (stopKey: string, currentNights: number): Promise<void> => {
+  const handleFillDayContextsFromStops = (): void => {
     setActionError(null);
+    if (!guardExploringTrip() || stops.length === 0) {
+      return;
+    }
+    const nextMap: Record<number, string> = {};
+    let cursorDay = 1;
+    for (let i = 0; i < stops.length; i += 1) {
+      const stop = stops[i]!;
+      const stopKey = String(stop.stop_key ?? stop.stop_id ?? `stop-${i + 1}`);
+      const nights =
+        typeof stop.nights === "number" && Number.isInteger(stop.nights)
+          ? Math.max(0, stop.nights)
+          : 0;
+      const isLast = i === stops.length - 1;
+      if (nights === 0 && !isLast) {
+        if (cursorDay <= routeTotalDays && !nextMap[cursorDay]) {
+          nextMap[cursorDay] = stopKey;
+        }
+      } else {
+        const spanEnd = isLast
+          ? routeTotalDays
+          : Math.min(routeTotalDays, Math.max(cursorDay, cursorDay + nights - 1));
+        for (let day = cursorDay; day <= spanEnd; day += 1) {
+          if (!nextMap[day]) {
+            nextMap[day] = stopKey;
+          }
+        }
+        cursorDay = Math.min(routeTotalDays, cursorDay + nights);
+      }
+      if (i < stops.length - 1) {
+        const tr = transits[i];
+        const overnightNights =
+          tr && typeof tr.overnight_nights === "number" && tr.overnight_nights > 0
+            ? tr.overnight_nights
+            : 0;
+        for (let o = 0; o < overnightNights && cursorDay <= routeTotalDays; o += 1) {
+          if (!nextMap[cursorDay]) {
+            nextMap[cursorDay] = stopKey;
+          }
+          cursorDay += 1;
+        }
+      }
+    }
+    const lastStopKey = String(
+      stops[stops.length - 1]!.stop_key ?? stops[stops.length - 1]!.stop_id ?? ""
+    );
+    for (let day = 1; day <= routeTotalDays; day += 1) {
+      if (!nextMap[day] && lastStopKey) {
+        nextMap[day] = lastStopKey;
+      }
+    }
+    setDayContextsDraft(nextMap);
+  };
+
+  const handleSaveDayContexts = async (): Promise<void> => {
+    setActionError(null);
+    if (!guardExploringTrip()) {
+      return;
+    }
+    const validStopKeys = new Set(
+      stops.map((s, idx) => String(s.stop_key ?? s.stop_id ?? `stop-${idx + 1}`))
+    );
+    const pairs: [number, string][] = [];
+    for (let day = 1; day <= routeTotalDays; day += 1) {
+      const assigned = dayContextsDraft[day];
+      if (assigned && validStopKeys.has(assigned)) {
+        pairs.push([day, assigned]);
+      }
+    }
+    try {
+      await queueR11CommandLocalFirst({
+        commandType: "route.update_meta",
+        entityType: "candidate_route",
+        entityId: route.id,
+        tripId,
+        payload: {
+          day_budget_contexts: pairs,
+        },
+      });
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
+    }
+  };
+
+  const handleUpdateStopDetails = async (
+    stopKey: string,
+    fallbackNights: number
+  ): Promise<void> => {
+    setActionError(null);
+    if (!guardExploringTrip()) {
+      return;
+    }
+    const draft = stopDrafts[stopKey];
+    const nightsRaw = (draft?.nights ?? String(fallbackNights)).trim();
+    const nights = Number.parseInt(nightsRaw, 10);
+    if (!/^\d+$/.test(nightsRaw) || !Number.isInteger(nights) || nights < 0) {
+      setActionError(t("explore.validationNonNegativeInt"));
+      return;
+    }
+    const estRaw = (draft?.estimatedMinor ?? "").trim();
+    if (estRaw.length > 0 && !/^\d+$/.test(estRaw)) {
+      setActionError(t("explore.validationNonNegativeInt"));
+      return;
+    }
+    const overlapRaw = (draft?.overlapLodgingMinor ?? "").trim();
+    if (overlapRaw.length > 0 && !/^\d+$/.test(overlapRaw)) {
+      setActionError(t("explore.validationNonNegativeInt"));
+      return;
+    }
     try {
       await queueR11CommandLocalFirst({
         commandType: "route.stop.update_details",
@@ -211,8 +510,9 @@ export function CandidateRouteEditorScreen({
         tripId,
         payload: {
           stop_key: stopKey,
-          nights: currentNights,
-          estimated_minor: currentNights === 0 ? "0" : "20000",
+          nights,
+          estimated_minor: estRaw.length > 0 ? estRaw : null,
+          overlap_lodging_minor: overlapRaw.length > 0 ? overlapRaw : "0",
         },
       });
     } catch (error) {
@@ -220,9 +520,49 @@ export function CandidateRouteEditorScreen({
     }
   };
 
-  const handleMarkTransitSpecified = async (transit: Record<string, unknown>): Promise<void> => {
+  const handleSaveTransit = async (transit: Record<string, unknown>): Promise<void> => {
     setActionError(null);
+    if (!guardExploringTrip()) {
+      return;
+    }
     const transitKey = String(transit.transit_key ?? transit.transit_id ?? "");
+    const draft = transitDrafts[transitKey] ?? {
+      estimatedMinor:
+        transit.estimated_minor !== null && transit.estimated_minor !== undefined
+          ? String(transit.estimated_minor)
+          : "",
+      durationMinutes:
+        typeof transit.estimated_duration_minutes === "number"
+          ? String(transit.estimated_duration_minutes)
+          : "",
+      includedInMainTicket: Boolean(transit.included_in_main_ticket),
+    };
+    const costRaw = draft.estimatedMinor.trim();
+    const durationRaw = draft.durationMinutes.trim();
+    if (!draft.includedInMainTicket && costRaw.length > 0 && !/^\d+$/.test(costRaw)) {
+      setActionError(t("explore.validationNonNegativeInt"));
+      return;
+    }
+    if (durationRaw.length > 0 && !/^\d+$/.test(durationRaw)) {
+      setActionError(t("explore.validationNonNegativeInt"));
+      return;
+    }
+
+    const parsedCost = draft.includedInMainTicket
+      ? "0"
+      : costRaw.length > 0
+        ? costRaw
+        : null;
+    const parsedDuration = durationRaw.length > 0 ? Number.parseInt(durationRaw, 10) : null;
+    const hasOptions = Array.isArray(transit.options) && transit.options.length > 0;
+    const nextStatus =
+      draft.includedInMainTicket ||
+      parsedCost !== null ||
+      parsedDuration !== null ||
+      hasOptions
+        ? "SPECIFIED"
+        : "UNSPECIFIED";
+
     try {
       await queueR11CommandLocalFirst({
         commandType: "route.transit.upsert",
@@ -231,15 +571,13 @@ export function CandidateRouteEditorScreen({
         tripId,
         payload: {
           transit_key: transitKey,
-          status: "SPECIFIED",
-          estimated_minor: String(transit.estimated_minor ?? "5000"),
-          estimated_duration_minutes:
-            typeof transit.estimated_duration_minutes === "number"
-              ? transit.estimated_duration_minutes
-              : 120,
+          status: nextStatus,
+          estimated_minor: parsedCost,
+          estimated_duration_minutes: parsedDuration,
           overnight_kind: String(transit.overnight_kind ?? "NONE"),
-          overnight_nights: typeof transit.overnight_nights === "number" ? transit.overnight_nights : 0,
-          included_in_main_ticket: Boolean(transit.included_in_main_ticket),
+          overnight_nights:
+            typeof transit.overnight_nights === "number" ? transit.overnight_nights : 0,
+          included_in_main_ticket: draft.includedInMainTicket,
         },
       });
     } catch (error) {
@@ -249,11 +587,19 @@ export function CandidateRouteEditorScreen({
 
   const handleAddDayTrip = async (): Promise<void> => {
     setActionError(null);
+    if (!guardExploringTrip()) {
+      return;
+    }
     const baseStop = dayTripBaseStop.trim();
     const city = dayTripCity.trim().toUpperCase();
     const country = dayTripCountry.trim().toUpperCase();
+    const estRaw = dayTripEstimate.trim();
     if (!baseStop || !city || country.length !== 2) {
       setActionError(t("explore.validationRequired"));
+      return;
+    }
+    if (estRaw.length > 0 && !/^\d+$/.test(estRaw)) {
+      setActionError(t("explore.validationNonNegativeInt"));
       return;
     }
     try {
@@ -274,10 +620,11 @@ export function CandidateRouteEditorScreen({
           base_stop_key: baseStop,
           city_code: city,
           country_code: country,
-          estimated_minor: /^\d+$/.test(dayTripEstimate.trim()) ? dayTripEstimate.trim() : "0",
+          estimated_minor: estRaw.length > 0 ? estRaw : null,
           notes: "",
         },
       });
+      setDayTripEstimate("");
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
@@ -285,6 +632,9 @@ export function CandidateRouteEditorScreen({
 
   const handleAddCostLine = async (): Promise<void> => {
     setActionError(null);
+    if (!guardExploringTrip()) {
+      return;
+    }
     const currency = costCurrency.trim().toUpperCase();
     const minor = costAmountMinor.trim();
     const rate = costFxRate.trim() || "1";
@@ -333,6 +683,7 @@ export function CandidateRouteEditorScreen({
           },
         },
       });
+      setCostAmountMinor("");
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
@@ -340,6 +691,9 @@ export function CandidateRouteEditorScreen({
 
   const handleRemoveCostLine = async (lineKey: string): Promise<void> => {
     setActionError(null);
+    if (!guardExploringTrip()) {
+      return;
+    }
     try {
       await queueR11CommandLocalFirst({
         commandType: "route.cost_line.remove",
@@ -352,6 +706,13 @@ export function CandidateRouteEditorScreen({
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
   };
+
+  const stopCityByKey = new Map<string, string>(
+    stops.map((s, idx) => [
+      String(s.stop_key ?? s.stop_id ?? `stop-${idx + 1}`),
+      String(s.city_code ?? ""),
+    ])
+  );
 
   return (
     <AdaptiveScreenContainer testID="route-editor-screen">
@@ -377,6 +738,15 @@ export function CandidateRouteEditorScreen({
         </View>
       </View>
 
+      {isReadOnlyNonExploring ? (
+        <StateBanner
+          testID="route-editor-non-exploring-banner"
+          tone="info"
+          title={t("explore.nonExploringTitle")}
+          message={t("explore.nonExploringBody", { status: humanizeCode(trip.status) })}
+        />
+      ) : null}
+
       {actionError ? (
         <StateBanner
           testID="route-editor-error-banner"
@@ -392,6 +762,7 @@ export function CandidateRouteEditorScreen({
           label={t("explore.routeTitleLabel")}
           value={titleInput}
           onChangeText={setTitleInput}
+          editable={isTripExploring}
         />
         <FormField
           testID="route-editor-days-input"
@@ -399,6 +770,7 @@ export function CandidateRouteEditorScreen({
           keyboardType="number-pad"
           value={totalDaysInput}
           onChangeText={setTotalDaysInput}
+          editable={isTripExploring}
         />
         <FormField
           testID="route-editor-travelers-input"
@@ -406,12 +778,120 @@ export function CandidateRouteEditorScreen({
           keyboardType="number-pad"
           value={travelersInput}
           onChangeText={setTravelersInput}
+          editable={isTripExploring}
+        />
+        <FormField
+          testID="route-editor-start-boundary-code-input"
+          label={t("explore.startBoundaryCodeLabel")}
+          autoCapitalize="characters"
+          value={startBoundaryCode}
+          onChangeText={setStartBoundaryCode}
+          editable={isTripExploring}
+        />
+        <FormField
+          testID="route-editor-start-boundary-country-input"
+          label={t("explore.startBoundaryCountryLabel")}
+          autoCapitalize="characters"
+          value={startBoundaryCountry}
+          onChangeText={setStartBoundaryCountry}
+          editable={isTripExploring}
+        />
+        <FormField
+          testID="route-editor-start-boundary-tz-input"
+          label={t("explore.startBoundaryTimezoneLabel")}
+          value={startBoundaryTz}
+          onChangeText={setStartBoundaryTz}
+          editable={isTripExploring}
+        />
+        <FormField
+          testID="route-editor-end-boundary-code-input"
+          label={t("explore.endBoundaryCodeLabel")}
+          autoCapitalize="characters"
+          value={endBoundaryCode}
+          onChangeText={setEndBoundaryCode}
+          editable={isTripExploring}
+        />
+        <FormField
+          testID="route-editor-end-boundary-country-input"
+          label={t("explore.endBoundaryCountryLabel")}
+          autoCapitalize="characters"
+          value={endBoundaryCountry}
+          onChangeText={setEndBoundaryCountry}
+          editable={isTripExploring}
+        />
+        <FormField
+          testID="route-editor-end-boundary-tz-input"
+          label={t("explore.endBoundaryTimezoneLabel")}
+          value={endBoundaryTz}
+          onChangeText={setEndBoundaryTz}
+          editable={isTripExploring}
         />
         <ActionButton
           testID="route-editor-save-meta"
           label={t("explore.saveMetaButton")}
+          disabled={!isTripExploring}
           onPress={() => {
             void handleSaveMeta();
+          }}
+        />
+      </SectionCard>
+
+      <SectionCard
+        title={t("explore.dayContextsSectionTitle")}
+        testID="route-editor-day-contexts-card"
+      >
+        <ScalableText style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
+          {t("explore.dayContextsHelp")}
+        </ScalableText>
+        <ActionButton
+          testID="route-day-contexts-fill-from-stops"
+          variant="secondary"
+          label={t("explore.dayContextsFillButton")}
+          disabled={!isTripExploring || stops.length === 0}
+          onPress={handleFillDayContextsFromStops}
+        />
+        {Array.from({ length: routeTotalDays }, (_, idx) => {
+          const day = idx + 1;
+          const assignedStopKey = dayContextsDraft[day] ?? null;
+          const assignedLabel = assignedStopKey
+            ? `${stopCityByKey.get(assignedStopKey) ?? assignedStopKey} (${assignedStopKey})`
+            : t("explore.dayContextsUnassigned");
+          return (
+            <View key={day} style={styles.subItem} testID={`route-day-context-row-${day}`}>
+              <ScalableText
+                softBreak
+                style={[styles.itemTitle, { fontSize: metrics.captionFontSize }]}
+              >
+                {`Day ${day}: ${assignedLabel}`}
+              </ScalableText>
+              <View style={styles.chipRow}>
+                {stops.map((stop, stopIdx) => {
+                  const stopKey = String(stop.stop_key ?? stop.stop_id ?? `stop-${stopIdx + 1}`);
+                  const cityCode = String(stop.city_code ?? stopKey);
+                  const selected = assignedStopKey === stopKey;
+                  return (
+                    <ActionButton
+                      key={stopKey}
+                      testID={`route-day-context-${day}-${stopKey}`}
+                      variant={selected ? "primary" : "secondary"}
+                      label={`${stopIdx + 1}. ${cityCode}`}
+                      disabled={!isTripExploring}
+                      onPress={() => {
+                        setDayContextsDraft((prev) => ({ ...prev, [day]: stopKey }));
+                      }}
+                    />
+                  );
+                })}
+              </View>
+            </View>
+          );
+        })}
+        <ActionButton
+          testID="route-day-contexts-save-button"
+          label={t("explore.dayContextsSaveButton")}
+          disabled={!isTripExploring}
+          onPress={() => {
+            void handleSaveDayContexts();
           }}
         />
       </SectionCard>
@@ -424,17 +904,29 @@ export function CandidateRouteEditorScreen({
           {`${t("explore.perPersonLabel")}: ${safeFormatMinor(summary.rollup.perPersonMinor, tripCurrency)} · ${t("explore.perPersonPerDayLabel")}: ${safeFormatMinor(summary.rollup.perPersonPerDayMinor, tripCurrency)}`}
         </ScalableText>
         {summary.validation.structural_errors.map((err) => (
-          <ScalableText key={err} softBreak style={[styles.errorText, { fontSize: metrics.captionFontSize }]}>
+          <ScalableText
+            key={err}
+            softBreak
+            style={[styles.errorText, { fontSize: metrics.captionFontSize }]}
+          >
             {humanizeCode(err)}
           </ScalableText>
         ))}
         {summary.validation.completeness_issues.map((issue) => (
-          <ScalableText key={issue} softBreak style={[styles.warningText, { fontSize: metrics.captionFontSize }]}>
+          <ScalableText
+            key={issue}
+            softBreak
+            style={[styles.warningText, { fontSize: metrics.captionFontSize }]}
+          >
             {`${t("explore.missingItemsPrefix")}: ${humanizeCode(issue)}`}
           </ScalableText>
         ))}
         {summary.validation.country_reentry_warnings.map((warn) => (
-          <ScalableText key={warn} softBreak style={[styles.warningText, { fontSize: metrics.captionFontSize }]}>
+          <ScalableText
+            key={warn}
+            softBreak
+            style={[styles.warningText, { fontSize: metrics.captionFontSize }]}
+          >
             {humanizeCode(warn)}
           </ScalableText>
         ))}
@@ -450,6 +942,17 @@ export function CandidateRouteEditorScreen({
           const canMergeNext =
             nextStop !== null &&
             String(nextStop.city_code ?? "").toUpperCase() === cityCode.toUpperCase();
+          const draft = stopDrafts[stopKey] ?? {
+            nights: String(nights),
+            estimatedMinor:
+              stop.estimated_minor !== null && stop.estimated_minor !== undefined
+                ? String(stop.estimated_minor)
+                : "",
+            overlapLodgingMinor:
+              stop.overlap_lodging_minor !== null && stop.overlap_lodging_minor !== undefined
+                ? String(stop.overlap_lodging_minor)
+                : "0",
+          };
 
           return (
             <View key={stopKey} style={styles.subItem} testID={`route-stop-row-${stopKey}`}>
@@ -464,15 +967,55 @@ export function CandidateRouteEditorScreen({
                 />
               ) : null}
               <ScalableText softBreak style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
-                {`Estimate: ${safeFormatMinor(stop.estimated_minor as string | null, tripCurrency)} · TZ: ${String(stop.timezone ?? "UTC")}`}
+                {`Estimate: ${safeFormatMinor(stop.estimated_minor as string | null, tripCurrency)} · Overlap: ${safeFormatMinor((stop.overlap_lodging_minor as string | null) ?? "0", tripCurrency)} · TZ: ${String(stop.timezone ?? "UTC")}`}
               </ScalableText>
+              <FormField
+                testID={`route-stop-nights-input-${stopKey}`}
+                label={t("explore.stopNightsLabel")}
+                keyboardType="number-pad"
+                value={draft.nights}
+                editable={isTripExploring}
+                onChangeText={(value) => {
+                  setStopDrafts((prev) => ({
+                    ...prev,
+                    [stopKey]: { ...draft, nights: value },
+                  }));
+                }}
+              />
+              <FormField
+                testID={`route-stop-estimate-input-${stopKey}`}
+                label={t("explore.stopEstimateLabel")}
+                keyboardType="number-pad"
+                value={draft.estimatedMinor}
+                editable={isTripExploring}
+                onChangeText={(value) => {
+                  setStopDrafts((prev) => ({
+                    ...prev,
+                    [stopKey]: { ...draft, estimatedMinor: value },
+                  }));
+                }}
+              />
+              <FormField
+                testID={`route-stop-overlap-input-${stopKey}`}
+                label={t("explore.stopOverlapLabel")}
+                keyboardType="number-pad"
+                value={draft.overlapLodgingMinor}
+                editable={isTripExploring}
+                onChangeText={(value) => {
+                  setStopDrafts((prev) => ({
+                    ...prev,
+                    [stopKey]: { ...draft, overlapLodgingMinor: value },
+                  }));
+                }}
+              />
               <View style={styles.actionsStack}>
                 <ActionButton
                   testID={`route-stop-quick-estimate-${stopKey}`}
                   variant="secondary"
                   label={t("explore.saveStopDetailsButton")}
+                  disabled={!isTripExploring}
                   onPress={() => {
-                    void handleUpdateStopEstimate(stopKey, nights);
+                    void handleUpdateStopDetails(stopKey, nights);
                   }}
                 />
                 {idx > 0 ? (
@@ -480,8 +1023,11 @@ export function CandidateRouteEditorScreen({
                     testID={`route-stop-move-up-${stopKey}`}
                     variant="secondary"
                     label={t("explore.moveUpButton")}
+                    disabled={!isTripExploring}
                     onPress={() => {
-                      const ids = stops.map((s, i) => String(s.stop_key ?? s.stop_id ?? `stop-${i + 1}`));
+                      const ids = stops.map((s, i) =>
+                        String(s.stop_key ?? s.stop_id ?? `stop-${i + 1}`)
+                      );
                       const swapped = [...ids];
                       const prev = swapped[idx - 1]!;
                       swapped[idx - 1] = swapped[idx]!;
@@ -498,6 +1044,7 @@ export function CandidateRouteEditorScreen({
                     testID={`route-stop-merge-${stopKey}`}
                     variant="secondary"
                     label={t("explore.mergeAdjacentButton")}
+                    disabled={!isTripExploring}
                     onPress={() => {
                       const secondKey = String(nextStop.stop_key ?? nextStop.stop_id ?? "");
                       launchStructuralPreview(
@@ -516,6 +1063,7 @@ export function CandidateRouteEditorScreen({
                     testID={`route-stop-remove-${stopKey}`}
                     variant="danger"
                     label={t("explore.removeStopButton")}
+                    disabled={!isTripExploring}
                     onPress={() => {
                       launchStructuralPreview(
                         { type: "CandidateRemoveStop", stop_key: stopKey },
@@ -535,6 +1083,7 @@ export function CandidateRouteEditorScreen({
           autoCapitalize="characters"
           value={insertCity}
           onChangeText={setInsertCity}
+          editable={isTripExploring}
         />
         <FormField
           testID="route-insert-country-input"
@@ -542,12 +1091,14 @@ export function CandidateRouteEditorScreen({
           autoCapitalize="characters"
           value={insertCountry}
           onChangeText={setInsertCountry}
+          editable={isTripExploring}
         />
         <FormField
           testID="route-insert-timezone-input"
           label={t("explore.firstTimezoneLabel")}
           value={insertTimezone}
           onChangeText={setInsertTimezone}
+          editable={isTripExploring}
         />
         <FormField
           testID="route-insert-nights-input"
@@ -555,12 +1106,56 @@ export function CandidateRouteEditorScreen({
           keyboardType="number-pad"
           value={insertNights}
           onChangeText={setInsertNights}
+          editable={isTripExploring}
+        />
+        <FormField
+          testID="route-insert-estimate-input"
+          label={t("explore.stopEstimateLabel")}
+          keyboardType="number-pad"
+          value={insertEstimate}
+          onChangeText={setInsertEstimate}
+          editable={isTripExploring}
+        />
+        <FormField
+          testID="route-insert-overlap-input"
+          label={t("explore.stopOverlapLabel")}
+          keyboardType="number-pad"
+          value={insertOverlap}
+          onChangeText={setInsertOverlap}
+          editable={isTripExploring}
         />
         <ActionButton
           testID="route-insert-stop-preview-button"
           label={t("explore.addStopButton")}
+          disabled={!isTripExploring}
           onPress={() => {
-            const nights = Math.max(0, Number.parseInt(insertNights.trim(), 10) || 0);
+            setActionError(null);
+            if (!guardExploringTrip()) {
+              return;
+            }
+            const nightsRaw = insertNights.trim();
+            if (!/^\d+$/.test(nightsRaw)) {
+              setActionError(t("explore.validationNonNegativeInt"));
+              return;
+            }
+            const nights = Number.parseInt(nightsRaw, 10);
+            const estRaw = insertEstimate.trim();
+            if (estRaw.length > 0 && !/^\d+$/.test(estRaw)) {
+              setActionError(t("explore.validationNonNegativeInt"));
+              return;
+            }
+            const overlapRaw = insertOverlap.trim();
+            if (overlapRaw.length > 0 && !/^\d+$/.test(overlapRaw)) {
+              setActionError(t("explore.validationNonNegativeInt"));
+              return;
+            }
+            const city = insertCity.trim().toUpperCase();
+            const country = insertCountry.trim().toUpperCase();
+            const tz = insertTimezone.trim();
+            if (!city || country.length !== 2 || !tz) {
+              setActionError(t("explore.validationRequired"));
+              return;
+            }
             const existingStopKeys = new Set(
               stops.map((s) => String(s.stop_key ?? s.stop_id ?? ""))
             );
@@ -575,16 +1170,16 @@ export function CandidateRouteEditorScreen({
                 insert_index: stops.length,
                 stop: {
                   stop_key: newStopKey,
-                  city_code: insertCity.trim().toUpperCase() || "OSA",
-                  country_code: insertCountry.trim().toUpperCase() || "JP",
-                  timezone: insertTimezone.trim() || "Asia/Tokyo",
+                  city_code: city,
+                  country_code: country,
+                  timezone: tz,
                   nights,
-                  estimated_minor: nights === 0 ? "0" : "15000",
-                  overlap_lodging_minor: "0",
+                  estimated_minor: estRaw.length > 0 ? estRaw : null,
+                  overlap_lodging_minor: overlapRaw.length > 0 ? overlapRaw : "0",
                   notes: "",
                 },
               },
-              `Insert ${insertCity.trim().toUpperCase() || "OSA"}`
+              `Insert ${city}`
             );
           }}
         />
@@ -601,20 +1196,88 @@ export function CandidateRouteEditorScreen({
             const fromKey = String(tr.from_stop_key ?? tr.from_stop_id ?? "");
             const toKey = String(tr.to_stop_key ?? tr.to_stop_id ?? "");
             const status = String(tr.status ?? "UNSPECIFIED");
+            const draft = transitDrafts[transitKey] ?? {
+              estimatedMinor:
+                tr.estimated_minor !== null && tr.estimated_minor !== undefined
+                  ? String(tr.estimated_minor)
+                  : "",
+              durationMinutes:
+                typeof tr.estimated_duration_minutes === "number"
+                  ? String(tr.estimated_duration_minutes)
+                  : "",
+              includedInMainTicket: Boolean(tr.included_in_main_ticket),
+            };
+            const durationDisplay =
+              typeof tr.estimated_duration_minutes === "number"
+                ? `${tr.estimated_duration_minutes} min`
+                : "—";
+
             return (
               <View key={transitKey} style={styles.subItem} testID={`route-transit-row-${transitKey}`}>
-                <ScalableText softBreak style={[styles.itemTitle, { fontSize: metrics.bodyFontSize }]}>
+                <ScalableText
+                  softBreak
+                  style={[styles.itemTitle, { fontSize: metrics.bodyFontSize }]}
+                >
                   {`${fromKey} -> ${toKey} (${status})`}
                 </ScalableText>
-                <ScalableText softBreak style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
-                  {`Cost: ${safeFormatMinor(tr.estimated_minor as string | null, tripCurrency)} · Overnight: ${String(tr.overnight_kind ?? "NONE")}`}
+                <ScalableText
+                  softBreak
+                  style={[styles.metaText, { fontSize: metrics.captionFontSize }]}
+                >
+                  {`Cost: ${safeFormatMinor(tr.estimated_minor as string | null, tripCurrency)} · Duration: ${durationDisplay} · Overnight: ${String(tr.overnight_kind ?? "NONE")}`}
                 </ScalableText>
+                <ActionButton
+                  testID={`route-transit-included-toggle-${transitKey}`}
+                  variant={draft.includedInMainTicket ? "primary" : "secondary"}
+                  label={
+                    draft.includedInMainTicket
+                      ? t("explore.transitIncludedOn")
+                      : t("explore.transitIncludedOff")
+                  }
+                  disabled={!isTripExploring}
+                  onPress={() => {
+                    setTransitDrafts((prev) => ({
+                      ...prev,
+                      [transitKey]: {
+                        ...draft,
+                        includedInMainTicket: !draft.includedInMainTicket,
+                      },
+                    }));
+                  }}
+                />
+                <FormField
+                  testID={`route-transit-cost-input-${transitKey}`}
+                  label={t("explore.transitCostLabel")}
+                  keyboardType="number-pad"
+                  value={draft.estimatedMinor}
+                  editable={isTripExploring && !draft.includedInMainTicket}
+                  onChangeText={(value) => {
+                    setTransitDrafts((prev) => ({
+                      ...prev,
+                      [transitKey]: { ...draft, estimatedMinor: value },
+                    }));
+                  }}
+                />
+                <FormField
+                  testID={`route-transit-duration-input-${transitKey}`}
+                  label={t("explore.transitDurationLabel")}
+                  keyboardType="number-pad"
+                  value={draft.durationMinutes}
+                  editable={isTripExploring}
+                  onChangeText={(value) => {
+                    setTransitDrafts((prev) => ({
+                      ...prev,
+                      [transitKey]: { ...draft, durationMinutes: value },
+                    }));
+                  }}
+                />
                 <ActionButton
                   testID={`route-transit-specify-${transitKey}`}
                   variant="secondary"
                   label={t("explore.saveTransitButton")}
+                  disabled={!isTripExploring}
                   onPress={() => {
-                    void handleMarkTransitSpecified(tr);
+                    void handleSaveTransit(tr);
                   }}
                 />
               </View>
@@ -633,13 +1296,17 @@ export function CandidateRouteEditorScreen({
             const dtKey = String(dt.day_trip_key ?? dt.day_trip_id ?? `dt-${idx + 1}`);
             return (
               <View key={dtKey} style={styles.subItem} testID={`route-daytrip-row-${dtKey}`}>
-                <ScalableText softBreak style={[styles.itemTitle, { fontSize: metrics.bodyFontSize }]}>
+                <ScalableText
+                  softBreak
+                  style={[styles.itemTitle, { fontSize: metrics.bodyFontSize }]}
+                >
                   {`${String(dt.city_code ?? "")} (${String(dt.country_code ?? "")}) from ${String(dt.base_stop_key ?? dt.base_stop_id ?? "")}`}
                 </ScalableText>
                 <ActionButton
                   testID={`route-daytrip-remove-${dtKey}`}
                   variant="danger"
                   label={t("explore.removeDayTripButton")}
+                  disabled={!isTripExploring}
                   onPress={() => {
                     launchStructuralPreview(
                       { type: "CandidateRemoveDayTrip", day_trip_key: dtKey },
@@ -651,12 +1318,41 @@ export function CandidateRouteEditorScreen({
             );
           })
         )}
+        {stops.length > 0 ? (
+          <View style={styles.subItem}>
+            <ScalableText
+              softBreak
+              style={[styles.itemTitle, { fontSize: metrics.captionFontSize }]}
+            >
+              {`${t("explore.dayTripBaseStopLabel")}: ${dayTripBaseStop || String(stops[0]!.stop_key ?? stops[0]!.stop_id ?? "stop-1")}`}
+            </ScalableText>
+            {stops.length > 1 ? (
+              <View style={styles.chipRow}>
+                {stops.map((stop, stopIdx) => {
+                  const sKey = String(stop.stop_key ?? stop.stop_id ?? `stop-${stopIdx + 1}`);
+                  const sCity = String(stop.city_code ?? sKey);
+                  return (
+                    <ActionButton
+                      key={sKey}
+                      testID={`route-daytrip-base-${sKey}`}
+                      variant={dayTripBaseStop === sKey ? "primary" : "secondary"}
+                      label={`${stopIdx + 1}. ${sCity}`}
+                      disabled={!isTripExploring}
+                      onPress={() => setDayTripBaseStop(sKey)}
+                    />
+                  );
+                })}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
         <FormField
           testID="route-daytrip-city-input"
           label={t("explore.firstCityLabel")}
           autoCapitalize="characters"
           value={dayTripCity}
           onChangeText={setDayTripCity}
+          editable={isTripExploring}
         />
         <FormField
           testID="route-daytrip-country-input"
@@ -664,18 +1360,21 @@ export function CandidateRouteEditorScreen({
           autoCapitalize="characters"
           value={dayTripCountry}
           onChangeText={setDayTripCountry}
+          editable={isTripExploring}
         />
         <FormField
           testID="route-daytrip-estimate-input"
-          label={t("explore.stopEstimateLabel")}
+          label={t("explore.dayTripEstimateLabel")}
           keyboardType="number-pad"
           value={dayTripEstimate}
           onChangeText={setDayTripEstimate}
+          editable={isTripExploring}
         />
         <ActionButton
           testID="route-daytrip-add-button"
           variant="secondary"
           label={t("explore.addDayTripButton")}
+          disabled={!isTripExploring}
           onPress={() => {
             void handleAddDayTrip();
           }}
@@ -703,6 +1402,7 @@ export function CandidateRouteEditorScreen({
                 testID={`route-cost-line-remove-${lineKey}`}
                 variant="danger"
                 label={t("explore.removeCostLineButton")}
+                disabled={!isTripExploring}
                 onPress={() => {
                   void handleRemoveCostLine(lineKey);
                 }}
@@ -715,6 +1415,7 @@ export function CandidateRouteEditorScreen({
           label={t("explore.costCategoryLabel")}
           value={costCategory}
           onChangeText={setCostCategory}
+          editable={isTripExploring}
         />
         <FormField
           testID="route-cost-amount-input"
@@ -722,6 +1423,7 @@ export function CandidateRouteEditorScreen({
           keyboardType="number-pad"
           value={costAmountMinor}
           onChangeText={setCostAmountMinor}
+          editable={isTripExploring}
         />
         <FormField
           testID="route-cost-currency-input"
@@ -729,17 +1431,20 @@ export function CandidateRouteEditorScreen({
           autoCapitalize="characters"
           value={costCurrency}
           onChangeText={setCostCurrency}
+          editable={isTripExploring}
         />
         <FormField
           testID="route-cost-fx-input"
           label={t("explore.costFxRateLabel")}
           value={costFxRate}
           onChangeText={setCostFxRate}
+          editable={isTripExploring}
         />
         <ActionButton
           testID="route-cost-add-button"
           variant="secondary"
           label={t("explore.addCostLineButton")}
+          disabled={!isTripExploring}
           onPress={() => {
             void handleAddCostLine();
           }}

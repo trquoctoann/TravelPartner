@@ -399,6 +399,7 @@ export function domainCandidateRouteToWire(
   return {
     ...originalWire,
     version: updated.route_revision,
+    route_revision: updated.route_revision,
     total_days: updated.total_days,
     expected_travelers: updated.expected_travelers,
     day_budget_contexts: updated.day_budget_contexts.map(([d, sid]) => [d, sid]),
@@ -1099,6 +1100,7 @@ export function domainTripPlanToWire(
   const built: Record<string, unknown> = {
     ...originalWire,
     plan_revision: updated.plan_revision,
+    plan_revision_id: `${updated.plan_id}-rev-${updated.plan_revision}`,
     total_days: updated.total_days,
     legs: updated.legs.map((l, idx) => {
       const prev = origLegsByKey.get(l.leg_id);

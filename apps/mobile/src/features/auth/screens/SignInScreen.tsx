@@ -30,7 +30,8 @@ export function SignInScreen({
 }: SignInScreenProps): React.JSX.Element {
   const { t } = useTranslation();
   const metrics = useAdaptiveFontLayout();
-  const { isOffline, authNotice, clearAuthNotice, signInWithPassword } = useAppRuntime();
+  const { isOffline, refreshConnectivity, authNotice, clearAuthNotice, signInWithPassword } =
+    useAppRuntime();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -48,7 +49,7 @@ export function SignInScreen({
     if (!validEmail || !validPassword) {
       return;
     }
-    if (isOffline) {
+    if (await refreshConnectivity()) {
       setSubmitError(t("authScreens.errorOffline"));
       return;
     }

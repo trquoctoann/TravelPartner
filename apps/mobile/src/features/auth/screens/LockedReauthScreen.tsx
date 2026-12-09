@@ -37,6 +37,7 @@ export function LockedReauthScreen({
   const metrics = useAdaptiveFontLayout();
   const {
     isOffline,
+    refreshConnectivity,
     securityBootstrap,
     authNotice,
     clearAuthNotice,
@@ -63,7 +64,7 @@ export function LockedReauthScreen({
     if (!validEmail || !validPassword) {
       return;
     }
-    if (isOffline) {
+    if (await refreshConnectivity()) {
       setErrorMessage(t("authScreens.errorOffline"));
       return;
     }
@@ -82,7 +83,7 @@ export function LockedReauthScreen({
 
   const handleRecheckStatus = async (): Promise<void> => {
     setErrorMessage(null);
-    if (isOffline) {
+    if (await refreshConnectivity()) {
       setErrorMessage(t("authScreens.errorOffline"));
       return;
     }
@@ -207,7 +208,7 @@ export function LockedReauthScreen({
             checkingStatus ? t("common.loading") : t("authScreens.lockedRecheckStatus")
           }
           loading={checkingStatus}
-          disabled={isOffline || submitting || wiping}
+          disabled={submitting || wiping}
           onPress={() => {
             void handleRecheckStatus();
           }}

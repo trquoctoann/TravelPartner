@@ -95,6 +95,7 @@ export interface AppStatePort {
 export interface AttachSyncTriggersOptions {
   readonly connectivityMonitor: ConnectivityMonitor;
   readonly appState?: AppStatePort;
+  readonly onConnectivityResolved?: (isOffline: boolean) => void;
   readonly onCycleComplete?: (result: SyncCycleResult) => void;
   readonly onLockedStatusResolved?: (resolution: LockedSessionResolution) => void;
 }
@@ -991,11 +992,18 @@ export class SyncCoordinator {
     let detached = false;
 
     const handleTrigger = async (force: boolean, trigger: SyncTrigger): Promise<void> => {
-      if (
-        detached ||
-        this.isOfflineFn() ||
-        (await triggerOptions.connectivityMonitor.isCurrentlyOffline())
-      ) {
+      if (detached) {
+        return;
+      }
+      const wasOffline = this.isOfflineFn();
+      const offlineNow = await triggerOptions.connectivityMonitor.isCurrentlyOffline();
+      if (detached) {
+        return;
+      }
+      // Update cached offline state before checking `isOfflineFn()` so a missed native
+      // connectivity event cannot trap foreground recovery in a stale offline state.
+      triggerOptions.onConnectivityResolved?.(offlineNow);
+      if (offlineNow || this.isOfflineFn()) {
         return;
       }
       if (await this.options.authSessionManager.isProtectedDataLocked()) {
@@ -1005,7 +1013,10 @@ export class SyncCoordinator {
         }
         return;
       }
-      const result = await this.syncOnce({ force, trigger });
+      const effectiveForce = force || wasOffline;
+      const effectiveTrigger: SyncTrigger =
+        wasOffline && trigger === "foreground" ? "connectivity" : trigger;
+      const result = await this.syncOnce({ force: effectiveForce, trigger: effectiveTrigger });
       if (!detached) {
         triggerOptions.onCycleComplete?.(result);
       }

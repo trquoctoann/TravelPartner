@@ -24,7 +24,15 @@ import {
   createMoneyTs,
   type RoundingMode,
 } from "../../domain/money";
-import { ROUTE_RULE_SET_VERSION, RouteDomainErrorTs, type TripState } from "../../domain/route";
+import {
+  type BoundaryPointDto,
+  buildBoundaryTransitsTs,
+  ROUTE_RULE_SET_VERSION,
+  RouteDomainErrorTs,
+  type TripBoundaryTransitDto,
+  type TripLegDto,
+  type TripState,
+} from "../../domain/route";
 import type {
   AccountProfileResponseDto,
   AffectedEntityAckResponseDto,
@@ -119,6 +127,7 @@ const TRIP_FIFO_BARRIER_COMMANDS: ReadonlySet<SyncCommandType> = new Set<SyncCom
   "plan.structure.apply",
   "plan.dates.materialize",
   "plan.transit.select_option",
+  "plan.boundary_transit.set",
 ]);
 
 const STRUCTURAL_HASH_BOUND_COMMANDS: ReadonlySet<SyncCommandType> = new Set<SyncCommandType>([
@@ -928,7 +937,505 @@ function readEntityVersionFromSnapshot(
   if (typeof snapshot.version === "number" && Number.isInteger(snapshot.version)) {
     return snapshot.version;
   }
+  if (
+    entityType === "candidate_route" &&
+    typeof snapshot.route_revision === "number" &&
+    Number.isInteger(snapshot.route_revision)
+  ) {
+    return snapshot.route_revision;
+  }
   return null;
+}
+
+function incrementPlanRevision(wire: Readonly<Record<string, unknown>>): {
+  readonly plan_revision: number;
+  readonly plan_revision_id: string;
+} {
+  const currentRev = readEntityVersionFromSnapshot("trip_plan", wire) ?? 1;
+  const nextRev = currentRev + 1;
+  const planId =
+    typeof wire.id === "string" && wire.id.length > 0
+      ? wire.id
+      : typeof wire.plan_id === "string" && wire.plan_id.length > 0
+        ? wire.plan_id
+        : "plan";
+  return {
+    plan_revision: nextRev,
+    plan_revision_id: `${planId}-rev-${nextRev}`,
+  };
+}
+
+function incrementCandidateRouteRevision(wire: Readonly<Record<string, unknown>>): {
+  readonly version: number;
+  readonly route_revision: number;
+} {
+  const currentVer = readEntityVersionFromSnapshot("candidate_route", wire) ?? 1;
+  const nextVer = currentVer + 1;
+  return {
+    version: nextVer,
+    route_revision: nextVer,
+  };
+}
+
+function parseBoundaryPointFromWire(raw: unknown): BoundaryPointDto | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const rec = raw as Record<string, unknown>;
+  const code = typeof rec.location_code === "string" ? rec.location_code.trim().toUpperCase() : "";
+  const country = typeof rec.country_code === "string" ? rec.country_code.trim().toUpperCase() : "";
+  const tz = typeof rec.timezone === "string" ? rec.timezone.trim() : "";
+  if (!code || !country || !tz) {
+    return null;
+  }
+  return {
+    location_code: code,
+    country_code: country,
+    timezone: tz,
+  };
+}
+
+function parseIsoCalendarDayNumber(isoDate: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
+  if (!match) {
+    return null;
+  }
+  const year = Number.parseInt(match[1]!, 10);
+  const month = Number.parseInt(match[2]!, 10);
+  const day = Number.parseInt(match[3]!, 10);
+  const ms = Date.UTC(year, month - 1, day);
+  if (!Number.isFinite(ms)) {
+    return null;
+  }
+  return Math.floor(ms / 86_400_000);
+}
+
+function projectBoundaryTransitSetWire(
+  baseData: Readonly<Record<string, unknown>>,
+  payload: Readonly<Record<string, unknown>>
+): Record<string, unknown> {
+  const kind = payload.boundary_kind === "END" ? "END" : payload.boundary_kind === "START" ? "START" : "";
+  if (!kind) {
+    return {
+      ...baseData,
+      ...incrementPlanRevision(baseData),
+    };
+  }
+
+  const hasBoundaryPoint = Object.prototype.hasOwnProperty.call(payload, "boundary_point");
+  let nextStartBoundary = parseBoundaryPointFromWire(baseData.start_boundary);
+  let nextEndBoundary = parseBoundaryPointFromWire(baseData.end_boundary);
+  if (hasBoundaryPoint) {
+    const parsedBp = parseBoundaryPointFromWire(payload.boundary_point);
+    if (kind === "START") {
+      nextStartBoundary = parsedBp;
+    } else {
+      nextEndBoundary = parsedBp;
+    }
+  }
+
+  const rawLegs = Array.isArray(baseData.legs)
+    ? [...baseData.legs]
+        .filter((l): l is Record<string, unknown> => Boolean(l && typeof l === "object"))
+        .sort((a, b) => {
+          const pa = typeof a.position === "number" ? a.position : 0;
+          const pb = typeof b.position === "number" ? b.position : 0;
+          return pa - pb;
+        })
+    : [];
+  const domainLegs: TripLegDto[] = rawLegs.map((l, idx) => ({
+    leg_id: String(l.leg_key ?? l.leg_id ?? `leg-${idx + 1}`),
+    city_code: String(l.city_code ?? ""),
+    country_code: String(l.country_code ?? ""),
+    timezone: String(l.timezone ?? "UTC"),
+    start_day: typeof l.start_day === "number" ? l.start_day : 1,
+    end_day: typeof l.end_day === "number" ? l.end_day : 1,
+    nights: typeof l.nights === "number" ? l.nights : 0,
+    started: Boolean(l.started),
+    estimated_minor: typeof l.estimated_minor === "string" ? l.estimated_minor : null,
+  }));
+
+  const rawExistingBts = Array.isArray(baseData.boundary_transits)
+    ? baseData.boundary_transits.filter(
+        (bt): bt is Record<string, unknown> => Boolean(bt && typeof bt === "object")
+      )
+    : [];
+  const existingByKind = new Map<string, Record<string, unknown>>();
+  const domainExistingBts: TripBoundaryTransitDto[] = [];
+  for (const bt of rawExistingBts) {
+    const bKind = bt.boundary_kind === "END" ? "END" : "START";
+    existingByKind.set(bKind, bt);
+    domainExistingBts.push({
+      boundary_transit_id: String(bt.boundary_key ?? bt.boundary_transit_id ?? ""),
+      boundary_kind: bKind,
+      from_location_code: String(bt.from_location_code ?? ""),
+      to_location_code: String(bt.to_location_code ?? ""),
+      leg_id: String(bt.leg_key ?? bt.leg_id ?? ""),
+      status: bt.status === "SPECIFIED" ? "SPECIFIED" : "UNSPECIFIED",
+      departure_day: typeof bt.departure_day === "number" ? bt.departure_day : null,
+    });
+  }
+
+  const totalDays =
+    typeof baseData.total_days === "number" && Number.isInteger(baseData.total_days)
+      ? baseData.total_days
+      : undefined;
+  const rebuiltDomain = buildBoundaryTransitsTs(
+    domainLegs,
+    nextStartBoundary,
+    nextEndBoundary,
+    domainExistingBts,
+    totalDays
+  );
+
+  const prevBt = existingByKind.get(kind);
+  const targetDom = rebuiltDomain.find((bt) => bt.boundary_kind === kind) ?? null;
+  const segmentChanged =
+    prevBt !== undefined &&
+    (targetDom === null ||
+      String(prevBt.from_location_code ?? "") !== targetDom.from_location_code ||
+      String(prevBt.to_location_code ?? "") !== targetDom.to_location_code ||
+      String(prevBt.leg_key ?? prevBt.leg_id ?? "") !== targetDom.leg_id);
+
+  const hasOptions = Object.prototype.hasOwnProperty.call(payload, "options");
+  const hasSelected = Object.prototype.hasOwnProperty.call(payload, "selected_option_id");
+  const hasStatus = Object.prototype.hasOwnProperty.call(payload, "status");
+  const hasDepDay = Object.prototype.hasOwnProperty.call(payload, "departure_day");
+
+  const nextBts = rebuiltDomain.map((bt) => {
+    const existing = existingByKind.get(bt.boundary_kind);
+    if (bt.boundary_kind === kind) {
+      const sameSegmentPrev = segmentChanged ? undefined : existing;
+      const nextOptions = hasOptions
+        ? Array.isArray(payload.options)
+          ? payload.options
+          : []
+        : Array.isArray(sameSegmentPrev?.options)
+          ? sameSegmentPrev.options
+          : [];
+      const nextSelected = hasSelected
+        ? typeof payload.selected_option_id === "string"
+          ? payload.selected_option_id
+          : null
+        : typeof sameSegmentPrev?.selected_option_id === "string"
+          ? sameSegmentPrev.selected_option_id
+          : null;
+      const nextStatus = hasStatus
+        ? String(payload.status ?? bt.status ?? "UNSPECIFIED")
+        : nextSelected !== null || nextOptions.length > 0
+          ? "SPECIFIED"
+          : (bt.status ?? "UNSPECIFIED");
+      const nextDepDay = hasDepDay
+        ? typeof payload.departure_day === "number"
+          ? payload.departure_day
+          : null
+        : (bt.departure_day ?? null);
+      return {
+        boundary_key: bt.boundary_transit_id,
+        boundary_kind: bt.boundary_kind,
+        from_location_code: bt.from_location_code,
+        to_location_code: bt.to_location_code,
+        leg_key: bt.leg_id,
+        status: nextStatus,
+        options: nextOptions,
+        selected_option_id: nextSelected,
+        departure_day: nextDepDay,
+      };
+    }
+    return {
+      boundary_key: bt.boundary_transit_id,
+      boundary_kind: bt.boundary_kind,
+      from_location_code: bt.from_location_code,
+      to_location_code: bt.to_location_code,
+      leg_key: bt.leg_id,
+      status: bt.status ?? "UNSPECIFIED",
+      options: Array.isArray(existing?.options) ? existing.options : [],
+      selected_option_id:
+        typeof existing?.selected_option_id === "string" ? existing.selected_option_id : null,
+      departure_day: bt.departure_day ?? null,
+    };
+  });
+
+  return {
+    ...baseData,
+    start_boundary: nextStartBoundary,
+    end_boundary: nextEndBoundary,
+    boundary_transits: nextBts,
+    ...incrementPlanRevision(baseData),
+  };
+}
+
+function projectMaterializedPlanWire(
+  baseData: Readonly<Record<string, unknown>>,
+  payload: Readonly<Record<string, unknown>>
+): Record<string, unknown> {
+  const tripStartDate =
+    typeof payload.trip_start_date === "string" ? payload.trip_start_date.trim() : null;
+  const startDayNum = tripStartDate ? parseIsoCalendarDayNumber(tripStartDate) : null;
+  const totalDays =
+    typeof baseData.total_days === "number" && Number.isInteger(baseData.total_days)
+      ? baseData.total_days
+      : 1;
+
+  const next: Record<string, unknown> = {
+    ...baseData,
+    time_basis: "FIXED_LOCAL",
+    ...(tripStartDate ? { trip_start_date: tripStartDate } : {}),
+    ...incrementPlanRevision(baseData),
+  };
+
+  if (startDayNum === null) {
+    return next;
+  }
+
+  const rawMatEvents = Array.isArray(baseData.materialized_events)
+    ? baseData.materialized_events.filter(
+        (ev): ev is Record<string, unknown> => Boolean(ev && typeof ev === "object")
+      )
+    : [];
+  const preservedHbs = rawMatEvents.filter(
+    (ev) => ev.is_hard_booking === true && typeof ev.local_date === "string"
+  );
+  if (preservedHbs.length === 0) {
+    return next;
+  }
+
+  const rawLegs = Array.isArray(baseData.legs)
+    ? baseData.legs.filter((l): l is Record<string, unknown> => Boolean(l && typeof l === "object"))
+    : [];
+  const legByKey = new Map<string, Record<string, unknown>>();
+  for (const leg of rawLegs) {
+    const key = String(leg.leg_key ?? leg.leg_id ?? "");
+    if (key) {
+      legByKey.set(key, leg);
+    }
+  }
+  const rawDts = Array.isArray(baseData.day_trips)
+    ? baseData.day_trips.filter(
+        (d): d is Record<string, unknown> => Boolean(d && typeof d === "object")
+      )
+    : [];
+  const dtByKey = new Map<string, Record<string, unknown>>();
+  for (const dt of rawDts) {
+    const key = String(dt.day_trip_key ?? dt.day_trip_id ?? "");
+    if (key) {
+      dtByKey.set(key, dt);
+    }
+  }
+  const rawScheds = Array.isArray(baseData.schedule_items)
+    ? baseData.schedule_items.filter(
+        (s): s is Record<string, unknown> => Boolean(s && typeof s === "object")
+      )
+    : [];
+  const schedById = new Map<string, Record<string, unknown>>();
+  for (const s of rawScheds) {
+    const key = String(s.item_id ?? "");
+    if (key) {
+      schedById.set(key, s);
+    }
+  }
+  const rawTransits = Array.isArray(baseData.inter_leg_transits)
+    ? baseData.inter_leg_transits.filter(
+        (t): t is Record<string, unknown> => Boolean(t && typeof t === "object")
+      )
+    : [];
+  const trByKey = new Map<string, Record<string, unknown>>();
+  for (const tr of rawTransits) {
+    const key = String(tr.transit_key ?? tr.transit_id ?? "");
+    if (key) {
+      trByKey.set(key, tr);
+    }
+  }
+  const preservedDateById = new Map<string, string>();
+  for (const ev of preservedHbs) {
+    if (typeof ev.item_id === "string" && typeof ev.local_date === "string") {
+      preservedDateById.set(ev.item_id, ev.local_date);
+    }
+  }
+
+  const validHbDays = new Map<string, number>();
+  const conflictHbIds: string[] = [];
+
+  for (const ev of preservedHbs) {
+    const itemId = typeof ev.item_id === "string" ? ev.item_id : "";
+    const evDayNum = parseIsoCalendarDayNumber(String(ev.local_date));
+    if (!itemId || evDayNum === null) {
+      continue;
+    }
+    const shiftedDay = evDayNum - startDayNum + 1;
+    let canPlace = false;
+    if (shiftedDay >= 1 && shiftedDay <= totalDays) {
+      if (schedById.has(itemId)) {
+        const sched = schedById.get(itemId)!;
+        canPlace = true;
+        const legId = typeof sched.leg_id === "string" ? sched.leg_id : null;
+        if (legId !== null) {
+          const ownerLeg = legByKey.get(legId);
+          const sDay = typeof ownerLeg?.start_day === "number" ? ownerLeg.start_day : 0;
+          const eDay = typeof ownerLeg?.end_day === "number" ? ownerLeg.end_day : -1;
+          if (!ownerLeg || !(sDay <= shiftedDay && shiftedDay <= eDay)) {
+            canPlace = false;
+          }
+        }
+        const dtId = typeof sched.day_trip_id === "string" ? sched.day_trip_id : null;
+        if (canPlace && dtId !== null) {
+          const dtOwner = dtByKey.get(dtId);
+          const baseLegKey =
+            typeof dtOwner?.base_leg_key === "string"
+              ? dtOwner.base_leg_key
+              : typeof dtOwner?.base_leg_id === "string"
+                ? dtOwner.base_leg_id
+                : "";
+          const baseLeg = baseLegKey ? legByKey.get(baseLegKey) : undefined;
+          const dtEvDate = dtOwner
+            ? preservedDateById.get(`day_trip:${String(dtOwner.day_trip_key ?? dtOwner.day_trip_id ?? "")}`)
+            : undefined;
+          let dtDayOk = false;
+          if (dtEvDate) {
+            const dtDayNum = parseIsoCalendarDayNumber(dtEvDate);
+            dtDayOk = dtDayNum !== null && dtDayNum - startDayNum + 1 === shiftedDay;
+          } else if (dtOwner) {
+            const schedDay = typeof dtOwner.scheduled_day === "number" ? dtOwner.scheduled_day : null;
+            dtDayOk = schedDay === null || schedDay === shiftedDay;
+          }
+          const bStart = typeof baseLeg?.start_day === "number" ? baseLeg.start_day : 0;
+          const bEnd = typeof baseLeg?.end_day === "number" ? baseLeg.end_day : -1;
+          if (!baseLeg || !(bStart <= shiftedDay && shiftedDay <= bEnd) || !dtDayOk) {
+            canPlace = false;
+          }
+        }
+      } else if (itemId.startsWith("transit:")) {
+        const tr = trByKey.get(itemId.slice("transit:".length));
+        if (tr) {
+          const fromLeg = legByKey.get(String(tr.from_leg_key ?? tr.from_leg_id ?? ""));
+          const toLeg = legByKey.get(String(tr.to_leg_key ?? tr.to_leg_id ?? ""));
+          const overnight = typeof tr.overnight_nights === "number" ? tr.overnight_nights : 0;
+          if (
+            fromLeg &&
+            toLeg &&
+            typeof fromLeg.start_day === "number" &&
+            typeof fromLeg.end_day === "number" &&
+            typeof toLeg.start_day === "number" &&
+            fromLeg.start_day <= shiftedDay &&
+            shiftedDay <= fromLeg.end_day &&
+            shiftedDay + overnight <= toLeg.start_day
+          ) {
+            canPlace = true;
+          }
+        }
+      } else if (itemId.startsWith("day_trip:")) {
+        const dt = dtByKey.get(itemId.slice("day_trip:".length));
+        if (dt) {
+          const baseLeg = legByKey.get(String(dt.base_leg_key ?? dt.base_leg_id ?? ""));
+          if (
+            baseLeg &&
+            typeof baseLeg.start_day === "number" &&
+            typeof baseLeg.end_day === "number" &&
+            baseLeg.start_day <= shiftedDay &&
+            shiftedDay <= baseLeg.end_day
+          ) {
+            canPlace = true;
+          }
+        }
+      }
+    }
+    if (canPlace) {
+      validHbDays.set(itemId, shiftedDay);
+    } else {
+      conflictHbIds.push(itemId);
+    }
+  }
+
+  const conflictHbSet = new Set(conflictHbIds);
+  if (conflictHbSet.size > 0 && !payload.confirm_hard_booking_needs_review) {
+    return next;
+  }
+
+  const bookingDayUpdates = new Map<string, number>();
+  const bookingParkedIds = new Set<string>();
+
+  if (rawScheds.length > 0) {
+    next.schedule_items = rawScheds.map((sched) => {
+      const itemId = String(sched.item_id ?? "");
+      const bookingId = typeof sched.booking_id === "string" ? sched.booking_id : null;
+      if (validHbDays.has(itemId)) {
+        const day = validHbDays.get(itemId)!;
+        if (bookingId) {
+          bookingDayUpdates.set(bookingId, day);
+        }
+        return { ...sched, status: "SCHEDULED", day_index: day };
+      }
+      if (conflictHbSet.has(itemId)) {
+        if (bookingId) {
+          bookingParkedIds.add(bookingId);
+        }
+        return { ...sched, status: "UNSCHEDULED", day_index: null };
+      }
+      return sched;
+    });
+  }
+
+  if (rawTransits.length > 0) {
+    next.inter_leg_transits = rawTransits.map((tr) => {
+      const keyId = `transit:${String(tr.transit_key ?? tr.transit_id ?? "")}`;
+      if (validHbDays.has(keyId)) {
+        return { ...tr, departure_day: validHbDays.get(keyId)! };
+      }
+      if (conflictHbSet.has(keyId)) {
+        return { ...tr, departure_day: null };
+      }
+      return tr;
+    });
+  }
+
+  if (rawDts.length > 0) {
+    next.day_trips = rawDts.map((dt) => {
+      const keyId = `day_trip:${String(dt.day_trip_key ?? dt.day_trip_id ?? "")}`;
+      if (validHbDays.has(keyId)) {
+        return { ...dt, scheduled_day: validHbDays.get(keyId)! };
+      }
+      if (conflictHbSet.has(keyId)) {
+        return { ...dt, scheduled_day: null };
+      }
+      return dt;
+    });
+  }
+
+  if (Array.isArray(baseData.bookings)) {
+    next.bookings = baseData.bookings.map((rawBk) => {
+      if (!rawBk || typeof rawBk !== "object") {
+        return rawBk;
+      }
+      const bk = rawBk as Record<string, unknown>;
+      const bkId = String(bk.booking_id ?? "");
+      if (bookingDayUpdates.has(bkId)) {
+        return { ...bk, status: "ACTIVE", scheduled_day: bookingDayUpdates.get(bkId)! };
+      }
+      if (bookingParkedIds.has(bkId)) {
+        return { ...bk, status: "NEEDS_REVIEW", scheduled_day: null };
+      }
+      if (bk.is_hard_booking === true && bk.target_kind === "TRANSIT") {
+        const trEvId = `transit:${String(bk.target_id ?? "")}`;
+        if (validHbDays.has(trEvId)) {
+          return { ...bk, status: "ACTIVE", scheduled_day: validHbDays.get(trEvId)! };
+        }
+        if (conflictHbSet.has(trEvId)) {
+          return { ...bk, status: "NEEDS_REVIEW", scheduled_day: null };
+        }
+      } else if (bk.is_hard_booking === true && bk.target_kind === "DAY_TRIP") {
+        const dtEvId = `day_trip:${String(bk.target_id ?? "")}`;
+        if (validHbDays.has(dtEvId)) {
+          return { ...bk, status: "ACTIVE", scheduled_day: validHbDays.get(dtEvId)! };
+        }
+        if (conflictHbSet.has(dtEvId)) {
+          return { ...bk, status: "NEEDS_REVIEW", scheduled_day: null };
+        }
+      }
+      return bk;
+    });
+  }
+
+  return next;
 }
 
 function defaultEntityTypeForCommand(commandType: SyncCommandType): SyncEntityType {
@@ -1462,6 +1969,50 @@ export class SyncStore {
     return rows.map(mapPendingRow);
   }
 
+  private async findLatestUnreconciledPreimageInTx(
+    tx: EncryptedSqliteAdapter,
+    params: {
+      readonly entityType: "candidate_route" | "trip_plan";
+      readonly entityId: string;
+      readonly reconciledTargetsByOpId: ReadonlyMap<string, ReadonlySet<string>>;
+      readonly minSeqExclusive?: number;
+      readonly maxSeqInclusive?: number;
+      readonly maxSeqExclusive?: number;
+    }
+  ): Promise<{ readonly optimistic_image_json: string; readonly seq: number } | null> {
+    const clauses = ["p.entity_type = ?", "p.entity_id = ?"];
+    const args: Array<string | number> = [params.entityType, params.entityId];
+    if (params.minSeqExclusive !== undefined) {
+      clauses.push("o.seq > ?");
+      args.push(params.minSeqExclusive);
+    }
+    if (params.maxSeqInclusive !== undefined) {
+      clauses.push("o.seq <= ?");
+      args.push(params.maxSeqInclusive);
+    }
+    if (params.maxSeqExclusive !== undefined) {
+      clauses.push("o.seq < ?");
+      args.push(params.maxSeqExclusive);
+    }
+    const rows = await tx.getAllAsync<{
+      operation_id: string;
+      optimistic_image_json: string;
+      seq: number;
+    }>(
+      "SELECT p.operation_id, p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
+        "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
+        `WHERE ${clauses.join(" AND ")} ORDER BY o.seq DESC`,
+      ...args
+    );
+    const targetKey = `${params.entityType}:${params.entityId}`;
+    for (const row of rows) {
+      if (!isTargetReconciledForOp(params.reconciledTargetsByOpId, row.operation_id, targetKey)) {
+        return { optimistic_image_json: row.optimistic_image_json, seq: row.seq };
+      }
+    }
+    return null;
+  }
+
   private async getEffectiveCandidateRouteWireInTx(
     tx: EncryptedSqliteAdapter,
     routeId: string,
@@ -1476,49 +2027,65 @@ export class SyncStore {
       routeId
     );
     const pendingOps = await this.listPendingOperationsInTx(tx);
-    const entityOps = pendingOps.filter(
-      (op) =>
-        op.entityType === "candidate_route" &&
-        op.entityId === routeId &&
-        (maxSeq === undefined || op.seq <= maxSeq)
-    );
-    const latestPreimage =
-      maxSeq === undefined
-        ? await tx.getFirstAsync<{ optimistic_image_json: string; seq: number }>(
-            "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
-              "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
-              "WHERE p.entity_type = 'candidate_route' AND p.entity_id = ? " +
-              "ORDER BY o.seq DESC LIMIT 1",
-            routeId
-          )
-        : await tx.getFirstAsync<{ optimistic_image_json: string; seq: number }>(
-            "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
-              "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
-              "WHERE p.entity_type = 'candidate_route' AND p.entity_id = ? AND o.seq <= ? " +
-              "ORDER BY o.seq DESC LIMIT 1",
-            routeId,
-            maxSeq
-          );
+    const routeTargetKey = `candidate_route:${routeId}`;
 
     if (serverRow && serverRow.deleted_at === null) {
+      const reconciledTargetsByOpId = await this.loadReconciledTargetsByOpIdInTx(
+        tx,
+        serverRow.scope_id
+      );
+      const latestPreimage = await this.findLatestUnreconciledPreimageInTx(tx, {
+        entityType: "candidate_route",
+        entityId: routeId,
+        reconciledTargetsByOpId,
+        maxSeqInclusive: maxSeq,
+      });
+      const scopeOps = pendingOps.filter(
+        (op) =>
+          op.scopeId === serverRow.scope_id &&
+          op.entityType === "candidate_route" &&
+          (maxSeq === undefined || op.seq <= maxSeq) &&
+          !isTargetReconciledForOp(reconciledTargetsByOpId, op.operationId, routeTargetKey)
+      );
       const baseWire =
         parseJsonRecord(latestPreimage?.optimistic_image_json ?? serverRow.payload_json) ?? {};
       const wire = this.applyPendingCandidateRouteNonStructuralOverlay(
         baseWire,
-        entityOps,
+        scopeOps,
         latestPreimage?.seq ?? 0,
-        null,
         routeId
       );
       return { scopeId: serverRow.scope_id, wire };
     }
 
-    const createOp = entityOps.find(
-      (op) => op.commandType === "route.create" && op.status === "PENDING"
+    const createOp = pendingOps.find(
+      (op) =>
+        op.entityType === "candidate_route" &&
+        op.entityId === routeId &&
+        op.commandType === "route.create" &&
+        op.status === "PENDING" &&
+        (maxSeq === undefined || op.seq <= maxSeq)
     );
     if (!createOp) {
       return null;
     }
+    const reconciledTargetsByOpId = await this.loadReconciledTargetsByOpIdInTx(
+      tx,
+      createOp.scopeId
+    );
+    const latestPreimage = await this.findLatestUnreconciledPreimageInTx(tx, {
+      entityType: "candidate_route",
+      entityId: routeId,
+      reconciledTargetsByOpId,
+      maxSeqInclusive: maxSeq,
+    });
+    const scopeOps = pendingOps.filter(
+      (op) =>
+        op.scopeId === createOp.scopeId &&
+        op.entityType === "candidate_route" &&
+        (maxSeq === undefined || op.seq <= maxSeq) &&
+        !isTargetReconciledForOp(reconciledTargetsByOpId, op.operationId, routeTargetKey)
+    );
     const tripId = extractTripIdFromScopeId(createOp.scopeId) ?? "";
     const draft = parseJsonRecord(createOp.payloadJson) ?? {};
     const synthesizedBase: Record<string, unknown> = {
@@ -1542,9 +2109,8 @@ export class SyncStore {
       : synthesizedBase;
     const wire = this.applyPendingCandidateRouteNonStructuralOverlay(
       baseWire,
-      entityOps,
+      scopeOps,
       latestPreimage?.seq ?? createOp.seq,
-      null,
       routeId
     );
     return { scopeId: createOp.scopeId, wire };
@@ -1706,19 +2272,13 @@ export class SyncStore {
         }
 
         if (currentPlanWire !== null) {
-          const windowPreimage = await tx.getFirstAsync<{
-            optimistic_image_json: string;
-            seq: number;
-          }>(
-            "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
-              "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
-              "WHERE p.entity_type = 'trip_plan' AND p.entity_id = ? " +
-              "AND o.seq > ? AND o.seq < ? " +
-              "ORDER BY o.seq DESC LIMIT 1",
-            planId,
-            lastAnchorSeq,
-            stepOp.seq
-          );
+          const windowPreimage = await this.findLatestUnreconciledPreimageInTx(tx, {
+            entityType: "trip_plan",
+            entityId: planId,
+            reconciledTargetsByOpId,
+            minSeqExclusive: lastAnchorSeq,
+            maxSeqExclusive: stepOp.seq,
+          });
           if (windowPreimage) {
             currentPlanWire =
               parseJsonRecord(windowPreimage.optimistic_image_json) ?? currentPlanWire;
@@ -1872,17 +2432,12 @@ export class SyncStore {
             planTargetKey
           )
       );
-      const latestPostOriginPreimage = await tx.getFirstAsync<{
-        optimistic_image_json: string;
-        seq: number;
-      }>(
-        "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
-          "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
-          "WHERE p.entity_type = 'trip_plan' AND p.entity_id = ? AND o.seq > ? " +
-          "ORDER BY o.seq DESC LIMIT 1",
-        planId,
-        offlineOrigin.originOp.seq
-      );
+      const latestPostOriginPreimage = await this.findLatestUnreconciledPreimageInTx(tx, {
+        entityType: "trip_plan",
+        entityId: planId,
+        reconciledTargetsByOpId: offlineOrigin.reconciledTargetsByOpId,
+        minSeqExclusive: offlineOrigin.originOp.seq,
+      });
       const baseWire = latestPostOriginPreimage
         ? (parseJsonRecord(latestPostOriginPreimage.optimistic_image_json) ?? offlineOrigin.baseWire)
         : offlineOrigin.baseWire;
@@ -1912,13 +2467,11 @@ export class SyncStore {
         op.entityId === planId &&
         !isTargetReconciledForOp(reconciledTargetsByOpId, op.operationId, planTargetKey)
     );
-    const latestPreimage = await tx.getFirstAsync<{ optimistic_image_json: string; seq: number }>(
-      "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
-        "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
-        "WHERE p.entity_type = 'trip_plan' AND p.entity_id = ? " +
-        "ORDER BY o.seq DESC LIMIT 1",
-      planId
-    );
+    const latestPreimage = await this.findLatestUnreconciledPreimageInTx(tx, {
+      entityType: "trip_plan",
+      entityId: planId,
+      reconciledTargetsByOpId,
+    });
     const baseWire =
       parseJsonRecord(latestPreimage?.optimistic_image_json ?? serverRow.payload_json) ?? {};
     const wire = this.applyPendingTripPlanNonStructuralOverlay(
@@ -4444,21 +4997,36 @@ export class SyncStore {
 
   private applyPendingCandidateRouteNonStructuralOverlay(
     baseData: Record<string, unknown>,
-    entityOps: readonly PendingOperationRecord[],
+    scopeOps: readonly PendingOperationRecord[],
     afterSeq: number,
-    scopeAnchorRouteId: string | null,
     routeId: string
   ): Record<string, unknown> {
     let next: Record<string, unknown> = { ...baseData };
-    for (const op of entityOps) {
-      if (op.seq <= afterSeq || op.status !== "PENDING") {
+    for (const op of scopeOps) {
+      if (op.seq <= afterSeq || op.status !== "PENDING" || op.entityType !== "candidate_route") {
         continue;
       }
       const p = parseJsonRecord(op.payloadJson) ?? {};
+      if (op.entityId !== routeId) {
+        // Backend increments the demoted anchor route's version whenever another route claims
+        // anchor status in the same trip via `route.set_anchor` or `route.create(is_anchor=true)`.
+        if (
+          next.is_anchor === true &&
+          (op.commandType === "route.set_anchor" ||
+            (op.commandType === "route.create" && p.is_anchor === true))
+        ) {
+          next = {
+            ...next,
+            is_anchor: false,
+            ...incrementCandidateRouteRevision(next),
+          };
+        }
+        continue;
+      }
       if (op.commandType === "route.update_meta") {
-        next = { ...next, ...p };
+        next = { ...next, ...p, ...incrementCandidateRouteRevision(next) };
       } else if (op.commandType === "route.set_anchor") {
-        next = { ...next, is_anchor: true };
+        next = { ...next, is_anchor: true, ...incrementCandidateRouteRevision(next) };
       } else if (op.commandType === "route.stop.update_details") {
         const targetKey =
           typeof p.stop_key === "string"
@@ -4477,6 +5045,7 @@ export class SyncStore {
             }
             return s;
           }),
+          ...incrementCandidateRouteRevision(next),
         };
       } else if (op.commandType === "route.transit.upsert") {
         const targetKey =
@@ -4499,7 +5068,7 @@ export class SyncStore {
         if (!matched && targetKey) {
           updated.push({ ...p });
         }
-        next = { ...next, transits: updated };
+        next = { ...next, transits: updated, ...incrementCandidateRouteRevision(next) };
       } else if (op.commandType === "route.day_trip.upsert") {
         const targetKey =
           typeof p.day_trip_key === "string"
@@ -4521,7 +5090,7 @@ export class SyncStore {
         if (!matched && targetKey) {
           updated.push({ ...p });
         }
-        next = { ...next, day_trips: updated };
+        next = { ...next, day_trips: updated, ...incrementCandidateRouteRevision(next) };
       } else if (op.commandType === "route.cost_line.upsert") {
         const targetKey =
           typeof p.line_key === "string"
@@ -4543,7 +5112,7 @@ export class SyncStore {
         if (!matched && targetKey) {
           updated.push({ ...p });
         }
-        next = { ...next, cost_lines: updated };
+        next = { ...next, cost_lines: updated, ...incrementCandidateRouteRevision(next) };
       } else if (op.commandType === "route.cost_line.remove") {
         const targetKey =
           typeof p.line_key === "string"
@@ -4559,11 +5128,9 @@ export class SyncStore {
             const key = String(item.line_key ?? item.line_id ?? "");
             return !targetKey || key !== targetKey;
           }),
+          ...incrementCandidateRouteRevision(next),
         };
       }
-    }
-    if (scopeAnchorRouteId !== null) {
-      next = { ...next, is_anchor: scopeAnchorRouteId === routeId };
     }
     return next;
   }
@@ -4625,6 +5192,11 @@ export class SyncStore {
               p,
               "included_in_main_ticket"
             );
+            const hasExplicitDepDay = Object.prototype.hasOwnProperty.call(p, "departure_day");
+            const hasExplicitDepMin = Object.prototype.hasOwnProperty.call(
+              p,
+              "departure_minute_of_day"
+            );
             const nextIncluded = hasExplicitIncluded
               ? Boolean(p.included_in_main_ticket)
               : matchedOpt?.included_in_main_ticket !== undefined
@@ -4663,32 +5235,19 @@ export class SyncStore {
                 : matchedOpt?.overnight_nights !== undefined
                   ? { overnight_nights: matchedOpt.overnight_nights }
                   : {}),
+              ...(hasExplicitDepDay ? { departure_day: p.departure_day ?? null } : {}),
+              ...(hasExplicitDepMin
+                ? { departure_minute_of_day: p.departure_minute_of_day ?? null }
+                : {}),
               included_in_main_ticket: nextIncluded,
             };
           }),
+          ...incrementPlanRevision(next),
         };
       } else if (op.commandType === "plan.boundary_transit.set") {
-        const boundaries = Array.isArray(next.boundary_transits) ? [...next.boundary_transits] : [];
-        const kind = typeof p.boundary_kind === "string" ? p.boundary_kind : "";
-        let matched = false;
-        const updated = boundaries.map((raw) => {
-          const item = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-          if (kind && item.boundary_kind === kind) {
-            matched = true;
-            return { ...item, ...p };
-          }
-          return item;
-        });
-        if (!matched && kind) {
-          updated.push({ ...p });
-        }
-        next = { ...next, boundary_transits: updated };
+        next = projectBoundaryTransitSetWire(next, p);
       } else if (op.commandType === "plan.dates.materialize") {
-        next = {
-          ...next,
-          time_basis: "FIXED_LOCAL",
-          ...(typeof p.trip_start_date === "string" ? { trip_start_date: p.trip_start_date } : {}),
-        };
+        next = projectMaterializedPlanWire(next, p);
       }
     }
     return next;
@@ -4858,59 +5417,50 @@ export class SyncStore {
     if (!(await this.isScopeAccessible(scopeId))) {
       return [];
     }
-    const [rows, pendingOps] = await Promise.all([
+    const [rows, pendingOps, reconciledTargetsByOpId] = await Promise.all([
       this.db.getAllAsync<RawPayloadCacheRow>(
         "SELECT id, scope_id, version, deleted_at, payload_json FROM server_candidate_routes " +
           "WHERE trip_id = ? AND deleted_at IS NULL ORDER BY is_anchor DESC, id ASC",
         tripId
       ),
       this.listAllPendingOperations(),
+      this.loadReconciledTargetsByOpIdInTx(this.db, scopeId),
     ]);
 
-    let scopeAnchorRouteId: string | null = null;
-    for (const op of pendingOps) {
-      if (
-        op.scopeId === scopeId &&
-        op.entityType === "candidate_route" &&
-        op.commandType === "route.set_anchor" &&
-        op.status === "PENDING"
-      ) {
-        scopeAnchorRouteId = op.entityId;
-      }
-    }
+    const scopeRouteOps = pendingOps.filter(
+      (op) => op.scopeId === scopeId && op.entityType === "candidate_route"
+    );
 
     const result: VisibleEntityOverlay[] = [];
     const seenIds = new Set<string>();
     for (const row of rows) {
       seenIds.add(row.id);
-      const entityOps = pendingOps.filter(
-        (op) => op.entityType === "candidate_route" && op.entityId === row.id
+      const routeTargetKey = `candidate_route:${row.id}`;
+      const entityOps = scopeRouteOps.filter((op) => op.entityId === row.id);
+      const unreconciledScopeOps = scopeRouteOps.filter(
+        (op) => !isTargetReconciledForOp(reconciledTargetsByOpId, op.operationId, routeTargetKey)
       );
       const badge = computeEntitySyncBadge(entityOps);
       const hasCleanPendingDelete =
-        entityOps.some((op) => op.commandType === "route.delete" && op.status === "PENDING") &&
+        unreconciledScopeOps.some(
+          (op) => op.entityId === row.id && op.commandType === "route.delete" && op.status === "PENDING"
+        ) &&
         !badge.hasConflict &&
         !badge.hasTerminalFailure;
       if (hasCleanPendingDelete) {
         continue;
       }
-      const latestPreimage = await this.db.getFirstAsync<{
-        optimistic_image_json: string;
-        seq: number;
-      }>(
-        "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
-          "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
-          "WHERE p.entity_type = 'candidate_route' AND p.entity_id = ? " +
-          "ORDER BY o.seq DESC LIMIT 1",
-        row.id
-      );
+      const latestPreimage = await this.findLatestUnreconciledPreimageInTx(this.db, {
+        entityType: "candidate_route",
+        entityId: row.id,
+        reconciledTargetsByOpId,
+      });
       const baseData =
         parseJsonRecord(latestPreimage?.optimistic_image_json ?? row.payload_json) ?? {};
       const data = this.applyPendingCandidateRouteNonStructuralOverlay(
         baseData,
-        entityOps,
+        unreconciledScopeOps,
         latestPreimage?.seq ?? 0,
-        scopeAnchorRouteId,
         row.id
       );
       result.push({
@@ -4925,43 +5475,38 @@ export class SyncStore {
     }
 
     // Overlay unconfirmed offline route.create drafts for local-first visibility
-    for (const op of pendingOps) {
-      if (
-        op.entityType === "candidate_route" &&
-        op.commandType === "route.create" &&
-        op.scopeId === scopeId &&
-        !seenIds.has(op.entityId)
-      ) {
+    for (const op of scopeRouteOps) {
+      if (op.commandType === "route.create" && !seenIds.has(op.entityId)) {
         seenIds.add(op.entityId);
-        const entityOps = pendingOps.filter(
+        const routeTargetKey = `candidate_route:${op.entityId}`;
+        const entityOps = scopeRouteOps.filter((candidate) => candidate.entityId === op.entityId);
+        const unreconciledScopeOps = scopeRouteOps.filter(
           (candidate) =>
-            candidate.entityType === "candidate_route" && candidate.entityId === op.entityId
+            !isTargetReconciledForOp(reconciledTargetsByOpId, candidate.operationId, routeTargetKey)
         );
         const badge = computeEntitySyncBadge(entityOps);
         const hasCleanPendingDelete =
-          entityOps.some((c) => c.commandType === "route.delete" && c.status === "PENDING") &&
+          unreconciledScopeOps.some(
+            (c) =>
+              c.entityId === op.entityId && c.commandType === "route.delete" && c.status === "PENDING"
+          ) &&
           !badge.hasConflict &&
           !badge.hasTerminalFailure;
         if (hasCleanPendingDelete) {
           continue;
         }
-        const latestPreimage = await this.db.getFirstAsync<{
-          optimistic_image_json: string;
-          seq: number;
-        }>(
-          "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
-            "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
-            "WHERE p.entity_type = 'candidate_route' AND p.entity_id = ? " +
-            "ORDER BY o.seq DESC LIMIT 1",
-          op.entityId
-        );
+        const latestPreimage = await this.findLatestUnreconciledPreimageInTx(this.db, {
+          entityType: "candidate_route",
+          entityId: op.entityId,
+          reconciledTargetsByOpId,
+        });
         const draft = parseJsonRecord(op.payloadJson) ?? {};
         const synthesizedBase: Record<string, unknown> = {
           id: op.entityId,
           trip_id: tripId,
           scope_id: scopeId,
-          version: 0,
-          route_revision: 0,
+          version: 1,
+          route_revision: 1,
           is_anchor: Boolean(draft.is_anchor),
           main_stops: Array.isArray(draft.main_stops) ? draft.main_stops : [],
           transits: Array.isArray(draft.transits) ? draft.transits : [],
@@ -4977,18 +5522,15 @@ export class SyncStore {
           : synthesizedBase;
         const data = this.applyPendingCandidateRouteNonStructuralOverlay(
           baseData,
-          entityOps,
+          unreconciledScopeOps,
           latestPreimage?.seq ?? op.seq,
-          scopeAnchorRouteId,
           op.entityId
         );
         result.push({
           id: op.entityId,
           scopeId,
           entityType: "candidate_route",
-          version: latestPreimage
-            ? (readEntityVersionFromSnapshot("candidate_route", data) ?? 0)
-            : 0,
+          version: readEntityVersionFromSnapshot("candidate_route", data) ?? 1,
           data,
           hasOptimisticStructuralOverlay: latestPreimage !== null,
           ...badge,
@@ -5014,6 +5556,7 @@ export class SyncStore {
       ),
       this.listAllPendingOperations(),
     ]);
+    const routeTargetKey = `candidate_route:${routeId}`;
 
     if (!row) {
       const createOp = pendingOps.find(
@@ -5028,46 +5571,40 @@ export class SyncStore {
       if (!(await this.isScopeAccessible(createOp.scopeId))) {
         return null;
       }
-      const entityOps = pendingOps.filter(
-        (op) => op.entityType === "candidate_route" && op.entityId === routeId
+      const reconciledTargetsByOpId = await this.loadReconciledTargetsByOpIdInTx(
+        this.db,
+        createOp.scopeId
+      );
+      const scopeRouteOps = pendingOps.filter(
+        (op) => op.scopeId === createOp.scopeId && op.entityType === "candidate_route"
+      );
+      const entityOps = scopeRouteOps.filter((op) => op.entityId === routeId);
+      const unreconciledScopeOps = scopeRouteOps.filter(
+        (op) => !isTargetReconciledForOp(reconciledTargetsByOpId, op.operationId, routeTargetKey)
       );
       const badge = computeEntitySyncBadge(entityOps);
       const hasCleanPendingDelete =
-        entityOps.some((c) => c.commandType === "route.delete" && c.status === "PENDING") &&
+        unreconciledScopeOps.some(
+          (c) => c.entityId === routeId && c.commandType === "route.delete" && c.status === "PENDING"
+        ) &&
         !badge.hasConflict &&
         !badge.hasTerminalFailure;
       if (hasCleanPendingDelete) {
         return null;
       }
-      let scopeAnchorRouteId: string | null = null;
-      for (const op of pendingOps) {
-        if (
-          op.scopeId === createOp.scopeId &&
-          op.entityType === "candidate_route" &&
-          op.commandType === "route.set_anchor" &&
-          op.status === "PENDING"
-        ) {
-          scopeAnchorRouteId = op.entityId;
-        }
-      }
-      const latestPreimage = await this.db.getFirstAsync<{
-        optimistic_image_json: string;
-        seq: number;
-      }>(
-        "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
-          "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
-          "WHERE p.entity_type = 'candidate_route' AND p.entity_id = ? " +
-          "ORDER BY o.seq DESC LIMIT 1",
-        routeId
-      );
+      const latestPreimage = await this.findLatestUnreconciledPreimageInTx(this.db, {
+        entityType: "candidate_route",
+        entityId: routeId,
+        reconciledTargetsByOpId,
+      });
       const tripId = extractTripIdFromScopeId(createOp.scopeId) ?? "";
       const draft = parseJsonRecord(createOp.payloadJson) ?? {};
       const synthesizedBase: Record<string, unknown> = {
         id: routeId,
         trip_id: tripId,
         scope_id: createOp.scopeId,
-        version: 0,
-        route_revision: 0,
+        version: 1,
+        route_revision: 1,
         is_anchor: Boolean(draft.is_anchor),
         main_stops: Array.isArray(draft.main_stops) ? draft.main_stops : [],
         transits: Array.isArray(draft.transits) ? draft.transits : [],
@@ -5083,18 +5620,15 @@ export class SyncStore {
         : synthesizedBase;
       const data = this.applyPendingCandidateRouteNonStructuralOverlay(
         baseData,
-        entityOps,
+        unreconciledScopeOps,
         latestPreimage?.seq ?? createOp.seq,
-        scopeAnchorRouteId,
         routeId
       );
       return {
         id: routeId,
         scopeId: createOp.scopeId,
         entityType: "candidate_route",
-        version: latestPreimage
-          ? (readEntityVersionFromSnapshot("candidate_route", data) ?? 0)
-          : 0,
+        version: readEntityVersionFromSnapshot("candidate_route", data) ?? 1,
         data,
         hasOptimisticStructuralOverlay: latestPreimage !== null,
         ...badge,
@@ -5104,38 +5638,29 @@ export class SyncStore {
     if (row.scope_id && !(await this.isScopeAccessible(row.scope_id))) {
       return null;
     }
-    const latestPreimage = await this.db.getFirstAsync<{
-      optimistic_image_json: string;
-      seq: number;
-    }>(
-      "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
-        "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
-        "WHERE p.entity_type = 'candidate_route' AND p.entity_id = ? " +
-        "ORDER BY o.seq DESC LIMIT 1",
-      routeId
-    );
-    const entityOps = pendingOps.filter(
-      (op) => op.entityType === "candidate_route" && op.entityId === routeId
-    );
-    let scopeAnchorRouteId: string | null = null;
-    for (const op of pendingOps) {
-      if (
-        row.scope_id &&
-        op.scopeId === row.scope_id &&
+    const reconciledTargetsByOpId = row.scope_id
+      ? await this.loadReconciledTargetsByOpIdInTx(this.db, row.scope_id)
+      : new Map<string, ReadonlySet<string>>();
+    const latestPreimage = await this.findLatestUnreconciledPreimageInTx(this.db, {
+      entityType: "candidate_route",
+      entityId: routeId,
+      reconciledTargetsByOpId,
+    });
+    const scopeRouteOps = pendingOps.filter(
+      (op) =>
         op.entityType === "candidate_route" &&
-        op.commandType === "route.set_anchor" &&
-        op.status === "PENDING"
-      ) {
-        scopeAnchorRouteId = op.entityId;
-      }
-    }
+        (row.scope_id ? op.scopeId === row.scope_id : op.entityId === routeId)
+    );
+    const entityOps = scopeRouteOps.filter((op) => op.entityId === routeId);
+    const unreconciledScopeOps = scopeRouteOps.filter(
+      (op) => !isTargetReconciledForOp(reconciledTargetsByOpId, op.operationId, routeTargetKey)
+    );
     const baseData =
       parseJsonRecord(latestPreimage?.optimistic_image_json ?? row.payload_json) ?? {};
     const data = this.applyPendingCandidateRouteNonStructuralOverlay(
       baseData,
-      entityOps,
+      unreconciledScopeOps,
       latestPreimage?.seq ?? 0,
-      scopeAnchorRouteId,
       routeId
     );
     return {
@@ -5158,14 +5683,12 @@ export class SyncStore {
   }): Promise<VisibleEntityOverlay> {
     const [pendingOps, latestPostOriginPreimage] = await Promise.all([
       this.listAllPendingOperations(),
-      this.db.getFirstAsync<{ optimistic_image_json: string; seq: number }>(
-        "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
-          "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
-          "WHERE p.entity_type = 'trip_plan' AND p.entity_id = ? AND o.seq > ? " +
-          "ORDER BY o.seq DESC LIMIT 1",
-        offlineOrigin.planId,
-        offlineOrigin.originOp.seq
-      ),
+      this.findLatestUnreconciledPreimageInTx(this.db, {
+        entityType: "trip_plan",
+        entityId: offlineOrigin.planId,
+        reconciledTargetsByOpId: offlineOrigin.reconciledTargetsByOpId,
+        minSeqExclusive: offlineOrigin.originOp.seq,
+      }),
     ]);
     const planTargetKey = `trip_plan:${offlineOrigin.planId}`;
     const planOps = pendingOps.filter(
@@ -5251,17 +5774,15 @@ export class SyncStore {
     if (!(await this.isScopeAccessible(row.scope_id))) {
       return null;
     }
-    const [pendingOps, latestPreimage, reconciledTargetsByOpId] = await Promise.all([
+    const [pendingOps, reconciledTargetsByOpId] = await Promise.all([
       this.listAllPendingOperations(),
-      this.db.getFirstAsync<{ optimistic_image_json: string; seq: number }>(
-        "SELECT p.optimistic_image_json, o.seq FROM local_structure_preimages p " +
-          "INNER JOIN pending_operations o ON o.operation_id = p.operation_id " +
-          "WHERE p.entity_type = 'trip_plan' AND p.entity_id = ? " +
-          "ORDER BY o.seq DESC LIMIT 1",
-        planId
-      ),
       this.loadReconciledTargetsByOpIdInTx(this.db, row.scope_id),
     ]);
+    const latestPreimage = await this.findLatestUnreconciledPreimageInTx(this.db, {
+      entityType: "trip_plan",
+      entityId: planId,
+      reconciledTargetsByOpId,
+    });
     const planTargetKey = `trip_plan:${planId}`;
     const entityOps = pendingOps.filter(
       (op) => op.entityType === "trip_plan" && op.entityId === planId

@@ -55,6 +55,8 @@ export function ExploreRoutesScreen({
 
   const trip = trips.find((item) => item.id === tripId) ?? null;
   const tripCurrency = trip?.baseCurrency ?? "USD";
+  const isTripExploring = trip?.status === "EXPLORING";
+  const isReadOnlyNonExploring = trip !== null && !isTripExploring;
   const routeConflicts = conflicts.filter(
     (c) =>
       c.entityType === "candidate_route" &&
@@ -75,6 +77,13 @@ export function ExploreRoutesScreen({
   const [newCountry, setNewCountry] = useState("JP");
   const [newTimezone, setNewTimezone] = useState("Asia/Tokyo");
   const [newNights, setNewNights] = useState("4");
+  const [newStopEstimate, setNewStopEstimate] = useState("");
+  const [newStartBoundaryCode, setNewStartBoundaryCode] = useState("");
+  const [newStartBoundaryCountry, setNewStartBoundaryCountry] = useState("");
+  const [newStartBoundaryTz, setNewStartBoundaryTz] = useState("");
+  const [newEndBoundaryCode, setNewEndBoundaryCode] = useState("");
+  const [newEndBoundaryCountry, setNewEndBoundaryCountry] = useState("");
+  const [newEndBoundaryTz, setNewEndBoundaryTz] = useState("");
   const [savingRoute, setSavingRoute] = useState(false);
 
   const [showKnownForm, setShowKnownForm] = useState(false);
@@ -115,8 +124,36 @@ export function ExploreRoutesScreen({
     };
   }, [loadTripCandidateRoutes, localDataRevision, sessionPhase, t, tripId]);
 
+  const parseOptionalBoundary = (
+    codeRaw: string,
+    countryRaw: string,
+    tzRaw: string
+  ):
+    | { readonly ok: true; readonly value: { location_code: string; country_code: string; timezone: string } | null }
+    | { readonly ok: false } => {
+    const code = codeRaw.trim().toUpperCase();
+    const country = countryRaw.trim().toUpperCase();
+    const tz = tzRaw.trim();
+    if (!code && !country && !tz) {
+      return { ok: true, value: null };
+    }
+    if (!code || country.length !== 2 || !tz) {
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      value: { location_code: code, country_code: country, timezone: tz },
+    };
+  };
+
   const handleCreateRoute = async (): Promise<void> => {
     setActionError(null);
+    if (!isTripExploring) {
+      setActionError(
+        t("explore.nonExploringBody", { status: humanizeCode(trip?.status ?? "PLANNING") })
+      );
+      return;
+    }
     const trimmedTitle = newTitle.trim();
     const days = Number.parseInt(newDays.trim(), 10);
     const travelers = Number.parseInt(newTravelers.trim(), 10);
@@ -124,6 +161,7 @@ export function ExploreRoutesScreen({
     const cityCode = newCity.trim().toUpperCase();
     const countryCode = newCountry.trim().toUpperCase();
     const tz = newTimezone.trim() || "UTC";
+    const trimmedEstimate = newStopEstimate.trim();
 
     if (
       !trimmedTitle ||
@@ -141,6 +179,25 @@ export function ExploreRoutesScreen({
       setActionError(t("explore.validationRequired"));
       return;
     }
+    if (trimmedEstimate.length > 0 && !/^\d+$/.test(trimmedEstimate)) {
+      setActionError(t("explore.validationNonNegativeInt"));
+      return;
+    }
+
+    const startBoundaryParsed = parseOptionalBoundary(
+      newStartBoundaryCode,
+      newStartBoundaryCountry,
+      newStartBoundaryTz
+    );
+    const endBoundaryParsed = parseOptionalBoundary(
+      newEndBoundaryCode,
+      newEndBoundaryCountry,
+      newEndBoundaryTz
+    );
+    if (!startBoundaryParsed.ok || !endBoundaryParsed.ok) {
+      setActionError(t("explore.boundaryPartialError"));
+      return;
+    }
 
     setSavingRoute(true);
     try {
@@ -155,6 +212,9 @@ export function ExploreRoutesScreen({
           is_anchor: routes.length === 0,
           total_days: days,
           expected_travelers: travelers,
+          start_boundary: startBoundaryParsed.value,
+          end_boundary: endBoundaryParsed.value,
+          day_budget_contexts: [],
           main_stops: [
             {
               stop_key: "stop-1",
@@ -162,7 +222,7 @@ export function ExploreRoutesScreen({
               country_code: countryCode,
               timezone: tz,
               nights,
-              estimated_minor: null,
+              estimated_minor: trimmedEstimate.length > 0 ? trimmedEstimate : null,
               overlap_lodging_minor: "0",
               notes: "",
             },
@@ -174,6 +234,7 @@ export function ExploreRoutesScreen({
       });
       setShowCreateForm(false);
       setNewTitle("");
+      setNewStopEstimate("");
       onOpenRoute?.(entityId);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
@@ -184,6 +245,12 @@ export function ExploreRoutesScreen({
 
   const handleStartKnownRoute = async (): Promise<void> => {
     setActionError(null);
+    if (!isTripExploring) {
+      setActionError(
+        t("explore.nonExploringBody", { status: humanizeCode(trip?.status ?? "PLANNING") })
+      );
+      return;
+    }
     const cityCode = knownCity.trim().toUpperCase();
     const countryCode = knownCountry.trim().toUpperCase();
     const tz = knownTimezone.trim() || "UTC";
@@ -250,6 +317,12 @@ export function ExploreRoutesScreen({
 
   const handleSetAnchor = async (routeId: string): Promise<void> => {
     setActionError(null);
+    if (!isTripExploring) {
+      setActionError(
+        t("explore.nonExploringBody", { status: humanizeCode(trip?.status ?? "PLANNING") })
+      );
+      return;
+    }
     try {
       await queueR11CommandLocalFirst({
         commandType: "route.set_anchor",
@@ -265,6 +338,12 @@ export function ExploreRoutesScreen({
 
   const handleDeleteRoute = async (routeId: string): Promise<void> => {
     setActionError(null);
+    if (!isTripExploring) {
+      setActionError(
+        t("explore.nonExploringBody", { status: humanizeCode(trip?.status ?? "PLANNING") })
+      );
+      return;
+    }
     try {
       await queueR11CommandLocalFirst({
         commandType: "route.delete",
@@ -297,6 +376,17 @@ export function ExploreRoutesScreen({
             label={t("explore.offlineBadge")}
           />
         </View>
+      ) : null}
+
+      {isReadOnlyNonExploring ? (
+        <StateBanner
+          testID="explore-non-exploring-banner"
+          tone="info"
+          title={t("explore.nonExploringTitle")}
+          message={t("explore.nonExploringBody", { status: humanizeCode(trip.status) })}
+          actionLabel={onOpenPlan ? t("explore.openPlanButton") : undefined}
+          onAction={onOpenPlan}
+        />
       ) : null}
 
       {routeConflicts.length > 0 ? (
@@ -336,7 +426,11 @@ export function ExploreRoutesScreen({
         <ActionButton
           testID="explore-create-route-toggle"
           label={t("explore.createRouteButton")}
+          disabled={!isTripExploring}
           onPress={() => {
+            if (!isTripExploring) {
+              return;
+            }
             setShowCreateForm((prev) => !prev);
             setShowKnownForm(false);
           }}
@@ -353,7 +447,11 @@ export function ExploreRoutesScreen({
           testID="explore-known-route-toggle"
           variant="secondary"
           label={t("explore.knownRouteButton")}
+          disabled={!isTripExploring}
           onPress={() => {
+            if (!isTripExploring) {
+              return;
+            }
             setShowKnownForm((prev) => !prev);
             setShowCreateForm(false);
           }}
@@ -368,7 +466,7 @@ export function ExploreRoutesScreen({
         ) : null}
       </View>
 
-      {showCreateForm ? (
+      {showCreateForm && isTripExploring ? (
         <SectionCard title={t("explore.createRouteTitle")} testID="explore-create-form-card">
           <FormField
             testID="explore-new-title-input"
@@ -418,6 +516,53 @@ export function ExploreRoutesScreen({
             value={newNights}
             onChangeText={setNewNights}
           />
+          <FormField
+            testID="explore-new-stop-estimate-input"
+            label={t("explore.firstEstimateOptionalLabel")}
+            keyboardType="number-pad"
+            value={newStopEstimate}
+            onChangeText={setNewStopEstimate}
+          />
+          <FormField
+            testID="explore-new-start-boundary-code-input"
+            label={t("explore.startBoundaryCodeLabel")}
+            autoCapitalize="characters"
+            value={newStartBoundaryCode}
+            onChangeText={setNewStartBoundaryCode}
+          />
+          <FormField
+            testID="explore-new-start-boundary-country-input"
+            label={t("explore.startBoundaryCountryLabel")}
+            autoCapitalize="characters"
+            value={newStartBoundaryCountry}
+            onChangeText={setNewStartBoundaryCountry}
+          />
+          <FormField
+            testID="explore-new-start-boundary-tz-input"
+            label={t("explore.startBoundaryTimezoneLabel")}
+            value={newStartBoundaryTz}
+            onChangeText={setNewStartBoundaryTz}
+          />
+          <FormField
+            testID="explore-new-end-boundary-code-input"
+            label={t("explore.endBoundaryCodeLabel")}
+            autoCapitalize="characters"
+            value={newEndBoundaryCode}
+            onChangeText={setNewEndBoundaryCode}
+          />
+          <FormField
+            testID="explore-new-end-boundary-country-input"
+            label={t("explore.endBoundaryCountryLabel")}
+            autoCapitalize="characters"
+            value={newEndBoundaryCountry}
+            onChangeText={setNewEndBoundaryCountry}
+          />
+          <FormField
+            testID="explore-new-end-boundary-tz-input"
+            label={t("explore.endBoundaryTimezoneLabel")}
+            value={newEndBoundaryTz}
+            onChangeText={setNewEndBoundaryTz}
+          />
           <ActionButton
             testID="explore-create-route-submit"
             label={savingRoute ? t("explore.savingRoute") : t("explore.saveRouteButton")}
@@ -429,7 +574,7 @@ export function ExploreRoutesScreen({
         </SectionCard>
       ) : null}
 
-      {showKnownForm ? (
+      {showKnownForm && isTripExploring ? (
         <SectionCard title={t("explore.knownRouteHeading")} testID="explore-known-route-card">
           <ScalableText style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
             {t("explore.knownRouteBody")}
@@ -550,7 +695,9 @@ export function ExploreRoutesScreen({
                 {onOpenRoute ? (
                   <ActionButton
                     testID={`explore-edit-route-${route.id}`}
-                    label={t("explore.editRouteButton")}
+                    label={
+                      isTripExploring ? t("explore.editRouteButton") : t("explore.viewRouteButton")
+                    }
                     onPress={() => onOpenRoute(route.id)}
                   />
                 ) : null}
@@ -559,6 +706,7 @@ export function ExploreRoutesScreen({
                     testID={`explore-set-anchor-${route.id}`}
                     variant="secondary"
                     label={t("explore.setAnchorButton")}
+                    disabled={!isTripExploring}
                     onPress={() => {
                       void handleSetAnchor(route.id);
                     }}
@@ -568,6 +716,7 @@ export function ExploreRoutesScreen({
                   testID={`explore-delete-route-${route.id}`}
                   variant="danger"
                   label={t("explore.deleteRouteButton")}
+                  disabled={!isTripExploring}
                   onPress={() => {
                     void handleDeleteRoute(route.id);
                   }}

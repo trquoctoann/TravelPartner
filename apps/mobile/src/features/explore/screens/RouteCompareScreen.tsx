@@ -56,6 +56,8 @@ export function RouteCompareScreen({
 
   const trip = trips.find((item) => item.id === tripId) ?? null;
   const tripCurrency = trip?.baseCurrency ?? "USD";
+  const isTripExploring = trip?.status === "EXPLORING";
+  const isReadOnlyNonExploring = trip !== null && !isTripExploring;
 
   const [routes, setRoutes] = useState<readonly VisibleEntityOverlay[]>([]);
   const [existingPlan, setExistingPlan] = useState<VisibleEntityOverlay | null>(null);
@@ -140,6 +142,12 @@ export function RouteCompareScreen({
     displacedHardBookings: readonly OfflineRefinalizeDisplacedHardItem[]
   ): Promise<void> => {
     setErrorMessage(null);
+    if (!isTripExploring) {
+      setErrorMessage(
+        t("explore.nonExploringBody", { status: humanizeCode(trip?.status ?? "PLANNING") })
+      );
+      return;
+    }
     const routeChoices = hardBookingChoices[routeId] ?? {};
     if (displacedHardBookings.length > 0) {
       const hasCancelled = displacedHardBookings.some(
@@ -206,6 +214,15 @@ export function RouteCompareScreen({
         <View style={styles.chipRow}>
           <StatusChip tone="warning" label={t("explore.offlineBadge")} />
         </View>
+      ) : null}
+
+      {isReadOnlyNonExploring ? (
+        <StateBanner
+          testID="route-compare-non-exploring-banner"
+          tone="info"
+          title={t("explore.nonExploringTitle")}
+          message={t("explore.nonExploringBody", { status: humanizeCode(trip.status) })}
+        />
       ) : null}
 
       {errorMessage ? (
@@ -428,7 +445,10 @@ export function RouteCompareScreen({
                       : t("explore.finalizeButton")
                   }
                   disabled={
-                    !canFinalize || hasPendingHardBookingDecisions || finalizingId !== null
+                    !isTripExploring ||
+                    !canFinalize ||
+                    hasPendingHardBookingDecisions ||
+                    finalizingId !== null
                   }
                   loading={finalizingId === route.id}
                   onPress={() => {

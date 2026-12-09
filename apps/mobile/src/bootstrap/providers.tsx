@@ -157,6 +157,7 @@ export interface AppRuntimeContextValue {
   readonly securityBootstrapError: string | null;
   readonly isOffline: boolean;
   readonly setIsOffline: (offline: boolean) => void;
+  readonly refreshConnectivity: () => Promise<boolean>;
 
   // R1.0-B5 production runtime state (Trips strictly read from local SQLCipher SyncStore)
   readonly sessionPhase: AppSessionPhase;
@@ -483,6 +484,20 @@ export function AppProviders({
     [cancelPendingRetry]
   );
 
+  const refreshConnectivity = useCallback(async (): Promise<boolean> => {
+    try {
+      const offlineNow = await connectivityMonitor.isCurrentlyOffline();
+      if (mountedRef.current) {
+        setIsOffline(offlineNow);
+      } else {
+        isOfflineRef.current = offlineNow;
+      }
+      return offlineNow;
+    } catch {
+      return isOfflineRef.current;
+    }
+  }, [connectivityMonitor, setIsOffline]);
+
   const [sqliteVersion, setSqliteVersion] = useState<number | null>(null);
   const [sqliteError, setSqliteError] = useState<string | null>(null);
   const [authLockState, setAuthLockState] = useState<AuthLockBootState>("CHECKING");
@@ -781,9 +796,17 @@ export function AppProviders({
       });
       syncCoordinatorRef.current = coordinator;
 
+      // AppState foreground transitions are handled in the single AppProviders listener below
+      // so connectivity refresh, locked-session checks, and syncOnce run once per resume.
       triggerDetachRef.current = coordinator.attachSyncTriggers({
         connectivityMonitor,
-        appState: AppState,
+        onConnectivityResolved: (offlineNow) => {
+          if (mountedRef.current) {
+            setIsOffline(offlineNow);
+          } else {
+            isOfflineRef.current = offlineNow;
+          }
+        },
         onCycleComplete: (result) => {
           applySyncCycleResult(result, attachmentSeq);
         },
@@ -798,6 +821,7 @@ export function AppProviders({
       connectivityMonitor,
       mintUuidV4,
       sessionTokenStore,
+      setIsOffline,
     ]
   );
 
@@ -968,16 +992,36 @@ export function AppProviders({
               cancelPendingRetry();
               return;
             }
-            if (!active || isOfflineRef.current) {
+            if (!active) {
               return;
             }
-            void authSessionManager
-              .isProtectedDataLocked()
-              .then((locked) => {
-                if (active && locked) {
-                  return authSessionManager.resolveLockedSessionStatus();
+            // Always re-query live connectivity on foreground resume rather than trusting a
+            // potentially stale cached offline state after a missed native listener event.
+            const wasOffline = isOfflineRef.current;
+            void refreshConnectivity()
+              .then(async (offlineNow): Promise<void> => {
+                if (!active || offlineNow) {
+                  return;
                 }
-                return undefined;
+                const locked = await authSessionManager.isProtectedDataLocked();
+                if (!active) {
+                  return;
+                }
+                if (locked) {
+                  await authSessionManager.resolveLockedSessionStatus();
+                  return;
+                }
+                const coordinator = syncCoordinatorRef.current;
+                const attachmentSeq = runtimeAttachmentSeqRef.current;
+                if (coordinator) {
+                  const res = await coordinator.syncOnce({
+                    force: wasOffline,
+                    trigger: wasOffline ? "connectivity" : "foreground",
+                  });
+                  if (active) {
+                    applySyncCycleResultRef.current?.(res, attachmentSeq);
+                  }
+                }
               })
               .catch(() => undefined);
           })
@@ -988,7 +1032,13 @@ export function AppProviders({
       unsubscribe();
       appStateSub?.remove();
     };
-  }, [authSessionManager, cancelPendingRetry, connectivityMonitor, setIsOffline]);
+  }, [
+    authSessionManager,
+    cancelPendingRetry,
+    connectivityMonitor,
+    refreshConnectivity,
+    setIsOffline,
+  ]);
 
   // Strict fail-closed cold-launch boot order (plan v1.5 §5.1):
   // Step A (pending wipes) -> Step A.5 (pending credential cleanup) -> Step B (auth_lock_marker) -> Step C (DB open).
@@ -1094,6 +1144,9 @@ export function AppProviders({
 
   const syncNow = useCallback(
     async (options: SyncOnceOptions = {}): Promise<SyncCycleResult | null> => {
+      if (options.trigger === "manual" || options.force || isOfflineRef.current) {
+        await refreshConnectivity();
+      }
       const coordinator = syncCoordinatorRef.current;
       const attachmentSeq = runtimeAttachmentSeqRef.current;
       if (!coordinator) {
@@ -1122,7 +1175,13 @@ export function AppProviders({
         }
       }
     },
-    [applySyncCycleResult, cancelPendingRetry, enterLockedProtectedState, refreshLocalTrips]
+    [
+      applySyncCycleResult,
+      cancelPendingRetry,
+      enterLockedProtectedState,
+      refreshConnectivity,
+      refreshLocalTrips,
+    ]
   );
 
   const resolveDeviceMeta = useCallback(async () => {
@@ -1151,12 +1210,13 @@ export function AppProviders({
       if (mountedRef.current) {
         setAuthNotice(null);
       }
-      if (!isOfflineRef.current) {
+      const offlineNow = await refreshConnectivity();
+      if (!offlineNow) {
         void syncNow({ force: true, trigger: "manual" }).catch(() => undefined);
       }
       return result;
     },
-    [authClient, authSessionManager, resolveDeviceMeta, syncNow]
+    [authClient, authSessionManager, refreshConnectivity, resolveDeviceMeta, syncNow]
   );
 
   const signUpWithPassword = useCallback(
@@ -1173,12 +1233,13 @@ export function AppProviders({
       if (mountedRef.current) {
         setAuthNotice(null);
       }
-      if (!isOfflineRef.current) {
+      const offlineNow = await refreshConnectivity();
+      if (!offlineNow) {
         void syncNow({ force: true, trigger: "manual" }).catch(() => undefined);
       }
       return { status: "AUTHENTICATED" as const, result };
     },
-    [authClient, authSessionManager, resolveDeviceMeta, syncNow]
+    [authClient, authSessionManager, refreshConnectivity, resolveDeviceMeta, syncNow]
   );
 
   const requestPasswordRecovery = useCallback(
@@ -1200,6 +1261,7 @@ export function AppProviders({
   );
 
   const retryLockedSessionStatus = useCallback(async (): Promise<LockedSessionResolution> => {
+    await refreshConnectivity();
     const resolution = await authSessionManager.resolveLockedSessionStatus();
     if (
       resolution.status === "LOCKED_REAUTH_REQUIRED" ||
@@ -1208,7 +1270,7 @@ export function AppProviders({
       await enterLockedProtectedState();
     }
     return resolution;
-  }, [authSessionManager, enterLockedProtectedState]);
+  }, [authSessionManager, enterLockedProtectedState, refreshConnectivity]);
 
   const logoutCurrentDevice = useCallback(async (): Promise<void> => {
     try {
@@ -1700,6 +1762,7 @@ export function AppProviders({
       securityBootstrapError,
       isOffline,
       setIsOffline,
+      refreshConnectivity,
       sessionPhase,
       authSyncState,
       protocolState,
@@ -1767,6 +1830,7 @@ export function AppProviders({
       securityBootstrap,
       securityBootstrapError,
       isOffline,
+      refreshConnectivity,
       sessionPhase,
       authSyncState,
       protocolState,

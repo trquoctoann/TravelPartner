@@ -125,7 +125,7 @@ export function TripsListScreen({
           variant="secondary"
           label={isSyncing ? t("sync.syncing") : t("sync.syncNow")}
           loading={isSyncing}
-          disabled={isOffline}
+          disabled={isSyncing}
           onPress={() => {
             void syncNow({ force: true, trigger: "manual" });
           }}

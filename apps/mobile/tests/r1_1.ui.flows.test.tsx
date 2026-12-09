@@ -18,6 +18,7 @@
  */
 
 import React from "react";
+import { AppState, type AppStateStatus } from "react-native";
 import { SafeAreaInsetsContext } from "react-native-safe-area-context";
 import { notifyManager, QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
@@ -53,7 +54,9 @@ import {
   getPendingStructureDraft,
 } from "@/features/r1_1/structureDraftBridge";
 import { SyncConflictScreen } from "@/features/trips/screens/SyncConflictScreen";
+import { TripsListScreen } from "@/features/trips/screens/TripsListScreen";
 import { ApiProblemError, ApiTransportError } from "@/platform/api/errors";
+import type { ConnectivityMonitor, OfflineListener } from "@/platform/network/connectivity";
 import { persistAuthLockMarkerAtomically } from "@/platform/security/startupBootstrap";
 import { tripScopeId, ZERO_CURSOR } from "@/platform/sync/cursor";
 import { projectOfflineFinalizedPlanWire } from "@/platform/sync/offlineStructure";
@@ -105,7 +108,10 @@ const TEST_SAFE_AREA = { top: 24, right: 0, bottom: 24, left: 0 };
 function renderWithAppProviders(
   fixture: R1TestRuntimeFixture,
   ui: React.ReactElement,
-  options?: { readonly initialOffline?: boolean }
+  options?: {
+    readonly initialOffline?: boolean;
+    readonly connectivityMonitor?: ConnectivityMonitor;
+  }
 ) {
   return render(
     <SafeAreaInsetsContext.Provider value={TEST_SAFE_AREA}>
@@ -118,7 +124,7 @@ function renderWithAppProviders(
         fileSystem={fixture.fileSystem}
         cipher={fixture.cipher}
         localDb={fixture.localDb}
-        connectivityMonitor={fixture.connectivityMonitor}
+        connectivityMonitor={options?.connectivityMonitor ?? fixture.connectivityMonitor}
         initialOffline={options?.initialOffline ?? true}
         queryClient={createTestQueryClient()}
         openAccountStorage={fixture.openAccountStorage}
@@ -149,7 +155,8 @@ async function readPendingOps(
  */
 async function seedAuthenticatedR11World(
   fixture: R1TestRuntimeFixture,
-  extraSeed?: (store: SyncStore) => Promise<void>
+  extraSeed?: (store: SyncStore) => Promise<void>,
+  options?: { readonly tripStatus?: "EXPLORING" | "PLANNING" }
 ): Promise<{
   readonly tripId: string;
   readonly routeCompleteId: string;
@@ -182,7 +189,7 @@ async function seedAuthenticatedR11World(
     destination_summary: "Tokyo & Kyoto, Japan",
     base_currency: "JPY",
     expected_travelers: 2,
-    status: "PLANNING",
+    status: options?.tripStatus ?? "PLANNING",
     version: 1,
   });
 
@@ -1126,13 +1133,14 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
     expect(explicitOverlapSummary.rollup.groupTotalMinor).toBe(16000n);
 
     const fixture = createTrackedFixture({ initialOffline: true });
-    const world = await seedAuthenticatedR11World(fixture);
+    const world = await seedAuthenticatedR11World(fixture, undefined, { tripStatus: "EXPLORING" });
     const capturedStructCommands: Array<{
       readonly targetKind: "candidate_route" | "trip_plan";
       readonly command: Record<string, unknown>;
     }> = [];
 
-    // 1. CandidateRouteEditorScreen: verify 0-night stop, mutations, and canonical structural commands
+    // 1. CandidateRouteEditorScreen: verify 0-night stop, genuine user inputs (no fabricated
+    //    defaults), and canonical structural commands on an EXPLORING trip
     const onOpenStruct = jest.fn(() => {
       const draft = getPendingStructureDraft();
       if (draft) {
@@ -1155,7 +1163,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       expect(screen.getByText("[OK] Complete")).toBeTruthy();
     });
 
-    // Queue route.transit.upsert, route.cost_line.upsert, and route.day_trip.upsert sequentially
+    // Queue route.transit.upsert, route.cost_line.upsert (explicit user amount), and route.day_trip.upsert
     fireEvent.press(screen.getByTestId("route-transit-specify-tr-1"));
     await waitFor(
       () => {
@@ -1163,6 +1171,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       },
       { timeout: 4000 }
     );
+    fireEvent.changeText(screen.getByTestId("route-cost-amount-input"), "10000");
     fireEvent.press(screen.getByTestId("route-cost-add-button"));
     await waitFor(
       () => {
@@ -1170,6 +1179,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       },
       { timeout: 4000 }
     );
+    fireEvent.changeText(screen.getByTestId("route-daytrip-estimate-input"), "5000");
     fireEvent.press(screen.getByTestId("route-daytrip-add-button"));
     await waitFor(
       () => {
@@ -1178,7 +1188,8 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       { timeout: 4000 }
     );
 
-    // Launch canonical CandidateInsertStop, CandidateReorderStops, CandidateRemoveStop, CandidateRemoveDayTrip
+    // Launch canonical CandidateInsertStop (blank estimate stays explicit null, never 15000!),
+    // CandidateReorderStops, CandidateRemoveStop, CandidateRemoveDayTrip
     fireEvent.press(screen.getByTestId("route-insert-stop-preview-button"));
     fireEvent.press(screen.getByTestId("route-stop-move-up-stop-2"));
     fireEvent.press(screen.getByTestId("route-stop-remove-stop-2"));
@@ -1187,6 +1198,8 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
     await waitFor(() => {
       expect(onOpenStruct).toHaveBeenCalledTimes(4);
     });
+    const insertedStopCmd = capturedStructCommands[0]!.command.stop as Record<string, unknown>;
+    expect(insertedStopCmd.estimated_minor).toBeNull();
     editorView.unmount();
 
     // 2. RouteCompareScreen on a fresh exploring trip (no server_trip_plans row yet!) ->
@@ -3723,5 +3736,683 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
         ["sched-osa-usj", "KEEP_IN_NEEDS_REVIEW"],
       ],
     });
+  });
+
+  it("completes the full unseeded offline Explore -> Route Editor -> Compare -> Finalize -> stacked Plan edit journey with genuine user inputs and zero fabricated defaults (DEFECT-B7B-02 & DEFECT-B7B-03)", async () => {
+    const fixture = createTrackedFixture({ initialOffline: true });
+    const fresh = makeFreshAuthTokens();
+    await fixture.tokenStore.setAccessToken(fresh.accessToken);
+    await fixture.tokenStore.setRefreshToken(fresh.refreshToken);
+    await fixture.tokenStore.setActiveAccountId("acct-r1-alpha");
+
+    const tripId = "99990001-1111-4111-8111-111111111111";
+    const scopeId = tripScopeId(tripId);
+    // ZERO seeded candidate routes, plans, or budgets — strictly an empty EXPLORING trip!
+    await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      await store.saveAccountProfile(makeDefaultBootstrapResponse({ account_id: "acct-r1-alpha" }));
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:700:1",
+        changes: [
+          makeUpsertSyncChange(
+            makeTestTripDto({
+              id: tripId,
+              scope_id: scopeId,
+              title: "Japan Unseeded Offline Journey",
+              destination_summary: "Tokyo, Kamakura & Kyoto",
+              base_currency: "JPY",
+              expected_travelers: 2,
+              status: "EXPLORING",
+              version: 1,
+            }),
+            1
+          ),
+        ],
+      });
+    });
+
+    // 1. ExploreRoutesScreen: create Route A offline with blank boundaries & blank estimate (explicit null)
+    const onOpenRoute = jest.fn();
+    const explore1 = renderWithAppProviders(
+      fixture,
+      <ExploreRoutesScreen tripId={tripId} onOpenRoute={onOpenRoute} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("explore-empty-card")).toBeTruthy();
+    });
+    fireEvent.press(screen.getByTestId("explore-create-route-toggle"));
+    fireEvent.changeText(screen.getByTestId("explore-new-title-input"), "Japan Unseeded Route A");
+    fireEvent.changeText(screen.getByTestId("explore-new-days-input"), "6");
+    fireEvent.changeText(screen.getByTestId("explore-new-travelers-input"), "2");
+    fireEvent.changeText(screen.getByTestId("explore-new-city-input"), "TYO");
+    fireEvent.changeText(screen.getByTestId("explore-new-country-input"), "JP");
+    fireEvent.changeText(screen.getByTestId("explore-new-timezone-input"), "Asia/Tokyo");
+    fireEvent.changeText(screen.getByTestId("explore-new-nights-input"), "3");
+    fireEvent.press(screen.getByTestId("explore-create-route-submit"));
+
+    await waitFor(() => {
+      expect(onOpenRoute).toHaveBeenCalledTimes(1);
+    });
+    const routeAId = onOpenRoute.mock.calls[0]![0] as string;
+    explore1.unmount();
+
+    // 2. CandidateRouteEditorScreen: configure boundaries, genuine stop estimates/overlap, insert 0-night
+    //    KAM (blank estimate -> explicit null) and 2-night KYO, verify NO fabricated defaults!
+    let pendingDraftCount = 0;
+    const editor1 = renderWithAppProviders(
+      fixture,
+      <CandidateRouteEditorScreen
+        tripId={tripId}
+        routeId={routeAId}
+        onOpenStructurePreview={() => {
+          pendingDraftCount += 1;
+        }}
+      />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("route-editor-screen")).toBeTruthy();
+      expect(screen.getByText("[!] Incomplete estimate")).toBeTruthy();
+    });
+
+    // Save start & end boundaries via route.update_meta
+    fireEvent.changeText(screen.getByTestId("route-editor-start-boundary-code-input"), "SGN");
+    fireEvent.changeText(screen.getByTestId("route-editor-start-boundary-country-input"), "VN");
+    fireEvent.changeText(
+      screen.getByTestId("route-editor-start-boundary-tz-input"),
+      "Asia/Ho_Chi_Minh"
+    );
+    fireEvent.changeText(screen.getByTestId("route-editor-end-boundary-code-input"), "SGN");
+    fireEvent.changeText(screen.getByTestId("route-editor-end-boundary-country-input"), "VN");
+    fireEvent.changeText(
+      screen.getByTestId("route-editor-end-boundary-tz-input"),
+      "Asia/Ho_Chi_Minh"
+    );
+    fireEvent.press(screen.getByTestId("route-editor-save-meta"));
+
+    await waitFor(async () => {
+      const ops = await readPendingOps(fixture);
+      expect(ops.some((o) => o.commandType === "route.update_meta")).toBe(true);
+    });
+
+    // Update stop-1 (TYO) with genuine estimate 45000 + overlap_lodging_minor 5000
+    fireEvent.changeText(screen.getByTestId("route-stop-estimate-input-stop-1"), "45000");
+    fireEvent.changeText(screen.getByTestId("route-stop-overlap-input-stop-1"), "5000");
+    fireEvent.press(screen.getByTestId("route-stop-quick-estimate-stop-1"));
+
+    await waitFor(async () => {
+      const ops = await readPendingOps(fixture);
+      expect(ops.some((o) => o.commandType === "route.stop.update_details")).toBe(true);
+    });
+
+    // Insert 0-night KAM leaving estimate BLANK -> verify CandidateInsertStop uses null (never 15000!)
+    fireEvent.changeText(screen.getByTestId("route-insert-city-input"), "KAM");
+    fireEvent.changeText(screen.getByTestId("route-insert-country-input"), "JP");
+    fireEvent.changeText(screen.getByTestId("route-insert-timezone-input"), "Asia/Tokyo");
+    fireEvent.changeText(screen.getByTestId("route-insert-nights-input"), "0");
+    fireEvent.press(screen.getByTestId("route-insert-stop-preview-button"));
+    expect(pendingDraftCount).toBe(1);
+    const kamDraft = getPendingStructureDraft()!;
+    expect((kamDraft.command.stop as Record<string, unknown>).estimated_minor).toBeNull();
+    editor1.unmount();
+
+    // Apply KAM insert offline through StructurePreviewScreen
+    const onKamApplied = jest.fn();
+    const previewKam = renderWithAppProviders(
+      fixture,
+      <StructurePreviewScreen tripId={tripId} draft={kamDraft} onApplied={onKamApplied} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("structure-preview-apply-button").props.accessibilityState?.disabled
+      ).toBe(false);
+    });
+    fireEvent.press(screen.getByTestId("structure-preview-apply-button"));
+    await waitFor(() => {
+      expect(onKamApplied).toHaveBeenCalledTimes(1);
+    });
+    previewKam.unmount();
+
+    // Insert 2-night KYO with explicit 35000 user estimate
+    const editor2 = renderWithAppProviders(
+      fixture,
+      <CandidateRouteEditorScreen
+        tripId={tripId}
+        routeId={routeAId}
+        onOpenStructurePreview={() => {
+          pendingDraftCount += 1;
+        }}
+      />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("route-stop-zero-night-stop-2")).toBeTruthy();
+    });
+    fireEvent.changeText(screen.getByTestId("route-insert-city-input"), "KYO");
+    fireEvent.changeText(screen.getByTestId("route-insert-country-input"), "JP");
+    fireEvent.changeText(screen.getByTestId("route-insert-timezone-input"), "Asia/Tokyo");
+    fireEvent.changeText(screen.getByTestId("route-insert-nights-input"), "2");
+    fireEvent.changeText(screen.getByTestId("route-insert-estimate-input"), "35000");
+    fireEvent.press(screen.getByTestId("route-insert-stop-preview-button"));
+    expect(pendingDraftCount).toBe(2);
+    const kyoDraft = getPendingStructureDraft()!;
+    expect((kyoDraft.command.stop as Record<string, unknown>).estimated_minor).toBe("35000");
+    editor2.unmount();
+
+    const onKyoApplied = jest.fn();
+    const previewKyo = renderWithAppProviders(
+      fixture,
+      <StructurePreviewScreen tripId={tripId} draft={kyoDraft} onApplied={onKyoApplied} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("structure-preview-apply-button").props.accessibilityState?.disabled
+      ).toBe(false);
+    });
+    fireEvent.press(screen.getByTestId("structure-preview-apply-button"));
+    await waitFor(() => {
+      expect(onKyoApplied).toHaveBeenCalledTimes(1);
+    });
+    previewKyo.unmount();
+
+    // 3. Before completing KAM estimate, transits, and day_budget_contexts, RouteCompareScreen MUST
+    //    keep Finalize blocked (explicit unknown values stay incomplete, never silently filled).
+    const compareBlocked = renderWithAppProviders(
+      fixture,
+      <RouteCompareScreen tripId={tripId} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId(`compare-finalize-blocked-${routeAId}`)).toBeTruthy();
+      expect(
+        screen.getByTestId(`compare-finalize-button-${routeAId}`).props.accessibilityState?.disabled
+      ).toBe(true);
+    });
+    compareBlocked.unmount();
+
+    // 4. Finish Route A in CandidateRouteEditorScreen:
+    //    - Verify saving blank transit keeps estimated_minor=null, duration=null, status=UNSPECIFIED
+    //    - Enter explicit "0" for 0-night KAM, genuine transit costs/durations, Day-Trip NIKKO, and
+    //      Fill + Save day_budget_contexts -> Route A becomes [OK] Complete!
+    const editor3 = renderWithAppProviders(
+      fixture,
+      <CandidateRouteEditorScreen tripId={tripId} routeId={routeAId} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("route-transit-row-ct-stop-1-to-stop-2")).toBeTruthy();
+      expect(screen.getByTestId("route-transit-row-ct-stop-2-to-stop-3")).toBeTruthy();
+    });
+
+    // Save transit 1 while blank -> MUST NOT fabricate 5000 or 120!
+    fireEvent.press(screen.getByTestId("route-transit-specify-ct-stop-1-to-stop-2"));
+    await waitFor(async () => {
+      const ops = await readPendingOps(fixture);
+      const blankTrOp = ops.find((o) => o.commandType === "route.transit.upsert");
+      expect(blankTrOp).toBeTruthy();
+      const blankPayload = JSON.parse(blankTrOp!.payloadJson) as Record<string, unknown>;
+      expect(blankPayload.estimated_minor).toBeNull();
+      expect(blankPayload.estimated_duration_minutes).toBeNull();
+      expect(blankPayload.status).toBe("UNSPECIFIED");
+    });
+
+    // Now supply genuine user values for stop-2 (0-night explicit "0"), both transits, and day-trip
+    fireEvent.changeText(screen.getByTestId("route-stop-estimate-input-stop-2"), "0");
+    fireEvent.press(screen.getByTestId("route-stop-quick-estimate-stop-2"));
+
+    fireEvent.changeText(screen.getByTestId("route-transit-cost-input-ct-stop-1-to-stop-2"), "4000");
+    fireEvent.changeText(
+      screen.getByTestId("route-transit-duration-input-ct-stop-1-to-stop-2"),
+      "65"
+    );
+    fireEvent.press(screen.getByTestId("route-transit-specify-ct-stop-1-to-stop-2"));
+
+    fireEvent.changeText(screen.getByTestId("route-transit-cost-input-ct-stop-2-to-stop-3"), "16000");
+    fireEvent.changeText(
+      screen.getByTestId("route-transit-duration-input-ct-stop-2-to-stop-3"),
+      "145"
+    );
+    fireEvent.press(screen.getByTestId("route-transit-specify-ct-stop-2-to-stop-3"));
+
+    fireEvent.changeText(screen.getByTestId("route-daytrip-city-input"), "NIKKO");
+    fireEvent.changeText(screen.getByTestId("route-daytrip-country-input"), "JP");
+    fireEvent.changeText(screen.getByTestId("route-daytrip-estimate-input"), "3000");
+    fireEvent.press(screen.getByTestId("route-daytrip-add-button"));
+
+    fireEvent.press(screen.getByTestId("route-day-contexts-fill-from-stops"));
+    fireEvent.press(screen.getByTestId("route-day-contexts-save-button"));
+
+    await waitFor(
+      () => {
+        expect(screen.getByText("[OK] Complete")).toBeTruthy();
+      },
+      { timeout: 4000 }
+    );
+    editor3.unmount();
+
+    // 5. RouteCompareScreen: Route A is now finalizable with exact Group Total 108000 JPY
+    //    (45000 + 5000 overlap + 0 + 35000 + 4000 + 16000 + 3000 = 108000) -> finalize OFFLINE!
+    const onFinalized = jest.fn();
+    const compareReady = renderWithAppProviders(
+      fixture,
+      <RouteCompareScreen tripId={tripId} onFinalized={onFinalized} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/Group total: 108000 JPY/)).toBeTruthy();
+      expect(
+        screen.getByTestId(`compare-finalize-button-${routeAId}`).props.accessibilityState?.disabled
+      ).toBe(false);
+    });
+    fireEvent.press(screen.getByTestId(`compare-finalize-button-${routeAId}`));
+    await waitFor(() => {
+      expect(onFinalized).toHaveBeenCalledTimes(1);
+    });
+    compareReady.unmount();
+
+    // 6. Stacked offline Plan edits on the newly finalized plan:
+    //    Select a transit option (plan_revision 1 -> 2), then AddDayTrip via TripPlanScreen +
+    //    StructurePreviewScreen (MUST bind to exact base_version = 2, NEVER stale 1!)
+    let planId = "";
+    await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      const plan = await store.getTripPlanForTrip(tripId);
+      const budget = await store.getTripBudgetForTrip(tripId);
+      expect(plan).not.toBeNull();
+      expect(plan!.version).toBe(1);
+      expect(budget?.data.initial_target_budget_status).toBe("SET");
+      expect(budget?.data.initial_target_budget_minor).toBe("108000");
+      planId = plan!.id;
+      await store.queueCommand({
+        operationId: "op-unseeded-transit-select",
+        commandType: "plan.transit.select_option",
+        entityType: "trip_plan",
+        entityId: planId,
+        scopeId,
+        payload: {
+          transit_key: "ilt-ct-stop-1-to-stop-2",
+          status: "SPECIFIED",
+          selected_option_id: "opt-jr",
+          options: [
+            {
+              option_id: "opt-jr",
+              label: "JR Yokosuka Line",
+              mode: "TRAIN",
+              estimated_minor: "3500",
+              door_to_door_buffer_minutes: 10,
+              overnight_kind: "NONE",
+              overnight_nights: 0,
+              included_in_main_ticket: false,
+              pricing_basis: "PER_PERSON",
+              vehicle_capacity: null,
+              participant_ids: [],
+              segments: [
+                {
+                  segment_id: "seg-jr-1",
+                  origin_code: "TYO",
+                  destination_code: "KAM",
+                  mode: "TRAIN",
+                  duration_minutes: 60,
+                  waypoints: [],
+                },
+              ],
+            },
+          ],
+          overnight_kind: "NONE",
+          overnight_nights: 0,
+          included_in_main_ticket: false,
+        },
+        clientCreatedAtIso: "2026-12-09T03:30:00Z",
+      });
+    });
+
+    let planDraftLaunched = false;
+    const planView = renderWithAppProviders(
+      fixture,
+      <TripPlanScreen
+        tripId={tripId}
+        onOpenStructurePreview={() => {
+          planDraftLaunched = true;
+        }}
+      />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("plan-leg-row-leg-stop-1")).toBeTruthy();
+      expect(screen.getByTestId("plan-leg-zero-night-leg-stop-2")).toBeTruthy();
+      expect(screen.getByTestId("plan-leg-row-leg-stop-3")).toBeTruthy();
+      expect(screen.getByText(/Initial Target Baseline: 108000 JPY/)).toBeTruthy();
+    });
+    fireEvent.changeText(screen.getByTestId("plan-add-daytrip-city-input"), "UJI");
+    fireEvent.press(screen.getByTestId("plan-daytrip-add-preview-button"));
+    expect(planDraftLaunched).toBe(true);
+    const planDtDraft = getPendingStructureDraft()!;
+    planView.unmount();
+
+    const onPlanDtApplied = jest.fn();
+    const planPreview = renderWithAppProviders(
+      fixture,
+      <StructurePreviewScreen tripId={tripId} draft={planDtDraft} onApplied={onPlanDtApplied} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("structure-preview-apply-button").props.accessibilityState?.disabled
+      ).toBe(false);
+    });
+    fireEvent.press(screen.getByTestId("structure-preview-apply-button"));
+    await waitFor(() => {
+      expect(onPlanDtApplied).toHaveBeenCalledTimes(1);
+    });
+    planPreview.unmount();
+
+    const allOps = await readPendingOps(fixture);
+    const planStructOp = allOps.find((o) => o.commandType === "plan.structure.apply");
+    expect(planStructOp).toBeTruthy();
+    expect(planStructOp!.baseVersion).toBe(2);
+    // Validate EVERY SINGLE queued command from the unseeded UI journey against real Python canonicalizers!
+    assertAllPendingOperationsAcceptedByBackend(allOps);
+  });
+
+  it("guards disallowed route mutations on finalized PLANNING trips while preserving Return to Exploring recovery (DEFECT-B7B-04)", async () => {
+    const fixture = createTrackedFixture({ initialOffline: true });
+    const world = await seedAuthenticatedR11World(fixture, undefined, { tripStatus: "PLANNING" });
+
+    // 1. ExploreRoutesScreen disables create/known/set-anchor/delete and shows read-only banner
+    const exploreView = renderWithAppProviders(
+      fixture,
+      <ExploreRoutesScreen tripId={world.tripId} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("explore-non-exploring-banner")).toBeTruthy();
+      expect(
+        screen.getByTestId("explore-create-route-toggle").props.accessibilityState?.disabled
+      ).toBe(true);
+      expect(
+        screen.getByTestId("explore-known-route-toggle").props.accessibilityState?.disabled
+      ).toBe(true);
+      expect(
+        screen.getByTestId(`explore-set-anchor-${world.routeIncompleteId}`).props.accessibilityState
+          ?.disabled
+      ).toBe(true);
+      expect(
+        screen.getByTestId(`explore-delete-route-${world.routeCompleteId}`).props.accessibilityState
+          ?.disabled
+      ).toBe(true);
+    });
+    fireEvent.press(screen.getByTestId("explore-create-route-toggle"));
+    fireEvent.press(screen.getByTestId(`explore-set-anchor-${world.routeIncompleteId}`));
+    fireEvent.press(screen.getByTestId(`explore-delete-route-${world.routeCompleteId}`));
+    exploreView.unmount();
+
+    // 2. CandidateRouteEditorScreen shows read-only banner & disables all mutations
+    const onOpenStruct = jest.fn();
+    const editorView = renderWithAppProviders(
+      fixture,
+      <CandidateRouteEditorScreen
+        tripId={world.tripId}
+        routeId={world.routeCompleteId}
+        onOpenStructurePreview={onOpenStruct}
+      />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("route-editor-non-exploring-banner")).toBeTruthy();
+      expect(screen.getByTestId("route-editor-save-meta").props.accessibilityState?.disabled).toBe(
+        true
+      );
+      expect(
+        screen.getByTestId("route-day-contexts-save-button").props.accessibilityState?.disabled
+      ).toBe(true);
+      expect(
+        screen.getByTestId("route-stop-quick-estimate-stop-1").props.accessibilityState?.disabled
+      ).toBe(true);
+      expect(
+        screen.getByTestId("route-insert-stop-preview-button").props.accessibilityState?.disabled
+      ).toBe(true);
+      expect(
+        screen.getByTestId("route-transit-specify-tr-1").props.accessibilityState?.disabled
+      ).toBe(true);
+    });
+    fireEvent.press(screen.getByTestId("route-editor-save-meta"));
+    fireEvent.press(screen.getByTestId("route-insert-stop-preview-button"));
+    expect(onOpenStruct).not.toHaveBeenCalled();
+    editorView.unmount();
+
+    // 3. RouteCompareScreen disables finalize on PLANNING trip
+    const compareView = renderWithAppProviders(
+      fixture,
+      <RouteCompareScreen tripId={world.tripId} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("route-compare-non-exploring-banner")).toBeTruthy();
+      expect(
+        screen.getByTestId(`compare-finalize-button-${world.routeCompleteId}`).props
+          .accessibilityState?.disabled
+      ).toBe(true);
+    });
+    fireEvent.press(screen.getByTestId(`compare-finalize-button-${world.routeCompleteId}`));
+    compareView.unmount();
+
+    // Zero invalid operations were queued!
+    expect(await readPendingOps(fixture)).toEqual([]);
+
+    // 4. Return to Exploring on TripPlanScreen projects trip.status back to EXPLORING and
+    //    immediately re-enables CandidateRouteEditorScreen mutations!
+    const onOpenExplore = jest.fn();
+    const planView = renderWithAppProviders(
+      fixture,
+      <TripPlanScreen tripId={world.tripId} onOpenExplore={onOpenExplore} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("plan-return-exploring-button")).toBeTruthy();
+    });
+    fireEvent.press(screen.getByTestId("plan-return-exploring-button"));
+    await waitFor(() => {
+      expect(onOpenExplore).toHaveBeenCalledTimes(1);
+    });
+    planView.unmount();
+
+    const editorReenabled = renderWithAppProviders(
+      fixture,
+      <CandidateRouteEditorScreen tripId={world.tripId} routeId={world.routeCompleteId} />,
+      { initialOffline: true }
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId("route-editor-non-exploring-banner")).toBeNull();
+      expect(screen.getByTestId("route-editor-save-meta").props.accessibilityState?.disabled).toBe(
+        false
+      );
+    });
+    editorReenabled.unmount();
+  });
+
+  it("recovers from stale cached offline state on manual Sync now, foreground resume, and LockedReauthScreen without another native connectivity event (DEFECT-B7B-01)", async () => {
+    // Custom monitor simulating a missed native listener event:
+    // live `isCurrentlyOffline()` flips to false silently without notifying subscribers!
+    class SilentRecoveryConnectivityMonitor implements ConnectivityMonitor {
+      public liveOffline: boolean;
+      private readonly listeners = new Set<OfflineListener>();
+
+      constructor(initialOffline: boolean) {
+        this.liveOffline = initialOffline;
+      }
+
+      async isCurrentlyOffline(): Promise<boolean> {
+        return this.liveOffline;
+      }
+
+      subscribe(listener: OfflineListener): () => void {
+        this.listeners.add(listener);
+        return () => {
+          this.listeners.delete(listener);
+        };
+      }
+
+      emitOfflineEvent(nextOffline: boolean): void {
+        this.liveOffline = nextOffline;
+        for (const l of this.listeners) {
+          l(nextOffline);
+        }
+      }
+    }
+
+    const appStateListeners = new Set<(nextState: AppStateStatus) => void>();
+    const addEventSpy = jest
+      .spyOn(AppState, "addEventListener")
+      .mockImplementation((_type, handler) => {
+        appStateListeners.add(handler);
+        return {
+          remove: () => {
+            appStateListeners.delete(handler);
+          },
+        };
+      });
+
+    try {
+      const fixture = createTrackedFixture({ initialOffline: true });
+      const fresh = makeFreshAuthTokens();
+      await fixture.tokenStore.setAccessToken(fresh.accessToken);
+      await fixture.tokenStore.setRefreshToken(fresh.refreshToken);
+      await fixture.tokenStore.setActiveAccountId("acct-r1-alpha");
+      await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+        await store.saveAccountProfile(
+          makeDefaultBootstrapResponse({ account_id: "acct-r1-alpha" })
+        );
+      });
+
+      const monitor = new SilentRecoveryConnectivityMonitor(true);
+      const tripsView = renderWithAppProviders(
+        fixture,
+        <ProtectedRouteGate>
+          <TripsListScreen />
+        </ProtectedRouteGate>,
+        {
+          initialOffline: true,
+          connectivityMonitor: monitor,
+        }
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
+        expect(screen.getByTestId("trips-offline-banner")).toBeTruthy();
+        // Sync now button MUST stay actionable for manual recovery even when cached offline!
+        expect(
+          screen.getByTestId("trips-sync-now-button").props.accessibilityState?.disabled
+        ).toBe(false);
+      });
+
+      // Part A: Live connectivity returns SILENTLY (no native listener event) -> manual Sync now
+      // re-queries live connectivity, clears offline banner, and runs sync!
+      monitor.liveOffline = false;
+      fireEvent.press(screen.getByTestId("trips-sync-now-button"));
+      await waitFor(
+        () => {
+          expect(screen.queryByTestId("trips-offline-banner")).toBeNull();
+          expect(fixture.apiClient.pullSyncChanges.mock.calls.length).toBeGreaterThanOrEqual(2);
+          expect(
+            screen.getByTestId("trips-sync-now-button").props.accessibilityState?.disabled
+          ).toBe(false);
+        },
+        { timeout: 4000 }
+      );
+
+      // Part B: Go offline via listener event, then recover SILENTLY without listener event ->
+      // foreground resume (`AppState -> "active"`) MUST re-check live connectivity and auto-sync!
+      const callsBeforeFg = fixture.apiClient.pullSyncChanges.mock.calls.length;
+      act(() => {
+        monitor.emitOfflineEvent(true);
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("trips-offline-banner")).toBeTruthy();
+      });
+      monitor.liveOffline = false;
+      act(() => {
+        for (const listener of appStateListeners) {
+          listener("active");
+        }
+      });
+      await waitFor(
+        () => {
+          expect(screen.queryByTestId("trips-offline-banner")).toBeNull();
+          expect(fixture.apiClient.pullSyncChanges.mock.calls.length).toBeGreaterThan(
+            callsBeforeFg
+          );
+        },
+        { timeout: 4000 }
+      );
+      tripsView.unmount();
+
+      // Part C: LockedReauthScreen with stale cached offline state -> Check session status MUST
+      // re-query live connectivity instead of staying permanently disabled!
+      const lockedFixture = createTrackedFixture({ initialOffline: true });
+      await lockedFixture.tokenStore.setAccessToken(fresh.accessToken);
+      await lockedFixture.tokenStore.setActiveAccountId("acct-r1-alpha");
+      await persistAuthLockMarkerAtomically({
+        fileSystem: lockedFixture.fileSystem,
+        nonceHex: "a1b2c3d4",
+        marker: {
+          state: "LOCKED_REAUTH_REQUIRED",
+          account_id: "acct-r1-alpha",
+          session_epoch: 1,
+          locked_at_utc: "2026-12-09T03:40:00Z",
+        },
+      });
+      lockedFixture.apiClient.checkAccountSessionStatus.mockRejectedValueOnce(
+        new ApiProblemError({
+          type: "https://travelpartner.app/problems/session-revoked",
+          title: "Session revoked",
+          status: 401,
+          code: "SESSION_REVOKED",
+          detail: "Session revoked remotely.",
+          instance: "/api/v1/account/session-status",
+          request_id: "req-b7b01-revoked",
+        })
+      );
+
+      const lockedMonitor = new SilentRecoveryConnectivityMonitor(true);
+      const lockedView = renderWithAppProviders(
+        lockedFixture,
+        <ProtectedRouteGate>
+          <TripsListScreen />
+        </ProtectedRouteGate>,
+        {
+          initialOffline: true,
+          connectivityMonitor: lockedMonitor,
+        }
+      );
+      await waitFor(() => {
+        expect(screen.getByTestId("locked-reauth-screen")).toBeTruthy();
+        expect(screen.getByTestId("locked-reauth-offline-banner")).toBeTruthy();
+        expect(
+          screen.getByTestId("locked-reauth-check-status-button").props.accessibilityState?.disabled
+        ).toBe(false);
+      });
+
+      // When genuinely offline, tapping Check session status shows offline error cleanly without calling API
+      fireEvent.press(screen.getByTestId("locked-reauth-check-status-button"));
+      await waitFor(() => {
+        expect(screen.getByTestId("locked-reauth-error-banner")).toBeTruthy();
+      });
+      expect(lockedFixture.apiClient.checkAccountSessionStatus).not.toHaveBeenCalled();
+
+      // Now connectivity returns SILENTLY -> tapping Check session status rechecks, clears offline,
+      // calls POST /api/v1/account/session-status, receives 401 SESSION_REVOKED, wipes & routes to SignInScreen!
+      lockedMonitor.liveOffline = false;
+      fireEvent.press(screen.getByTestId("locked-reauth-check-status-button"));
+      await waitFor(() => {
+        expect(lockedFixture.apiClient.checkAccountSessionStatus).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId("sign-in-screen")).toBeTruthy();
+      });
+      lockedView.unmount();
+    } finally {
+      addEventSpy.mockRestore();
+    }
   });
 });

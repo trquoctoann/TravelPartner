@@ -63,6 +63,7 @@ export function TripPlanScreen({
     trips,
     conflicts,
     isOffline,
+    refreshConnectivity,
     localDataRevision,
     mintUuidV4,
     loadTripPlan,
@@ -342,7 +343,7 @@ export function TripPlanScreen({
       setActionError(t("explore.validationRequired"));
       return;
     }
-    if (isOffline) {
+    if (await refreshConnectivity()) {
       setActionError(t("plan.materializeOfflineNote"));
       return;
     }
