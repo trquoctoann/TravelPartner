@@ -18,7 +18,8 @@ RUNBOOK_BASE_URL = "https://github.com/trquoctoann/TravelPartner/blob/main/"
 _METRIC_NAME_RE = re.compile(
     r"\b(http_[a-z0-9_]+|application_[a-z0-9_]+|db_pool_[a-z0-9_]+|"
     r"provider_[a-z0-9_]+|outbox_[a-z0-9_]+|job_pending|job_oldest_[a-z0-9_]+|"
-    r"worker_[a-z0-9_]+|queue_[a-z0-9_]+)\b"
+    r"job_dead_letter_count|job_leased_active|job_scheduled_future|"
+    r"trip_lifecycle_[a-z0-9_]+|worker_[a-z0-9_]+|queue_[a-z0-9_]+)\b"
 )
 
 
@@ -224,13 +225,22 @@ def test_grafana_provisioning_dashboards_and_alerts_match_registered_metrics() -
         assert "> bool 60" in expr
         assert "clamp_max(" in expr
 
+    sched_expr = alert_exprs_by_uid["tp-worker-scheduler-stale"]
+    assert 'stage="scheduler"' in sched_expr
+    assert "> bool 120" in sched_expr
+    assert "clamp_max(" in sched_expr
+
     assert {
         "tp-api-target-down",
         "tp-api-5xx-ratio-high",
         "tp-api-p95-latency-high",
+        "tp-worker-target-down",
+        "tp-worker-scheduler-stale",
         "tp-worker-dispatcher-stale",
         "tp-worker-runner-stale",
         "tp-worker-dead-letter-new",
+        "tp-worker-dead-letter-persistent",
+        "tp-worker-lifecycle-overdue",
         "tp-telemetry-target-down",
     }.issubset(alert_uids)
 

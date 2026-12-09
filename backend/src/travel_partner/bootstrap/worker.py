@@ -25,6 +25,8 @@ from travel_partner.platform.outbox import (
     JobRunner,
     OutboxDispatcher,
     PeriodicJobScheduler,
+    collect_trip_lifecycle_snapshot,
+    collect_worker_standing_snapshots,
 )
 from travel_partner.platform.worker_db import validate_worker_database_role
 
@@ -196,6 +198,26 @@ class WorkerRuntime:
             metrics_server=metrics_server,
         )
         self._resources = resources
+        # Prime standing gauges immediately on startup so unresolved DLQ/overdue counts survive
+        # worker restarts before the first poll sleep; swallow transient errors safely.
+        try:
+            await collect_worker_standing_snapshots(
+                session_factory,
+                clock=self._clock,
+                metrics=self._metrics,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_event(
+                self._logger,
+                logging.WARNING,
+                "worker.initial_metrics_snapshot_failed",
+                stage="runner",
+                worker_id=self._worker_id,
+                outcome="error",
+                exception_type=type(exc).__name__,
+            )
         log_event(
             self._logger,
             logging.INFO,
@@ -240,6 +262,12 @@ class WorkerRuntime:
         await resources.scheduler.tick(stop_event=stop_event)
         dispatched = await resources.dispatcher.dispatch_batch(stop_event=stop_event)
         outcomes = await resources.runner.run_batch(stop_event=stop_event)
+        if not (stop_event is not None and stop_event.is_set()):
+            await collect_trip_lifecycle_snapshot(
+                resources.session_factory,
+                clock=self._clock,
+                metrics=self._metrics,
+            )
         return dispatched, outcomes
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
@@ -294,6 +322,26 @@ class WorkerRuntime:
                             logging.ERROR,
                             "worker.poll_failed",
                             stage="runner",
+                            worker_id=self._worker_id,
+                            outcome="error",
+                            exception_type=type(exc).__name__,
+                        )
+
+                if not stop.is_set():
+                    try:
+                        await collect_trip_lifecycle_snapshot(
+                            resources.session_factory,
+                            clock=self._clock,
+                            metrics=self._metrics,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log_event(
+                            self._logger,
+                            logging.ERROR,
+                            "worker.poll_failed",
+                            stage="scheduler",
                             worker_id=self._worker_id,
                             outcome="error",
                             exception_type=type(exc).__name__,

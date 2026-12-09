@@ -432,6 +432,28 @@ class WorkerMetrics:
             labelnames=("job_type",),
             registry=self._registry,
         )
+        self.job_leased_active = Gauge(
+            "job_leased_active",
+            "Standing count of currently LEASED background jobs.",
+            labelnames=("job_type",),
+            registry=self._registry,
+        )
+        self.job_dead_letter_count = Gauge(
+            "job_dead_letter_count",
+            "Standing count of unresolved DEAD_LETTER jobs (persists across worker restarts).",
+            labelnames=("job_type",),
+            registry=self._registry,
+        )
+        self.trip_lifecycle_overdue_count = Gauge(
+            "trip_lifecycle_overdue_count",
+            "Total eligible PLANNING/ACTIVE trips past their UTC lifecycle boundary.",
+            registry=self._registry,
+        )
+        self.trip_lifecycle_transition_lag_seconds = Gauge(
+            "trip_lifecycle_transition_lag_seconds",
+            "Age in seconds of the oldest overdue trip lifecycle boundary across eligible trips.",
+            registry=self._registry,
+        )
         self.worker_jobs_total = Counter(
             "worker_jobs_total",
             "Total worker job attempts partitioned by job_type and bounded outcome.",
@@ -576,11 +598,15 @@ class WorkerMetrics:
         *,
         now: datetime,
         future_rows: Iterable[tuple[str, int]] | None = None,
+        leased_rows: Iterable[tuple[str, int]] | None = None,
+        dead_letter_rows: Iterable[tuple[str, int]] | None = None,
     ) -> None:
         """Apply a successful job DB snapshot; never call this when polling failed."""
         counts: dict[str, int] = {}
         max_ages: dict[str, float] = {}
         future_counts: dict[str, int] = {}
+        leased_counts: dict[str, int] = {}
+        dlq_counts: dict[str, int] = {}
         for job_type, raw_count, oldest_at in rows:
             label = self.normalize_job_type(job_type)
             counts[label] = counts.get(label, 0) + max(0, int(raw_count))
@@ -595,14 +621,38 @@ class WorkerMetrics:
             for job_type, raw_count in future_rows:
                 label = self.normalize_job_type(job_type)
                 future_counts[label] = future_counts.get(label, 0) + max(0, int(raw_count))
+        if leased_rows is not None:
+            for job_type, raw_count in leased_rows:
+                label = self.normalize_job_type(job_type)
+                leased_counts[label] = leased_counts.get(label, 0) + max(0, int(raw_count))
+        if dead_letter_rows is not None:
+            for job_type, raw_count in dead_letter_rows:
+                label = self.normalize_job_type(job_type)
+                dlq_counts[label] = dlq_counts.get(label, 0) + max(0, int(raw_count))
 
         self._seen_job_types.update(counts.keys())
         self._seen_job_types.update(future_counts.keys())
+        self._seen_job_types.update(leased_counts.keys())
+        self._seen_job_types.update(dlq_counts.keys())
         for label in self._seen_job_types:
             self.job_pending.labels(job_type=label).set(counts.get(label, 0))
             self.job_oldest_due_age_seconds.labels(job_type=label).set(max_ages.get(label, 0.0))
             if future_rows is not None:
                 self.job_scheduled_future.labels(job_type=label).set(future_counts.get(label, 0))
+            if leased_rows is not None:
+                self.job_leased_active.labels(job_type=label).set(leased_counts.get(label, 0))
+            if dead_letter_rows is not None:
+                self.job_dead_letter_count.labels(job_type=label).set(dlq_counts.get(label, 0))
+
+    def update_trip_lifecycle_snapshot(
+        self,
+        *,
+        overdue_count: int,
+        oldest_due_lag_seconds: float,
+    ) -> None:
+        """Apply a successful full-set trip lifecycle overdue snapshot; never call on DB fail."""
+        self.trip_lifecycle_overdue_count.set(max(0, int(overdue_count)))
+        self.trip_lifecycle_transition_lag_seconds.set(_clamp_non_negative(oldest_due_lag_seconds))
 
     def refresh_db_pool_snapshot(self, engine: Any | None) -> None:
         if engine is None:
@@ -623,7 +673,7 @@ class WorkerMetrics:
 
 
 class WorkerMetricsServer:
-    """Private loopback HTTP server serving ONLY GET/HEAD /metrics from in-memory snapshots."""
+    """Private loopback HTTP server serving GET/HEAD /metrics and /health/live in memory."""
 
     def __init__(
         self,
@@ -698,7 +748,7 @@ class WorkerMetricsServer:
                 return
 
             path = raw_target.split("?", 1)[0]
-            if path != "/metrics":
+            if path not in {"/metrics", "/health/live"}:
                 await self._write_response(writer, status="404 Not Found", body=b"Not Found\n")
                 return
             if method not in {"GET", "HEAD"}:
@@ -707,6 +757,17 @@ class WorkerMetricsServer:
                     status="405 Method Not Allowed",
                     body=b"Method Not Allowed\n",
                     extra_headers=("Allow: GET, HEAD",),
+                )
+                return
+
+            if path == "/health/live":
+                live_body = b'{"status":"alive"}\n'
+                await self._write_response(
+                    writer,
+                    status="200 OK",
+                    body=b"" if method == "HEAD" else live_body,
+                    content_length=len(live_body),
+                    content_type="application/json; charset=utf-8",
                 )
                 return
 

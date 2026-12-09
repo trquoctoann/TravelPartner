@@ -129,9 +129,9 @@ def test_docker_compose_preserves_postgres_default_and_hardens_app_profile() -> 
 
     assert "tp_app_logs" in compose["volumes"]
 
-    # Worker must override the API default /health/live check so it checks its own metrics server.
+    # Worker must override the API default /health/live port so it checks its own private server.
     worker_hc = services["worker"]["healthcheck"]
-    assert "9101/metrics" in " ".join(str(part) for part in worker_hc["test"])
+    assert "9101/health/live" in " ".join(str(part) for part in worker_hc["test"])
 
     # API trusted hosts must accept localhost, loopback, host.docker.internal, and internal service.
     api_trusted = {

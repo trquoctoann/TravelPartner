@@ -677,10 +677,17 @@ def verify_container_stack(
         deadline = time.monotonic() + 30.0
         dispatcher_ts: float | None = None
         runner_ts: float | None = None
+        scheduler_ts: float | None = None
         while time.monotonic() < deadline:
             try:
+                live_status, _, live_body = _http_get(f"http://127.0.0.1:{worker_port}/health/live")
                 status, _, body = _http_get(f"http://127.0.0.1:{worker_port}/metrics")
-                if status == 200:
+                if live_status == 200 and status == 200:
+                    live_json = json.loads(live_body.decode("utf-8"))
+                    _require(
+                        live_json == {"status": "alive"},
+                        f"Unexpected worker /health/live payload: {live_json!r}",
+                    )
                     text = body.decode("utf-8")
                     dispatcher_ts = _extract_metric_value(
                         text,
@@ -692,11 +699,19 @@ def verify_container_stack(
                         "queue_last_successful_poll_timestamp_seconds",
                         'stage="runner"',
                     )
+                    scheduler_ts = _extract_metric_value(
+                        text,
+                        "queue_last_successful_poll_timestamp_seconds",
+                        'stage="scheduler"',
+                    )
                     if (
                         dispatcher_ts is not None
                         and dispatcher_ts > 0
                         and runner_ts is not None
                         and runner_ts > 0
+                        and scheduler_ts is not None
+                        and scheduler_ts > 0
+                        and "trip_lifecycle_overdue_count" in text
                     ):
                         break
             except urllib.error.URLError, TimeoutError, OSError:
@@ -706,7 +721,8 @@ def verify_container_stack(
             worker_logs = _run_docker(docker_bin, ["logs", worker_name], check=False)
             raise RuntimeError(
                 f"Worker did not report fresh poll metrics (dispatcher={dispatcher_ts}, "
-                f"runner={runner_ts}):\n{worker_logs.stdout}\n{worker_logs.stderr}"
+                f"runner={runner_ts}, scheduler={scheduler_ts}):\n"
+                f"{worker_logs.stdout}\n{worker_logs.stderr}"
             )
 
         _run_docker(docker_bin, ["stop", "-t", "10", worker_name])

@@ -17,14 +17,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from travel_partner.core.auth import (
-    AuthorizationRequest,
-    Authorizer,
-    Principal,
-    require_authorized,
-)
 from travel_partner.core.clock import Clock
-from travel_partner.core.errors import AppError, ErrorCode
 from travel_partner.core.ports import (
     JobContext,
     JobHandler,
@@ -32,7 +25,6 @@ from travel_partner.core.ports import (
     PermanentJobError,
     RetryableJobError,
 )
-from travel_partner.platform.audit import AuditWriter, build_audit_event_for_principal
 from travel_partner.platform.idempotency import validate_persisted_response_payload
 from travel_partner.platform.metrics import WorkerMetrics
 from travel_partner.platform.models import (
@@ -46,6 +38,14 @@ from travel_partner.platform.observability import (
     reset_request_context,
 )
 from travel_partner.platform.uow import DbActorContext, SqlAlchemyUnitOfWork
+from travel_partner.platform.worker_db import discover_due_trip_transitions
+from travel_partner.platform.worker_operator import (
+    DeadLetterJobSummary,
+    WorkerOperatorPolicyAuthorizer,
+    discard_dead_letter_job,
+    list_dead_letter_jobs,
+    replay_dead_letter_job,
+)
 
 _MAX_ERROR_CODE_LENGTH = 64
 _MAX_ERROR_SUMMARY_LENGTH = 256
@@ -420,7 +420,7 @@ async def collect_job_queue_snapshot(
     clock: Clock,
     metrics: WorkerMetrics,
 ) -> None:
-    """Query bounded due and future PENDING job gauges; leaves gauges stale on fail."""
+    """Query bounded due, future, leased, and DLQ job gauges; leaves gauges stale on fail."""
     now = clock.now()
     try:
         async with SqlAlchemyUnitOfWork(
@@ -454,14 +454,78 @@ async def collect_job_queue_snapshot(
                     .group_by(JobRecordModel.job_type)
                 )
             ).all()
+            leased_rows = (
+                await uow.session.execute(
+                    select(
+                        JobRecordModel.job_type,
+                        func.count(JobRecordModel.id),
+                    )
+                    .where(JobRecordModel.status == "LEASED")
+                    .group_by(JobRecordModel.job_type)
+                )
+            ).all()
+            dlq_rows = (
+                await uow.session.execute(
+                    select(
+                        JobRecordModel.job_type,
+                        func.count(JobRecordModel.id),
+                    )
+                    .where(JobRecordModel.status == "DEAD_LETTER")
+                    .group_by(JobRecordModel.job_type)
+                )
+            ).all()
     except SQLAlchemyTimeoutError:
         metrics.record_db_pool_timeout()
         raise
 
     snapshot_rows = [(str(row[0]), int(row[1]), row[2]) for row in due_rows]
     future_snapshot = [(str(row[0]), int(row[1])) for row in future_rows]
-    metrics.update_job_snapshot(snapshot_rows, now=now, future_rows=future_snapshot)
+    leased_snapshot = [(str(row[0]), int(row[1])) for row in leased_rows]
+    dlq_snapshot = [(str(row[0]), int(row[1])) for row in dlq_rows]
+    metrics.update_job_snapshot(
+        snapshot_rows,
+        now=now,
+        future_rows=future_snapshot,
+        leased_rows=leased_snapshot,
+        dead_letter_rows=dlq_snapshot,
+    )
     metrics.record_stage_successful_poll(stage="runner", timestamp=now)
+
+
+async def collect_trip_lifecycle_snapshot(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    clock: Clock,
+    metrics: WorkerMetrics,
+) -> None:
+    """Query exact full-set overdue trip lifecycle count & lag via Candidate 1 SQL function."""
+    now = clock.now()
+    try:
+        async with SqlAlchemyUnitOfWork(
+            session_factory,
+            actor_context=DbActorContext.system("worker_metrics"),
+        ) as uow:
+            discovery = await discover_due_trip_transitions(uow.session, now=now, limit=0)
+    except SQLAlchemyTimeoutError:
+        metrics.record_db_pool_timeout()
+        raise
+
+    metrics.update_trip_lifecycle_snapshot(
+        overdue_count=discovery.total_overdue_count,
+        oldest_due_lag_seconds=discovery.oldest_due_lag_seconds,
+    )
+
+
+async def collect_worker_standing_snapshots(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    clock: Clock,
+    metrics: WorkerMetrics,
+) -> None:
+    """Refresh all standing outbox, job, and trip-lifecycle visibility gauges."""
+    await collect_outbox_queue_snapshot(session_factory, clock=clock, metrics=metrics)
+    await collect_job_queue_snapshot(session_factory, clock=clock, metrics=metrics)
+    await collect_trip_lifecycle_snapshot(session_factory, clock=clock, metrics=metrics)
 
 
 class OutboxDispatcher:
@@ -1620,86 +1684,30 @@ class JobRunner:
         return outcomes
 
 
-async def replay_dead_letter_job(
-    session_factory: async_sessionmaker[AsyncSession],
-    *,
-    job_id: UUID,
-    principal: Principal,
-    authorizer: Authorizer,
-    audit_writer: AuditWriter,
-    clock: Clock,
-    reason: str,
-    request_id: str | None = None,
-    correlation_id: str | None = None,
-    reset_attempts: bool = True,
-) -> JobRecordModel:
-    """Authorize and atomically move a DEAD_LETTER job back to PENDING with an audit event."""
-    clean_reason = _require_non_empty(reason, field_name="reason", max_length=256)
-    await require_authorized(
-        authorizer,
-        AuthorizationRequest(
-            principal=principal,
-            action="worker.job.replay",
-            resource_type="job",
-            resource_id=str(job_id),
-        ),
-    )
-
-    now = clock.now()
-    async with SqlAlchemyUnitOfWork(
-        session_factory,
-        actor_context=DbActorContext.system("worker_dlq"),
-    ) as uow:
-        job = (
-            await uow.session.scalars(
-                select(JobRecordModel).where(JobRecordModel.id == job_id).with_for_update()
-            )
-        ).one_or_none()
-        if job is None:
-            raise AppError(
-                code=ErrorCode.NOT_FOUND,
-                detail="The requested job was not found.",
-            )
-        if job.status != "DEAD_LETTER":
-            raise AppError(
-                code=ErrorCode.VERSION_CONFLICT,
-                detail="Only dead-lettered jobs can be manually replayed.",
-            )
-
-        previous_attempts = job.attempt_count
-        job.status = "PENDING"
-        if reset_attempts:
-            job.attempt_count = 0
-        else:
-            job.max_attempts = max(job.max_attempts, job.attempt_count + 1)
-        job.available_at = now
-        job.dead_lettered_at = None
-        job.cancelled_at = None
-        job.resolved_at = None
-        job.last_error_code = None
-        job.last_error_summary = None
-        job.updated_at = now
-
-        await audit_writer.record(
-            uow.session,
-            build_audit_event_for_principal(
-                principal,
-                action="worker.job.dead_letter_replayed",
-                target_type="job",
-                target_id=str(job.id),
-                before_version=previous_attempts,
-                after_version=job.attempt_count,
-                request_id=request_id,
-                correlation_id=correlation_id,
-                operation_id=job.operation_id,
-                metadata={
-                    "reason": clean_reason,
-                    "job_id": str(job.id),
-                    "job_type": job.job_type,
-                    "previous_status": "DEAD_LETTER",
-                    "new_status": "PENDING",
-                },
-            ),
-        )
-        await uow.commit()
-        return job
+__all__ = [
+    "AggregateCancellationResult",
+    "ClaimedSchedule",
+    "DeadLetterJobSummary",
+    "JobHandlerRegistry",
+    "JobRunner",
+    "OutboxDispatcher",
+    "OutboxWriter",
+    "PeriodicJobScheduler",
+    "WorkerOperatorPolicyAuthorizer",
+    "build_lifecycle_dedup_key",
+    "build_notification_dedup_key",
+    "collect_job_queue_snapshot",
+    "collect_outbox_queue_snapshot",
+    "collect_trip_lifecycle_snapshot",
+    "collect_worker_standing_snapshots",
+    "compute_retry_delay_seconds",
+    "discard_dead_letter_job",
+    "enqueue_job_in_session",
+    "format_utc_iso_canonical",
+    "is_future_milestone",
+    "list_dead_letter_jobs",
+    "replay_dead_letter_job",
+    "sanitize_error_code",
+    "sanitize_error_summary",
+    "schedule_generation_matches",
+]

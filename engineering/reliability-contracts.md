@@ -76,30 +76,36 @@ Terminal / replay invariants:
 - Runtime DB role (`tp_app`) is granted `SELECT, INSERT` only and explicitly denied `UPDATE, DELETE, TRUNCATE` on `public.audit_events`.
 - Metadata (`metadata_json`) passes through a strict field allowlist (`ALLOWED_AUDIT_METADATA_KEYS`) and bounded scalar/list value check so raw request payloads, tokens, signed URLs, passport/visa numbers, booking codes, and document contents are never persisted.
 
-### 3.4. `outbox_messages` (`FND-08`)
+### 3.4. `outbox_messages` (`FND-08`, `R1.2-B0` / `ADR-007`)
 
-Unique key: `UNIQUE(dedup_key)`.
+Unique key: `UNIQUE(dedup_key)`. Composite index `ix_outbox_messages_aggregate(aggregate_type, aggregate_id)`.
 
 ```text
 (none)
   --[inserted inside domain UoW transaction]--> PENDING
-PENDING (available_at <= now)
+PENDING
   --[dispatcher SELECT ... FOR UPDATE SKIP LOCKED; idempotent job INSERT ON CONFLICT (dedup_key) DO NOTHING]--> DISPATCHED
+PENDING
+  --[same domain UoW OutboxWriter.cancel_pending_for_aggregate; sets cancelled_at]--> CANCELLED
 ```
 
 - `outbox_messages` captures durable domain intent only; it is never updated as a retryable job execution queue.
-- Dispatcher commit atomically inserts the executable `job_records` row (idempotently via `dedup_key`) and marks the outbox message `DISPATCHED`.
+- Dispatcher commit atomically inserts the executable `job_records` row (idempotently via `dedup_key`, preserving future `available_at`) and marks the outbox message `DISPATCHED`.
+- Aggregate cancellation (`OutboxWriter.cancel_pending_for_aggregate`) runs strictly inside the caller's domain `UnitOfWork`, marking both matching `PENDING` outbox rows and linked `PENDING` `job_records` rows `CANCELLED` (setting `cancelled_at`) so cancellation and replacement enqueues commit or roll back atomically.
+- Scheduled lifecycle and reminder intents use monotonic generation-scoped deduplication keys (`trip.lifecycle:<trip_id>:<target_status>:<boundary_utc_iso>:gen<N>` and `notify:<channel>:<recipient_account_id>:<source_entity_type>:<source_entity_id>:<milestone_kind>:<occurrence_utc_iso>:gen<N>`) and enforce the past-milestone guard (`occurrence_utc > now`).
 
-### 3.5. `job_records` (`FND-08`)
+### 3.5. `job_records` & `job_schedules` (`FND-08`, `R1.2-B0` / `ADR-007`)
 
-Unique key: `UNIQUE(dedup_key)`. Optional foreign key `source_outbox_id -> outbox_messages.id`.
-Database CHECK constraints require `lease_token`, `leased_by`, and `lease_expires_at` to be non-null iff `status = 'LEASED'`.
+Unique key: `UNIQUE(dedup_key)`. Optional foreign key `source_outbox_id -> outbox_messages.id` (indexed via partial index `ix_job_records_source_outbox`).
+Database CHECK constraints enforce mutually consistent state timestamps: `lease_token`, `leased_by`, `leased_at`, and `lease_expires_at` are non-null iff `status = 'LEASED'`; `completed_at` iff `SUCCEEDED`; `cancelled_at` iff `CANCELLED`; `dead_lettered_at` on `DEAD_LETTER` and `DISCARDED`; and `resolved_at` iff `DISCARDED`.
 
 ```text
 (none)
-  --[dispatcher or enqueue, attempt_count=0]--> PENDING
+  --[dispatcher, scheduler, or enqueue; attempt_count=0]--> PENDING
 PENDING (available_at <= now, attempt_count < max_attempts)
   --[worker claim FOR UPDATE SKIP LOCKED; attempt_count += 1, new lease_token=T, lease_expires_at=now+lease]--> LEASED
+PENDING
+  --[domain aggregate superseding via OutboxWriter.cancel_pending_for_aggregate; sets cancelled_at]--> CANCELLED
 LEASED (lease_expires_at <= now, attempt_count < max_attempts)
   --[recovery claim FOR UPDATE SKIP LOCKED; attempt_count += 1, new lease_token=T2, lease_expires_at=now+lease]--> LEASED
 LEASED (lease_expires_at <= now, attempt_count >= max_attempts)
@@ -111,13 +117,17 @@ LEASED
 LEASED
   --[unknown handler OR permanent error OR attempt_count >= max_attempts; fenced UPDATE]--> DEAD_LETTER
 DEAD_LETTER
-  --[authorized manual replay; same UoW writes audit_events row and resets status]--> PENDING
+  --[authorized operator replay via worker_operator; clears dead_lettered_at/resolved_at & writes audit_events]--> PENDING
+DEAD_LETTER
+  --[authorized operator discard via worker_operator; retains dead_lettered_at, sets resolved_at & writes audit_events]--> DISCARDED
 ```
 
-Worker execution invariants:
+Worker execution, scheduling, and privilege invariants (`ADR-007` Candidate 1):
 
-- Claim, heartbeat, ACK, retry, and dead-letter transitions each use short PostgreSQL transactions; no DB transaction or row lock is held while a handler runs or performs network I/O.
-- Delivery is **at-least-once**; handlers must be idempotent using `dedup_key` or downstream idempotency keys.
-- A stale worker whose lease expired and was reclaimed holds an obsolete `lease_token`; any late `SUCCEEDED`, `PENDING` retry, `DEAD_LETTER`, or heartbeat update matches `0` rows and is rejected without altering the newer attempt.
-- Unknown `job_type` handlers are never marked `SUCCEEDED`; they are quarantined to `DEAD_LETTER` with `last_error_code="UNKNOWN_HANDLER"` and a safe redacted summary.
-- Manual replay from `DEAD_LETTER` requires explicit `Authorizer` approval (`action="worker.job.replay"`, `resource_type="job"`) and records an `audit_events` entry in the same transaction.
+- **Least-privilege worker role (`tp_worker`)**: The worker connects exclusively as dedicated role `tp_worker` (`LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS`, zero default privileges), holding table DML only on `outbox_messages`, `job_records`, `job_schedules`, append-only `SELECT, INSERT` on `audit_events`, and `SELECT` on `alembic_version`. Cross-account lifecycle, compaction, tzdb audit, and operational retention run strictly through the five `tp_migrator`-owned narrow `SECURITY DEFINER` SQL functions requiring transaction-local `DbActorContext.system(...)` with empty account scope.
+- **Leader-safe periodic scheduler (`job_schedules`)**: `PeriodicJobScheduler` claims due `enabled = true` schedules via `FOR UPDATE SKIP LOCKED` with fenced `(lease_token, lease_expires_at)`, atomically enqueues one occurrence job (`ON CONFLICT (dedup_key) DO NOTHING`), and advances `next_run_at = now + interval_seconds` so multi-day outages emit current catch-up work without unbounded backlog. The four initial business schedules remain `enabled = false` at B0 until `R1.2-B3` registers real business handlers.
+- **Supervised heartbeat & graceful drain**: `JobRunner.execute_claimed_job()` automatically renews active leases every `lease_seconds / 3` (fenced by `lease_token`). Lease loss (`renew_lease -> False`), renewal error, renewal timeout, handler timeout, or outer cancellation cancels and joins both handler and heartbeat tasks cleanly before returning. On `SIGTERM`/`SIGINT` (`SIGBREAK` on Windows), `WorkerRuntime` stops claiming new scheduler, dispatcher, or runner slots, drains at most the active slot, and disposes pools and the metrics server.
+- **No DB locks over I/O**: Claim, heartbeat, ACK, retry, dead-letter, and schedule commits each use short transactions; no DB transaction or row lock is held while a handler runs or performs network I/O.
+- **Delivery & fencing**: Delivery is **at-least-once**; handlers must be idempotent using `dedup_key`, aggregate version, or downstream idempotency keys. Stale workers holding an obsolete `lease_token` match `0` rows on renew/ACK/retry/DLQ and are rejected without altering newer attempts.
+- **Fail-closed unknown handlers**: Unknown `job_type` handlers are never marked `SUCCEEDED`; they are quarantined to `DEAD_LETTER` with `last_error_code="UNKNOWN_HANDLER"` and a sanitized summary.
+- **Separate operator authorization boundary**: DLQ CLI inspection (`worker.job.list`), replay (`worker.job.replay`), and terminal discard (`worker.job.discard`) require `WorkerOperatorPolicyAuthorizer` backed by `TP_WORKER_OPERATOR_ALLOWLIST` and environment-provisioned `TP_WORKER_OPERATOR_IDENTITY` (ordinary customer `R1PolicyAuthorizer` scopes and arbitrary CLI `--operator-id` values fail closed with `403 FORBIDDEN`). Mutations atomically write immutable `audit_events` (`worker.job.dead_letter_replayed` / `worker.job.dead_letter_discarded`) with trusted operator identity and mandatory sanitized reason.

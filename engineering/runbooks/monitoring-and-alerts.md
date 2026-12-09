@@ -9,7 +9,7 @@ Each telemetry signal has exactly one collection path:
 | Component | Port (Loopback) | Sole Responsibility | Explicitly Excluded |
 | --- | --- | --- | --- |
 | FastAPI API (`travel-partner-api`) | `127.0.0.1:8000` | Allowlisted JSON logs (`stdout` + optional rotated JSONL file) and internal `GET /metrics` (hidden from public OpenAPI) | No raw PII, tokens, SQL bind values, or high-cardinality metric labels |
-| Python Worker (`travel-partner-worker`) | `127.0.0.1:9101` | Allowlisted JSON logs + private loopback `/metrics` server serving cached DB queue snapshots | Never runs heavy SQL queries on scrape; leaves snapshots stale on poll failure |
+| Python Worker (`travel-partner-worker`) | `127.0.0.1:9101` | Allowlisted JSON logs + private loopback `/metrics` and `/health/live` server serving cached DB queue/lifecycle snapshots (`tp_worker`) | Never runs heavy SQL queries on scrape; leaves snapshots stale on poll failure |
 | Prometheus (`prom/prometheus:v3.2.1`) | `127.0.0.1:9090` | **Sole metrics scraper and TSDB** (7-day or 2 GB retention) | No duplicate Grafana/Alloy alerting or remote-write |
 | Grafana Alloy (`grafana/alloy:v1.7.5`) | `127.0.0.1:12345` | **Logs-only file tailer** (`./.data/logs` + `tp_app_logs` read-only volume -> Loki) | No `prometheus.scrape`, no `prometheus.remote_write`, no host Docker socket mount |
 | Loki (`grafana/loki:3.4.2`) | `127.0.0.1:3100` | Log storage and LogQL queries (TSDB schema `v13`, filesystem object store, Compactor `168h` retention) | Not a business audit ledger (`audit_events` in PostgreSQL is authoritative) |
@@ -52,7 +52,7 @@ histogram_quantile(
 )
 ```
 
-Check worker two-stage queue health (dispatcher vs runner) and stale poll ages:
+Check worker three-stage queue health (`scheduler`, `dispatcher`, `runner`), standing DLQ/future/leased gauges, and trip lifecycle overdue lag:
 
 ```promql
 time() - queue_last_successful_poll_timestamp_seconds
@@ -64,6 +64,18 @@ max by (event_type) (outbox_oldest_undispatched_age_seconds)
 
 ```promql
 max by (job_type) (job_oldest_due_age_seconds)
+```
+
+```promql
+sum by (job_type) (job_dead_letter_count)
+```
+
+```promql
+trip_lifecycle_overdue_count
+```
+
+```promql
+trip_lifecycle_transition_lag_seconds
 ```
 
 ### 3.2. Loki (LogQL)
@@ -118,6 +130,27 @@ Each section below matches the `runbook_url` annotation configured in `infra/obs
   3. Check `provider_request_duration_seconds` for slow outbound calls (JWKS refresh, Supabase, S3).
 - **Recovery**: Mitigate slow queries, DB contention, or degraded outbound dependencies; keep outbound HTTP calls strictly outside database transactions.
 
+### Worker Target Down
+
+- **Alert UID**: `tp-worker-target-down` (`severity: critical`, `for: 2m`, `noDataState: Alerting`)
+- **Trigger**: `min(up{job="travel-partner-worker"}) < 1`
+- **Triage**:
+  1. Probe `GET http://127.0.0.1:9101/health/live` and `GET http://127.0.0.1:9101/metrics` directly on the worker's private loopback/network interface.
+  2. Check worker container/process status (`docker compose --profile app ps`) and startup logs for role-validation errors (`tp_worker` missing or wrong DSN role in `TP_DATABASE_URL`).
+  3. Verify `TP_METRICS_ENABLED=true` and `TP_WORKER_METRICS_PORT=9101`.
+- **Recovery**: Restore the `travel-partner-worker` process or fix `tp_worker` role/connectivity; confirm `up{job="travel-partner-worker"} == 1` and fresh `queue_last_successful_poll_timestamp_seconds` across all three stages (`scheduler`, `dispatcher`, `runner`).
+
+### Worker Scheduler Stale
+
+- **Alert UID**: `tp-worker-scheduler-stale` (`severity: critical`, `for: 2m`, `noDataState: Alerting`)
+- **Trigger**: `queue_last_successful_poll_timestamp_seconds{stage="scheduler"}` is stale by `> 120s`.
+- **Why separated**: Evaluates periodic `job_schedules` polling independently so an idle job/outbox queue never masks a stalled scheduler stage.
+- **Triage**:
+  1. Verify `up{job="travel-partner-worker"} == 1` and `GET http://127.0.0.1:9101/health/live` returns `200`.
+  2. Query Loki `{service="travel-partner-worker"} | json | stage="scheduler"` for DB timeouts, privilege errors on `public.job_schedules`, or unhandled exceptions.
+  3. Inspect `public.job_schedules` for stuck `lease_expires_at` values (expired leases automatically reclaim after `lease_seconds`).
+- **Recovery**: Restore `tp_worker` DB connectivity or restart the stalled worker replica; scheduler occurrence claims are idempotent via `FOR UPDATE SKIP LOCKED` and deterministic occurrence `dedup_key`.
+
 ### Worker Dispatcher Stale
 
 - **Alert UID**: `tp-worker-dispatcher-stale` (`severity: critical`, `for: 2m`, `noDataState: Alerting`)
@@ -126,7 +159,7 @@ Each section below matches the `runbook_url` annotation configured in `infra/obs
 - **Triage**:
   1. Verify `travel-partner-worker` is running and `up{job="travel-partner-worker"} == 1` on `127.0.0.1:9101/metrics`.
   2. Query Loki `{service="travel-partner-worker"} | json | stage="dispatcher"` for DB timeouts, lock contention, or unhandled errors.
-  3. Inspect pending `outbox_messages` age and PostgreSQL connectivity (see [Failure Modes and Recovery Runbook — Worker Stall](failure-recovery.md#4-worker-stall-crash-recovery-and-audited-dlq-replay)).
+  3. Inspect pending `outbox_messages` age and PostgreSQL connectivity (see [Failure Modes and Recovery Runbook — Worker Stall](failure-recovery.md#4-worker-stall-crash-recovery-and-audited-dlq-operations)).
 - **Recovery**: Restore worker DB connectivity or restart the stalled worker process; dispatcher polling is idempotent via `UNIQUE(dedup_key)` and resumes automatically.
 
 ### Worker Runner Stale
@@ -136,7 +169,7 @@ Each section below matches the `runbook_url` annotation configured in `infra/obs
 - **Triage**:
   1. Confirm `travel-partner-worker` metrics endpoint (`127.0.0.1:9101/metrics`) is reachable and compare `worker_last_heartbeat_timestamp_seconds{stage="runner"}` vs `queue_last_successful_poll_timestamp_seconds{stage="runner"}`.
   2. Query Loki `{service="travel-partner-worker"} | json | stage="runner"` for slow handlers, repeated retries, or DB pool timeouts.
-  3. Verify active `LEASED` jobs are not stuck past `lease_expires_at` (see [Failure Modes and Recovery Runbook — Worker Stall](failure-recovery.md#4-worker-stall-crash-recovery-and-audited-dlq-replay)).
+  3. Verify active `LEASED` jobs are not stuck past `lease_expires_at` (see [Failure Modes and Recovery Runbook — Worker Stall](failure-recovery.md#4-worker-stall-crash-recovery-and-audited-dlq-operations)).
 - **Recovery**: Unblock slow/failing handlers or restart crashed worker replicas; expired leases automatically reclaim safely via `FOR UPDATE SKIP LOCKED` and lease-token fencing.
 
 ### Worker Dead-Letter New
@@ -147,7 +180,28 @@ Each section below matches the `runbook_url` annotation configured in `infra/obs
   1. Inspect dead-lettered `job_records` metadata (`id`, `job_type`, `attempt_count`, `last_error_code`, sanitized `last_error_summary`) and correlate Loki logs by `job_id` / `operation_id`.
   2. Distinguish `UNKNOWN_HANDLER` (missing/misdeployed handler registration) from permanent payload errors or exhausted transient retries.
   3. Confirm handler idempotency before replaying.
-- **Recovery**: Fix the root cause first, then execute an **authorized, audited manual replay** via `replay_dead_letter_job` (see [Failure Modes and Recovery Runbook — Audited DLQ Replay](failure-recovery.md#4-worker-stall-crash-recovery-and-audited-dlq-replay)). Never blindly reset `status='PENDING'` via ad-hoc SQL without an audit record.
+- **Recovery**: Fix the root cause first, then execute an **authorized, audited manual replay** or **terminal discard** via `travel-partner-worker dlq replay|discard` (see [Failure Modes and Recovery Runbook — Audited DLQ Replay and Discard](failure-recovery.md#4-worker-stall-crash-recovery-and-audited-dlq-operations)). Never blindly reset `status='PENDING'` via ad-hoc SQL without an audit record.
+
+### Worker Dead-Letter Persistent
+
+- **Alert UID**: `tp-worker-dead-letter-persistent` (`severity: warning`, `for: 15m`, `noDataState: OK`)
+- **Trigger**: `(sum(job_dead_letter_count) or vector(0)) > 0` for 15 minutes.
+- **Why separated**: Unlike the 15-minute counter delta (`tp-worker-dead-letter-new`), `job_dead_letter_count` is a standing PostgreSQL gauge primed on worker startup so unresolved poison-pill jobs remain visible across worker restarts.
+- **Triage**:
+  1. Run `travel-partner-worker dlq list` from an authorized operator shell (`TP_WORKER_OPERATOR_ALLOWLIST` + `TP_WORKER_OPERATOR_IDENTITY`) to view sanitized `job_id`, `job_type`, `attempt_count`, `last_error_code`, and `last_error_summary`.
+  2. Verify whether the root cause is resolved (`replay`) or the job is permanently obsolete (`discard`).
+- **Recovery**: Resolve each item via `travel-partner-worker dlq replay <job_id> --reason "..."` or `travel-partner-worker dlq discard <job_id> --reason "..."`; confirm `job_dead_letter_count` drops to `0`.
+
+### Worker Lifecycle Overdue
+
+- **Alert UID**: `tp-worker-lifecycle-overdue` (`severity: warning`, `for: 5m`, `noDataState: OK`)
+- **Trigger**: `(max(trip_lifecycle_overdue_count) or vector(0)) > 0` for 5 minutes.
+- **Activation boundary (`R1.2-B0` vs `R1.2-B3`)**: At `R1.2-B0`, `trip.lifecycle.catchup_sweep` is intentionally seeded with `enabled = false` until `R1.2-B3` registers the real production lifecycle handler and source-mutation hooks. During B0, `trip_lifecycle_overdue_count` and `trip_lifecycle_transition_lag_seconds` provide read-only full-set standing visibility via `worker_discover_due_trip_transitions(now, 0)`; once `R1.2-B3` enables `trip.lifecycle.catchup_sweep`, a sustained overdue count indicates a stalled sweeper or failing lifecycle transitions.
+- **Triage**:
+  1. Check `trip_lifecycle_overdue_count` and `trip_lifecycle_transition_lag_seconds` alongside `queue_last_successful_poll_timestamp_seconds{stage="scheduler"}`.
+  2. Confirm whether `job_schedules.enabled = true` for `trip.lifecycle.catchup_sweep` (expected `false` before `R1.2-B3` activation, `true` afterward).
+  3. Inspect `travel-partner-worker dlq list --job-type trip.lifecycle.catchup_sweep` and worker logs for failing transitions.
+- **Recovery**: Restore worker scheduler/runner health or fix failing handler errors; once recovered, the idempotent catch-up sweeper transitions overdue trips cleanly (including direct `PLANNING -> COMPLETED` across multi-day outages).
 
 ### Telemetry Target Down
 

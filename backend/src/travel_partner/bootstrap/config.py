@@ -43,6 +43,7 @@ _SECRET_FIELD_NAMES: frozenset[str] = frozenset(
     }
 )
 _PG_ROLE_IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_OPERATOR_IDENTITY_RE = re.compile(r"^[a-z0-9][a-z0-9._:-]{1,63}$")
 _FORBIDDEN_WORKER_DB_ROLES: frozenset[str] = frozenset({"tp_app", "tp_migrator", "postgres"})
 _FORBIDDEN_API_DB_ROLES: frozenset[str] = frozenset({"tp_worker", "tp_migrator", "postgres"})
 
@@ -705,12 +706,29 @@ class WorkerSettings(_RuntimeSharedSettings):
     worker_backoff_max_seconds: float = Field(default=300.0, gt=0)
     worker_metrics_host: str = Field(default="127.0.0.1", min_length=1)
     worker_metrics_port: int | None = Field(default=None, ge=1, le=65535)
+    worker_operator_allowlist: Annotated[tuple[str, ...], NoDecode] = ()
+    worker_operator_identity: str | None = Field(default=None, max_length=64)
 
     @field_validator("worker_db_role", mode="before")
     @classmethod
     def _strip_worker_db_role(cls, value: Any) -> Any:
         if isinstance(value, str):
             return value.strip()
+        return value
+
+    @field_validator("worker_operator_allowlist", mode="before")
+    @classmethod
+    def _parse_worker_operator_allowlist(cls, value: Any) -> tuple[str, ...]:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return ()
+        return _parse_string_sequence(value)
+
+    @field_validator("worker_operator_identity", mode="before")
+    @classmethod
+    def _blank_worker_operator_identity_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
         return value
 
     @field_validator("worker_metrics_host", mode="before")
@@ -756,6 +774,18 @@ class WorkerSettings(_RuntimeSharedSettings):
                 "TP_WORKER_BACKOFF_MAX_SECONDS must be greater than or equal to "
                 "TP_WORKER_BACKOFF_BASE_SECONDS."
             )
+        for op_id in self.worker_operator_allowlist:
+            if not _OPERATOR_IDENTITY_RE.fullmatch(op_id):
+                raise ValueError(
+                    "TP_WORKER_OPERATOR_ALLOWLIST entries must match "
+                    "'^[a-z0-9][a-z0-9._:-]{1,63}$'."
+                )
+        if self.worker_operator_identity is not None and not _OPERATOR_IDENTITY_RE.fullmatch(
+            self.worker_operator_identity
+        ):
+            raise ValueError(
+                "TP_WORKER_OPERATOR_IDENTITY must match '^[a-z0-9][a-z0-9._:-]{1,63}$'."
+            )
         return self
 
     def redacted_summary(self) -> dict[str, Any]:
@@ -770,6 +800,8 @@ class WorkerSettings(_RuntimeSharedSettings):
             "database_enabled": self.database_enabled,
             "database_url_configured": self.database_url is not None,
             "worker_db_role": self.worker_db_role,
+            "worker_operator_allowlist_count": len(self.worker_operator_allowlist),
+            "worker_operator_identity_configured": self.worker_operator_identity is not None,
             "worker_poll_seconds": self.worker_poll_seconds,
             "worker_batch_size": self.worker_batch_size,
             "worker_lease_seconds": self.worker_lease_seconds,

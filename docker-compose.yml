@@ -113,13 +113,13 @@ services:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      # Override the default API /health/live probe so the worker checks its own metrics server.
+      # Override the API default /health/live port so the worker probes its own private liveness server.
       test:
         [
           "CMD",
           "python",
           "-c",
-          "import urllib.request; resp = urllib.request.urlopen('http://127.0.0.1:9101/metrics', timeout=2); status = resp.status; resp.close(); raise SystemExit(0 if status == 200 else 1)",
+          "import urllib.request; resp = urllib.request.urlopen('http://127.0.0.1:9101/health/live', timeout=2); status = resp.status; resp.close(); raise SystemExit(0 if status == 200 else 1)",
         ]
       interval: 15s
       timeout: 3s

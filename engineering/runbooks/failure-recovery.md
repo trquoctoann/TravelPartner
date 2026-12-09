@@ -21,15 +21,16 @@ uv run --no-sync alembic current
 2. Compare the revision against the build-packaged manifest in `backend/src/travel_partner/platform/schema_manifest.json` (`compatible_revisions` and `minimum_revision`).
 3. Verify the failure reason:
    - Lock timeout / active blocking session on PostgreSQL.
-   - Wrong role (`tp_app` cannot execute DDL; only `tp_migrator` owns `public` tables).
+   - Wrong role (`tp_app` and `tp_worker` cannot execute DDL; only `tp_migrator` owns `public` tables and worker `SECURITY DEFINER` functions).
+   - Missing `tp_worker` role on an upgraded existing volume (Migration `20261209_0008` fails closed with PostgreSQL `42704` until `tp_worker` is bootstrapped via `python scripts/bootstrap_test_db.py --databases <db> --roles-only` or equivalent DBA role script).
    - Missing PostGIS extension or unbootstrapped database.
 
 ### Recovery
 
-- **Do not** grant DDL privileges to `tp_app` and **do not** enable startup auto-migrations.
-- **If Alembic failed mid-transaction**: PostgreSQL transactional DDL rolls back failed statements cleanly; resolve the lock/permission issue and re-run `alembic upgrade head`.
-- **If the DB revision is older than the new release manifest**: Complete `alembic upgrade head` before routing traffic to the new API image.
-- **If a newly released schema change breaks the app**: Roll back the **application image** to the previous revision (safe when migrations follow expand -> migrate -> contract) and prepare a forward-only corrective migration rather than running destructive `downgrade` in production.
+- **Do not** grant DDL privileges to `tp_app` or `tp_worker` and **do not** enable startup auto-migrations.
+- **If Alembic failed mid-transaction**: PostgreSQL transactional DDL rolls back failed statements cleanly; resolve the lock/permission issue (or bootstrap missing `tp_worker`) and re-run `alembic upgrade head`.
+- **If the DB revision is older than the new release manifest**: Complete `alembic upgrade head` before routing traffic to the new API/worker images.
+- **Forward-only production repair vs fail-closed downgrade**: Never run destructive `alembic downgrade` in production. Migration `20261209_0008` includes an atomic fail-closed downgrade preflight that refuses downgrade whenever B0-only state exists (`CANCELLED` outbox/jobs, `DISCARDED` jobs, `trips.previous_status`, non-empty `trips.alert_settings_json`, or enabled/active `job_schedules`) rather than reviving or deleting work. In production, roll back the application/worker image and prepare a forward-only corrective migration.
 
 ## 2. Readiness Failure and PostgreSQL Pool Exhaustion
 
@@ -73,33 +74,43 @@ uv run --no-sync alembic current
 - Auth is strictly **fail-closed**: never disable verification or wire a test fake verifier into runtime.
 - Restore reachability to `TP_AUTH_JWKS_URL` or fix issuer/audience configuration; once reachable, `JwksTokenVerifier` automatically refreshes keys on the next TTL/cooldown window.
 
-## 4. Worker Stall, Crash Recovery, and Audited DLQ Replay
+## 4. Worker Stall, Crash Recovery, and Audited DLQ Operations
 
 ### Symptoms
 
-- `tp-worker-dispatcher-stale`, `tp-worker-runner-stale`, or `tp-worker-dead-letter-new` fires.
-- `outbox_pending_messages` or `job_pending` grows while `worker_jobs_total` stalls.
+- `tp-worker-target-down`, `tp-worker-scheduler-stale`, `tp-worker-dispatcher-stale`, `tp-worker-runner-stale`, `tp-worker-dead-letter-new`, `tp-worker-dead-letter-persistent`, or `tp-worker-lifecycle-overdue` fires.
+- `outbox_pending_messages`, `job_pending`, `job_dead_letter_count`, or `trip_lifecycle_overdue_count` grows while `worker_jobs_total` stalls.
 
 ### Diagnosis
 
-1. Separate Stage 1 (Outbox Dispatcher) from Stage 2 (Job Runner):
-   - **Dispatcher stalled**: `outbox_messages` rows stay `PENDING` with `available_at <= now()` while `queue_last_successful_poll_timestamp_seconds{stage="dispatcher"}` stops advancing.
-   - **Runner stalled**: `job_records` rows stay `PENDING` (due) or `LEASED` past `lease_expires_at` while `queue_last_successful_poll_timestamp_seconds{stage="runner"}` stops advancing.
-2. Inspect read-only queue state (metadata only — never log sensitive fields):
-   - Outbox backlog: `SELECT event_type, status, COUNT(*), MIN(available_at) FROM outbox_messages WHERE status = 'PENDING' GROUP BY 1, 2;`
-   - Job queue state: `SELECT job_type, status, last_error_code, COUNT(*) FROM job_records WHERE status IN ('PENDING', 'LEASED', 'DEAD_LETTER') GROUP BY 1, 2, 3;`
+1. Separate the three worker stages:
+   - **Scheduler stalled**: `queue_last_successful_poll_timestamp_seconds{stage="scheduler"}` stops advancing or due `enabled = true` `job_schedules` rows fail to advance `next_run_at`.
+   - **Dispatcher stalled**: `outbox_messages` rows stay `PENDING` while `queue_last_successful_poll_timestamp_seconds{stage="dispatcher"}` stops advancing.
+   - **Runner stalled**: `job_records` rows stay `PENDING` (due, `available_at <= now()`) or `LEASED` past `lease_expires_at` while `queue_last_successful_poll_timestamp_seconds{stage="runner"}` stops advancing. Future-scheduled jobs (`job_scheduled_future`, `available_at > now()`) are intentionally excluded from due age.
+2. Probe worker private liveness & metrics (`GET http://127.0.0.1:9101/health/live`, `GET http://127.0.0.1:9101/metrics`) and inspect sanitized dead-letter metadata via the authorized CLI (`travel-partner-worker dlq list`) rather than querying raw `payload_json`.
 3. Check `last_error_code`:
-   - `UNKNOWN_HANDLER`: A job was enqueued for a `job_type` not registered in the running worker build (quarantined immediately to `DEAD_LETTER`, never marked `SUCCEEDED`).
-   - Transient failures: Retried with exponential backoff + jitter up to `TP_WORKER_MAX_ATTEMPTS` (default `8`), then moved to `DEAD_LETTER`.
+   - `UNKNOWN_HANDLER`: A job was enqueued for a `job_type` not registered in the running worker build (quarantined immediately to `DEAD_LETTER`, never marked `SUCCEEDED`). Verify `job_schedules.enabled` is not enabled before the corresponding business handler is deployed (e.g., `R1.2-B3`).
+   - Transient failures: Retried with exponential backoff + `[0, 0.25)` jitter up to `TP_WORKER_MAX_ATTEMPTS` (default `8`), then moved to `DEAD_LETTER`.
+   - Lease-loss cancellations (`LEASE_SUPERSEDED`, `HEARTBEAT_TIMEOUT`, `HEARTBEAT_ERROR`): Supervised lease heartbeat lost ownership and cancelled the active handler before finalizing DB state; confirm DB health and lease duration (`TP_WORKER_LEASE_SECONDS`).
 
 ### Recovery
 
-- **Hard worker crash (`SIGKILL` / OOM)**: No manual lock cleanup is required. Once `lease_expires_at <= now()` (default `TP_WORKER_LEASE_SECONDS=60`), healthy workers reclaim due `LEASED` rows via `FOR UPDATE SKIP LOCKED` with a new `lease_token`, or the expired-lease reaper moves exhausted jobs (`attempt_count >= max_attempts`) to `DEAD_LETTER`. Any late stale worker ACK with an old `lease_token` updates 0 rows and is safely ignored.
-- **Audited DLQ Replay**:
-  1. Fix the underlying bug, handler registration, or downstream outage first.
-  2. Verify the handler is idempotent (`dedup_key` / downstream idempotency).
-  3. Replay strictly through `replay_dead_letter_job(...)` (`backend/src/travel_partner/platform/outbox.py`), which enforces `Authorizer` check (`action="worker.job.replay"`, `resource_type="job"`) and atomically resets `status='PENDING'` while inserting an `audit_events` row (`action="worker.job.dead_letter_replayed"`) inside the same `SqlAlchemyUnitOfWork`.
-  4. Never run direct ad-hoc `UPDATE job_records SET status='PENDING'` SQL in production; doing so bypasses authorization and breaks the immutable audit trail.
+- **Hard worker crash (`SIGKILL` / OOM) or graceful `SIGTERM` drain**: On `SIGTERM`/`SIGINT`, `travel-partner-worker` stops claiming new scheduler, dispatcher, or runner slots and drains at most the active execution slot before closing DB pools and the private metrics server. After an abrupt `SIGKILL`, no manual lock cleanup is required: once `lease_expires_at <= now()` (default `TP_WORKER_LEASE_SECONDS=60`), healthy workers reclaim due `LEASED` rows via `FOR UPDATE SKIP LOCKED` with a new `lease_token`, or the expired-lease reaper moves exhausted jobs (`attempt_count >= max_attempts`) to `DEAD_LETTER`. Any late stale worker renew/ACK/retry/DLQ with an old `lease_token` updates `0` rows and is safely ignored.
+- **Audited DLQ Inspection, Replay, and Terminal Discard (`travel-partner-worker dlq`)**:
+  1. Authenticate in a trusted operator shell provisioned with `TP_DATABASE_URL` (`tp_worker` role), `TP_WORKER_OPERATOR_ALLOWLIST`, and `TP_WORKER_OPERATOR_IDENTITY` (arbitrary `--operator-id` flags without a matching server-configured `TP_WORKER_OPERATOR_IDENTITY` and allowlist entry fail closed with `403 FORBIDDEN`; ordinary customer API scopes are always denied).
+  2. List sanitized dead-letter job metadata (never outputs raw `payload_json` or secrets):
+     ```bash
+     travel-partner-worker dlq list --limit 50
+     ```
+  3. **Replay** after fixing the root cause and confirming handler idempotency (atomically resets `status='PENDING'`, clears `dead_lettered_at`/`resolved_at`, and inserts immutable `audit_events` with `action='worker.job.dead_letter_replayed'`, trusted operator identity `sys:operator:<id>`, and sanitized `--reason`):
+     ```bash
+     travel-partner-worker dlq replay <job_uuid> --reason "Fixed upstream timeout; handler idempotent"
+     ```
+  4. **Terminal discard** when a dead-lettered job is permanently obsolete or superseded (atomically sets `status='DISCARDED'`, sets `resolved_at`, retains `dead_lettered_at`, and inserts immutable `audit_events` with `action='worker.job.dead_letter_discarded'` and mandatory sanitized `--reason`):
+     ```bash
+     travel-partner-worker dlq discard <job_uuid> --reason "Superseded by newer aggregate state"
+     ```
+  5. Never run direct ad-hoc `UPDATE job_records SET status='PENDING'` or `DELETE FROM job_records` SQL in production; doing so bypasses `WorkerOperatorPolicyAuthorizer`, breaks the immutable audit trail, and violates `tp_worker` least-privilege invariants.
 
 ## 5. Idempotency Conflicts and Stuck `IN_PROGRESS` Leases
 

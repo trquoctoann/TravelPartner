@@ -72,16 +72,28 @@ Start from `backend/.env.example` for local host development; never commit `.env
 
 ## 4. Database Bootstrap and Alembic Migrations
 
-### 4.1. Strict Role Separation
+### 4.1. Strict Role Separation (`ADR-003`, `ADR-007` Candidate 1)
 
-`infra/postgres/init/01-roles.sql` provisions two isolated non-superuser roles on both `travel_partner` (dev) and `travel_partner_test` (integration test):
+`infra/postgres/init/01-roles.sql` (fresh volumes) and `backend/scripts/bootstrap_test_db.py` (repeatable fresh or existing-volume bootstrap) provision three isolated non-superuser roles:
 
 | Role | Attributes | Schema Privileges | Intended Caller |
 | --- | --- | --- | --- |
-| `tp_migrator` | `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS` | `USAGE, CREATE` on `public` (table owner for migrations) | Alembic CLI / one-shot `migrate` release job ONLY |
-| `tp_app` | `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS` | `USAGE` on `public`; default DML (`SELECT, INSERT, UPDATE, DELETE`) except `audit_events` which is restricted to `SELECT, INSERT` only | API and worker runtime processes ONLY |
+| `tp_migrator` | `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS` | `USAGE, CREATE` on `public` (table and worker-function owner) | Alembic CLI / one-shot `migrate` release job ONLY |
+| `tp_app` | `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS` | `USAGE` on `public`; default DML (`SELECT, INSERT, UPDATE, DELETE`) on app tables except append-only `audit_events` (`SELECT, INSERT` only); zero access to `job_schedules` or worker `SECURITY DEFINER` functions | FastAPI API process ONLY |
+| `tp_worker` | `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS` | `USAGE` on `public`; **zero** `ALTER DEFAULT PRIVILEGES`; explicit allowlist ONLY: `SELECT, INSERT, UPDATE` on `outbox_messages`, `job_records`, `job_schedules`; append-only `SELECT, INSERT` on `audit_events`; `SELECT` on `alembic_version`; `EXECUTE` on the exact five `tp_migrator`-owned worker `SECURITY DEFINER` functions. Zero direct table access to domain, auth, or private tables. | `travel-partner-worker` daemon and DLQ operator CLI ONLY |
 
-Runtime processes never run migrations automatically during startup.
+Runtime processes validate their database role at startup (`AppSettings` rejects `tp_worker`/`tp_migrator`/`postgres`; `WorkerSettings` + `validate_worker_database_role` reject `tp_app`/`tp_migrator`/`postgres` or privileged role attributes) and never run migrations automatically during startup.
+
+#### Repeatable Existing-Volume Bootstrap for `tp_worker`
+
+Because Docker `docker-entrypoint-initdb.d/01-roles.sql` runs only on brand-new PostgreSQL data volumes, existing volumes upgrading to Migration `20261209_0008` must create `tp_worker` idempotently **before** running `alembic upgrade head` (from `backend/`):
+
+```bash
+# Bootstrap/verify roles on an existing volume targeting only the intended database(s):
+uv run --no-sync python scripts/bootstrap_test_db.py --databases travel_partner_test --roles-only
+```
+
+In staging/production, provision `tp_worker` with managed secret-store credentials via the DBA role-provisioning runbook with identical least-privilege attributes (`LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS`, zero default privileges).
 
 ### 4.2. Applying Migrations and Verifying Schema Manifest
 
@@ -100,8 +112,10 @@ uv run --no-sync alembic current
 uv run --no-sync alembic upgrade head --sql
 ```
 
-4. Confirm the applied revision matches `backend/src/travel_partner/platform/schema_manifest.json` (currently `20261025_0002`). Whenever a new migration is created, update `schema_manifest.json` in the same commit so `GET /health/ready` accepts the expected schema revision without drift.
-5. Production migration rules:
+4. Confirm the applied revision matches `backend/src/travel_partner/platform/schema_manifest.json` (currently `20261209_0008`). Whenever a new migration is created, update `schema_manifest.json` in the same commit so `GET /health/ready` accepts the expected schema revision without drift.
+5. **Periodic schedules and `R1.2-B0` -> `R1.2-B3` activation gate**: Migration `20261209_0008` seeds the four R1.2 periodic schedules (`trip.lifecycle.catchup_sweep`, `sync.changes.compact`, `temporal.tzdb_upgrade_audit`, `retention.purge_expired_operational_records`) with `enabled = false`. Keep them disabled until `R1.2-B3` deploys and registers the corresponding real business handlers so the worker produces zero `UNKNOWN_HANDLER` DLQ churn.
+6. **DLQ CLI operator configuration**: Leave `TP_WORKER_OPERATOR_ALLOWLIST` and `TP_WORKER_OPERATOR_IDENTITY` unset in normal daemon environments (fail-closed). Provision them strictly inside audited operator maintenance sessions when running `travel-partner-worker dlq list|replay|discard`.
+7. Production migration rules:
    - Migrations are immutable once released and run **forward-only** in staging/production.
    - Breaking column/table changes follow **expand -> migrate/backfill -> contract** so older mobile clients and rolling API instances remain compatible during deployment.
    - PostGIS extension-owned tables (`spatial_ref_sys`, etc.) are automatically filtered out of Alembic autogenerate diffs via `load_extension_owned_relations` in `backend/migrations/env.py`.
@@ -193,7 +207,7 @@ Never place backend secrets, Supabase service keys, or AWS credentials in `EXPO_
 
 Rotate credentials with zero downtime and zero secrets in Git, logs, or container images:
 
-1. **PostgreSQL (`tp_app` / `tp_migrator`)**: Create a temporary credential or rotate password in secret manager -> deploy updated `TP_DATABASE_URL` to API/worker instances -> verify `GET /health/ready` returns `200` and worker heartbeat advances -> rotate `TP_DB_MIGRATOR_URL` in CI/release runner -> revoke old password.
+1. **PostgreSQL (`tp_app` / `tp_worker` / `tp_migrator`)**: Rotate password in secret manager -> deploy updated `TP_DATABASE_URL` to API (`tp_app`) and worker (`tp_worker`) instances -> verify API `GET /health/ready` returns `200`, worker `GET /health/live` returns `200`, and worker poll timestamps advance across `scheduler`/`dispatcher`/`runner` -> rotate `TP_DB_MIGRATOR_URL` in CI/release runner -> revoke old passwords.
 2. **OIDC / JWT Signing Keys (JWKS)**: Publish new public key (`kid`) in IdP JWKS endpoint -> sign new tokens with new `kid` -> API `JwksTokenVerifier` automatically refreshes on unknown `kid` within `TP_AUTH_JWKS_REFRESH_COOLDOWN_SECONDS` (default 30s) and refreshes periodically via `TP_AUTH_JWKS_TTL_SECONDS` (default 300s) -> retire old public key only after maximum access-token lifetime + `TP_AUTH_CLOCK_SKEW_SECONDS` (default 30s).
 3. **Supabase Storage Key**: Rotate secret in Supabase / secret store -> update `TP_SUPABASE_STORAGE_KEY` on API and worker -> verify upload/head/signed-URL smoke -> revoke previous key.
 4. **AWS S3 Access**: Short-lived credentials rotate automatically through IAM role / SSO sessions via the AWS SDK default credential provider chain.
