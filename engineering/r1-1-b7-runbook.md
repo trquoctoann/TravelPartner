@@ -8,7 +8,7 @@
 | Recorded Standalone-Offline APK | `.local/r1-1-b7-apk/app-debug-standalone-offline.apk` (`59,084,962` bytes, SHA-256 `98cb3314ad73c48b317ecc85021759630fbb31086f0a2fbed8d486521cce3024`) |
 | Recorded Standard Dev APK | `.local/r1-1-b7-apk/app-debug.apk` (`56,969,291` bytes, SHA-256 `c896f9fb119ba82714a725a94e017a6384d0b3b8655df0e53ecd18519d39dd94`) |
 | Backend Schema Target | Alembic revision **`20261209_0007`** on isolated **`travel_partner_test`** (never touch `travel_partner` dev DB or any production DB) |
-| Current Physical Verification State | **`PENDING_DEVICE`** — do **not** mark any category passed without executing it on real Android hardware |
+| Current Physical Verification State | **`EXECUTED (2026-12-09) — REMEDIATION REQUIRED`** — Categories `2, 3, 4, 5, 6, 7, 8 [OEM max 1.45], 9` **PASS**, Category `1` **FAIL** (`DEFECT-B7B-02` P1, `DEFECT-B7B-03` P2; plus `DEFECT-B7B-01` P2 & `DEFECT-B7B-04` P3). Prototype retirement & final `R1.1` sign-off remain **BLOCKED** pending remediation, APK rebuild, and re-verification |
 
 > [!CAUTION]
 > **Safety & Evidence Invariants**:
@@ -201,7 +201,7 @@ Pop-Location
 
 ---
 
-## 4. Physical Android E2E Verification Categories (All 9 Categories — `PENDING_DEVICE`)
+## 4. Physical Android E2E Verification Categories (All 9 Categories — Executed `2026-12-09`)
 
 Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` XML paths (under `.local/r1-1-b7-e2e/`), PostgreSQL row proofs, and pass/fail verdicts in the evidence fields for every category.
 
@@ -218,10 +218,10 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
   7. While still offline, add a Day-Trip (`AddDayTrip`), select a transit option in **Transit Comparator**, and confirm optimistic plan & budget updates.
   8. Disable Airplane Mode (restore tunnel), trigger sync, and verify full convergence on PostgreSQL (`candidate_routes`, `trip_plans`, `trip_legs`, `inter_leg_transits`, `day_trip_destinations`, `trip_budget_states`) with `Synced` badge and zero `422`/`409` errors.
 - **Expected Outcome**: Zero network errors while offline; offline-projected `TripPlan` & `TripBudgetState` match server finalized topology and minor-unit amounts byte-for-byte after reconnect.
-- **Evidence Capture (`PENDING_DEVICE`)**:
-  - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | Device Serial / Model: `____`
-  - Captures / `psql` Proof: `____`
+- **Evidence Capture (`FAIL` — Remediation Required)**:
+  - Status: **`FAIL`** (`DEFECT-B7B-02` [P1] & `DEFECT-B7B-03` [P2])
+  - Executed At (`+07:00`): `2026-12-09 09:23`–`09:47` | Device: `Xiaomi Redmi Note 13 Pro+ 5G` (`23090RA98G`, Android `16` / SDK `36`, APK `0209fee` SHA-256 `98cb3314...ce3024`)
+  - Captures / `psql` Proof: `defect2_09_compare_blocked.xml` (UI-created `Route 1` permanently blocked on `MISSING_START_BOUNDARY`, `MISSING_END_BOUNDARY`, `INCOMPLETE_DAY_BUDGET_CONTEXTS`); `cat1_compare_top.xml` / `cat1_compare_bot2.xml` (seeded `Route A` `120000 JPY` incl. `overlap_lodging_minor=5000`, `0`-night `KAM`, `Route B` `JP` re-entry warning); `cat1_defect3_conflict_screen.xml` (stacked offline `finalize_route` -> `plan.transit.select_option` -> `AddDayTrip` hit spurious `409 REPREVIEW_REQUIRED` at `02:45:28.890Z`, recovered via Re-apply to PG `plan_revision = 3`, `opt-taxi` `12000 JPY`, `dt-dt-nikko` + `dt-nikko-2`, `initial_target_budget_minor = 120000`).
 
 ### Category 2 — Fresh Finalization and Re-Finalization onto an Existing Plan
 
@@ -233,9 +233,9 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
   4. Also verify **Start from Known Route (`EC-01.1`)** on a fresh trip: confirm `InitialTargetBaseline` displays `UNSET` (never `0`, zero synthetic `%` variance), then confirm initial baseline once (`UNSET -> SET`).
   5. Reconnect and confirm full server convergence.
 - **Expected Outcome**: Idempotent exact restore, non-stale offline re-finalization reads/writes, immutable `InitialTargetBaseline`, and set-once `UNSET -> SET` shortcut behavior all converge cleanly.
-- **Evidence Capture (`PENDING_DEVICE`)**:
-  - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | Captures / `psql` Proof: `____`
+- **Evidence Capture (`PASS`)**:
+  - Status: **`PASS`**
+  - Executed At (`+07:00`): `2026-12-09 08:53`–`09:46` | Captures / `psql` Proof: `cat2_01_exact_restore_plan.xml` (idempotent exact restore PG `plan_revision = 3`, `forecast_revision = 3`, `0` Needs Review); `cat2_17_budget_unset.xml` -> `cat2_18_budget_set.xml` (Known Route `UNSET -> SET`, PG `initial_target_budget_status = SET`, `initial_target_budget_minor = 50000`); `cat12_after_airplane_off.xml` (offline re-finalization `Tokyo -> Osaka` to `Tokyo -> Kyoto` + offline `AddDayTrip` on `leg-s-kyo` converged to PG `plan_revision = 3`, active legs `leg-s-tyo`/`leg-s-kyo`, immutable `initial_target_budget_minor = 84000`, `forecast_revision = 3`, `[OK] Synced`).
 
 ### Category 3 — HardBooking Decisions, Standalone Fixed Items & Materialized Cases
 
@@ -268,9 +268,9 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
        - `cat3_refinalize` & `cat3_structural` retain `hb-item-tyo-arrival` / `hb-struct-tyo-flight` (`FIXED_INSTANT`, `2026-10-10T01:00:00Z`) and `OPEN` `needs_review` entries for the displaced Osaka records.
        - `[B7-FIX-DST-REF]` displays materialized calendar dates (`2026-11-01` `America/New_York`) with both `transit:ilt-tr-nyc-bos` (`FIXED_INSTANT`, `LATER`, `fold=1`, `2026-11-01T06:30:00Z`) and `day_trip:dt-hoboken` (`FIXED_LOCAL`, `EARLIER`, `fold=0`, `2026-11-01T05:30:00Z`).
 - **Expected Outcome**: Zero silent deletion, shifting, or auto-parking of any `HardBooking` or standalone fixed item; invalid `REATTACH_IF_VALID` fails closed; explicit `KEEP_IN_NEEDS_REVIEW` / `MOVE_TO_NEEDS_REVIEW` decisions converge identically on mobile SQLCipher and PostgreSQL `trip_plans` / `needs_review_entries` while preserving unaffected `FIXED_INSTANT` UTC timestamps.
-- **Evidence Capture (`PENDING_DEVICE`)**:
-  - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | Captures / `b7_fixtures.py inspect` Proof: `____`
+- **Evidence Capture (`PASS`)**:
+  - Status: **`PASS`**
+  - Executed At (`+07:00`): `2026-12-09 08:52`–`08:59` | Captures / `b7_fixtures.py inspect` Proof: `cat3a_11_compare_hb.xml`–`cat3a_14_after_refinalize.xml` (3A: `CANCEL_OPERATION` blocked; `KEEP_IN_NEEDS_REVIEW` converged to `plan_revision = 4`, immutable `104440 JPY`, `3` open `needs_review_entries`, preserved `hb-item-tyo-arrival` at `2026-10-10T01:00:00Z`); `cat3b_04`–`cat3b_13` (3B: `MoveTripLeg` blocked `CANCEL_OPERATION` & fail-closed `REATTACH_IF_VALID`, converged `MOVE_TO_NEEDS_REVIEW` to `plan_revision = 5` with `4` open entries; bonus `RemoveTripLeg(leg-s-tyo)` verified `11e6c35` fix at `plan_revision = 6` with `nr-hb-item-hb-struct-tyo-flight:SCHEDULE_ITEM:OPEN`); `cat3c_03`–`cat3c_05` + `cat3_post_inspect.json` (3C: `LATER fold=1` `2026-11-01T06:30:00Z`, `EARLIER fold=0` `2026-11-01T05:30:00Z`).
 
 ### Category 4 — `409 REPREVIEW_REQUIRED` Resolution & Draft Preservation (Structural + Materialization)
 
@@ -324,9 +324,9 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
      ```
      *(Sync phone afterward so tombstones remove `[B7-FIX-*]` trips cleanly while preserving `Japan Autumn Loop` and all other non-fixture trips.)*
 - **Expected Outcome**: Both structural (`plan.structure.apply`) and materialization (`plan.dates.materialize`) paths genuinely hit `409 REPREVIEW_REQUIRED` with zero silent overwrite or lost draft intent; **Re-apply** converges cleanly to `R + 2` keeping both competing and re-applied changes, while **Discard draft** restores authoritative server state at `R + 1` with zero server mutation.
-- **Evidence Capture (`PENDING_DEVICE`)**:
-  - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | `CAT4A` (`Re-apply`) / `CAT4B` (`Discard` or `Re-apply`) `b7_fixtures.py inspect` Proof: `____`
+- **Evidence Capture (`PASS` — `DEFECT-B7B-01` Observed on Reconnect)**:
+  - Status: **`PASS`** *(conflict resolution verified; reproduced intermittent `DEFECT-B7B-01` [P2] offline-lock after Airplane Mode off)*
+  - Executed At (`+07:00`): `2026-12-09 09:00`–`09:13` | `CAT4A` (`Re-apply`) / `CAT4B` (`Discard`) Proof: `cat4_05`/`cat4_10`/`cat4_12` (online `AMBIGUOUS_LOCAL_TIME` & `NONEXISTENT_LOCAL_TIME` + `NEXT_VALID` re-preview); genuine Airplane Mode queued both trips; `b7_fixtures.py compete --target both` advanced `CAT4A` `1 -> 2` & `CAT4B` `3 -> 4`; reconnect hit 2x `409 REPREVIEW_REQUIRED` (`02:09:27.982Z`, `02:09:28.236Z`); `cat4_40_cat4a_synced.xml` (`CAT4A` Re-apply -> PG `plan_revision = 5`, both host `dt-host-hue-1` & phone `HAN -> DAD -> SGN` intact); `cat4_30_cat4b_discarded.xml` (`CAT4B` Discard -> PG `plan_revision = 4`, `0` server mutation); `cat4_15`–`cat4_17` & `defect_01_after_bg_fg.xml` (`DEFECT-B7B-01` proof).
 
 ### Category 5 — Partial Pull -> `410` Snapshot -> Deferred Replay -> Offline Edit Convergence
 
@@ -400,9 +400,9 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
      ```
      Then stop `b7_fault_proxy.py` (`Ctrl+C`), remove `.local\r1-1-b7-e2e\proxy_phase.txt`, and restart FastAPI directly on `127.0.0.1:8000` for subsequent categories.
 - **Expected Outcome**: Committed lifecycle state is never double-projected across `partial pull -> 410 snapshot -> deferred replay`, and subsequent offline edits bind to the exact committed revision (`base_version = 1`) and converge cleanly.
-- **Evidence Capture (`PENDING_DEVICE`)**:
-  - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | Proxy Sequence Log (`410`/`200`/`503`/`200 replayed`): `____` | `psql` Proof: `____`
+- **Evidence Capture (`PASS`)**:
+  - Status: **`PASS`**
+  - Executed At (`+07:00`): `2026-12-09 09:47`–`09:53` | Proxy Sequence Log (`cat5_proxy_state_1..4.json`): `SEED_AND_DROP_FINALIZE_ACK` (`48` filler + `3` finalize = `51` rows after `C0=(43975,142)`, dropped ACK `503`, auto-armed `HOLD_PAGE_2`) -> `passed_page_1_sync_changes` (`200`, `v2:44075:192`) + `held_page_2_sync_changes` (`503`) -> `sync_watermarks` `(44075,193) < xmin 44080` -> `ALLOW_410_AND_SNAPSHOT_HOLD_PUSH` (`410` -> `200 snapshot` -> `200 catch-up` -> `503 held_deferred_replay_push`) -> pre-replay `cat5_10_plan_scroll_1.xml`/`cat5_12_add_daytrip_preview.xml` (`Rev 1`, `Forecast revision: r1`, `0` double-projection) -> queued `budget.estimate.upsert` + `AddDayTrip` -> `PASSTHROUGH` (`200`/`200`/`200`, `0` 409/422) | `psql` Proof: `plan_revision = 2`, `dt-nikko-1` on `leg-s-tyo`, `initial_target_budget_minor = 91000`, `forecast_revision = 3`, `version = 3`; `/_proxy/cleanup-filler` `deleted = true`, `sync_watermarks` reset to `(0, 0)`.
 
 ### Category 6 — Manual Place Entry, Provider Fallback, 100m Duplicates & Wishlist
 
@@ -413,9 +413,9 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
   3. Open **Trip Wishlist** on a repeated-city trip (`Tokyo -> Kyoto -> Tokyo`) -> verify leg filtering by `leg_key`, shared city wishlist visibility across both `Tokyo` legs with independent per-leg scheduled status, **Expand Day-Trip search** toggle, priority toggle (`Must-go` / `Backup`), opening-hours note override, and item removal (`TOMBSTONE` after reconnect).
   4. Verify optional live search debounce (`>= 400ms`, `>= 3` chars) and attribution display when `TP_MAP_PROVIDER=photon` (or `geoapify` if local key available).
 - **Expected Outcome**: Manual place creation and Wishlist work 100% offline with exact Unicode fidelity, accurate `100m` deduplication, and clean server sync.
-- **Evidence Capture (`PENDING_DEVICE`)**:
-  - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | Captures / `psql` Proof: `____`
+- **Evidence Capture (`PASS`)**:
+  - Status: **`PASS`**
+  - Executed At (`+07:00`): `2026-12-09 09:54`–`10:15` | Captures / `psql` Proof: `cat6_routing_fallback.json` (`FALLBACK_HAVERSINE`, `449.71 km`, `460 min`); `cat6_13_add_place_degraded_none.xml` & `cat6_23_photon_live_search.xml` (degraded banner under `none` and live `photon` `503` + single debounced request); `cat6_24_hoian_dup_modal.xml` (`Phố cổ Hội An` `40 m away` vs `Pho co Hoi An`) & `cat6_18_duplicate_modal.xml` (`Chợ Bến Thành` `40 m away`, `Use existing place` created `0` duplicate place rows); `cat6_22_noncollision_saved.xml` (`>100m` `16.0544, 108.2022` saved without modal); `cat6_03`–`cat6_08d` (`TYO -> KYO -> TYO`, `Shared across legs: leg-s-tyo1, leg-s-tyo2`, `Expand Day-Trip search`, `京都市` Kanji, priority toggle, `09:00-17:00` override, removal tombstone); PG confirmed verbatim UTF-8 `Phố cổ Hội An` (`15.8771, 108.3287`), `京都市` (`35.0116, 135.7681`), `Chợ Bến Thành`.
 
 ### Category 7 — Process Termination, Cold Physical Reboot & Reconnect Convergence
 
@@ -429,9 +429,9 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
   3. Perform a **genuine physical device reboot** (`adb reboot` or hardware power cycle), wait for unlock, verify `BOOT_COUNT` incremented (`N -> N + 1`), launch in Airplane Mode -> confirm all local R1.1 data and pending ops remain intact.
   4. Re-enable connectivity, re-establish ADB reverse (`tcp:8000`, `tcp:8001`), sync -> confirm zero duplicate operations (`UNIQUE(actor_id, operation_id)`) and full PostgreSQL convergence.
 - **Expected Outcome**: Zero data loss, zero key reprovisioning, zero duplicate writes across both `am force-stop` and full cold reboot.
-- **Evidence Capture (`PENDING_DEVICE`)**:
-  - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | `BOOT_COUNT`: `____ -> ____` | Captures: `____`
+- **Evidence Capture (`PASS` — Minor `DEFECT-B7B-04` Observed)**:
+  - Status: **`PASS`** *(zero data loss, zero key reprovisioning, zero duplicate writes across force-stop and genuine physical reboot; minor `DEFECT-B7B-04` [P3] noted on `CandidateRouteEditorScreen` allowing route-meta edit on finalized `PLANNING` trip)*
+  - Executed At (`+07:00`): `2026-12-09 10:03`–`10:14` | `BOOT_COUNT`: **`97 -> 98`** | Captures / `psql` Proof: `cat7_02_after_fg.xml`; PG confirmed `Phố cổ Hội An` & `Toshogu Shrine` (`MUST_GO`) converged cleanly after genuine Airplane Mode `Force stop` + cold physical reboot with `156/156` unique `(actor_id, operation_id)` idempotency records.
 
 ### Category 8 — Physical Font Scaling & Accessibility Across All 9 `R1.1` Screens
 
@@ -450,9 +450,9 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
      - Verify zero clipped/overlapping text, vertical scrolling reaches every CTA, non-color-only status badges (`Conflict`, `Sync failed`, `Pending sync`, `Synced`, `Incomplete estimate`, `UNSET`, `Needs Review`, `Unverified`), and `>= 48dp` interactive touch-target hit areas.
   4. Restore system `font_scale` to `1.0` after capture.
 - **Expected Outcome**: All 9 screens remain legible, scrollable, and interactive with zero clipping or crash on live scale change at the observed physical `font_scale`, with OEM-max vs native physical `200%` disposition reported honestly.
-- **Evidence Capture (`PENDING_DEVICE`)**:
-  - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | Observed `font_scale` (OEM Max vs `2.0`): `____` | Captures: `____`
+- **Evidence Capture (`PASS` at HyperOS OEM Max `1.45`; Native Physical `200%` Carried-Forward)**:
+  - Status: **`PASS (OEM-Max 1.45 Hardware)`** *(Native physical `200%` [`2.0`] strictly carried-forward on `200%`-capable AOSP/Pixel hardware; TalkBack out of scope)*
+  - Executed At (`+07:00`): `2026-12-09 10:16`–`10:29` | Observed `font_scale`: **`1.45` (`145%`, HyperOS OEM Max; restored to `1.0` after capture)** | Captures: `cat8_real145_00_trips.xml` through `cat8_real145_09_mat_conflict.xml` (all 9 R1.1 screens + `TripsListScreen` audited at `480dpi`: `0` horizontal overflows, `0` targets `< 48dp` [`144px`], min button height `176px` [`58.7dp`], live `1.0 -> 1.45 -> 1.0` `ReactHost.reload()` zero crash, non-color-only badges confirmed).
 
 ### Category 9 — Native Security Checks, Protected-Screen Behavior & Logcat/Disk Secret Audit
 
@@ -517,9 +517,9 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
   5. **Zero-Leak `logcat` & Server Log Audit**:
      - Dump app-scoped logcat (`adb -s $SERIAL logcat -d --uid=<APP_UID> > .local\r1-1-b7-e2e\b7-app-logcat.txt`) and scan BOTH `b7-app-logcat.txt` and `.local\r1-1-b7-e2e\fastapi-b7.jsonl` for `Bearer `, `eyJ`, `B7-Synthetic-Pass-2026!`, `b7-alpha@example.com`, `b7-alpha-9b@example.com`, `Phố cổ Hội An`, and raw SQL/DSN strings -> must return **`0` matches**.
 - **Expected Outcome**: `FLAG_SECURE` active, `allowBackup=false`, encrypted SQLCipher at rest, Scenario 9A confirmed `SESSION_REVOKED` executes full local data/key wipe upon online protected request/sync, Scenario 9B expired unrevoked offline session preserves readable offline drafts and locks cleanly (`LOCKED_REAUTH_REQUIRED`) preserving encrypted disk data across terminal refresh rejection until owner re-authentication, and `0` log/disk leaks.
-- **Evidence Capture (`PENDING_DEVICE`)**:
-  - Status: `PENDING_DEVICE`
-  - Executed At (`+07:00`): `____` | `9A` Wipe / `9B` Lock-Preserve Verified: `____` | `logcat` lines / leaks: `____ / ____` | Server log lines / leaks: `____ / ____`
+- **Evidence Capture (`PASS`)**:
+  - Status: **`PASS`**
+  - Executed At (`+07:00`): `2026-12-09 10:15`–`10:36` | `9A` Wipe / `9B` Lock-Preserve Verified: `FLAG_SECURE` (`SECURE` flag active, OS screenshot blocked, Recent Apps blanked); manifest `allowBackup=false`, `dataExtractionRules`, `fullBackupContent`, `networkSecurityConfig`, `0` global `usesCleartextTraffic`; SQLCipher header `ed6e2895...` (`0` plaintext hits); **9A** (`cat9a_01_after_revoked_wipe.xml`, `cat9a_post_wipe_files.txt`: `401 SESSION_REVOKED`, `Session ended remotely`, `0` residual `tp_acct_*.db*` on disk); **9B** (`cat9b_05`/`cat9b_06`/`cat9b_09`: `--access-token-ttl 30`, `REAUTH_REQUIRED_OFFLINE` -> `logout?scope=others` `204` + `ACTIVE` session -> `POST /api/v1/account/session-status` `200` -> `LockedReauthScreen` `0` PII visible + `tp_acct_c61493007f1d1b2d.db` `217,088` bytes preserved + `auth_lock_marker.json` `164` bytes -> owner unlock synced `Scenario 9B Offline Draft` to PG) | `logcat` lines / leaks: **`3,318 / 0`** (`b7-app-logcat.txt`) | Server log lines / leaks: **`374 / 0`** (`fastapi-b7.jsonl`).
 
 ---
 
