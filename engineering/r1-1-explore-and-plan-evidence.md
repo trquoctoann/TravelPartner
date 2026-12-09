@@ -2,7 +2,7 @@
 
 | Attribute | Value |
 | --- | --- |
-| Overall Status | **R1.1-B0 through R1.1-B6 accepted locally; B7-A device-independent complete; B7-B physical Android verification & targeted retest (`d468b1a` APK, `3022f81`) completed with zero functional blockers on Xiaomi Redmi Note 13 Pro+ 5G; `spike_route_time_01` migrated (`23` tests verbatim) and retired with post-retirement backend (`326` fast + `55` PostgreSQL 17 integration = `381` total tests) and mobile (`164` tests + identical Hermes bundle) verification passing (`2026-12-09`). Ready for final `R1.1` sign-off review; production `R1.2` implementation remains gated on final `R1.1` acceptance.** |
+| Overall Status | **R1.1 accepted locally at `93fdc28afecf083021dcda9d99f6b444631fefd6` (2026-12-09), retaining the platform deferrals in §7. B7-B physical verification, remediation/retest and route/time retirement are complete. Prior P2 coverage findings and layout-test citation issue are closed. Final acceptance is recorded in §6.7; this documentation reconciliation does not rerun or reopen R1.1.** |
 | Implementation Plan | [R1.1 Explore & Plan Implementation Plan (`v1.3`)](r1-1-explore-and-plan-implementation-plan.md) |
 | Sync Wire Contract | [Sync Protocol `v2` Contract](sync-v2-contract.md) |
 | Map / Geocoding / Routing ADR | [ADR-008 (`v1.2`, Accepted for `R1.1` List-First; Interactive Native Map Deferred)](adr/008-map-geocoding-routing-and-fallback.md) |
@@ -13,7 +13,7 @@
 | Current `B7-B` APK Build Baseline Commit | **`d468b1a`** (`2026-12-09T13:53:22`–`14:00:13+07:00`, rebuilt cleanly after accepted remediation commits `8f07b1b` and `88d0e57`; supersedes historical `0209fee` and `00c8dd4`; see §6.5) |
 | Schema Revision (`schema_manifest.json`) | `20261209_0007` (Migrations `0001`–`0007`) |
 | `B7-A` Execution Window | `2026-12-08 16:52–17:06 +07:00` (Windows `win32` host, CPython `3.14.3`, PostgreSQL `17.11` / PostGIS `3.5`, Node/pnpm, JDK `17.0.12`, Android SDK `D:\Android\Sdk`) |
-| Physical Android Verification (`B7-B`) | **`EXECUTED & RETIRED — READY FOR FINAL R1.1 SIGN-OFF REVIEW`** (Initial run `2026-12-09 08:47`–`10:38 +07:00` on `52e5016` / APK `0209fee` passed Cat `2, 3, 5, 6, 8 [OEM max 1.45], 9` and reproduced `DEFECT-B7B-01`..`04`; targeted physical retest `2026-12-09 14:01`–`15:24 +07:00` on rebuilt `d468b1a` APK passed Cat `1, 2, 4, 5, 7, 8 [OEM max 1.45], 9A/9B` and was reviewed at `3022f81` with zero functional blockers; `spike_route_time_01` migrated and retired with full closure checks passing — see §6.5–§6.6) |
+| Physical Android Verification (`B7-B`) | **`EXECUTED & RETIRED — R1.1 ACCEPTED LOCALLY AT 93fdc28`** (Initial run `2026-12-09 08:47`–`10:38 +07:00` on `52e5016` / APK `0209fee` passed Cat `2, 3, 5, 6, 8 [OEM max 1.45], 9` and reproduced `DEFECT-B7B-01`..`04`; targeted physical retest `2026-12-09 14:01`–`15:24 +07:00` on rebuilt `d468b1a` APK passed Cat `1, 2, 4, 5, 7, 8 [OEM max 1.45], 9A/9B` and was reviewed at `3022f81` with zero functional blockers; `spike_route_time_01` migrated and retired with full closure checks passing — see §6.5–§6.6) |
 
 ---
 
@@ -31,7 +31,7 @@ Each batch below reflects its reviewed acceptance state. **Never infer acceptanc
 | **`R1.1-B5`** | `ed70ed8` *(after `5485039`, `f5b8433`)* | Mobile SQLCipher `v1 -> v2` non-destructive migration, `SyncCoordinator` `v2`, paginated origin reconciliation, `410` snapshot recovery, offline structural preview/repreview | **Accepted Locally (Historical)** |
 | **`R1.1-B6`** | `a74e39f` *(after `05758ca`, `0d2788f`, `df04f6e`, `d14bbbe`, `666fa10`)* | Native list-first Explore, Route Editor, Compare, Plan, Structure Preview, Materialization Conflict, Transit Comparator, Wishlist, and Add Place screens with canonical backend payloads and committed-lifecycle snapshot recovery | **Accepted Locally (Historical)** |
 | **`R1.1-B7-A`** | `00c8dd4` *(+ `11e6c35`, `0209fee` pre-physical fixes & APK rebuild)* | `ADR-008` `v1.2` native map deferral decision, fresh backend + real Postgres 17 + mobile + Hermes + Android debug/standalone-offline APK verification, executable Category 5 proxy & `B7-B` fixture tooling, standalone `HARD_BOOKING` removal review-entry fix, and `B7-B` physical runbook & prototype-retirement checklist | **Device-Independent Completed (Evidenced Below)** |
-| **`R1.1-B7-B`** | Initial run `52e5016`/`0209fee`; targeted retest `d468b1a` (reviewed `3022f81`); closure & retirement (`2026-12-09`) | Physical Android verification across all 9 categories ([r1-1-b7-runbook.md](r1-1-b7-runbook.md)) on Xiaomi Redmi Note 13 Pro+ 5G (`23090RA98G`, Android 16 / SDK 36), accepted remediation (`8f07b1b`, `88d0e57`) rebuilt at `d468b1a`, targeted physical retest passed across Cat `1, 2, 4, 5, 7, 8 [OEM max 1.45], 9A/9B`, remaining `ROUTE-01`/`TIME-01` prototype tests migrated, `spike_route_time_01` retired (retaining `spike_money_01`, `spike_offsec_doc_00`, and `spike_job_01`), and full post-retirement backend/Postgres/mobile closure checks green | **`CLOSURE COMPLETE — READY FOR FINAL R1.1 SIGN-OFF REVIEW`** |
+| **`R1.1-B7-B`** | Initial run `52e5016`/`0209fee`; targeted retest `d468b1a` (reviewed `3022f81`); closure & retirement (`2026-12-09`) | Physical Android verification across all 9 categories ([r1-1-b7-runbook.md](r1-1-b7-runbook.md)) on Xiaomi Redmi Note 13 Pro+ 5G (`23090RA98G`, Android 16 / SDK 36), accepted remediation (`8f07b1b`, `88d0e57`) rebuilt at `d468b1a`, targeted physical retest passed across Cat `1, 2, 4, 5, 7, 8 [OEM max 1.45], 9A/9B`, remaining `ROUTE-01`/`TIME-01` prototype tests migrated, `spike_route_time_01` retired (retaining `spike_money_01`, `spike_offsec_doc_00`, and `spike_job_01`), and full post-retirement backend/Postgres/mobile closure checks green | **`ACCEPTED LOCALLY AT 93fdc28`** |
 
 ---
 
@@ -315,7 +315,25 @@ Following review of `2204b39`, all four functional defects above were fixed stri
 | Mobile TypeScript, OpenAPI drift, Expo deps, Jest & Hermes export *(post-retirement `b106dfb`; zero mobile/contract code changed since)* | `15:36:17`–`15:38:01` | `typecheck`, `check:api-drift`, `check:expo-deps`, `test`, `check:bundle:android` | **PASS** (**`18 suites / 164 tests`** in `41.855s`, keeping `spike_money_01/moneyConformance.test.ts` intact; identical `d468b1a` Hermes hash `entry-8b516bb9863bcc06ad97524e671f4d7c.hbc`, `4,683,552` bytes) |
 | Repo hygiene, architecture/ops & diff guards *(post-restoration)* | `15:54` | `pytest tests/architecture tests/unit/test_operational_handoff.py -v`, `backend/scripts/check_repo_hygiene.py`, `git ls-files docs .local`, `git diff --check` | **PASS** (`10 passed`; `0` hygiene/diff issues; `0` mobile/contract drift vs `d468b1a` APK; `docs/` & `.local/` untracked; `.vscode/` preserved) |
 
-- **Final Closure Gate**: All `R1.1` technical deliverables, physical Android checks (within Redmi OEM `1.45` cap; native `200%` carried-forward per §7), and `spike_route_time_01` retirement are complete and ready for **final `R1.1` sign-off review**. **`R1.2` production implementation remains gated on final `R1.1` acceptance** (and `ADR-007` production promotion).
+- **Final Closure Gate — Satisfied**: R1.1 was accepted locally at `93fdc28`, with the Redmi OEM `1.45` physical limit and all §7 deferrals retained. See §6.7 for acceptance provenance and reused evidence; ADR-007 production-design acceptance is a separate decision from B0 implementation.
+
+---
+
+### 6.7. Final Local Acceptance Record (2026-12-09)
+
+**Decision: R1.1 accepted locally at `93fdc28afecf083021dcda9d99f6b444631fefd6`.** This records the previous independent reviewer's final decision supplied in the project-owner handover. On continuation, Git HEAD and `origin/main` remained exactly at that baseline, with no newer commits or tracked changes; only user-owned `.vscode/` was untracked. No application code, contracts, database state or device artifacts changed in this planning reconciliation.
+
+| Acceptance basis | Provenance and limits |
+| --- | --- |
+| Final independent review at `93fdc28` | 326 fast tests passed, 55 integration deselected, 39.60s; Ruff/format, Linux and Windows mypy (222 source files), hygiene and diff checks passed. These are prior reviewer results, distinct from implementer closure timings in §6.6.2. |
+| PostgreSQL and mobile evidence reused | Prior review at `29be686`: 55 integration tests passed on PostgreSQL 17.11 and isolated `travel_partner_test`; 18 mobile suites / 164 tests passed. `cd5eb36` and `93fdc28` changed backend tests/docs only; production, integration, mobile and wire contracts were unchanged. This is 381 backend tests across evidence layers, not a fresh 381-test run at `93fdc28`. |
+| Physical Android | Rebuilt `d468b1a` APK and targeted retest reviewed at `3022f81` (§6.5); no functional blocker. No rebuild/retest was required for the final tests/docs changes. |
+| Closed findings | Both P2 retirement-coverage findings resolved by full 500-independent-plan property coverage (>=2,500 attempts / >=1,000 accepted transitions) and restored booking/reattachment/overnight-reuse branches; layout-test citation issue resolved. |
+| Remaining historical-checklist P3 | Runbook §§5.1–5.2 are now explicitly labeled historical pre-retirement checklists. This documentation correction closes the nonblocking stale-label finding without reopening acceptance or requiring device work. |
+
+No new backend, PostgreSQL, mobile, device, remote CI or cloud execution is claimed by this record. Preserve §7 deferrals; TalkBack remains outside the owner-approved mandatory scope. Local functional acceptance is not UX-final acceptance: DUX-00 source audit exists; DUX-01 has proposals but no wireframes or validated Design-ready artifacts.
+
+**Next engineering batch:** [ADR-007 v1.0](adr/007-transactional-outbox-and-background-jobs.md) accepts Candidate 1 for production design. [R1.2-B0 assignment](r1-2-b0-implementation-prompt.md) and [checklist](r1-2-b0-acceptance-checklist.md) are prepared; B0 implementation and independent acceptance remain pending. No code, commit or push is authorized by this planning record itself.
 
 ---
 

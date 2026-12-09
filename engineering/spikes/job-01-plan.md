@@ -3,12 +3,14 @@
 | Attribute | Value |
 | --- | --- |
 | Spike ID / Priority | **`JOB-01`** (`P1` — mandatory pre-`R1.2` engineering gate; blocks `R1.2` background trip-lifecycle transitions and maintenance jobs) |
-| Target ADR | [ADR-007: Transactional Outbox, Background Jobs & Notification Deduplication (`Proposed — Isolated JOB-01 Accepted Locally; Production Promotion Pending`)](../adr/007-transactional-outbox-and-background-jobs.md) |
+| Target ADR | [ADR-007: Transactional Outbox, Background Jobs & Notification Deduplication (`v1.0 — Accepted for Candidate 1 Production Design; B0 Unimplemented`)](../adr/007-transactional-outbox-and-background-jobs.md) |
 | Dependent Implementation Plan | [R1.2 Execute Solo Implementation Plan](../r1-2-execute-solo-implementation-plan.md) |
 | Timebox & Environment | **2 working days maximum**; 100% local Docker PostgreSQL `17` (`travel_partner_test`), zero cloud provisioning, zero paid services, zero AWS credit spend (`$0`) |
-| Current Status | **Isolated `JOB-01` Accepted Locally (`28be72d`); Candidate 1 Approved as Technical Recommendation — Production Promotion & `R1.2-B0` Pending** *(Recorded in [JOB-01 Spike Execution Evidence](job-01-evidence.md); `ADR-007` production promotion, `R1.1-B7-B` physical Android verification, and unimplemented `R1.2-B0` production deliverables remain pending)* |
+| Current Status | **Historical spike plan — JOB-01 accepted locally at `28be72d`; R1.1 accepted locally at `93fdc28`; ADR-007 v1.0 Candidate 1 production design accepted (2026-12-09). B0 implementation/acceptance pending under the [bounded assignment](../r1-2-b0-implementation-prompt.md).** |
 
 ---
+
+> **Archived planning context:** §§1–4 retain the original audit, experiment plan and then-future exit deliverables. Do not restart these experiments as discovery; use their accepted [evidence](job-01-evidence.md) and the B0 production assertion map. Current gate state is recorded above.
 
 ## 1. Codebase Audit: What Foundation Already Built (Do NOT Rebuild)
 

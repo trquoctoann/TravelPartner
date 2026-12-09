@@ -4,21 +4,23 @@
 | --- | --- |
 | Spike ID / Priority | **`JOB-01`** (`P1` pre-`R1.2` engineering gate) |
 | Spike Plan | [JOB-01 Gap Analysis & Bounded Spike Plan](job-01-plan.md) |
-| Target ADR | [ADR-007: Transactional Outbox, Background Jobs & Notification Deduplication (`Proposed — Isolated JOB-01 Accepted Locally; Production Promotion Pending`)](../adr/007-transactional-outbox-and-background-jobs.md) |
+| Target ADR | [ADR-007: Transactional Outbox, Background Jobs & Notification Deduplication (`v1.0 — Accepted for Candidate 1 Production Design; B0 Unimplemented`)](../adr/007-transactional-outbox-and-background-jobs.md) |
 | Execution Date / Window (`+07:00`) | `2026-12-08` (`19:24:51+07:00`–`19:27:26+07:00`) |
 | Execution Environment | Local Docker `travel-partner-postgres` (`postgis/postgis:17-3.5-alpine` — PostgreSQL `17.11` / PostGIS `3.5`), strictly targeting isolated `travel_partner_test`; Windows `win32` host; Python `3.14.3` |
 | Isolated Prototype Location | `backend/tests/integration/spike_job_01/` (`job01_prototype.py`, `_spike_worker_subprocess.py`, `test_job_01.py`) — zero changes to `backend/src/`, `backend/migrations/`, `schema_manifest.json`, or `contracts/openapi.json` |
-| Overall Spike Verdict | **PASS (`8/8` experiments passed on real PostgreSQL 17; isolated `JOB-01` accepted locally at `28be72d` with Candidate 1 approved as technical recommendation; production promotion & `R1.2-B0` deliverables remain pending)** |
+| Overall Spike Verdict | **PASS (`8/8` experiments passed on real PostgreSQL 17; isolated `JOB-01` accepted locally at `28be72d` with Candidate 1 approved as technical recommendation; ADR-007 production design accepted on 2026-12-09; B0 deliverables remain pending)** |
 
 > [!IMPORTANT]
 > **Gate Boundary (Read Before Proceeding)**:
 > - **Isolated `JOB-01` Acceptance (`28be72d`)**: All 8 isolated `JOB-01` experiments (`EXP-JOB-01`–`EXP-JOB-08`) passed on real PostgreSQL 17 (`travel_partner_test`) and were accepted locally at commit **`28be72d`** (independent review passed `52` PostgreSQL integration tests and `12` proxy/architecture/operational tests).
 > - **Candidate 1 Technical Recommendation**: Approved as the target worker database privilege model (`tp_worker` + 5 `tp_migrator`-owned `SECURITY DEFINER` SQL functions).
-> - **`ADR-007` Production Promotion**: Remains **pending** (not yet promoted from `Proposed` to `Accepted` for production).
+> - **ADR-007 Production Promotion (2026-12-09)**: **Accepted for Candidate 1 production design** in v1.0 following R1.1 acceptance at `93fdc28`. This decision adds no runtime evidence and does not complete B0.
 > - **Unimplemented `R1.2-B0` Production Deliverables**: Migration `0008`, `infra/postgres/init/01-roles.sql`, production worker periodic sweeper / lease heartbeat / DLQ CLI / standing gauges, and operational alert/runbook updates are **not implemented** yet — do **not** mark `R1.2-B0` complete.
-> - **`R1.1-B7-B` Physical Verification**: Physical Android verification and final `R1.1` sign-off remain **`PENDING_DEVICE`**.
+> - **R1.1 predecessor gate satisfied**: Physical verification/retest complete and R1.1 accepted locally at `93fdc28`; see [R1.1 evidence §6.7](../r1-1-explore-and-plan-evidence.md#67-final-local-acceptance-record-2026-12-09).
 
 ---
+
+> **Historical execution record:** §§1–5 preserve the original spike environment, experiments, comparison and then-future promotion trigger. Current gate decisions are in the header and §6. No new experiments were run for the 2026-12-09 planning reconciliation.
 
 ## 1. Environment, Database Safety & Zero-Leakage Proof
 
@@ -99,5 +101,6 @@ During initial live PostgreSQL 17 execution of `EXP-JOB-07`, inserting a backdat
 | --- | --- | --- |
 | **Isolated `JOB-01` Spike (`backend/tests/integration/spike_job_01/`)** | **Accepted Locally (`28be72d`)** | Independent review verified `52` PostgreSQL 17 integration tests and `12` proxy/architecture/operational tests with zero production schema or role drift. |
 | **Worker Privilege Recommendation (`Candidate 1`)** | **Approved Technical Recommendation** | `tp_worker` (`NOSUPERUSER`, `NOBYPASSRLS`, zero default privileges) + 5 `tp_migrator`-owned `SECURITY DEFINER` SQL functions approved over Candidate 2. |
-| **`ADR-007` Production Promotion (`Proposed -> Accepted`)** | **Pending** | Gated on `R1.1-B7-B` physical Android sign-off and production `R1.2` entry approval. |
+| **ADR-007 Production Promotion (`Proposed -> Accepted`)** | **Accepted for Candidate 1 production design (2026-12-09, v1.0)** | Prior R1.1 acceptance at `93fdc28` satisfies the predecessor gate; architecture decision recorded without new runtime execution. [B0 assignment](../r1-2-b0-implementation-prompt.md) / [checklist](../r1-2-b0-acceptance-checklist.md) prepared; production implementation/acceptance still pending. |
 | **`R1.2-B0` Production Deliverables** | **Pending (Unimplemented)** | Production `01-roles.sql`, Migration `0008`, `platform/outbox.py` & `worker.py` extensions, `alerts.yml`, and operational runbooks are not yet implemented; `R1.2-B0` is **not** complete. |
+| **R1.1 Predecessor** | **Accepted Locally (`93fdc28`)** | Prior reviewer decision recorded in R1.1 evidence §6.7; no repeat device gate or Foundation discovery. |

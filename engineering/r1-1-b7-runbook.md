@@ -8,7 +8,7 @@
 | Recorded Standalone-Offline APK | `.local/r1-1-b7-apk/app-debug-standalone-offline.apk` (`59,105,150` bytes, SHA-256 `713372796d3563c618ebe79ee2bad8297bcdd559e18181a48c91ef05015fd196`) |
 | Recorded Standard Dev APK | `.local/r1-1-b7-apk/app-debug.apk` (`56,969,291` bytes, SHA-256 `4ac44713de28423dfb006b0017adc8aed43333bf25c29e90bd541b0e88c3cd52`) |
 | Backend Schema Target | Alembic revision **`20261209_0007`** on isolated **`travel_partner_test`** (never touch `travel_partner` dev DB or any production DB) |
-| Current Physical Verification State | **`CLOSURE COMPLETE (2026-12-09) — READY FOR FINAL R1.1 SIGN-OFF REVIEW`** — Initial run on `52e5016` / APK `0209fee` passed Categories `2, 3, 5, 6, 8 [OEM max 1.45], 9` and reproduced `DEFECT-B7B-01`..`04`. Accepted fixes (`8f07b1b`, `88d0e57`) were rebuilt at `d468b1a`, passed targeted physical retesting across Categories `1, 2, 4, 5, 7, 8 [OEM max 1.45], 9A/9B` (reviewed at `3022f81` with zero functional blockers), and `spike_route_time_01` has been migrated (`23` tests verbatim to promoted production suites) and retired with post-retirement verification passing ([r1-1-explore-and-plan-evidence.md §6.5–§6.6](r1-1-explore-and-plan-evidence.md)). Final `R1.1` sign-off review remains pending; `R1.2` production implementation remains gated on final `R1.1` acceptance |
+| Current Physical Verification State | **`R1.1 ACCEPTED LOCALLY AT 93fdc28 (2026-12-09)`** — Initial run on `52e5016` / APK `0209fee` passed Categories `2, 3, 5, 6, 8 [OEM max 1.45], 9` and reproduced `DEFECT-B7B-01`..`04`. Accepted fixes (`8f07b1b`, `88d0e57`) were rebuilt at `d468b1a`, passed targeted physical retesting across Categories `1, 2, 4, 5, 7, 8 [OEM max 1.45], 9A/9B` (reviewed at `3022f81` with zero functional blockers), and `spike_route_time_01` has been migrated (`23` tests verbatim to promoted production suites) and retired with post-retirement verification passing ([r1-1-explore-and-plan-evidence.md §6.5–§6.6](r1-1-explore-and-plan-evidence.md)). Final R1.1 acceptance is recorded in [evidence §6.7](r1-1-explore-and-plan-evidence.md#67-final-local-acceptance-record-2026-12-09), with platform deferrals retained; B0 implementation remains pending under its separate assignment |
 
 > [!CAUTION]
 > **Safety & Evidence Invariants**:
@@ -528,7 +528,9 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
 > [!IMPORTANT]
 > **Retirement Completed (`2026-12-09`, `R1.1` Closure Batch)**: Authorized after review of the `d468b1a` physical Android retest (`3022f81`, zero functional blockers). All 23 remaining `ROUTE-01`/`TIME-01` prototype tests (including the 500-plan randomized property suite and all booking-decision, boundary-reattachment, and competing-reuse branches) were migrated verbatim into `backend/tests/unit/test_r1_1_route_domain.py` and `backend/tests/unit/test_r1_1_time_domain.py`, both `spike_route_time_01/` directories were deleted with zero remaining code/CI references, and post-retirement verification passed (`381` backend tests: `326` fast + `55` PostgreSQL 17 integration, `164` mobile tests, identical `d468b1a` Hermes bundle). `spike_money_01`, backend `spike_offsec_doc_00`, and `spike_job_01` remain intact through their respective `R1.3` / `R1.2` gates.
 
-### 5.1. Retention Policy Across Active Spike Directories
+> **Historical pre-retirement checklist (§§5.1–5.2):** The directory inventory, counts and “Not yet duplicated” / “MUST migrate” actions below describe the state before retirement, not current work. Both route/time spike directories were retired at `b106dfb`, full property/booking branches were restored at `cd5eb36`, and R1.1 was accepted locally at `93fdc28`. Current coverage is 24 route + 11 time tests; see [evidence §§6.6–6.7](r1-1-explore-and-plan-evidence.md). Money/Vault prototypes remain active through R1.3; JOB-01 remains until the B0 production assertion map and required checks supersede it. This label resolves the nonblocking historical-checklist P3.
+
+### 5.1. Historical Retention Policy Across Pre-Retirement Spike Directories
 
 | Spike Directory | Files | Disposition | Gate |
 | --- | --- | --- | --- |
@@ -537,7 +539,7 @@ Record actual execution timestamps (`+07:00`), screenshots / `uiautomator dump` 
 | `backend/tests/unit/spike_money_01/` & `apps/mobile/tests/spike_money_01/` | `money_prototype.py`, `money_conformance_vectors_v1.json`, `test_money_01.py`, `moneyEngine.ts`, `moneyConformance.test.ts` | **KEEP** — `Expense`/`Refund` ledger persistence & UI ship in `R1.3` | `R1.3` Closure |
 | `backend/tests/unit/spike_offsec_doc_00/` | `doc00_prototype.py`, `test_offsec_doc_00.py` | **KEEP** — Backend Vault upload/streaming/revocation ships in `R1.3` (`DOC-01`) | `R1.3` Closure |
 
-### 5.2. `spike_route_time_01` Coverage Mapping to Promoted Production Tests
+### 5.2. Historical Pre-Retirement `spike_route_time_01` Coverage Mapping
 
 Before removing `spike_route_time_01`, confirm every invariant below is covered in production suites and **migrate the 4 explicitly marked delta tests** so zero regression coverage is lost:
 
