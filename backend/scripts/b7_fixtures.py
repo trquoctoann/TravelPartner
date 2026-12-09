@@ -49,11 +49,12 @@ from travel_partner.core.auth import (
 )
 from travel_partner.modules.sync.domain.entities import compute_snapshot_checksum_v2
 from travel_partner.platform.database import create_async_db_engine
+from travel_partner.platform.schema_manifest import load_schema_manifest
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 ALLOWED_DB_DRIVERS: frozenset[str] = frozenset({"postgresql+psycopg", "postgresql"})
 EXPECTED_DB_NAME = "travel_partner_test"
-EXPECTED_ALEMBIC_REVISION = "20261209_0007"
+EXPECTED_ALEMBIC_REVISION: str = load_schema_manifest().minimum_revision
 FIXTURE_TITLE_PREFIX = "[B7-FIX-"
 
 DEFAULT_API_URL = "http://127.0.0.1:8000"
@@ -249,7 +250,7 @@ def validate_migrator_database_url(
 
 
 async def verify_live_database_target(engine: AsyncEngine) -> dict[str, str]:
-    """Confirm the live PostgreSQL connection is `travel_partner_test` at `20261209_0007`."""
+    """Confirm the live PostgreSQL connection is `travel_partner_test` at manifest revision."""
     async with engine.connect() as conn:
         ident = (await conn.execute(text("SELECT current_database(), current_user"))).one()
         current_db = str(ident[0])

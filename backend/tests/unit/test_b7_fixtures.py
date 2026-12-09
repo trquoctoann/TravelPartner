@@ -170,10 +170,11 @@ class _FakeEngine:
 
 async def test_verify_live_database_target_rejects_wrong_db_or_schema_revision() -> None:
     mod = _load_fixtures_module()
+    expected_rev = mod.EXPECTED_ALEMBIC_REVISION
 
     with pytest.raises(RuntimeError, match="Live database target mismatch"):
         await mod.verify_live_database_target(
-            _FakeEngine(db_name="travel_partner", versions=["20261209_0007"])
+            _FakeEngine(db_name="travel_partner", versions=[expected_rev])
         )
 
     with pytest.raises(RuntimeError, match="Alembic schema revision mismatch"):
@@ -183,16 +184,16 @@ async def test_verify_live_database_target_rejects_wrong_db_or_schema_revision()
 
     with pytest.raises(RuntimeError, match="Alembic schema revision mismatch"):
         await mod.verify_live_database_target(
-            _FakeEngine(db_name="travel_partner_test", versions=["20261209_0007", "20261210_0008"])
+            _FakeEngine(db_name="travel_partner_test", versions=[expected_rev, "20261210_9999"])
         )
 
     ok = await mod.verify_live_database_target(
-        _FakeEngine(db_name="travel_partner_test", versions=["20261209_0007"])
+        _FakeEngine(db_name="travel_partner_test", versions=[expected_rev])
     )
     assert ok == {
         "database": "travel_partner_test",
         "user": "tp_migrator",
-        "alembic_version": "20261209_0007",
+        "alembic_version": expected_rev,
     }
 
 
@@ -257,7 +258,7 @@ class _ProbeTrackingConnection:
 class _ProbeTrackingEngine:
     def __init__(self, *, db_name: str = "travel_partner_test") -> None:
         self.db_name = db_name
-        self.versions = ["20261209_0007"]
+        self.versions = [_load_fixtures_module().EXPECTED_ALEMBIC_REVISION]
         self.executed_sql: list[str] = []
         self.disposed = False
 
