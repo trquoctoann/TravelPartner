@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import secrets
 import time
-from collections.abc import Callable
-from datetime import datetime, timedelta
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import and_, func, or_, select, update
@@ -32,13 +35,17 @@ from travel_partner.core.ports import (
 from travel_partner.platform.audit import AuditWriter, build_audit_event_for_principal
 from travel_partner.platform.idempotency import validate_persisted_response_payload
 from travel_partner.platform.metrics import WorkerMetrics
-from travel_partner.platform.models import JobRecordModel, OutboxMessageModel
+from travel_partner.platform.models import (
+    JobRecordModel,
+    JobScheduleModel,
+    OutboxMessageModel,
+)
 from travel_partner.platform.observability import (
     bind_request_context,
     log_event,
     reset_request_context,
 )
-from travel_partner.platform.uow import SqlAlchemyUnitOfWork
+from travel_partner.platform.uow import DbActorContext, SqlAlchemyUnitOfWork
 
 _MAX_ERROR_CODE_LENGTH = 64
 _MAX_ERROR_SUMMARY_LENGTH = 256
@@ -98,6 +105,168 @@ def _require_non_empty(value: str, *, field_name: str, max_length: int) -> str:
     return value
 
 
+def _require_key_segment(value: str, *, field_name: str, max_length: int = 64) -> str:
+    cleaned = _require_non_empty(value, field_name=field_name, max_length=max_length)
+    if ":" in cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError(f"{field_name} must not contain ':' or whitespace.")
+    return cleaned
+
+
+def _require_positive_generation(value: int, *, field_name: str = "schedule_generation") -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{field_name} must be a positive integer.")
+    return value
+
+
+def format_utc_iso_canonical(value: datetime) -> str:
+    """Format a timezone-aware datetime canonically in UTC ISO-8601."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("Datetime values must be timezone-aware.")
+    utc_dt = value.astimezone(UTC)
+    if utc_dt.microsecond == 0:
+        return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return utc_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def build_lifecycle_dedup_key(
+    *,
+    trip_id: UUID | str,
+    target_status: str,
+    boundary_utc: datetime,
+    schedule_generation: int,
+) -> str:
+    """Build generation-aware dedup key for trip lifecycle auto-transition intents (ADR-007)."""
+    clean_trip = _require_key_segment(str(trip_id), field_name="trip_id", max_length=64)
+    if target_status not in {"ACTIVE", "COMPLETED"}:
+        raise ValueError("target_status must be 'ACTIVE' or 'COMPLETED'.")
+    gen = _require_positive_generation(schedule_generation)
+    key = (
+        f"trip.lifecycle:{clean_trip}:{target_status}:"
+        f"{format_utc_iso_canonical(boundary_utc)}:gen{gen}"
+    )
+    return _require_non_empty(key, field_name="dedup_key", max_length=255)
+
+
+def build_notification_dedup_key(
+    *,
+    channel: str,
+    recipient_account_id: UUID | str,
+    source_entity_type: str,
+    source_entity_id: UUID | str,
+    milestone_kind: str,
+    occurrence_utc: datetime,
+    schedule_generation: int,
+) -> str:
+    """Build generation-aware dedup key for notification/reminder intents (ADR-007 §3.5)."""
+    clean_channel = _require_key_segment(channel, field_name="channel", max_length=32)
+    clean_recipient = _require_key_segment(
+        str(recipient_account_id), field_name="recipient_account_id", max_length=64
+    )
+    clean_entity_type = _require_key_segment(
+        source_entity_type, field_name="source_entity_type", max_length=32
+    )
+    clean_entity_id = _require_key_segment(
+        str(source_entity_id), field_name="source_entity_id", max_length=64
+    )
+    clean_milestone = _require_key_segment(
+        milestone_kind, field_name="milestone_kind", max_length=48
+    )
+    gen = _require_positive_generation(schedule_generation)
+    key = (
+        f"notify:{clean_channel}:{clean_recipient}:{clean_entity_type}:"
+        f"{clean_entity_id}:{clean_milestone}:"
+        f"{format_utc_iso_canonical(occurrence_utc)}:gen{gen}"
+    )
+    return _require_non_empty(key, field_name="dedup_key", max_length=255)
+
+
+def is_future_milestone(occurrence_utc: datetime, *, now: datetime) -> bool:
+    """Return True strictly when occurrence_utc > now (prevents back-firing past milestones)."""
+    if occurrence_utc.tzinfo is None or occurrence_utc.utcoffset() is None:
+        raise ValueError("occurrence_utc must be timezone-aware.")
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware.")
+    return occurrence_utc.astimezone(UTC) > now.astimezone(UTC)
+
+
+def schedule_generation_matches(
+    *,
+    authoritative_generation: int,
+    job_generation: int,
+) -> bool:
+    """Verify whether a job's schedule_generation still matches the authoritative DB generation."""
+    auth = _require_positive_generation(
+        authoritative_generation, field_name="authoritative_generation"
+    )
+    job = _require_positive_generation(job_generation, field_name="job_generation")
+    return auth == job
+
+
+@dataclass(frozen=True, slots=True)
+class AggregateCancellationResult:
+    """Counts of pending outbox and job rows atomically transitioned to CANCELLED."""
+
+    cancelled_outbox_count: int
+    cancelled_job_count: int
+
+
+async def enqueue_job_in_session(
+    session: AsyncSession,
+    *,
+    job_type: str,
+    dedup_key: str,
+    payload: Mapping[str, Any],
+    available_at: datetime,
+    now: datetime,
+    max_attempts: int = 8,
+    source_outbox_id: UUID | None = None,
+    request_id: str | None = None,
+    correlation_id: str | None = None,
+    operation_id: str | None = None,
+) -> JobRecordModel | None:
+    """Idempotently enqueue a PENDING job_records row by dedup_key within an active transaction."""
+    clean_job_type = _require_non_empty(job_type, field_name="job_type", max_length=128)
+    clean_dedup_key = _require_non_empty(dedup_key, field_name="dedup_key", max_length=255)
+    if isinstance(max_attempts, bool) or max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1.")
+    safe_payload = validate_persisted_response_payload(payload)
+    inserted = (
+        await session.execute(
+            pg_insert(JobRecordModel)
+            .values(
+                id=uuid4(),
+                job_type=clean_job_type,
+                dedup_key=clean_dedup_key,
+                source_outbox_id=source_outbox_id,
+                payload_json=safe_payload,
+                request_id=request_id,
+                correlation_id=correlation_id,
+                operation_id=operation_id,
+                status="PENDING",
+                attempt_count=0,
+                max_attempts=max_attempts,
+                available_at=available_at,
+                lease_token=None,
+                leased_by=None,
+                leased_at=None,
+                lease_expires_at=None,
+                last_error_code=None,
+                last_error_summary=None,
+                created_at=now,
+                updated_at=now,
+                completed_at=None,
+                dead_lettered_at=None,
+                cancelled_at=None,
+                resolved_at=None,
+            )
+            .on_conflict_do_nothing(index_elements=[JobRecordModel.dedup_key])
+            .returning(JobRecordModel)
+        )
+    ).scalar_one_or_none()
+    await session.flush()
+    return inserted
+
+
 class OutboxWriter:
     """Appends durable outbox intents inside the caller's domain UnitOfWork (never commits)."""
 
@@ -139,6 +308,7 @@ class OutboxWriter:
                     available_at=available_at,
                     created_at=now,
                     dispatched_at=None,
+                    cancelled_at=None,
                 )
                 .on_conflict_do_nothing(index_elements=[OutboxMessageModel.dedup_key])
                 .returning(OutboxMessageModel)
@@ -146,6 +316,66 @@ class OutboxWriter:
         ).scalar_one_or_none()
         await session.flush()
         return inserted
+
+    async def cancel_pending_for_aggregate(
+        self,
+        session: AsyncSession,
+        *,
+        aggregate_type: str,
+        aggregate_id: str,
+        dedup_prefix: str | None = None,
+    ) -> AggregateCancellationResult:
+        """Atomically cancel PENDING outbox and linked PENDING jobs inside caller's active UoW."""
+        clean_agg_type = _require_non_empty(
+            aggregate_type, field_name="aggregate_type", max_length=64
+        )
+        clean_agg_id = _require_non_empty(aggregate_id, field_name="aggregate_id", max_length=128)
+        clean_prefix = (
+            _require_non_empty(dedup_prefix, field_name="dedup_prefix", max_length=255)
+            if dedup_prefix is not None
+            else None
+        )
+        now = self._clock.now()
+
+        outbox_stmt = (
+            update(OutboxMessageModel)
+            .where(
+                OutboxMessageModel.aggregate_type == clean_agg_type,
+                OutboxMessageModel.aggregate_id == clean_agg_id,
+                OutboxMessageModel.status == "PENDING",
+            )
+            .values(status="CANCELLED", cancelled_at=now)
+            .returning(OutboxMessageModel.id)
+        )
+        if clean_prefix is not None:
+            outbox_stmt = outbox_stmt.where(
+                func.left(OutboxMessageModel.dedup_key, len(clean_prefix)) == clean_prefix
+            )
+        cancelled_outbox_ids = (await session.execute(outbox_stmt)).scalars().all()
+
+        aggregate_outbox_ids = select(OutboxMessageModel.id).where(
+            OutboxMessageModel.aggregate_type == clean_agg_type,
+            OutboxMessageModel.aggregate_id == clean_agg_id,
+        )
+        job_stmt = (
+            update(JobRecordModel)
+            .where(
+                JobRecordModel.status == "PENDING",
+                JobRecordModel.source_outbox_id.in_(aggregate_outbox_ids),
+            )
+            .values(status="CANCELLED", cancelled_at=now, updated_at=now)
+            .returning(JobRecordModel.id)
+        )
+        if clean_prefix is not None:
+            job_stmt = job_stmt.where(
+                func.left(JobRecordModel.dedup_key, len(clean_prefix)) == clean_prefix
+            )
+        cancelled_job_ids = (await session.execute(job_stmt)).scalars().all()
+        await session.flush()
+        return AggregateCancellationResult(
+            cancelled_outbox_count=len(cancelled_outbox_ids),
+            cancelled_job_count=len(cancelled_job_ids),
+        )
 
 
 async def collect_outbox_queue_snapshot(
@@ -157,9 +387,12 @@ async def collect_outbox_queue_snapshot(
     """Query bounded due PENDING outbox gauges; leaves gauges stale on DB failure."""
     now = clock.now()
     try:
-        async with session_factory() as session:
+        async with SqlAlchemyUnitOfWork(
+            session_factory,
+            actor_context=DbActorContext.system("worker_metrics"),
+        ) as uow:
             raw_rows = (
-                await session.execute(
+                await uow.session.execute(
                     select(
                         OutboxMessageModel.event_type,
                         func.count(OutboxMessageModel.id),
@@ -187,12 +420,15 @@ async def collect_job_queue_snapshot(
     clock: Clock,
     metrics: WorkerMetrics,
 ) -> None:
-    """Query bounded due PENDING job gauges (excluding future jobs); leaves gauges stale on fail."""
+    """Query bounded due and future PENDING job gauges; leaves gauges stale on fail."""
     now = clock.now()
     try:
-        async with session_factory() as session:
-            raw_rows = (
-                await session.execute(
+        async with SqlAlchemyUnitOfWork(
+            session_factory,
+            actor_context=DbActorContext.system("worker_metrics"),
+        ) as uow:
+            due_rows = (
+                await uow.session.execute(
                     select(
                         JobRecordModel.job_type,
                         func.count(JobRecordModel.id),
@@ -205,12 +441,26 @@ async def collect_job_queue_snapshot(
                     .group_by(JobRecordModel.job_type)
                 )
             ).all()
+            future_rows = (
+                await uow.session.execute(
+                    select(
+                        JobRecordModel.job_type,
+                        func.count(JobRecordModel.id),
+                    )
+                    .where(
+                        JobRecordModel.status == "PENDING",
+                        JobRecordModel.available_at > now,
+                    )
+                    .group_by(JobRecordModel.job_type)
+                )
+            ).all()
     except SQLAlchemyTimeoutError:
         metrics.record_db_pool_timeout()
         raise
 
-    snapshot_rows = [(str(row[0]), int(row[1]), row[2]) for row in raw_rows]
-    metrics.update_job_snapshot(snapshot_rows, now=now)
+    snapshot_rows = [(str(row[0]), int(row[1]), row[2]) for row in due_rows]
+    future_snapshot = [(str(row[0]), int(row[1])) for row in future_rows]
+    metrics.update_job_snapshot(snapshot_rows, now=now, future_rows=future_snapshot)
     metrics.record_stage_successful_poll(stage="runner", timestamp=now)
 
 
@@ -245,24 +495,33 @@ class OutboxDispatcher:
         self._logger = (
             logger if logger is not None else logging.getLogger("travel_partner.worker.dispatcher")
         )
+        self._actor_context = DbActorContext.system("worker_dispatcher")
         self.last_poll_at: datetime | None = None
         self.last_heartbeat_at: datetime | None = None
 
-    async def dispatch_batch(self) -> int:
-        """Claim a batch of due PENDING outbox messages and create idempotent jobs atomically."""
+    async def dispatch_batch(
+        self,
+        *,
+        dispatch_future: bool = True,
+        stop_event: asyncio.Event | None = None,
+    ) -> int:
+        """Claim a batch of PENDING outbox messages and create idempotent jobs atomically."""
+        if stop_event is not None and stop_event.is_set():
+            return 0
         now = self._clock.now()
         dispatched_count = 0
 
         try:
-            async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
+            async with SqlAlchemyUnitOfWork(
+                self._session_factory,
+                actor_context=self._actor_context,
+            ) as uow:
+                stmt = select(OutboxMessageModel).where(OutboxMessageModel.status == "PENDING")
+                if not dispatch_future:
+                    stmt = stmt.where(OutboxMessageModel.available_at <= now)
                 messages = (
                     await uow.session.scalars(
-                        select(OutboxMessageModel)
-                        .where(
-                            OutboxMessageModel.status == "PENDING",
-                            OutboxMessageModel.available_at <= now,
-                        )
-                        .order_by(
+                        stmt.order_by(
                             OutboxMessageModel.available_at.asc(),
                             OutboxMessageModel.created_at.asc(),
                         )
@@ -302,6 +561,8 @@ class OutboxDispatcher:
                             updated_at=now,
                             completed_at=None,
                             dead_lettered_at=None,
+                            cancelled_at=None,
+                            resolved_at=None,
                         )
                         .on_conflict_do_nothing(index_elements=[JobRecordModel.dedup_key])
                     )
@@ -317,7 +578,7 @@ class OutboxDispatcher:
 
         self.last_poll_at = now
         self.last_heartbeat_at = now
-        if self._metrics is not None:
+        if self._metrics is not None and not (stop_event is not None and stop_event.is_set()):
             await collect_outbox_queue_snapshot(
                 self._session_factory,
                 clock=self._clock,
@@ -334,6 +595,220 @@ class OutboxDispatcher:
                 outcome="dispatched",
             )
         return dispatched_count
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedSchedule:
+    """Fenced claim on a due periodic schedule occurrence prior to enqueue/advance commit."""
+
+    schedule_key: str
+    job_type: str
+    payload: Mapping[str, Any]
+    interval_seconds: int
+    max_attempts: int
+    scheduled_for: datetime
+    lease_token: UUID
+    lease_expires_at: datetime
+
+
+class PeriodicJobScheduler:
+    """Leader-safe SKIP LOCKED scheduler coordinating recurring job_schedules occurrences."""
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        clock: Clock,
+        worker_id: str,
+        batch_size: int = 10,
+        lease_seconds: int | float = 30,
+        default_max_attempts: int = 8,
+        metrics: WorkerMetrics | None = None,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1.")
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive.")
+        if default_max_attempts < 1:
+            raise ValueError("default_max_attempts must be at least 1.")
+        self._session_factory = session_factory
+        self._clock = clock
+        self._worker_id = worker_id
+        self._batch_size = batch_size
+        self._lease_seconds = float(lease_seconds)
+        self._default_max_attempts = default_max_attempts
+        self._metrics = metrics
+        self._logger = (
+            logger if logger is not None else logging.getLogger("travel_partner.worker.scheduler")
+        )
+        self._actor_context = DbActorContext.system("worker_scheduler")
+        self.last_poll_at: datetime | None = None
+        self.last_heartbeat_at: datetime | None = None
+
+    async def claim_due_schedules(
+        self,
+        *,
+        limit: int | None = None,
+        stop_event: asyncio.Event | None = None,
+    ) -> list[ClaimedSchedule]:
+        """Claim due enabled schedules with SKIP LOCKED leases and commit immediately."""
+        if stop_event is not None and stop_event.is_set():
+            return []
+        effective_limit = self._batch_size if limit is None else limit
+        if effective_limit < 1:
+            raise ValueError("limit must be at least 1.")
+
+        now = self._clock.now()
+        lease_expires_at = now + timedelta(seconds=self._lease_seconds)
+        claimed: list[ClaimedSchedule] = []
+
+        try:
+            async with SqlAlchemyUnitOfWork(
+                self._session_factory,
+                actor_context=self._actor_context,
+            ) as uow:
+                rows = (
+                    await uow.session.scalars(
+                        select(JobScheduleModel)
+                        .where(
+                            JobScheduleModel.enabled.is_(True),
+                            JobScheduleModel.next_run_at <= now,
+                            or_(
+                                JobScheduleModel.lease_expires_at.is_(None),
+                                JobScheduleModel.lease_expires_at <= now,
+                            ),
+                        )
+                        .order_by(
+                            JobScheduleModel.next_run_at.asc(),
+                            JobScheduleModel.schedule_key.asc(),
+                        )
+                        .limit(effective_limit)
+                        .with_for_update(skip_locked=True)
+                    )
+                ).all()
+
+                for row in rows:
+                    lease_token = uuid4()
+                    row.lease_token = lease_token
+                    row.lease_expires_at = lease_expires_at
+                    row.updated_at = now
+                    claimed.append(
+                        ClaimedSchedule(
+                            schedule_key=row.schedule_key,
+                            job_type=row.job_type,
+                            payload=dict(row.payload_json),
+                            interval_seconds=row.interval_seconds,
+                            max_attempts=row.max_attempts,
+                            scheduled_for=row.next_run_at,
+                            lease_token=lease_token,
+                            lease_expires_at=lease_expires_at,
+                        )
+                    )
+                await uow.commit()
+        except SQLAlchemyTimeoutError:
+            if self._metrics is not None:
+                self._metrics.record_db_pool_timeout()
+            raise
+
+        self.last_poll_at = now
+        self.last_heartbeat_at = now
+        if self._metrics is not None:
+            self._metrics.record_stage_successful_poll(stage="scheduler", timestamp=now)
+        return claimed
+
+    async def commit_claimed_schedule(self, claim: ClaimedSchedule) -> bool:
+        """Atomically enqueue the occurrence job and advance next_run_at, fenced by lease_token."""
+        now = self._clock.now()
+        # Advance from current wall clock so multi-day outages emit one catch-up job, not backlog.
+        next_run_at = now + timedelta(seconds=claim.interval_seconds)
+        dedup_key = _require_non_empty(
+            f"schedule:{claim.schedule_key}:{format_utc_iso_canonical(claim.scheduled_for)}",
+            field_name="dedup_key",
+            max_length=255,
+        )
+        occurrence_payload: dict[str, Any] = {
+            "schedule_key": claim.schedule_key,
+            "scheduled_for_utc": format_utc_iso_canonical(claim.scheduled_for),
+            **dict(claim.payload),
+        }
+
+        try:
+            async with SqlAlchemyUnitOfWork(
+                self._session_factory,
+                actor_context=self._actor_context,
+            ) as uow:
+                updated_key = (
+                    await uow.session.execute(
+                        update(JobScheduleModel)
+                        .where(
+                            JobScheduleModel.schedule_key == claim.schedule_key,
+                            JobScheduleModel.enabled.is_(True),
+                            JobScheduleModel.lease_token == claim.lease_token,
+                        )
+                        .values(
+                            last_run_at=now,
+                            next_run_at=next_run_at,
+                            lease_token=None,
+                            lease_expires_at=None,
+                            updated_at=now,
+                        )
+                        .returning(JobScheduleModel.schedule_key)
+                    )
+                ).scalar_one_or_none()
+                if updated_key is None:
+                    await uow.rollback()
+                    log_event(
+                        self._logger,
+                        logging.WARNING,
+                        "scheduler.stale_commit_rejected",
+                        stage="scheduler",
+                        worker_id=self._worker_id,
+                        outcome="lease_lost",
+                    )
+                    return False
+
+                await enqueue_job_in_session(
+                    uow.session,
+                    job_type=claim.job_type,
+                    dedup_key=dedup_key,
+                    payload=occurrence_payload,
+                    available_at=now,
+                    now=now,
+                    max_attempts=claim.max_attempts,
+                )
+                await uow.commit()
+        except SQLAlchemyTimeoutError:
+            if self._metrics is not None:
+                self._metrics.record_db_pool_timeout()
+            raise
+
+        self.last_heartbeat_at = now
+        if self._metrics is not None:
+            self._metrics.record_stage_heartbeat(stage="scheduler", timestamp=now)
+        log_event(
+            self._logger,
+            logging.INFO,
+            "scheduler.occurrence_enqueued",
+            stage="scheduler",
+            worker_id=self._worker_id,
+            job_type=claim.job_type,
+            outcome="enqueued",
+        )
+        return True
+
+    async def tick(self, *, stop_event: asyncio.Event | None = None) -> int:
+        """Poll and enqueue up to batch_size due schedule occurrences one slot at a time."""
+        enqueued = 0
+        for _ in range(self._batch_size):
+            if stop_event is not None and stop_event.is_set():
+                break
+            claimed = await self.claim_due_schedules(limit=1, stop_event=stop_event)
+            if not claimed:
+                break
+            if await self.commit_claimed_schedule(claimed[0]):
+                enqueued += 1
+        return enqueued
 
 
 class JobHandlerRegistry:
@@ -372,51 +847,81 @@ class JobRunner:
         clock: Clock,
         worker_id: str,
         batch_size: int = 10,
-        lease_seconds: int = 60,
+        lease_seconds: int | float = 60,
         backoff_base_seconds: float = 2.0,
         backoff_max_seconds: float = 300.0,
         handler_timeout_seconds: float | None = None,
+        enable_heartbeat: bool = True,
+        heartbeat_interval_seconds: float | None = None,
+        heartbeat_timeout_seconds: float | None = None,
         jitter_provider: Callable[[], float] | None = None,
         metrics: WorkerMetrics | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1.")
-        if lease_seconds < 1:
-            raise ValueError("lease_seconds must be at least 1.")
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive.")
         if backoff_base_seconds <= 0 or backoff_max_seconds < backoff_base_seconds:
             raise ValueError("Backoff bounds must be positive with max >= base.")
-        resolved_timeout = (
-            max(0.5, lease_seconds * 0.8)
-            if handler_timeout_seconds is None
-            else handler_timeout_seconds
-        )
+        lease_float = float(lease_seconds)
+        if handler_timeout_seconds is None:
+            resolved_timeout = (
+                max(lease_float * 5.0, 300.0) if enable_heartbeat else max(0.5, lease_float * 0.8)
+            )
+        else:
+            resolved_timeout = handler_timeout_seconds
         if resolved_timeout <= 0:
             raise ValueError("handler_timeout_seconds must be positive.")
+
+        resolved_hb_interval = (
+            max(0.05, lease_float / 3.0)
+            if heartbeat_interval_seconds is None
+            else heartbeat_interval_seconds
+        )
+        if resolved_hb_interval <= 0:
+            raise ValueError("heartbeat_interval_seconds must be positive.")
+
+        resolved_hb_timeout = (
+            max(0.05, min(resolved_hb_interval * 1.5, lease_float / 2.0))
+            if heartbeat_timeout_seconds is None
+            else heartbeat_timeout_seconds
+        )
+        if resolved_hb_timeout <= 0:
+            raise ValueError("heartbeat_timeout_seconds must be positive.")
 
         self._session_factory = session_factory
         self._registry = registry
         self._clock = clock
         self._worker_id = worker_id
         self._batch_size = batch_size
-        self._lease_seconds = lease_seconds
+        self._lease_seconds = lease_float
         self._backoff_base_seconds = backoff_base_seconds
         self._backoff_max_seconds = backoff_max_seconds
         self._handler_timeout_seconds = resolved_timeout
+        self._enable_heartbeat = enable_heartbeat
+        self._heartbeat_interval_seconds = resolved_hb_interval
+        self._heartbeat_timeout_seconds = resolved_hb_timeout
         self._jitter_provider = jitter_provider
         self._metrics = metrics
         self._logger = (
             logger if logger is not None else logging.getLogger("travel_partner.worker.runner")
         )
+        self._actor_context = DbActorContext.system("worker_runner")
         self.last_poll_at: datetime | None = None
         self.last_heartbeat_at: datetime | None = None
+        self.lease_renewals_succeeded: int = 0
+        self.lease_loss_cancellations: int = 0
 
     async def reap_expired_exhausted_leases(self) -> int:
         """Move expired LEASED jobs that already hit max_attempts directly to DEAD_LETTER."""
         now = self._clock.now()
         reaped_types: list[str] = []
         try:
-            async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
+            async with SqlAlchemyUnitOfWork(
+                self._session_factory,
+                actor_context=self._actor_context,
+            ) as uow:
                 expired_rows = (
                     await uow.session.scalars(
                         select(JobRecordModel)
@@ -483,7 +988,10 @@ class JobRunner:
         claimed: list[JobContext] = []
 
         try:
-            async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
+            async with SqlAlchemyUnitOfWork(
+                self._session_factory,
+                actor_context=self._actor_context,
+            ) as uow:
                 rows = (
                     await uow.session.scalars(
                         select(JobRecordModel)
@@ -554,16 +1062,19 @@ class JobRunner:
         *,
         job_id: UUID,
         lease_token: UUID,
-        lease_seconds: int | None = None,
+        lease_seconds: int | float | None = None,
     ) -> bool:
         """Extend an active lease only if the caller still owns the current lease_token."""
-        extension = self._lease_seconds if lease_seconds is None else lease_seconds
-        if extension < 1:
-            raise ValueError("lease_seconds must be at least 1.")
+        extension = self._lease_seconds if lease_seconds is None else float(lease_seconds)
+        if extension <= 0:
+            raise ValueError("lease_seconds must be positive.")
         now = self._clock.now()
         new_expiry = now + timedelta(seconds=extension)
 
-        async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
+        async with SqlAlchemyUnitOfWork(
+            self._session_factory,
+            actor_context=self._actor_context,
+        ) as uow:
             updated_id = (
                 await uow.session.execute(
                     update(JobRecordModel)
@@ -580,12 +1091,21 @@ class JobRunner:
                 )
             ).scalar_one_or_none()
             await uow.commit()
-        return updated_id is not None
+        if updated_id is not None:
+            self.last_heartbeat_at = now
+            self.lease_renewals_succeeded += 1
+            if self._metrics is not None:
+                self._metrics.record_stage_heartbeat(stage="runner", timestamp=now)
+            return True
+        return False
 
     async def ack_succeeded(self, *, job_id: UUID, lease_token: UUID) -> bool:
         """Finalize a job as SUCCEEDED only when lease_token still matches the active lease."""
         now = self._clock.now()
-        async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
+        async with SqlAlchemyUnitOfWork(
+            self._session_factory,
+            actor_context=self._actor_context,
+        ) as uow:
             updated_id = (
                 await uow.session.execute(
                     update(JobRecordModel)
@@ -645,7 +1165,10 @@ class JobRunner:
         clean_code = sanitize_error_code(error_code, default="HANDLER_TRANSIENT_ERROR")
         clean_summary = sanitize_error_summary(safe_summary)
 
-        async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
+        async with SqlAlchemyUnitOfWork(
+            self._session_factory,
+            actor_context=self._actor_context,
+        ) as uow:
             updated_id = (
                 await uow.session.execute(
                     update(JobRecordModel)
@@ -697,7 +1220,10 @@ class JobRunner:
         clean_code = sanitize_error_code(error_code, default="HANDLER_PERMANENT_ERROR")
         clean_summary = sanitize_error_summary(safe_summary)
 
-        async with SqlAlchemyUnitOfWork(self._session_factory) as uow:
+        async with SqlAlchemyUnitOfWork(
+            self._session_factory,
+            actor_context=self._actor_context,
+        ) as uow:
             updated_id = (
                 await uow.session.execute(
                     update(JobRecordModel)
@@ -778,11 +1304,113 @@ class JobRunner:
                 )
                 return outcome
 
-            effective_timeout = min(self._handler_timeout_seconds, remaining_lease_seconds)
+            effective_timeout = (
+                self._handler_timeout_seconds
+                if self._enable_heartbeat
+                else min(self._handler_timeout_seconds, remaining_lease_seconds)
+            )
+            lease_lost_flag = False
+            lease_lost_reason = "lease_lost"
+            handler_cancelled = False
+            handler_task: asyncio.Task[None] = asyncio.create_task(handler(ctx))
+
+            def _cancel_handler_once() -> None:
+                nonlocal handler_cancelled
+                if not handler_cancelled and not handler_task.done():
+                    handler_cancelled = True
+                    handler_task.cancel()
+
+            async def _heartbeat_loop() -> None:
+                nonlocal lease_lost_flag, lease_lost_reason
+                while not handler_task.done():
+                    await asyncio.sleep(self._heartbeat_interval_seconds)
+                    if handler_task.done():
+                        break
+                    try:
+                        still_owned = await asyncio.wait_for(
+                            self.renew_lease(job_id=ctx.job_id, lease_token=ctx.lease_token),
+                            timeout=self._heartbeat_timeout_seconds,
+                        )
+                    except TimeoutError:
+                        lease_lost_flag = True
+                        lease_lost_reason = "heartbeat_timeout"
+                        self.lease_loss_cancellations += 1
+                        _cancel_handler_once()
+                        break
+                    except Exception:
+                        lease_lost_flag = True
+                        lease_lost_reason = "heartbeat_error"
+                        self.lease_loss_cancellations += 1
+                        _cancel_handler_once()
+                        break
+                    if not still_owned:
+                        lease_lost_flag = True
+                        lease_lost_reason = "lease_superseded"
+                        self.lease_loss_cancellations += 1
+                        _cancel_handler_once()
+                        break
+
+            hb_task: asyncio.Task[None] | None = (
+                asyncio.create_task(_heartbeat_loop()) if self._enable_heartbeat else None
+            )
             try:
-                async with asyncio.timeout(effective_timeout):
-                    await handler(ctx)
+                try:
+                    async with asyncio.timeout(effective_timeout):
+                        if hb_task is not None:
+                            done, _pending = await asyncio.wait(
+                                {handler_task, hb_task},
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if hb_task in done and not handler_task.done():
+                                if not hb_task.cancelled():
+                                    _ = hb_task.exception()
+                                if not lease_lost_flag:
+                                    lease_lost_flag = True
+                                    lease_lost_reason = "heartbeat_exited"
+                                    self.lease_loss_cancellations += 1
+                                _cancel_handler_once()
+                        await handler_task
+                finally:
+                    # Cancel once and join both owned tasks before returning or mutating DB state.
+                    if hb_task is not None and not hb_task.done():
+                        hb_task.cancel()
+                    _cancel_handler_once()
+                    if hb_task is not None:
+                        if not hb_task.done():
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await hb_task
+                        elif not hb_task.cancelled():
+                            _ = hb_task.exception()
+                    if not handler_task.done():
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await handler_task
+                    elif not handler_task.cancelled():
+                        _ = handler_task.exception()
+            except asyncio.CancelledError:
+                current_task = asyncio.current_task()
+                outer_cancelled = current_task is not None and current_task.cancelling() > 0
+                if lease_lost_flag and not outer_cancelled:
+                    self._log_completion(
+                        ctx,
+                        started=started,
+                        level=logging.WARNING,
+                        event="job.lease_lost_cancelled",
+                        outcome="lease_lost",
+                        error_code=sanitize_error_code(lease_lost_reason, default="LEASE_LOST"),
+                    )
+                    return "lease_lost"
+                raise
             except PermanentJobError as exc:
+                if lease_lost_flag:
+                    self._log_completion(
+                        ctx,
+                        started=started,
+                        level=logging.WARNING,
+                        event="job.lease_lost_cancelled",
+                        outcome="lease_lost",
+                        error_code=sanitize_error_code(lease_lost_reason, default="LEASE_LOST"),
+                    )
+                    return "lease_lost"
                 applied = await self.move_to_dead_letter(
                     job_id=ctx.job_id,
                     lease_token=ctx.lease_token,
@@ -801,6 +1429,16 @@ class JobRunner:
                 )
                 return outcome
             except RetryableJobError as exc:
+                if lease_lost_flag:
+                    self._log_completion(
+                        ctx,
+                        started=started,
+                        level=logging.WARNING,
+                        event="job.lease_lost_cancelled",
+                        outcome="lease_lost",
+                        error_code=sanitize_error_code(lease_lost_reason, default="LEASE_LOST"),
+                    )
+                    return "lease_lost"
                 return await self._handle_retryable_failure(
                     ctx,
                     started=started,
@@ -809,6 +1447,16 @@ class JobRunner:
                     exception_type=type(exc).__name__,
                 )
             except TimeoutError:
+                if lease_lost_flag:
+                    self._log_completion(
+                        ctx,
+                        started=started,
+                        level=logging.WARNING,
+                        event="job.lease_lost_cancelled",
+                        outcome="lease_lost",
+                        error_code=sanitize_error_code(lease_lost_reason, default="LEASE_LOST"),
+                    )
+                    return "lease_lost"
                 return await self._handle_retryable_failure(
                     ctx,
                     started=started,
@@ -817,6 +1465,16 @@ class JobRunner:
                     exception_type="TimeoutError",
                 )
             except Exception as exc:
+                if lease_lost_flag:
+                    self._log_completion(
+                        ctx,
+                        started=started,
+                        level=logging.WARNING,
+                        event="job.lease_lost_cancelled",
+                        outcome="lease_lost",
+                        error_code=sanitize_error_code(lease_lost_reason, default="LEASE_LOST"),
+                    )
+                    return "lease_lost"
                 # Never persist raw exception messages that may contain credentials or PII.
                 return await self._handle_retryable_failure(
                     ctx,
@@ -825,6 +1483,17 @@ class JobRunner:
                     safe_summary=f"Handler raised {type(exc).__name__}.",
                     exception_type=type(exc).__name__,
                 )
+
+            if lease_lost_flag:
+                self._log_completion(
+                    ctx,
+                    started=started,
+                    level=logging.WARNING,
+                    event="job.lease_lost_cancelled",
+                    outcome="lease_lost",
+                    error_code=sanitize_error_code(lease_lost_reason, default="LEASE_LOST"),
+                )
+                return "lease_lost"
 
             applied = await self.ack_succeeded(job_id=ctx.job_id, lease_token=ctx.lease_token)
             outcome = "succeeded" if applied else "lease_lost"
@@ -923,16 +1592,26 @@ class JobRunner:
             exception_type=exception_type,
         )
 
-    async def run_batch(self) -> list[str]:
-        """Claim and execute up to batch_size jobs one slot at a time so leases never idle."""
+    async def run_batch(
+        self,
+        *,
+        max_slots: int | None = None,
+        stop_event: asyncio.Event | None = None,
+    ) -> list[str]:
+        """Claim and execute up to max_slots jobs one slot at a time, honoring stop_event."""
+        slots = self._batch_size if max_slots is None else max_slots
+        if slots < 1:
+            raise ValueError("max_slots must be at least 1.")
         outcomes: list[str] = []
-        for _ in range(self._batch_size):
+        for _ in range(slots):
+            if stop_event is not None and stop_event.is_set():
+                break
             # Claim only when an execution slot is free so later jobs do not age out in memory.
             claimed = await self.claim_batch(limit=1)
             if not claimed:
                 break
             outcomes.append(await self.execute_claimed_job(claimed[0]))
-        if self._metrics is not None:
+        if self._metrics is not None and not (stop_event is not None and stop_event.is_set()):
             await collect_job_queue_snapshot(
                 self._session_factory,
                 clock=self._clock,
@@ -967,7 +1646,10 @@ async def replay_dead_letter_job(
     )
 
     now = clock.now()
-    async with SqlAlchemyUnitOfWork(session_factory) as uow:
+    async with SqlAlchemyUnitOfWork(
+        session_factory,
+        actor_context=DbActorContext.system("worker_dlq"),
+    ) as uow:
         job = (
             await uow.session.scalars(
                 select(JobRecordModel).where(JobRecordModel.id == job_id).with_for_update()
@@ -992,6 +1674,8 @@ async def replay_dead_letter_job(
             job.max_attempts = max(job.max_attempts, job.attempt_count + 1)
         job.available_at = now
         job.dead_lettered_at = None
+        job.cancelled_at = None
+        job.resolved_at = None
         job.last_error_code = None
         job.last_error_summary = None
         job.updated_at = now

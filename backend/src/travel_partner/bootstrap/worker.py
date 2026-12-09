@@ -20,7 +20,12 @@ from travel_partner.platform.observability import (
     configure_logging,
     log_event,
 )
-from travel_partner.platform.outbox import JobHandlerRegistry, JobRunner, OutboxDispatcher
+from travel_partner.platform.outbox import (
+    JobHandlerRegistry,
+    JobRunner,
+    OutboxDispatcher,
+    PeriodicJobScheduler,
+)
 from travel_partner.platform.worker_db import validate_worker_database_role
 
 
@@ -40,6 +45,7 @@ class WorkerResources:
     metrics: WorkerMetrics
     db_engine: AsyncEngine
     session_factory: async_sessionmaker[AsyncSession]
+    scheduler: PeriodicJobScheduler
     dispatcher: OutboxDispatcher
     runner: JobRunner
     metrics_server: WorkerMetricsServer | None = None
@@ -59,6 +65,10 @@ class WorkerRuntime:
         metrics_server_port_override: int | None = None,
         worker_id: str | None = None,
         handler_timeout_seconds: float | None = None,
+        enable_heartbeat: bool = True,
+        heartbeat_interval_seconds: float | None = None,
+        heartbeat_timeout_seconds: float | None = None,
+        scheduler_lease_seconds: int | float = 30,
     ) -> None:
         self._settings = settings
         self._clock = clock if clock is not None else SystemUtcClock()
@@ -67,6 +77,10 @@ class WorkerRuntime:
         self._metrics_server_port_override = metrics_server_port_override
         self._worker_id = worker_id if worker_id is not None else default_worker_id()
         self._handler_timeout_seconds = handler_timeout_seconds
+        self._enable_heartbeat = enable_heartbeat
+        self._heartbeat_interval_seconds = heartbeat_interval_seconds
+        self._heartbeat_timeout_seconds = heartbeat_timeout_seconds
+        self._scheduler_lease_seconds = scheduler_lease_seconds
         self._logger = configure_logging(
             level=settings.log_level.value,
             environment=settings.environment.value,
@@ -116,6 +130,15 @@ class WorkerRuntime:
             await db_engine.dispose()
             raise
         session_factory = create_session_factory(db_engine)
+        scheduler = PeriodicJobScheduler(
+            session_factory,
+            clock=self._clock,
+            worker_id=self._worker_id,
+            batch_size=self._settings.worker_batch_size,
+            lease_seconds=self._scheduler_lease_seconds,
+            default_max_attempts=self._settings.worker_max_attempts,
+            metrics=self._metrics,
+        )
         dispatcher = OutboxDispatcher(
             session_factory,
             clock=self._clock,
@@ -134,6 +157,9 @@ class WorkerRuntime:
             backoff_base_seconds=self._settings.worker_backoff_base_seconds,
             backoff_max_seconds=self._settings.worker_backoff_max_seconds,
             handler_timeout_seconds=self._handler_timeout_seconds,
+            enable_heartbeat=self._enable_heartbeat,
+            heartbeat_interval_seconds=self._heartbeat_interval_seconds,
+            heartbeat_timeout_seconds=self._heartbeat_timeout_seconds,
             metrics=self._metrics,
         )
 
@@ -164,6 +190,7 @@ class WorkerRuntime:
             metrics=self._metrics,
             db_engine=db_engine,
             session_factory=session_factory,
+            scheduler=scheduler,
             dispatcher=dispatcher,
             runner=runner,
             metrics_server=metrics_server,
@@ -197,56 +224,86 @@ class WorkerRuntime:
                     if self._settings.log_file_path is not None:
                         close_log_file_handlers(self._settings.log_file_path)
 
-    async def run_cycle(self) -> tuple[int, list[str]]:
-        """Execute one dispatcher batch followed by one runner batch inside an active lifespan."""
+    async def run_cycle(
+        self,
+        *,
+        stop_event: asyncio.Event | None = None,
+    ) -> tuple[int, list[str]]:
+        """Execute one scheduler tick, dispatcher batch, and runner batch in active lifespan."""
         resources = self._resources
         if resources is None:
             raise RuntimeError(
                 "WorkerRuntime is not active; enter it with 'async with lifespan()'."
             )
-        dispatched = await resources.dispatcher.dispatch_batch()
-        outcomes = await resources.runner.run_batch()
+        if stop_event is not None and stop_event.is_set():
+            return 0, []
+        await resources.scheduler.tick(stop_event=stop_event)
+        dispatched = await resources.dispatcher.dispatch_batch(stop_event=stop_event)
+        outcomes = await resources.runner.run_batch(stop_event=stop_event)
         return dispatched, outcomes
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
-        """Continuously poll outbox and job queues with isolated stage error handling."""
+        """Continuously poll scheduler, outbox, and job queues with graceful drain on stop."""
         stop = stop_event if stop_event is not None else asyncio.Event()
         async with self.lifespan() as resources:
             while not stop.is_set():
+                scheduled = 0
                 dispatched = 0
                 outcomes: list[str] = []
-                try:
-                    dispatched = await resources.dispatcher.dispatch_batch()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    log_event(
-                        self._logger,
-                        logging.ERROR,
-                        "worker.poll_failed",
-                        stage="dispatcher",
-                        worker_id=self._worker_id,
-                        outcome="error",
-                        exception_type=type(exc).__name__,
-                    )
 
-                try:
-                    outcomes = await resources.runner.run_batch()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    log_event(
-                        self._logger,
-                        logging.ERROR,
-                        "worker.poll_failed",
-                        stage="runner",
-                        worker_id=self._worker_id,
-                        outcome="error",
-                        exception_type=type(exc).__name__,
-                    )
+                if not stop.is_set():
+                    try:
+                        scheduled = await resources.scheduler.tick(stop_event=stop)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log_event(
+                            self._logger,
+                            logging.ERROR,
+                            "worker.poll_failed",
+                            stage="scheduler",
+                            worker_id=self._worker_id,
+                            outcome="error",
+                            exception_type=type(exc).__name__,
+                        )
 
-                # Immediately poll again when full work was found; otherwise wait for poll interval.
-                if dispatched == 0 and not outcomes:
+                if not stop.is_set():
+                    try:
+                        dispatched = await resources.dispatcher.dispatch_batch(stop_event=stop)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log_event(
+                            self._logger,
+                            logging.ERROR,
+                            "worker.poll_failed",
+                            stage="dispatcher",
+                            worker_id=self._worker_id,
+                            outcome="error",
+                            exception_type=type(exc).__name__,
+                        )
+
+                if not stop.is_set():
+                    try:
+                        outcomes = await resources.runner.run_batch(stop_event=stop)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log_event(
+                            self._logger,
+                            logging.ERROR,
+                            "worker.poll_failed",
+                            stage="runner",
+                            worker_id=self._worker_id,
+                            outcome="error",
+                            exception_type=type(exc).__name__,
+                        )
+
+                if stop.is_set():
+                    break
+
+                # Immediately poll again when work was found; otherwise wait for poll interval.
+                if scheduled == 0 and dispatched == 0 and not outcomes:
                     try:
                         await asyncio.wait_for(
                             stop.wait(),
@@ -265,6 +322,10 @@ def create_worker_runtime(
     metrics_server_port_override: int | None = None,
     worker_id: str | None = None,
     handler_timeout_seconds: float | None = None,
+    enable_heartbeat: bool = True,
+    heartbeat_interval_seconds: float | None = None,
+    heartbeat_timeout_seconds: float | None = None,
+    scheduler_lease_seconds: int | float = 30,
 ) -> WorkerRuntime:
     """Build WorkerRuntime without opening database connections or running I/O on construction."""
     resolved = settings if settings is not None else load_worker_settings()
@@ -276,4 +337,8 @@ def create_worker_runtime(
         metrics_server_port_override=metrics_server_port_override,
         worker_id=worker_id,
         handler_timeout_seconds=handler_timeout_seconds,
+        enable_heartbeat=enable_heartbeat,
+        heartbeat_interval_seconds=heartbeat_interval_seconds,
+        heartbeat_timeout_seconds=heartbeat_timeout_seconds,
+        scheduler_lease_seconds=scheduler_lease_seconds,
     )

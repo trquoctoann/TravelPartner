@@ -94,7 +94,7 @@ _ALLOWED_PROVIDER_OUTCOMES: frozenset[str] = frozenset(
         "other",
     }
 )
-_ALLOWED_WORKER_STAGES: frozenset[str] = frozenset({"dispatcher", "runner"})
+_ALLOWED_WORKER_STAGES: frozenset[str] = frozenset({"dispatcher", "runner", "scheduler"})
 _ALLOWED_WORKER_OUTCOMES: frozenset[str] = frozenset(
     {"success", "retry", "dead_letter", "lease_lost", "other"}
 )
@@ -426,6 +426,12 @@ class WorkerMetrics:
             labelnames=("job_type",),
             registry=self._registry,
         )
+        self.job_scheduled_future = Gauge(
+            "job_scheduled_future",
+            "Count of future-scheduled PENDING executable jobs (available_at > now).",
+            labelnames=("job_type",),
+            registry=self._registry,
+        )
         self.worker_jobs_total = Counter(
             "worker_jobs_total",
             "Total worker job attempts partitioned by job_type and bounded outcome.",
@@ -569,10 +575,12 @@ class WorkerMetrics:
         rows: Iterable[tuple[str, int, datetime | None]],
         *,
         now: datetime,
+        future_rows: Iterable[tuple[str, int]] | None = None,
     ) -> None:
-        """Apply a successful due-job DB snapshot; never call this when polling failed."""
+        """Apply a successful job DB snapshot; never call this when polling failed."""
         counts: dict[str, int] = {}
         max_ages: dict[str, float] = {}
+        future_counts: dict[str, int] = {}
         for job_type, raw_count, oldest_at in rows:
             label = self.normalize_job_type(job_type)
             counts[label] = counts.get(label, 0) + max(0, int(raw_count))
@@ -583,10 +591,18 @@ class WorkerMetrics:
             )
             max_ages[label] = max(max_ages.get(label, 0.0), age)
 
+        if future_rows is not None:
+            for job_type, raw_count in future_rows:
+                label = self.normalize_job_type(job_type)
+                future_counts[label] = future_counts.get(label, 0) + max(0, int(raw_count))
+
         self._seen_job_types.update(counts.keys())
+        self._seen_job_types.update(future_counts.keys())
         for label in self._seen_job_types:
             self.job_pending.labels(job_type=label).set(counts.get(label, 0))
             self.job_oldest_due_age_seconds.labels(job_type=label).set(max_ages.get(label, 0.0))
+            if future_rows is not None:
+                self.job_scheduled_future.labels(job_type=label).set(future_counts.get(label, 0))
 
     def refresh_db_pool_snapshot(self, engine: Any | None) -> None:
         if engine is None:
