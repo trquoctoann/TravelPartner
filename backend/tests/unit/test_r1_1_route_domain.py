@@ -69,12 +69,14 @@ from travel_partner.modules.itinerary.domain import (
     TripPlan,
     apply_structure_change,
     assert_plan_invariants,
+    build_boundary_transits,
     finalize_candidate_route,
     preview_refinalize_candidate_route,
     preview_structure_change,
     return_plan_to_exploring,
     start_planning_from_known_route,
 )
+from travel_partner.modules.itinerary.domain.structure import _rebuild_plan_transits
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONFORMANCE_PATH = REPO_ROOT / "contracts" / "conformance" / "route-time-conformance-v1.json"
@@ -1723,3 +1725,1218 @@ def test_remove_leg_and_day_trip_emit_needs_review_entries_for_standalone_hard_b
         original_target_id="dt-kobe",
     )
     assert_plan_invariants(after_rm_leg)
+
+
+def _complete_tokyo_kyoto_tokyo_route() -> CandidateRoute:
+    s1 = CandidateMainStop("tyo-1", "TYO", "JP", "Asia/Tokyo", nights=3, estimated_minor=150000)
+    s2 = CandidateMainStop("kyo-1", "KYO", "JP", "Asia/Tokyo", nights=2, estimated_minor=100000)
+    s3 = CandidateMainStop("tyo-2", "TYO", "JP", "Asia/Tokyo", nights=2, estimated_minor=100000)
+    t1 = CandidateTransit(
+        "t-tyo-kyo",
+        "tyo-1",
+        "kyo-1",
+        status="SPECIFIED",
+        estimated_minor=14000,
+        estimated_duration_minutes=135,
+    )
+    t2 = CandidateTransit(
+        "t-kyo-tyo",
+        "kyo-1",
+        "tyo-2",
+        status="SPECIFIED",
+        estimated_minor=14000,
+        estimated_duration_minutes=135,
+    )
+    day_contexts = (
+        (1, "tyo-1"),
+        (2, "tyo-1"),
+        (3, "tyo-1"),
+        (4, "kyo-1"),
+        (5, "kyo-1"),
+        (6, "tyo-2"),
+        (7, "tyo-2"),
+        (8, "tyo-2"),
+    )
+    return CandidateRoute(
+        route_id="cr-jp-loop",
+        route_revision=1,
+        total_days=8,
+        expected_travelers=2,
+        main_stops=(s1, s2, s3),
+        transits=(t1, t2),
+        day_trips=(CandidateDayTrip("dt-nikko", "tyo-1", "NIKKO", "JP", estimated_minor=6000),),
+        day_budget_contexts=day_contexts,
+        start_boundary=BoundaryPoint("SGN", "VN", "Asia/Ho_Chi_Minh"),
+        end_boundary=BoundaryPoint("SGN", "VN", "Asia/Ho_Chi_Minh"),
+    )
+
+
+def test_active_state_lock_and_hard_booking_immutability_in_proposals_and_swap() -> None:
+    active_plan = TripPlan(
+        plan_id="plan-active",
+        plan_revision=1,
+        plan_revision_id="plan-active-rev-1",
+        trip_state="ACTIVE",
+        total_days=6,
+        expected_travelers=2,
+        legs=(
+            TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", 1, 3, nights=2, started=True),
+            TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", 3, 6, nights=3, started=False),
+        ),
+        inter_leg_transits=(InterLegTransit("ilt-tk", "leg-tyo", "leg-kyo", started=False),),
+        schedule_items=(
+            ScheduleItemRecord(
+                "it-flex", "leg-kyo", None, "Philosopher Path", 4, 540, 660, "FLEXIBLE"
+            ),
+            ScheduleItemRecord("it-pin", "leg-kyo", None, "Tea Ceremony", 4, 720, 840, "PINNED"),
+            ScheduleItemRecord(
+                "it-hb",
+                "leg-kyo",
+                None,
+                "Kaiseki Dinner",
+                5,
+                1080,
+                1200,
+                "HARD_BOOKING",
+                booking_id="bk-kaiseki",
+                participants=("owner",),
+            ),
+            ScheduleItemRecord(
+                "it-sub",
+                "leg-kyo",
+                None,
+                "Subgroup Bar",
+                5,
+                1080,
+                1200,
+                "FLEXIBLE",
+                participants=("companion",),
+            ),
+        ),
+    )
+
+    # AC-04.12 / AC-ST08: Cannot insert before started leg Tokyo; can insert after future leg Kyoto.
+    osa = TripLeg("leg-osa", "OSA", "JP", "Asia/Tokyo", 6, 7, nights=1)
+    prev_before = preview_structure_change(
+        active_plan, InsertTripLegCommand(osa, insert_index=0, added_days=1), now_utc=NOW
+    )
+    assert "ACTIVE_PAST_OR_STARTED_LEG_LOCKED" in prev_before.blocking_reasons
+
+    prev_after = preview_structure_change(
+        active_plan, InsertTripLegCommand(osa, insert_index=2, added_days=1), now_utc=NOW
+    )
+    assert prev_after.can_proceed_with_decisions
+
+    # BR-ST10: Once incoming transit to Kyoto starts, Kyoto is also locked.
+    in_flight = replace(
+        active_plan,
+        inter_leg_transits=(replace(active_plan.inter_leg_transits[0], started=True),),
+    )
+    prev_inflight = preview_structure_change(
+        in_flight, RemoveTripLegCommand("leg-kyo"), now_utc=NOW
+    )
+    assert "ACTIVE_PAST_OR_STARTED_LEG_LOCKED" in prev_inflight.blocking_reasons
+
+    # Optimizer proposal attempting to move HardBooking is blocked (BR-04.3).
+    bad_hb_prop = ApplyScheduleProposalCommand((ScheduleSlotProposal("it-hb", 4, 600, 720),))
+    prev_bad_hb = preview_structure_change(active_plan, bad_hb_prop, now_utc=NOW)
+    assert "HARD_BOOKING_IMMUTABLE:it-hb" in prev_bad_hb.blocking_reasons
+    with pytest.raises(HardBookingProtectionError):
+        apply_structure_change(active_plan, bad_hb_prop, prev_bad_hb, now_utc=NOW)
+
+    # Proposal colliding with HardBooking flags Red Conflict and requires confirmation.
+    collide_prop = ApplyScheduleProposalCommand((ScheduleSlotProposal("it-flex", 5, 1100, 1180),))
+    prev_col = preview_structure_change(active_plan, collide_prop, now_utc=NOW)
+    assert prev_col.red_conflict_item_ids == ("it-flex",)
+    with pytest.raises(HardBookingProtectionError):
+        apply_structure_change(active_plan, collide_prop, prev_col, now_utc=NOW)
+
+    applied_col = apply_structure_change(
+        active_plan,
+        collide_prop,
+        prev_col,
+        decisions=StructureChangeDecisions(confirm_apply_with_red_conflicts=True),
+        now_utc=NOW,
+    )
+    hb_after = next(it for it in applied_col.schedule_items if it.item_id == "it-hb")
+    flex_after = next(it for it in applied_col.schedule_items if it.item_id == "it-flex")
+    assert (hb_after.day_index, hb_after.start_minute, hb_after.end_minute) == (5, 1080, 1200)
+    assert flex_after.status == "NEEDS_REVIEW"
+
+    # FullDaySwap swaps FLEXIBLE + PINNED after confirmation while keeping HardBooking on Day 5.
+    swap_cmd = FullDaySwapCommand("leg-kyo", day_a=4, day_b=5)
+    swap_prev = preview_structure_change(active_plan, swap_cmd, now_utc=NOW)
+    assert swap_prev.preserved_hard_booking_ids_on_original_slot == ("it-hb",)
+    assert swap_prev.red_conflict_item_ids == ()
+    with pytest.raises(DecisionRequiredError):
+        apply_structure_change(active_plan, swap_cmd, swap_prev, now_utc=NOW)
+
+    swapped = apply_structure_change(
+        active_plan,
+        swap_cmd,
+        swap_prev,
+        decisions=StructureChangeDecisions(confirm_pinned_swap=True),
+        now_utc=NOW,
+    )
+    by_id = {it.item_id: it for it in swapped.schedule_items}
+    assert by_id["it-flex"].day_index == 5
+    assert by_id["it-pin"].day_index == 5
+    assert by_id["it-hb"].day_index == 5
+
+
+def test_reorder_legs_recalculates_chronology_and_flags_hard_booking_drift() -> None:
+    plan = TripPlan(
+        plan_id="plan-reorder",
+        plan_revision=1,
+        plan_revision_id="plan-reorder-rev-1",
+        trip_state="PLANNING",
+        total_days=6,
+        expected_travelers=1,
+        legs=(
+            TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", start_day=1, end_day=3, nights=2),
+            TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", start_day=3, end_day=6, nights=3),
+        ),
+        inter_leg_transits=(InterLegTransit("ilt-tk", "leg-tyo", "leg-kyo", departure_day=3),),
+        bookings=(
+            BookingRecord(
+                "hb-tyo-d1", "Tokyo Day 1 Hotel", True, "LEG", "leg-tyo", scheduled_day=1
+            ),
+        ),
+        schedule_items=(
+            ScheduleItemRecord("it-tyo-flex", "leg-tyo", None, "Shibuya", 2, 600, 720, "FLEXIBLE"),
+            ScheduleItemRecord(
+                "it-kyo-flex", "leg-kyo", None, "Arashiyama", 4, 600, 720, "FLEXIBLE"
+            ),
+            ScheduleItemRecord(
+                "it-tyo-hb",
+                "leg-tyo",
+                None,
+                "TeamLab Ticket",
+                1,
+                900,
+                1020,
+                "HARD_BOOKING",
+                booking_id="hb-tyo-d1",
+            ),
+        ),
+    )
+    cmd = MoveTripLegCommand(("leg-kyo", "leg-tyo"))
+    prev = preview_structure_change(plan, cmd, now_utc=NOW)
+    assert prev.can_proceed_with_decisions
+    assert "hb-tyo-d1" in prev.affected_hard_booking_ids
+
+    with pytest.raises(HardBookingProtectionError) as reattach_exc:
+        apply_structure_change(
+            plan,
+            cmd,
+            prev,
+            decisions=StructureChangeDecisions(
+                hard_booking_actions=(("hb-tyo-d1", "REATTACH_IF_VALID"),),
+            ),
+            now_utc=NOW,
+        )
+    assert reattach_exc.value.code == "HARD_BOOKING_REATTACH_INVALID"
+
+    reordered = apply_structure_change(
+        plan,
+        cmd,
+        prev,
+        decisions=StructureChangeDecisions(
+            hard_booking_actions=(("hb-tyo-d1", "KEEP_IN_NEEDS_REVIEW"),),
+        ),
+        now_utc=NOW,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day) for leg in reordered.legs] == [
+        ("leg-kyo", 1, 4),
+        ("leg-tyo", 4, 6),
+    ]
+    assert reordered.inter_leg_transits[0].departure_day == 4
+    items_by_id = {it.item_id: it for it in reordered.schedule_items}
+    assert items_by_id["it-kyo-flex"].day_index == 2
+    assert items_by_id["it-tyo-flex"].day_index == 5
+    assert items_by_id["it-tyo-hb"].day_index == 1
+    assert items_by_id["it-tyo-hb"].status == "NEEDS_REVIEW"
+    assert any(nr.source_id == "it-tyo-hb" for nr in reordered.needs_review)
+
+    backwards = replace(
+        plan,
+        legs=(
+            TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", start_day=3, end_day=6, nights=3),
+            TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", start_day=1, end_day=3, nights=2),
+        ),
+        inter_leg_transits=(InterLegTransit("ilt-kt", "leg-kyo", "leg-tyo", departure_day=6),),
+    )
+    with pytest.raises(RouteInvariantError) as chrono_exc:
+        assert_plan_invariants(backwards)
+    assert chrono_exc.value.code == "NON_MONOTONIC_LEG_TIMELINE"
+
+
+def test_transit_reuse_rejects_incompatible_destinations_and_duplicate_targets() -> None:
+    opt_ab = _make_option("opt-ab", "TYO", "OSA", 14000)
+    opt_bc = _make_option("opt-bc", "OSA", "KYO", 600)
+    plan_abc = TripPlan(
+        plan_id="plan-abc",
+        plan_revision=1,
+        plan_revision_id="plan-abc-rev-1",
+        trip_state="PLANNING",
+        total_days=6,
+        expected_travelers=1,
+        legs=(
+            TripLeg("leg-a", "TYO", "JP", "Asia/Tokyo", 1, 2, nights=1),
+            TripLeg("leg-b", "OSA", "JP", "Asia/Tokyo", 2, 4, nights=2),
+            TripLeg("leg-c", "KYO", "JP", "Asia/Tokyo", 4, 6, nights=2),
+        ),
+        inter_leg_transits=(
+            InterLegTransit(
+                "ilt-ab",
+                "leg-a",
+                "leg-b",
+                status="SPECIFIED",
+                options=(opt_ab,),
+                selected_option_id="opt-ab",
+                estimated_minor=14000,
+            ),
+            InterLegTransit(
+                "ilt-bc",
+                "leg-b",
+                "leg-c",
+                status="SPECIFIED",
+                options=(opt_bc,),
+                selected_option_id="opt-bc",
+                estimated_minor=600,
+            ),
+        ),
+    )
+    rem_b = RemoveTripLegCommand("leg-b")
+    prev = preview_structure_change(plan_abc, rem_b, now_utc=NOW)
+    assert prev.broken_transits_with_data_ids == ("ilt-ab", "ilt-bc")
+    assert prev.reusable_broken_transit_ids == ()
+
+    with pytest.raises(RouteInvariantError) as incompat_exc:
+        apply_structure_change(
+            plan_abc,
+            rem_b,
+            prev,
+            decisions=StructureChangeDecisions(
+                transit_data_actions=(("ilt-ab", "REUSE"), ("ilt-bc", "REUSE")),
+            ),
+            now_utc=NOW,
+        )
+    assert incompat_exc.value.code == "INCOMPATIBLE_TRANSIT_REUSE"
+
+    reviewed = apply_structure_change(
+        plan_abc,
+        rem_b,
+        prev,
+        decisions=StructureChangeDecisions(
+            transit_data_actions=(
+                ("ilt-ab", "KEEP_IN_NEEDS_REVIEW"),
+                ("ilt-bc", "KEEP_IN_NEEDS_REVIEW"),
+            ),
+        ),
+        now_utc=NOW,
+    )
+    assert {"ilt-ab", "ilt-bc"}.issubset({nr.source_id for nr in reviewed.needs_review})
+    assert reviewed.inter_leg_transits[0].status == "UNSPECIFIED"
+
+    opt_tk = _make_option("opt-tk", "TYO", "KYO", 14000)
+    old_legs_dup = (
+        TripLeg("a1", "TYO", "JP", "Asia/Tokyo", 1, 2, 1),
+        TripLeg("b1", "KYO", "JP", "Asia/Tokyo", 2, 3, 1),
+        TripLeg("a2", "TYO", "JP", "Asia/Tokyo", 3, 4, 1),
+        TripLeg("b2", "KYO", "JP", "Asia/Tokyo", 4, 5, 1),
+    )
+    new_legs_dup = (
+        TripLeg("a3", "TYO", "JP", "Asia/Tokyo", 1, 3, 2),
+        TripLeg("b3", "KYO", "JP", "Asia/Tokyo", 3, 5, 2),
+    )
+    dup_old_transits = (
+        InterLegTransit("t1", "a1", "b1", status="SPECIFIED", options=(opt_tk,)),
+        InterLegTransit("t2", "b1", "a2", status="UNSPECIFIED"),
+        InterLegTransit("t3", "a2", "b2", status="SPECIFIED", options=(opt_tk,)),
+    )
+    with pytest.raises(RouteInvariantError) as dup_exc:
+        _rebuild_plan_transits(
+            new_legs_dup,
+            old_legs_dup,
+            dup_old_transits,
+            decisions=StructureChangeDecisions(
+                transit_data_actions=(("t1", "REUSE"), ("t3", "REUSE")),
+            ),
+            review_entries=[],
+        )
+    assert dup_exc.value.code == "DUPLICATE_TRANSIT_REUSE_TARGET"
+
+
+def test_same_city_merge_surfaces_and_handles_merged_away_leg_bookings() -> None:
+    base_plan = finalize_candidate_route(_complete_tokyo_kyoto_tokyo_route(), plan_id="plan-merge")
+    hb_last_tokyo = BookingRecord(
+        "hb-tyo-2-hotel", "Ginza Hotel Final Stay", True, "LEG", "leg-tyo-2", scheduled_day=6
+    )
+    hb_end_flight = BookingRecord(
+        "hb-end-flight", "Return Flight TYO->SGN", True, "BOUNDARY_TRANSIT", "bt-end-leg-tyo-2", 8
+    )
+    plan = replace(base_plan, bookings=(hb_last_tokyo, hb_end_flight))
+
+    rem_cmd = RemoveTripLegCommand("leg-kyo-1")
+    prev = preview_structure_change(plan, rem_cmd, now_utc=NOW)
+    assert prev.adjacent_merge_pairs == (("leg-tyo-1", "leg-tyo-2"),)
+    assert prev.resulting_leg_count == 1
+    assert set(prev.affected_hard_booking_ids) == {"hb-tyo-2-hotel", "hb-end-flight"}
+
+    reattached = apply_structure_change(
+        plan,
+        rem_cmd,
+        prev,
+        decisions=StructureChangeDecisions(
+            confirm_adjacent_city_merge=True,
+            transit_data_actions=(
+                ("ilt-t-tyo-kyo", "KEEP_IN_NEEDS_REVIEW"),
+                ("ilt-t-kyo-tyo", "KEEP_IN_NEEDS_REVIEW"),
+            ),
+            hard_booking_actions=(
+                ("hb-tyo-2-hotel", "REATTACH_IF_VALID"),
+                ("hb-end-flight", "KEEP_IN_NEEDS_REVIEW"),
+            ),
+        ),
+        now_utc=NOW,
+    )
+    hotel_after = next(b for b in reattached.bookings if b.booking_id == "hb-tyo-2-hotel")
+    assert hotel_after.status == "ACTIVE"
+    assert hotel_after.target_id == "leg-tyo-1"
+
+    move_merge = MoveTripLegCommand(("leg-tyo-1", "leg-tyo-2", "leg-kyo-1"))
+    move_prev = preview_structure_change(plan, move_merge, now_utc=NOW)
+    assert move_prev.adjacent_merge_pairs == (("leg-tyo-1", "leg-tyo-2"),)
+    assert "hb-tyo-2-hotel" in move_prev.affected_hard_booking_ids
+    moved_merged = apply_structure_change(
+        plan,
+        move_merge,
+        move_prev,
+        decisions=StructureChangeDecisions(
+            confirm_adjacent_city_merge=True,
+            transit_data_actions=(
+                ("ilt-t-tyo-kyo", "KEEP_IN_NEEDS_REVIEW"),
+                ("ilt-t-kyo-tyo", "KEEP_IN_NEEDS_REVIEW"),
+            ),
+            hard_booking_actions=(
+                ("hb-tyo-2-hotel", "KEEP_IN_NEEDS_REVIEW"),
+                ("hb-end-flight", "KEEP_IN_NEEDS_REVIEW"),
+            ),
+        ),
+        now_utc=NOW,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day) for leg in moved_merged.legs] == [
+        ("leg-tyo-1", 1, 6),
+        ("leg-kyo-1", 6, 8),
+    ]
+    assert (
+        next(b for b in moved_merged.bookings if b.booking_id == "hb-tyo-2-hotel").status
+        == "NEEDS_REVIEW"
+    )
+
+
+def test_unrelated_edits_preserve_booked_transit_departure_day() -> None:
+    plan = TripPlan(
+        plan_id="plan-dep-preserve",
+        plan_revision=1,
+        plan_revision_id="plan-dep-preserve-rev-1",
+        trip_state="PLANNING",
+        total_days=5,
+        expected_travelers=2,
+        legs=(
+            TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", start_day=1, end_day=3, nights=2),
+            TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", start_day=3, end_day=5, nights=2),
+        ),
+        inter_leg_transits=(
+            InterLegTransit(
+                "ilt-tk",
+                "leg-tyo",
+                "leg-kyo",
+                status="SPECIFIED",
+                departure_day=2,
+                departure_minute_of_day=960,
+                estimated_minor=14000,
+            ),
+        ),
+        bookings=(
+            BookingRecord(
+                "hb-train", "Shinkansen Day 2", True, "TRANSIT", "ilt-tk", scheduled_day=2
+            ),
+        ),
+        schedule_items=(
+            ScheduleItemRecord("it-1", "leg-tyo", None, "Ueno", 1, 600, 720, "FLEXIBLE"),
+        ),
+    )
+
+    add_dt = AddDayTripCommand(DayTripDestination("dt-kam", "leg-tyo", "KAMAKURA", "JP"))
+    prev_dt = preview_structure_change(plan, add_dt, now_utc=NOW)
+    assert prev_dt.affected_hard_booking_ids == ()
+    plan_after_dt = apply_structure_change(plan, add_dt, prev_dt, now_utc=NOW)
+    assert plan_after_dt.inter_leg_transits[0].departure_day == 2
+
+    sched_dt = ScheduleDayTripCommand("dt-kam", scheduled_day=1, return_minute_of_day=900)
+    plan_sched = apply_structure_change(
+        plan_after_dt,
+        sched_dt,
+        preview_structure_change(plan_after_dt, sched_dt, now_utc=NOW),
+        now_utc=NOW,
+    )
+    assert plan_sched.inter_leg_transits[0].departure_day == 2
+
+    spk = TripLeg("leg-spk", "SPK", "JP", "Asia/Tokyo", start_day=1, end_day=3, nights=2)
+    prepend_cmd = InsertTripLegCommand(spk, insert_index=0, added_days=2)
+    prepend_prev = preview_structure_change(plan, prepend_cmd, now_utc=NOW)
+    assert prepend_prev.affected_hard_booking_ids == ("hb-train",)
+    with pytest.raises(HardBookingProtectionError) as reattach_exc:
+        apply_structure_change(
+            plan,
+            prepend_cmd,
+            prepend_prev,
+            decisions=StructureChangeDecisions(
+                hard_booking_actions=(("hb-train", "REATTACH_IF_VALID"),)
+            ),
+            now_utc=NOW,
+        )
+    assert reattach_exc.value.code == "HARD_BOOKING_REATTACH_INVALID"
+
+
+def test_remove_leg_surfaces_and_protects_shifted_downstream_bookings_and_items() -> None:
+    legs = (
+        TripLeg("leg-a", "TYO", "JP", "Asia/Tokyo", start_day=1, end_day=3, nights=2),
+        TripLeg("leg-b", "OSA", "JP", "Asia/Tokyo", start_day=3, end_day=5, nights=2),
+        TripLeg("leg-c", "KYO", "JP", "Asia/Tokyo", start_day=5, end_day=7, nights=2),
+    )
+    end_boundary = BoundaryPoint("SGN", "VN", "Asia/Ho_Chi_Minh")
+    plan = TripPlan(
+        plan_id="plan-abc-shift",
+        plan_revision=1,
+        plan_revision_id="plan-abc-shift-rev-1",
+        trip_state="PLANNING",
+        total_days=7,
+        expected_travelers=2,
+        legs=legs,
+        inter_leg_transits=(
+            InterLegTransit("ilt-ab", "leg-a", "leg-b", status="UNSPECIFIED", departure_day=3),
+            InterLegTransit("ilt-bc", "leg-b", "leg-c", status="SPECIFIED", departure_day=5),
+        ),
+        boundary_transits=build_boundary_transits(legs, None, end_boundary),
+        end_boundary=end_boundary,
+        bookings=(
+            BookingRecord("hb-c", "Kyoto Ryokan Day 6", True, "LEG", "leg-c", scheduled_day=6),
+            BookingRecord("hb-bc", "Train OSA->KYO Day 5", True, "TRANSIT", "ilt-bc", 5),
+            BookingRecord(
+                "hb-end", "Return Flight Day 7", True, "BOUNDARY_TRANSIT", "bt-end-leg-c", 7
+            ),
+        ),
+        schedule_items=(
+            ScheduleItemRecord(
+                "it-hb-c",
+                "leg-c",
+                None,
+                "Kaiseki Reservation",
+                6,
+                1080,
+                1200,
+                "HARD_BOOKING",
+                booking_id="hb-c",
+            ),
+            ScheduleItemRecord(
+                "it-hb-standalone",
+                "leg-c",
+                None,
+                "Standalone Guided Tour",
+                6,
+                600,
+                720,
+                "HARD_BOOKING",
+                booking_id=None,
+            ),
+        ),
+    )
+
+    rem_a = RemoveTripLegCommand("leg-a")
+    prev = preview_structure_change(plan, rem_a, now_utc=NOW)
+    assert set(prev.affected_hard_booking_ids) == {"hb-c", "hb-bc", "hb-end"}
+    assert prev.affected_hard_booking_item_ids == ("it-hb-standalone",)
+
+    with pytest.raises(HardBookingProtectionError) as missing_exc:
+        apply_structure_change(plan, rem_a, prev, now_utc=NOW)
+    assert missing_exc.value.code == "HARD_BOOKING_DECISION_REQUIRED"
+
+    applied = apply_structure_change(
+        plan,
+        rem_a,
+        prev,
+        decisions=StructureChangeDecisions(
+            hard_booking_actions=(
+                ("hb-c", "KEEP_IN_NEEDS_REVIEW"),
+                ("hb-bc", "KEEP_IN_NEEDS_REVIEW"),
+                ("hb-end", "KEEP_IN_NEEDS_REVIEW"),
+                ("it-hb-standalone", "KEEP_IN_NEEDS_REVIEW"),
+            )
+        ),
+        now_utc=NOW,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day) for leg in applied.legs] == [
+        ("leg-b", 1, 3),
+        ("leg-c", 3, 5),
+    ]
+    assert all(bk.status == "NEEDS_REVIEW" for bk in applied.bookings)
+    assert all(it.status == "NEEDS_REVIEW" for it in applied.schedule_items)
+
+
+def test_duration_allocation_rejects_silent_truncation_and_supports_redistribution() -> None:
+    plan = TripPlan(
+        plan_id="plan-dur",
+        plan_revision=1,
+        plan_revision_id="plan-dur-rev-1",
+        trip_state="PLANNING",
+        total_days=6,
+        expected_travelers=1,
+        legs=(
+            TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", start_day=1, end_day=4, nights=3),
+            TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", start_day=4, end_day=6, nights=2),
+        ),
+        inter_leg_transits=(InterLegTransit("ilt-tk", "leg-tyo", "leg-kyo", departure_day=4),),
+    )
+
+    osa_3n = TripLeg("leg-osa", "OSA", "JP", "Asia/Tokyo", start_day=4, end_day=7, nights=3)
+    bad_insert = InsertTripLegCommand(
+        new_leg=osa_3n,
+        insert_index=1,
+        duration_strategy="EXTEND_TRIP",
+        added_days=1,
+    )
+    bad_prev = preview_structure_change(plan, bad_insert, now_utc=NOW)
+    assert "INSUFFICIENT_TRIP_DURATION" in bad_prev.blocking_reasons
+    with pytest.raises(RouteInvariantError) as dur_exc:
+        apply_structure_change(plan, bad_insert, bad_prev, now_utc=NOW)
+    assert dur_exc.value.code == "INSUFFICIENT_TRIP_DURATION"
+
+    ok_redist = InsertTripLegCommand(
+        new_leg=osa_3n,
+        insert_index=1,
+        duration_strategy="REDISTRIBUTE_FUTURE_DAYS",
+        redistributed_leg_nights=(("leg-tyo", 1), ("leg-kyo", 1)),
+    )
+    ok_redist_prev = preview_structure_change(plan, ok_redist, now_utc=NOW)
+    assert ok_redist_prev.can_proceed_with_decisions
+    redistributed = apply_structure_change(plan, ok_redist, ok_redist_prev, now_utc=NOW)
+    assert redistributed.total_days == 6
+    assert [(leg.leg_id, leg.start_day, leg.end_day, leg.nights) for leg in redistributed.legs] == [
+        ("leg-tyo", 1, 2, 1),
+        ("leg-osa", 2, 5, 3),
+        ("leg-kyo", 5, 6, 1),
+    ]
+
+    truncated = replace(
+        plan,
+        legs=(
+            plan.legs[0],
+            TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", start_day=5, end_day=6, nights=2),
+        ),
+    )
+    with pytest.raises(RouteInvariantError) as trunc_exc:
+        assert_plan_invariants(truncated)
+    assert trunc_exc.value.code == "TRUNCATED_LEG_STAY"
+
+
+def test_reused_overnight_transit_preserves_overnight_gap_after_promotion() -> None:
+    opt_sleeper = TransitOption(
+        "opt-sleeper",
+        "Sunrise Express TYO->KYO",
+        "TRAIN",
+        segments=(TransitSegment("s-slp", "TYO", "KYO", "TRAIN", 420),),
+        overnight_kind="ON_TRANSPORT",
+        overnight_nights=1,
+        estimated_minor=18000,
+    )
+    plan = TripPlan(
+        plan_id="plan-overnight-reuse",
+        plan_revision=1,
+        plan_revision_id="plan-overnight-reuse-rev-1",
+        trip_state="PLANNING",
+        total_days=8,
+        expected_travelers=1,
+        legs=(
+            TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", start_day=1, end_day=5, nights=4),
+            TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", start_day=6, end_day=8, nights=2),
+        ),
+        inter_leg_transits=(
+            InterLegTransit(
+                "ilt-tk-night",
+                "leg-tyo",
+                "leg-kyo",
+                status="SPECIFIED",
+                options=(opt_sleeper,),
+                selected_option_id="opt-sleeper",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=1,
+                departure_day=5,
+                estimated_minor=18000,
+            ),
+        ),
+        day_trips=(DayTripDestination("dt-nikko", "leg-tyo", "NIKKO", "JP", scheduled_day=3),),
+        bookings=(BookingRecord("hb-kyo-d8", "Kyoto Checkout Hotel", True, "LEG", "leg-kyo", 8),),
+    )
+
+    promo = PromoteDayTripToTripLegCommand(
+        day_trip_id="dt-nikko",
+        new_leg_id="leg-nikko",
+        new_leg_timezone="Asia/Tokyo",
+        nights=1,
+        split_base_leg=True,
+        return_leg_id="leg-tyo-ret",
+    )
+    prev = preview_structure_change(plan, promo, now_utc=NOW)
+    assert prev.reusable_broken_transit_ids == ("ilt-tk-night",)
+    assert "hb-kyo-d8" in prev.affected_hard_booking_ids
+
+    reused = apply_structure_change(
+        plan,
+        promo,
+        prev,
+        decisions=StructureChangeDecisions(
+            transit_data_actions=(("ilt-tk-night", "REUSE"),),
+            hard_booking_actions=(("hb-kyo-d8", "REATTACH_IF_VALID"),),
+        ),
+        now_utc=NOW,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day, leg.nights) for leg in reused.legs] == [
+        ("leg-tyo", 1, 3, 2),
+        ("leg-nikko", 3, 4, 1),
+        ("leg-tyo-ret", 4, 5, 1),
+        ("leg-kyo", 6, 8, 2),
+    ]
+    assert reused.inter_leg_transits[-1].overnight_nights == 1
+    assert reused.bookings[0].status == "ACTIVE"
+
+    bad_gap = replace(
+        plan,
+        legs=(
+            plan.legs[0],
+            TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", start_day=5, end_day=7, nights=2),
+        ),
+        bookings=(),
+    )
+    with pytest.raises(RouteInvariantError) as gap_exc:
+        assert_plan_invariants(bad_gap)
+    assert gap_exc.value.code == "MISSING_OVERNIGHT_TRANSIT_GAP"
+
+
+def test_boundary_transit_bookings_allow_pre_stay_outbound_and_post_stay_return() -> None:
+    bkk = BoundaryPoint("BKK", "TH", "Asia/Bangkok")
+    tokyo_only = (TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", start_day=2, end_day=3, nights=1),)
+    plan = TripPlan(
+        plan_id="plan-ac-st02",
+        plan_revision=1,
+        plan_revision_id="plan-ac-st02-rev-1",
+        trip_state="PLANNING",
+        total_days=4,
+        expected_travelers=1,
+        legs=tokyo_only,
+        inter_leg_transits=(),
+        boundary_transits=build_boundary_transits(tokyo_only, bkk, bkk, total_days=4),
+        start_boundary=bkk,
+        end_boundary=bkk,
+        bookings=(
+            BookingRecord(
+                "hb-outbound",
+                "Bangkok -> Tokyo Overnight Flight",
+                True,
+                "BOUNDARY_TRANSIT",
+                "bt-start-leg-tyo",
+                scheduled_day=1,
+            ),
+            BookingRecord(
+                "hb-return",
+                "Tokyo -> Bangkok Overnight Return",
+                True,
+                "BOUNDARY_TRANSIT",
+                "bt-end-leg-tyo",
+                scheduled_day=4,
+            ),
+        ),
+    )
+    assert_plan_invariants(plan)
+
+    kyo = TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", start_day=3, end_day=5, nights=2)
+    append_cmd = InsertTripLegCommand(kyo, insert_index=1, added_days=2)
+    append_prev = preview_structure_change(plan, append_cmd, now_utc=NOW)
+    assert append_prev.affected_hard_booking_ids == ("hb-return",)
+    after_append = apply_structure_change(
+        plan,
+        append_cmd,
+        append_prev,
+        decisions=StructureChangeDecisions(
+            hard_booking_actions=(("hb-return", "KEEP_IN_NEEDS_REVIEW"),)
+        ),
+        now_utc=NOW,
+    )
+    bk_map = {bk.booking_id: bk for bk in after_append.bookings}
+    assert bk_map["hb-outbound"].status == "ACTIVE"
+    assert bk_map["hb-return"].status == "NEEDS_REVIEW"
+
+    bad_outbound = replace(
+        plan,
+        bookings=(
+            BookingRecord(
+                "hb-late-out", "Late Outbound", True, "BOUNDARY_TRANSIT", "bt-start-leg-tyo", 3
+            ),
+        ),
+    )
+    with pytest.raises(RouteInvariantError) as out_exc:
+        assert_plan_invariants(bad_outbound)
+    assert out_exc.value.code == "ACTIVE_BOOKING_OUTSIDE_BOUNDARY_WINDOW"
+
+
+def test_preview_surfaces_competing_and_partial_overnight_transit_reuse_impacts() -> None:
+    opt_tk_1n = TransitOption(
+        "opt-tk-1n",
+        "Overnight Bus TYO->KYO (1n)",
+        "BUS",
+        segments=(TransitSegment("s-tk-1", "TYO", "KYO", "BUS", 480),),
+        overnight_kind="ON_TRANSPORT",
+        overnight_nights=1,
+        estimated_minor=8000,
+    )
+    opt_tk_2n = TransitOption(
+        "opt-tk-2n",
+        "Slow Ferry TYO->KYO (2n)",
+        "FERRY",
+        segments=(TransitSegment("s-tk-2", "TYO", "KYO", "FERRY", 2400),),
+        overnight_kind="ON_TRANSPORT",
+        overnight_nights=2,
+        estimated_minor=16000,
+    )
+    opt_tk_3n = TransitOption(
+        "opt-tk-3n",
+        "Coastal Ferry TYO->KYO (3n)",
+        "FERRY",
+        segments=(TransitSegment("s-tk-3", "TYO", "KYO", "FERRY", 3600),),
+        overnight_kind="ON_TRANSPORT",
+        overnight_nights=3,
+        estimated_minor=24000,
+    )
+
+    plan_compete = TripPlan(
+        plan_id="plan-compete-reuse",
+        plan_revision=1,
+        plan_revision_id="plan-compete-reuse-rev-1",
+        trip_state="PLANNING",
+        total_days=18,
+        expected_travelers=1,
+        legs=(
+            TripLeg("leg-a1", "TYO", "JP", "Asia/Tokyo", start_day=1, end_day=2, nights=1),
+            TripLeg("leg-b1", "KYO", "JP", "Asia/Tokyo", start_day=3, end_day=13, nights=10),
+            TripLeg("leg-a2", "TYO", "JP", "Asia/Tokyo", start_day=13, end_day=14, nights=1),
+            TripLeg("leg-b2", "KYO", "JP", "Asia/Tokyo", start_day=17, end_day=18, nights=1),
+        ),
+        inter_leg_transits=(
+            InterLegTransit(
+                "ilt-tk-1n",
+                "leg-a1",
+                "leg-b1",
+                status="SPECIFIED",
+                options=(opt_tk_1n,),
+                selected_option_id="opt-tk-1n",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=1,
+                departure_day=2,
+                estimated_minor=8000,
+            ),
+            InterLegTransit("ilt-kt", "leg-b1", "leg-a2", status="UNSPECIFIED", departure_day=13),
+            InterLegTransit(
+                "ilt-tk-3n",
+                "leg-a2",
+                "leg-b2",
+                status="SPECIFIED",
+                options=(opt_tk_3n,),
+                selected_option_id="opt-tk-3n",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=3,
+                departure_day=14,
+                estimated_minor=24000,
+            ),
+        ),
+        schedule_items=(
+            ScheduleItemRecord(
+                "it-hb-d5",
+                "leg-b1",
+                None,
+                "Booked Tea Master Class",
+                5,
+                600,
+                720,
+                "HARD_BOOKING",
+                booking_id=None,
+            ),
+        ),
+    )
+
+    move_merge = MoveTripLegCommand(("leg-a2", "leg-a1", "leg-b1", "leg-b2"))
+    prev = preview_structure_change(plan_compete, move_merge, now_utc=NOW)
+    assert set(prev.reusable_broken_transit_ids) == {"ilt-tk-1n", "ilt-tk-3n"}
+    assert prev.affected_hard_booking_item_ids == ("it-hb-d5",)
+
+    applied_3n = apply_structure_change(
+        plan_compete,
+        move_merge,
+        prev,
+        decisions=StructureChangeDecisions(
+            confirm_adjacent_city_merge=True,
+            transit_data_actions=(
+                ("ilt-tk-1n", "KEEP_IN_NEEDS_REVIEW"),
+                ("ilt-tk-3n", "REUSE"),
+            ),
+            hard_booking_actions=(("it-hb-d5", "KEEP_IN_NEEDS_REVIEW"),),
+        ),
+        now_utc=NOW,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day) for leg in applied_3n.legs] == [
+        ("leg-a2", 1, 3),
+        ("leg-b1", 6, 17),
+    ]
+    assert applied_3n.schedule_items[0].status == "NEEDS_REVIEW"
+
+    # Multi-slot competition (3 overnight transits competing for 2 newly created TYO->KYO slots).
+    plan_multi = TripPlan(
+        plan_id="plan-multi-compete",
+        plan_revision=1,
+        plan_revision_id="plan-multi-compete-rev-1",
+        trip_state="PLANNING",
+        total_days=20,
+        expected_travelers=1,
+        legs=(
+            TripLeg("a1", "TYO", "JP", "Asia/Tokyo", 1, 2, nights=1),
+            TripLeg("b1", "KYO", "JP", "Asia/Tokyo", 3, 4, nights=1),
+            TripLeg("a2", "TYO", "JP", "Asia/Tokyo", 4, 5, nights=1),
+            TripLeg("b2", "KYO", "JP", "Asia/Tokyo", 7, 8, nights=1),
+            TripLeg("a3", "TYO", "JP", "Asia/Tokyo", 8, 9, nights=1),
+            TripLeg("b3", "KYO", "JP", "Asia/Tokyo", 12, 16, nights=4),
+        ),
+        inter_leg_transits=(
+            InterLegTransit(
+                "t1",
+                "a1",
+                "b1",
+                status="SPECIFIED",
+                options=(opt_tk_1n,),
+                selected_option_id="opt-tk-1n",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=1,
+                departure_day=2,
+            ),
+            InterLegTransit("k1", "b1", "a2", status="UNSPECIFIED", departure_day=4),
+            InterLegTransit(
+                "t2",
+                "a2",
+                "b2",
+                status="SPECIFIED",
+                options=(opt_tk_2n,),
+                selected_option_id="opt-tk-2n",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=2,
+                departure_day=5,
+            ),
+            InterLegTransit("k2", "b2", "a3", status="UNSPECIFIED", departure_day=8),
+            InterLegTransit(
+                "t3",
+                "a3",
+                "b3",
+                status="SPECIFIED",
+                options=(opt_tk_3n,),
+                selected_option_id="opt-tk-3n",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=3,
+                departure_day=9,
+            ),
+        ),
+        schedule_items=(
+            ScheduleItemRecord(
+                "it-multi-d12",
+                "b3",
+                None,
+                "Kyoto Kaiseki Day 12",
+                12,
+                1080,
+                1200,
+                "HARD_BOOKING",
+                booking_id=None,
+            ),
+            ScheduleItemRecord(
+                "it-multi-d8",
+                "b2",
+                None,
+                "Kyoto Temple Tour Day 8",
+                8,
+                600,
+                720,
+                "HARD_BOOKING",
+                booking_id=None,
+            ),
+        ),
+    )
+    move_multi = MoveTripLegCommand(("a2", "a3", "b1", "a1", "b3", "b2"))
+    prev_multi = preview_structure_change(plan_multi, move_multi, now_utc=NOW)
+    assert set(prev_multi.reusable_broken_transit_ids) == {"t1", "t2", "t3"}
+    assert "it-multi-d8" in prev_multi.affected_hard_booking_item_ids
+    applied_multi = apply_structure_change(
+        plan_multi,
+        move_multi,
+        prev_multi,
+        decisions=StructureChangeDecisions(
+            confirm_adjacent_city_merge=True,
+            transit_data_actions=(
+                ("t1", "KEEP_IN_NEEDS_REVIEW"),
+                ("t2", "REUSE"),
+                ("t3", "REUSE"),
+            ),
+            hard_booking_actions=(
+                ("it-multi-d8", "KEEP_IN_NEEDS_REVIEW"),
+                ("it-multi-d12", "KEEP_IN_NEEDS_REVIEW"),
+            ),
+        ),
+        now_utc=NOW,
+    )
+    by_item = {it.item_id: it for it in applied_multi.schedule_items}
+    assert by_item["it-multi-d8"].status == "NEEDS_REVIEW"
+    assert by_item["it-multi-d12"].status == "SCHEDULED"
+
+
+def test_promoted_day_trip_booking_reattaches_when_selected_timeline_keeps_day_valid() -> None:
+    opt_tk_night = TransitOption(
+        "opt-tk-night",
+        "Overnight Train TYO->KYO (1n)",
+        "TRAIN",
+        segments=(TransitSegment("s-tk-n", "TYO", "KYO", "TRAIN", 420),),
+        overnight_kind="ON_TRANSPORT",
+        overnight_nights=1,
+        estimated_minor=15000,
+    )
+    plan = TripPlan(
+        plan_id="plan-promo-reattach",
+        plan_revision=1,
+        plan_revision_id="plan-promo-reattach-rev-1",
+        trip_state="PLANNING",
+        total_days=8,
+        expected_travelers=1,
+        legs=(
+            TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", start_day=1, end_day=5, nights=4),
+            TripLeg("leg-kyo-end", "KYO", "JP", "Asia/Tokyo", start_day=6, end_day=8, nights=2),
+        ),
+        inter_leg_transits=(
+            InterLegTransit(
+                "ilt-tk",
+                "leg-tyo",
+                "leg-kyo-end",
+                status="SPECIFIED",
+                options=(opt_tk_night,),
+                selected_option_id="opt-tk-night",
+                overnight_kind="ON_TRANSPORT",
+                overnight_nights=1,
+                departure_day=5,
+                estimated_minor=15000,
+            ),
+        ),
+        day_trips=(DayTripDestination("dt-kyo", "leg-tyo", "KYO", "JP", scheduled_day=3),),
+        bookings=(
+            BookingRecord("hb-kyo-d3", "Kyoto Tea Pass", True, "DAY_TRIP", "dt-kyo", 3),
+            BookingRecord("bk-kyo-soft", "Kyoto Lunch Hold", False, "DAY_TRIP", "dt-kyo", 3),
+        ),
+        schedule_items=(
+            ScheduleItemRecord(
+                "it-kyo-hb",
+                "leg-tyo",
+                "dt-kyo",
+                "Kyoto Tea Ceremony",
+                3,
+                600,
+                720,
+                "HARD_BOOKING",
+                booking_id="hb-kyo-d3",
+            ),
+        ),
+    )
+    promo = PromoteDayTripToTripLegCommand(
+        day_trip_id="dt-kyo",
+        new_leg_id="leg-kyo-promo",
+        new_leg_timezone="Asia/Tokyo",
+        nights=1,
+        split_base_leg=True,
+        return_leg_id="leg-tyo-ret",
+    )
+    prev = preview_structure_change(plan, promo, now_utc=NOW)
+    assert prev.reusable_broken_transit_ids == ("ilt-tk",)
+    assert "hb-kyo-d3" in prev.affected_hard_booking_ids
+
+    reattached = apply_structure_change(
+        plan,
+        promo,
+        prev,
+        decisions=StructureChangeDecisions(
+            transit_data_actions=(("ilt-tk", "KEEP_IN_NEEDS_REVIEW"),),
+            hard_booking_actions=(("hb-kyo-d3", "REATTACH_IF_VALID"),),
+        ),
+        now_utc=NOW,
+    )
+    bks = {bk.booking_id: bk for bk in reattached.bookings}
+    assert (bks["hb-kyo-d3"].status, bks["hb-kyo-d3"].target_kind, bks["hb-kyo-d3"].target_id) == (
+        "ACTIVE",
+        "LEG",
+        "leg-kyo-promo",
+    )
+    assert reattached.schedule_items[0].leg_id == "leg-kyo-promo"
+
+    with pytest.raises(HardBookingProtectionError) as reuse_reattach_exc:
+        apply_structure_change(
+            plan,
+            promo,
+            prev,
+            decisions=StructureChangeDecisions(
+                transit_data_actions=(("ilt-tk", "REUSE"),),
+                hard_booking_actions=(("hb-kyo-d3", "REATTACH_IF_VALID"),),
+            ),
+            now_utc=NOW,
+        )
+    assert reuse_reattach_exc.value.code == "HARD_BOOKING_REATTACH_INVALID"
+
+
+def test_remove_leg_promoting_orphan_day_trip_moves_activities_and_reattaches_booking() -> None:
+    plan = TripPlan(
+        plan_id="plan-orphan-promo",
+        plan_revision=1,
+        plan_revision_id="plan-orphan-promo-rev-1",
+        trip_state="PLANNING",
+        total_days=7,
+        expected_travelers=1,
+        legs=(
+            TripLeg("leg-tyo", "TYO", "JP", "Asia/Tokyo", start_day=1, end_day=3, nights=2),
+            TripLeg("leg-osa", "OSA", "JP", "Asia/Tokyo", start_day=3, end_day=5, nights=2),
+            TripLeg("leg-kyo", "KYO", "JP", "Asia/Tokyo", start_day=5, end_day=7, nights=2),
+        ),
+        inter_leg_transits=(
+            InterLegTransit("ilt-to", "leg-tyo", "leg-osa", status="UNSPECIFIED", departure_day=3),
+            InterLegTransit("ilt-ok", "leg-osa", "leg-kyo", status="UNSPECIFIED", departure_day=5),
+        ),
+        day_trips=(
+            DayTripDestination(
+                "dt-nara",
+                "leg-osa",
+                "NARA",
+                "JP",
+                scheduled_day=3,
+                place_ids=("pl-todaiji",),
+            ),
+        ),
+        bookings=(
+            BookingRecord("hb-nara", "Todai-ji Timed Entry", True, "DAY_TRIP", "dt-nara", 3),
+        ),
+        schedule_items=(
+            ScheduleItemRecord(
+                "it-nara-hb",
+                "leg-osa",
+                "dt-nara",
+                "Todai-ji Hall",
+                3,
+                600,
+                720,
+                "HARD_BOOKING",
+                booking_id="hb-nara",
+            ),
+            ScheduleItemRecord(
+                "it-nara-flex",
+                "leg-osa",
+                "dt-nara",
+                "Nara Deer Park",
+                3,
+                780,
+                900,
+                "FLEXIBLE",
+            ),
+            ScheduleItemRecord(
+                "it-osa-flex",
+                "leg-osa",
+                None,
+                "Dotonbori Dinner",
+                4,
+                1080,
+                1200,
+                "FLEXIBLE",
+            ),
+        ),
+    )
+
+    rem_cmd = RemoveTripLegCommand("leg-osa")
+    prev = preview_structure_change(plan, rem_cmd, now_utc=NOW)
+    assert prev.orphaned_day_trip_ids == ("dt-nara",)
+    assert prev.affected_hard_booking_ids == ("hb-nara",)
+
+    promoted = apply_structure_change(
+        plan,
+        rem_cmd,
+        prev,
+        decisions=StructureChangeDecisions(
+            day_trip_actions=(
+                (
+                    "dt-nara",
+                    DayTripDecision(
+                        "PROMOTE_TO_LEG",
+                        promoted_leg_id="leg-nara",
+                        promoted_timezone="Asia/Tokyo",
+                    ),
+                ),
+            ),
+            hard_booking_actions=(("hb-nara", "REATTACH_IF_VALID"),),
+        ),
+        now_utc=NOW,
+    )
+    assert [(leg.leg_id, leg.start_day, leg.end_day) for leg in promoted.legs] == [
+        ("leg-tyo", 1, 3),
+        ("leg-nara", 3, 3),
+        ("leg-kyo", 3, 5),
+    ]
+    assert promoted.day_trips == ()
+    assert (
+        promoted.bookings[0].target_kind,
+        promoted.bookings[0].target_id,
+        promoted.bookings[0].status,
+    ) == ("LEG", "leg-nara", "ACTIVE")
+    items = {it.item_id: it for it in promoted.schedule_items}
+    assert (items["it-nara-hb"].leg_id, items["it-nara-hb"].day_trip_id) == ("leg-nara", None)
+    assert (items["it-nara-flex"].leg_id, items["it-nara-flex"].day_trip_id) == ("leg-nara", None)
+    assert items["it-osa-flex"].status == "UNSCHEDULED"
+
+    removed_dt = apply_structure_change(
+        plan,
+        rem_cmd,
+        prev,
+        decisions=StructureChangeDecisions(
+            day_trip_actions=(("dt-nara", DayTripDecision("MOVE_PLACES_TO_WISHLIST")),),
+            hard_booking_actions=(("hb-nara", "KEEP_IN_NEEDS_REVIEW"),),
+        ),
+        now_utc=NOW,
+    )
+    rem_items = {it.item_id: it for it in removed_dt.schedule_items}
+    assert (rem_items["it-nara-flex"].leg_id, rem_items["it-nara-flex"].day_trip_id) == (None, None)
+    assert rem_items["it-nara-hb"].status == "NEEDS_REVIEW"
+
+    reassigned = apply_structure_change(
+        plan,
+        rem_cmd,
+        prev,
+        decisions=StructureChangeDecisions(
+            day_trip_actions=(
+                ("dt-nara", DayTripDecision("REASSIGN_LEG", target_leg_id="leg-kyo")),
+            ),
+            hard_booking_actions=(("hb-nara", "KEEP_IN_NEEDS_REVIEW"),),
+        ),
+        now_utc=NOW,
+    )
+    reas_items = {it.item_id: it for it in reassigned.schedule_items}
+    assert (reas_items["it-nara-flex"].leg_id, reas_items["it-nara-flex"].day_trip_id) == (
+        "leg-kyo",
+        "dt-nara",
+    )
+    assert reas_items["it-nara-flex"].status == "UNSCHEDULED"
