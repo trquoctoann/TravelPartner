@@ -40,9 +40,16 @@ import {
   evaluateOfflineTripPlanStructureChange,
 } from "@/platform/sync/offlineStructure";
 import { SyncCoordinator } from "@/platform/sync/syncCoordinator";
-import { LOCAL_ACCOUNT_SCHEMA_VERSION, SyncStore } from "@/platform/sync/syncStore";
+import {
+  LOCAL_ACCOUNT_SCHEMA_VERSION,
+  SyncStore,
+  TripStateGuardError,
+} from "@/platform/sync/syncStore";
 
-import { assertOfflineFinalizationAndQueuedEditConvergeOnBackend } from "./helpers/backendCommandValidator";
+import {
+  assertOfflineFinalizationAndQueuedEditConvergeOnBackend,
+  assertTransitSelectAndStructureConvergeOnBackend,
+} from "./helpers/backendCommandValidator";
 import { RealSqliteBridgeAdapter } from "./helpers/realSqliteAdapter";
 
 const LEGACY_V1_SCHEMA_STATEMENTS = [
@@ -6620,6 +6627,622 @@ describe("R1.1-B5 Sync v2 protocol, JCS parity, offline structural preview, and 
           (d) => d.day_trip_key
         )
       ).toEqual(["dt-uji-after-snap", "dt-host-nara"]);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("preserves manual transit overrides on timing-only and non-pricing edits and matches Python structural preview hashes byte-for-byte", async () => {
+    const h = await createB5Harness({ apiFetch: jest.fn() as unknown as typeof fetch });
+    const tripId = "99999999-9999-4999-8999-999999999901";
+    const planId = "99999999-9999-4999-8999-999999999902";
+    const scopeId = tripScopeId(tripId);
+
+    const opt1 = {
+      option_id: "opt-1",
+      label: "Local Express",
+      mode: "TRAIN",
+      segments: [
+        {
+          segment_id: "seg-1",
+          origin_code: "TYO",
+          destination_code: "OSA",
+          mode: "TRAIN",
+          duration_minutes: 60,
+          waypoints: [],
+        },
+      ],
+      door_to_door_buffer_minutes: 0,
+      overnight_kind: "NONE",
+      overnight_nights: 0,
+      included_in_main_ticket: false,
+      estimated_minor: "1000",
+      pricing_basis: "PER_PERSON",
+      vehicle_capacity: null,
+      participant_ids: [],
+    };
+    const opt2 = {
+      option_id: "opt-2",
+      label: "Shinkansen Nozomi",
+      mode: "TRAIN",
+      segments: [
+        {
+          segment_id: "seg-2",
+          origin_code: "TYO",
+          destination_code: "OSA",
+          mode: "TRAIN",
+          duration_minutes: 75,
+          waypoints: [],
+        },
+      ],
+      door_to_door_buffer_minutes: 0,
+      overnight_kind: "NONE",
+      overnight_nights: 0,
+      included_in_main_ticket: false,
+      estimated_minor: "2500",
+      pricing_basis: "PER_PERSON",
+      vehicle_capacity: null,
+      participant_ids: [],
+    };
+
+    const makeBasePlanDto = (planRev: number): Record<string, unknown> => ({
+      id: planId,
+      trip_id: tripId,
+      scope_id: scopeId,
+      source_candidate_route_id: null,
+      plan_revision: planRev,
+      plan_revision_id: `${planId}-rev-${planRev}`,
+      rule_set_version: "route-rules/v1",
+      total_days: 5,
+      expected_travelers: 2,
+      start_boundary: { location_code: "SGN", country_code: "VN", timezone: "Asia/Ho_Chi_Minh" },
+      end_boundary: { location_code: "SGN", country_code: "VN", timezone: "Asia/Ho_Chi_Minh" },
+      day_budget_contexts: [
+        [1, "leg-tyo"],
+        [2, "leg-tyo"],
+        [3, "leg-osa"],
+        [4, "leg-osa"],
+        [5, "leg-osa"],
+      ],
+      legs: [
+        {
+          leg_key: "leg-tyo",
+          position: 0,
+          city_code: "TYO",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          start_day: 1,
+          end_day: 3,
+          nights: 2,
+          started: false,
+          estimated_minor: "30000",
+          source_stop_key: "s1",
+        },
+        {
+          leg_key: "leg-osa",
+          position: 1,
+          city_code: "OSA",
+          country_code: "JP",
+          timezone: "Asia/Tokyo",
+          start_day: 3,
+          end_day: 5,
+          nights: 2,
+          started: false,
+          estimated_minor: "25000",
+          source_stop_key: "s2",
+        },
+      ],
+      inter_leg_transits: [
+        {
+          transit_key: "ilt-1",
+          position: 0,
+          from_leg_key: "leg-tyo",
+          to_leg_key: "leg-osa",
+          status: "SPECIFIED",
+          options: [opt1],
+          selected_option_id: "opt-1",
+          overnight_kind: "NONE",
+          overnight_nights: 0,
+          departure_day: 3,
+          departure_minute_of_day: 480,
+          started: false,
+          // Manual overrides distinct from opt-1's 1000/60!
+          estimated_minor: "5000",
+          estimated_duration_minutes: 90,
+          included_in_main_ticket: false,
+          source_candidate_transit_key: "ct-1",
+        },
+      ],
+      boundary_transits: [
+        {
+          boundary_key: "bt-start",
+          boundary_kind: "START",
+          from_location_code: "SGN",
+          to_location_code: "TYO",
+          leg_key: "leg-tyo",
+          status: "UNSPECIFIED",
+          options: [],
+          selected_option_id: null,
+          departure_day: 1,
+        },
+        {
+          boundary_key: "bt-end",
+          boundary_kind: "END",
+          from_location_code: "OSA",
+          to_location_code: "SGN",
+          leg_key: "leg-osa",
+          status: "UNSPECIFIED",
+          options: [],
+          selected_option_id: null,
+          departure_day: 5,
+        },
+      ],
+      day_trips: [],
+      bookings: [],
+      schedule_items: [],
+      needs_review: [],
+      materialized_events: [],
+      wishlist_place_ids: [],
+    });
+
+    const resetServerPlan = async (planDto: Record<string, unknown>, seqBase: number) => {
+      await h.db.runAsync("DELETE FROM pending_operations");
+      await h.db.runAsync("DELETE FROM local_structure_preimages");
+      await h.store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: `v2:${700 + seqBase}:${seqBase + 2}`,
+        changes: [
+          {
+            change_seq: seqBase + 1,
+            change_type: "UPSERT",
+            cursor: `v2:${700 + seqBase}:${seqBase + 1}`,
+            entity_type: "trip",
+            entity_id: tripId,
+            entity_version: 2,
+            scope_id: scopeId,
+            origin_operation_id: `op-seed-trip-${seqBase}`,
+            occurred_at: "2026-12-09T03:30:00Z",
+            payload: makeTripDto({
+              id: tripId,
+              scope_id: scopeId,
+              status: "PLANNING",
+              base_currency: "JPY",
+              expected_travelers: 2,
+              version: 2,
+            }),
+          },
+          {
+            change_seq: seqBase + 2,
+            change_type: "UPSERT",
+            cursor: `v2:${700 + seqBase}:${seqBase + 2}`,
+            entity_type: "trip_plan",
+            entity_id: planId,
+            entity_version: Number(planDto.plan_revision),
+            scope_id: scopeId,
+            origin_operation_id: `op-seed-plan-${seqBase}`,
+            occurred_at: "2026-12-09T03:30:00Z",
+            payload: planDto,
+          },
+        ],
+      });
+    };
+
+    try {
+      // Case A: Timing-only update on transit with selected_option_id='opt-1' (1000/60) and
+      // manual overrides (5000/90) MUST preserve 5000/90 and converge on real Python backend
+      // with an identical subsequent structural preview_input_hash!
+      const basePlanA = makeBasePlanDto(1);
+      await resetServerPlan(basePlanA, 10);
+      const timingOp = await h.store.queueCommand({
+        operationId: "op-timing-only-1",
+        commandType: "plan.transit.select_option",
+        entityType: "trip_plan",
+        entityId: planId,
+        scopeId,
+        payload: {
+          transit_key: "ilt-1",
+          departure_day: 2,
+          departure_minute_of_day: 540,
+        },
+        clientCreatedAtIso: "2026-12-09T03:31:00Z",
+      });
+      const planAfterTiming = await h.store.getTripPlan(planId);
+      expect(planAfterTiming?.version).toBe(2);
+      const timingTr = (
+        planAfterTiming?.data.inter_leg_transits as Array<Record<string, unknown>>
+      )[0]!;
+      expect(timingTr.estimated_minor).toBe("5000");
+      expect(timingTr.estimated_duration_minutes).toBe(90);
+      expect(timingTr.departure_day).toBe(2);
+      expect(timingTr.departure_minute_of_day).toBe(540);
+
+      const stackedStructA = await h.store.queueOfflineTripPlanStructureChange({
+        operationId: "op-struct-after-timing-1",
+        planId,
+        command: {
+          type: "AddDayTrip",
+          day_trip: {
+            day_trip_key: "dt-nara-timing",
+            base_leg_key: "leg-osa",
+            city_code: "NARA",
+            country_code: "JP",
+            scheduled_day: 4,
+            return_minute_of_day: 1080,
+            place_ids: [],
+            estimated_minor: "2500",
+            notes: "",
+          },
+        },
+        clientCreatedAtIso: "2026-12-09T03:31:30Z",
+      });
+      expect(stackedStructA.operation.baseVersion).toBe(2);
+      assertTransitSelectAndStructureConvergeOnBackend({
+        initialPlanDto: basePlanA,
+        transitOp: timingOp,
+        offlinePlanAfterTransit: planAfterTiming!.data,
+        stackedStructureOp: stackedStructA.operation,
+      });
+
+      // Case B: Adding an alternative unselected option (opt-1 unchanged) MUST preserve 5000/90
+      // and converge with zero REPREVIEW_REQUIRED on Python!
+      const basePlanB = makeBasePlanDto(1);
+      await resetServerPlan(basePlanB, 20);
+      const addAltOp = await h.store.queueCommand({
+        operationId: "op-add-alt-option",
+        commandType: "plan.transit.select_option",
+        entityType: "trip_plan",
+        entityId: planId,
+        scopeId,
+        payload: {
+          transit_key: "ilt-1",
+          options: [opt1, opt2],
+        },
+        clientCreatedAtIso: "2026-12-09T03:32:00Z",
+      });
+      const planAfterAlt = await h.store.getTripPlan(planId);
+      const altTr = (planAfterAlt?.data.inter_leg_transits as Array<Record<string, unknown>>)[0]!;
+      expect(altTr.estimated_minor).toBe("5000");
+      expect(altTr.estimated_duration_minutes).toBe(90);
+
+      const stackedStructB = await h.store.queueOfflineTripPlanStructureChange({
+        operationId: "op-struct-after-alt",
+        planId,
+        command: {
+          type: "AddDayTrip",
+          day_trip: {
+            day_trip_key: "dt-uji-alt",
+            base_leg_key: "leg-osa",
+            city_code: "UJI",
+            country_code: "JP",
+            scheduled_day: 4,
+            return_minute_of_day: 1080,
+            place_ids: [],
+            estimated_minor: "1500",
+            notes: "",
+          },
+        },
+        clientCreatedAtIso: "2026-12-09T03:32:30Z",
+      });
+      assertTransitSelectAndStructureConvergeOnBackend({
+        initialPlanDto: basePlanB,
+        transitOp: addAltOp,
+        offlinePlanAfterTransit: planAfterAlt!.data,
+        stackedStructureOp: stackedStructB.operation,
+      });
+
+      // Case C: Switching selected_option_id to opt-2 recalculates price (2500 * 2 = 5000) & duration (75)
+      const basePlanC = makeBasePlanDto(1);
+      await resetServerPlan(basePlanC, 30);
+      const switchOptOp = await h.store.queueCommand({
+        operationId: "op-switch-opt-2",
+        commandType: "plan.transit.select_option",
+        entityType: "trip_plan",
+        entityId: planId,
+        scopeId,
+        payload: {
+          transit_key: "ilt-1",
+          options: [opt1, opt2],
+          selected_option_id: "opt-2",
+        },
+        clientCreatedAtIso: "2026-12-09T03:33:00Z",
+      });
+      const planAfterSwitch = await h.store.getTripPlan(planId);
+      const switchTr = (
+        planAfterSwitch?.data.inter_leg_transits as Array<Record<string, unknown>>
+      )[0]!;
+      expect(switchTr.estimated_minor).toBe("5000");
+      expect(switchTr.estimated_duration_minutes).toBe(75);
+      const stackedStructC = await h.store.queueOfflineTripPlanStructureChange({
+        operationId: "op-struct-after-switch",
+        planId,
+        command: {
+          type: "AddDayTrip",
+          day_trip: {
+            day_trip_key: "dt-kobe-switch",
+            base_leg_key: "leg-osa",
+            city_code: "UKB",
+            country_code: "JP",
+            scheduled_day: 4,
+            return_minute_of_day: 1080,
+            place_ids: [],
+            estimated_minor: "2000",
+            notes: "",
+          },
+        },
+        clientCreatedAtIso: "2026-12-09T03:33:30Z",
+      });
+      assertTransitSelectAndStructureConvergeOnBackend({
+        initialPlanDto: basePlanC,
+        transitOp: switchOptOp,
+        offlinePlanAfterTransit: planAfterSwitch!.data,
+        stackedStructureOp: stackedStructC.operation,
+      });
+
+      // Case D: Clearing selected_option_id to null without explicit estimated_minor clears estimate to null
+      const basePlanD = makeBasePlanDto(1);
+      await resetServerPlan(basePlanD, 40);
+      const clearOptOp = await h.store.queueCommand({
+        operationId: "op-clear-opt",
+        commandType: "plan.transit.select_option",
+        entityType: "trip_plan",
+        entityId: planId,
+        scopeId,
+        payload: {
+          transit_key: "ilt-1",
+          selected_option_id: null,
+        },
+        clientCreatedAtIso: "2026-12-09T03:34:00Z",
+      });
+      const planAfterClear = await h.store.getTripPlan(planId);
+      const clearTr = (
+        planAfterClear?.data.inter_leg_transits as Array<Record<string, unknown>>
+      )[0]!;
+      expect(clearTr.selected_option_id).toBeNull();
+      expect(clearTr.estimated_minor).toBeNull();
+      expect(clearTr.estimated_duration_minutes).toBe(90);
+      assertTransitSelectAndStructureConvergeOnBackend({
+        initialPlanDto: basePlanD,
+        transitOp: clearOptOp,
+        offlinePlanAfterTransit: planAfterClear!.data,
+      });
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("enforces effective EXPLORING trip state transactionally at the queue boundary across server pulls, pending finalization, and pending Return to Exploring", async () => {
+    const h = await createB5Harness({ apiFetch: jest.fn() as unknown as typeof fetch });
+    const tripId = "99999999-9999-4999-8999-999999999911";
+    const routeId = "99999999-9999-4999-8999-999999999912";
+    const route2Id = "99999999-9999-4999-8999-999999999913";
+    const scopeId = tripScopeId(tripId);
+
+    try {
+      await h.store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:800:2",
+        changes: [
+          {
+            change_seq: 1,
+            change_type: "UPSERT",
+            cursor: "v2:800:1",
+            entity_type: "trip",
+            entity_id: tripId,
+            entity_version: 2,
+            scope_id: scopeId,
+            origin_operation_id: "op-guard-seed-trip",
+            occurred_at: "2026-12-09T03:40:00Z",
+            payload: makeTripDto({
+              id: tripId,
+              scope_id: scopeId,
+              status: "PLANNING",
+              base_currency: "JPY",
+              version: 2,
+            }),
+          },
+          {
+            change_seq: 2,
+            change_type: "UPSERT",
+            cursor: "v2:800:2",
+            entity_type: "candidate_route",
+            entity_id: routeId,
+            entity_version: 1,
+            scope_id: scopeId,
+            origin_operation_id: "op-guard-seed-route",
+            occurred_at: "2026-12-09T03:40:00Z",
+            payload: makeWireRoute({ id: routeId, trip_id: tripId, version: 1 }),
+          },
+        ],
+      });
+
+      // 1. Server PLANNING trip rejects all EXPLORING-only commands & candidate structural edits transactionally
+      await expect(
+        h.store.queueCommand({
+          operationId: "op-guard-reject-meta",
+          commandType: "route.update_meta",
+          entityType: "candidate_route",
+          entityId: routeId,
+          scopeId,
+          payload: { title: "Disallowed Edit" },
+          clientCreatedAtIso: "2026-12-09T03:41:00Z",
+        })
+      ).rejects.toThrow(TripStateGuardError);
+
+      await expect(
+        h.store.queueCommand({
+          operationId: "op-guard-reject-create",
+          commandType: "route.create",
+          entityType: "candidate_route",
+          entityId: route2Id,
+          scopeId,
+          payload: { trip_id: tripId, title: "Disallowed Route" },
+          clientCreatedAtIso: "2026-12-09T03:41:10Z",
+        })
+      ).rejects.toThrow(TripStateGuardError);
+
+      await expect(
+        h.store.queueCommand({
+          operationId: "op-guard-reject-fin",
+          commandType: "trip.finalize_route",
+          entityType: "trip",
+          entityId: tripId,
+          scopeId,
+          payload: { candidate_route_id: routeId },
+          clientCreatedAtIso: "2026-12-09T03:41:20Z",
+        })
+      ).rejects.toThrow(TripStateGuardError);
+
+      await expect(
+        h.store.queueOfflineCandidateRouteStructureChange({
+          operationId: "op-guard-reject-struct",
+          routeId,
+          command: {
+            type: "CandidateInsertStop",
+            insert_index: 1,
+            stop: {
+              stop_key: "s-disallowed",
+              city_code: "KYT",
+              country_code: "JP",
+              timezone: "Asia/Tokyo",
+              nights: 1,
+              estimated_minor: "10000",
+            },
+          },
+          clientCreatedAtIso: "2026-12-09T03:41:30Z",
+        })
+      ).rejects.toThrow(TripStateGuardError);
+
+      expect(await h.store.listAllPendingOperations()).toEqual([]);
+
+      // 2. Pending trip.return_to_exploring restores effective EXPLORING state, allowing route edits,
+      //    structural changes, and re-finalization!
+      await h.store.queueCommand({
+        operationId: "op-guard-return-exploring",
+        commandType: "trip.return_to_exploring",
+        entityType: "trip",
+        entityId: tripId,
+        scopeId,
+        payload: { new_route_id: route2Id },
+        clientCreatedAtIso: "2026-12-09T03:42:00Z",
+      });
+
+      const allowedMeta = await h.store.queueCommand({
+        operationId: "op-guard-allow-meta",
+        commandType: "route.update_meta",
+        entityType: "candidate_route",
+        entityId: routeId,
+        scopeId,
+        payload: { title: "Allowed After Return" },
+        clientCreatedAtIso: "2026-12-09T03:42:10Z",
+      });
+      expect(allowedMeta.commandType).toBe("route.update_meta");
+
+      const allowedStruct = await h.store.queueOfflineCandidateRouteStructureChange({
+        operationId: "op-guard-allow-struct",
+        routeId,
+        command: {
+          type: "CandidateInsertStop",
+          insert_index: 1,
+          stop: {
+            stop_key: "s-allowed",
+            city_code: "KYT",
+            country_code: "JP",
+            timezone: "Asia/Tokyo",
+            nights: 0,
+            estimated_minor: null,
+          },
+        },
+        decisions: {
+          transit_data_actions: [["ct-1", "KEEP_IN_NEEDS_REVIEW"]],
+          day_trip_actions: [],
+          confirm_adjacent_city_merge: false,
+        },
+        clientCreatedAtIso: "2026-12-09T03:42:20Z",
+      });
+      expect(allowedStruct.operation.commandType).toBe("route.structure.apply");
+
+      // 3. Pending trip.finalize_route transitions effective state back to PLANNING ->
+      //    subsequent route mutation MUST be rejected!
+      await h.store.queueCommand({
+        operationId: "op-guard-pending-finalize",
+        commandType: "trip.finalize_route",
+        entityType: "trip",
+        entityId: tripId,
+        scopeId,
+        payload: { candidate_route_id: routeId },
+        clientCreatedAtIso: "2026-12-09T03:42:30Z",
+      });
+      await expect(
+        h.store.queueCommand({
+          operationId: "op-guard-reject-after-pending-fin",
+          commandType: "route.update_meta",
+          entityType: "candidate_route",
+          entityId: routeId,
+          scopeId,
+          payload: { title: "Disallowed After Pending Finalize" },
+          clientCreatedAtIso: "2026-12-09T03:42:40Z",
+        })
+      ).rejects.toThrow(TripStateGuardError);
+
+      // 4. Reconciled partial-pull case: server commits op-guard-pending-finalize (PLANNING), then
+      //    another device returns trip to EXPLORING while op-guard-pending-finalize is still retained
+      //    (hasMore=true) -> effective state is EXPLORING, so route edits succeed!
+      await h.store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: ZERO_CURSOR,
+        nextCursor: "v2:802:4",
+        hasMore: true,
+        changes: [
+          {
+            change_seq: 3,
+            change_type: "UPSERT",
+            cursor: "v2:801:3",
+            entity_type: "trip",
+            entity_id: tripId,
+            entity_version: 3,
+            scope_id: scopeId,
+            origin_operation_id: "op-guard-pending-finalize",
+            occurred_at: "2026-12-09T03:43:00Z",
+            payload: makeTripDto({
+              id: tripId,
+              scope_id: scopeId,
+              status: "PLANNING",
+              base_currency: "JPY",
+              version: 3,
+            }),
+          },
+          {
+            change_seq: 4,
+            change_type: "UPSERT",
+            cursor: "v2:802:4",
+            entity_type: "trip",
+            entity_id: tripId,
+            entity_version: 4,
+            scope_id: scopeId,
+            origin_operation_id: "op-device2-return-exploring",
+            occurred_at: "2026-12-09T03:43:10Z",
+            payload: makeTripDto({
+              id: tripId,
+              scope_id: scopeId,
+              status: "EXPLORING",
+              base_currency: "JPY",
+              version: 4,
+            }),
+          },
+        ],
+      });
+      const allowedAfterReconciled = await h.store.queueCommand({
+        operationId: "op-guard-allow-after-reconciled-return",
+        commandType: "route.update_meta",
+        entityType: "candidate_route",
+        entityId: routeId,
+        scopeId,
+        payload: { title: "Allowed After Server Return" },
+        clientCreatedAtIso: "2026-12-09T03:43:20Z",
+      });
+      expect(allowedAfterReconciled.commandType).toBe("route.update_meta");
     } finally {
       await h.cleanup();
     }

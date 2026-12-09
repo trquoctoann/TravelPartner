@@ -1226,3 +1226,354 @@ export function assertMaterializationOpAppliesOnBackend(params: {
     hardBookingConflictIds: res.hard_booking_conflict_ids,
   };
 }
+
+const PYTHON_EXECUTION_TRANSIT_AND_STRUCTURE_SCRIPT = `
+import asyncio
+import json
+import sys
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+from travel_partner.core.auth import Principal
+from travel_partner.core.preview_tokens import PreviewTokenSigner
+from travel_partner.modules.exploration.domain.records import (
+    boundary_from_dict,
+    transit_options_from_json,
+)
+from travel_partner.modules.itinerary.domain.records import (
+    StoredDayTripDestination,
+    StoredInterLegTransit,
+    StoredTripBoundaryTransit,
+    StoredTripLeg,
+    StoredTripPlan,
+)
+from travel_partner.modules.sync.application.r1_1_b3_handlers import execute_r1_1_b3_sync_command
+from travel_partner.modules.sync.application.r1_1_handlers import (
+    validate_and_canonicalize_r1_1_command,
+)
+from travel_partner.modules.sync.domain.entities import SyncCommandType
+from travel_partner.modules.trips.domain.entities import Trip, TripMode, TripStatus
+
+data = json.loads(sys.stdin.read())
+now = datetime(2026, 12, 9, 3, 30, tzinfo=timezone.utc)
+plan_raw = data["initial_plan_dto"]
+plan_uuid = UUID(plan_raw["id"])
+trip_uuid = UUID(plan_raw["trip_id"])
+owner_uuid = UUID("11111111-1111-4111-8111-111111111199")
+
+stored_plan = StoredTripPlan(
+    id=plan_uuid,
+    trip_id=trip_uuid,
+    scope_id=plan_raw["scope_id"],
+    owner_account_id=owner_uuid,
+    source_candidate_route_id=(
+        UUID(plan_raw["source_candidate_route_id"])
+        if plan_raw.get("source_candidate_route_id")
+        else None
+    ),
+    plan_revision=int(plan_raw.get("plan_revision", 1)),
+    plan_revision_id=str(plan_raw.get("plan_revision_id", f"{plan_uuid}-rev-1")),
+    rule_set_version=str(plan_raw.get("rule_set_version", "route-rules/v1")),
+    total_days=int(plan_raw["total_days"]),
+    expected_travelers=int(plan_raw["expected_travelers"]),
+    start_boundary=(
+        boundary_from_dict(plan_raw["start_boundary"])
+        if plan_raw.get("start_boundary")
+        else None
+    ),
+    end_boundary=(
+        boundary_from_dict(plan_raw["end_boundary"])
+        if plan_raw.get("end_boundary")
+        else None
+    ),
+    day_budget_contexts=tuple(
+        (int(d), str(k)) for d, k in plan_raw.get("day_budget_contexts", [])
+    ),
+    created_at=now,
+    updated_at=now,
+    legs=tuple(
+        StoredTripLeg(
+            id=uuid4(),
+            plan_id=plan_uuid,
+            leg_key=l["leg_key"],
+            position=int(l.get("position", idx)),
+            city_code=l["city_code"],
+            country_code=l["country_code"],
+            timezone=l["timezone"],
+            start_day=int(l["start_day"]),
+            end_day=int(l["end_day"]),
+            nights=int(l["nights"]),
+            started=bool(l.get("started", False)),
+            estimated_minor=(
+                int(l["estimated_minor"]) if l.get("estimated_minor") is not None else None
+            ),
+            source_stop_key=l.get("source_stop_key"),
+        )
+        for idx, l in enumerate(plan_raw.get("legs", []))
+    ),
+    inter_leg_transits=tuple(
+        StoredInterLegTransit(
+            id=uuid4(),
+            plan_id=plan_uuid,
+            transit_key=t["transit_key"],
+            position=int(t.get("position", idx)),
+            from_leg_key=t["from_leg_key"],
+            to_leg_key=t["to_leg_key"],
+            status=t.get("status", "UNSPECIFIED"),
+            options=transit_options_from_json(list(t.get("options", []))),
+            selected_option_id=t.get("selected_option_id"),
+            overnight_kind=t.get("overnight_kind", "NONE"),
+            overnight_nights=int(t.get("overnight_nights") or 0),
+            departure_day=t.get("departure_day"),
+            departure_minute_of_day=t.get("departure_minute_of_day"),
+            started=bool(t.get("started", False)),
+            estimated_minor=(
+                int(t["estimated_minor"]) if t.get("estimated_minor") is not None else None
+            ),
+            estimated_duration_minutes=t.get("estimated_duration_minutes"),
+            included_in_main_ticket=bool(t.get("included_in_main_ticket", False)),
+        )
+        for idx, t in enumerate(plan_raw.get("inter_leg_transits", []))
+    ),
+    boundary_transits=tuple(
+        StoredTripBoundaryTransit(
+            id=uuid4(),
+            plan_id=plan_uuid,
+            boundary_key=bt["boundary_key"],
+            boundary_kind=bt["boundary_kind"],
+            from_location_code=bt["from_location_code"],
+            to_location_code=bt["to_location_code"],
+            leg_key=bt["leg_key"],
+            status=bt.get("status", "UNSPECIFIED"),
+            options=transit_options_from_json(list(bt.get("options", []))),
+            selected_option_id=bt.get("selected_option_id"),
+            departure_day=int(bt.get("departure_day", 1)),
+        )
+        for bt in plan_raw.get("boundary_transits", [])
+    ),
+    day_trips=tuple(
+        StoredDayTripDestination(
+            id=uuid4(),
+            plan_id=plan_uuid,
+            day_trip_key=d["day_trip_key"],
+            base_leg_key=d["base_leg_key"],
+            city_code=d["city_code"],
+            country_code=d["country_code"],
+            scheduled_day=d.get("scheduled_day"),
+            return_minute_of_day=d.get("return_minute_of_day"),
+            place_ids=tuple(d.get("place_ids", [])),
+            estimated_minor=(
+                int(d["estimated_minor"]) if d.get("estimated_minor") is not None else None
+            ),
+            notes=d.get("notes", ""),
+        )
+        for d in plan_raw.get("day_trips", [])
+    ),
+    bookings=(),
+    schedule_items=(),
+    needs_review=(),
+    materialized_events=(),
+    wishlist_place_ids=tuple(plan_raw.get("wishlist_place_ids", [])),
+)
+
+trip = Trip(
+    id=trip_uuid,
+    owner_account_id=owner_uuid,
+    scope_id=plan_raw["scope_id"],
+    mode=TripMode.SOLO,
+    status=TripStatus.PLANNING,
+    title="Parity Trip",
+    destination_summary="Japan",
+    notes="",
+    base_currency=data.get("trip_currency", "JPY"),
+    currency_registry_version="iso4217-subset/v1",
+    expected_travelers=int(plan_raw["expected_travelers"]),
+    start_timezone=None,
+    end_timezone=None,
+    start_at_utc=None,
+    end_at_utc=None,
+    version=2,
+    deleted_at=None,
+    created_at=now,
+    updated_at=now,
+)
+
+class _StubItinerary:
+    def __init__(self, plan):
+        self.plan = plan
+    async def get_plan_by_id(self, *, plan_id):
+        return self.plan if self.plan.id == plan_id else None
+    async def upsert_plan_snapshot(self, candidate_plan, *, retired_at):
+        self.plan = candidate_plan
+        return candidate_plan
+
+class _StubFinance:
+    async def get_budget_state_by_trip_id(self, *, trip_id):
+        return None
+
+class _StubSync:
+    def __init__(self):
+        self.seq = 100
+    async def append_sync_change(self, **kwargs):
+        self.seq += 1
+        return SimpleNamespace(change_seq=self.seq)
+
+class _StubUoW:
+    def __init__(self, plan):
+        self.itinerary = _StubItinerary(plan)
+        self.finance = _StubFinance()
+        self.sync = _StubSync()
+    async def record_audit(self, **kwargs):
+        return None
+
+async def _run():
+    uow = _StubUoW(stored_plan)
+    principal = Principal(
+        subject="sub-parity",
+        issuer="http://127.0.0.1:8001/auth/v1",
+        scopes=frozenset({"authenticated"}),
+        internal_account_id=str(owner_uuid),
+    )
+    signer = PreviewTokenSigner(secret_key=b"test-parity-secret-key-0123456789")
+
+    transit_op = data["transit_op"]
+    transit_canon = validate_and_canonicalize_r1_1_command(
+        command_type=SyncCommandType.PLAN_TRANSIT_SELECT_OPTION,
+        entity_id=plan_uuid,
+        base_version=int(transit_op["base_version"]),
+        raw_payload=transit_op["payload"],
+    )
+    await execute_r1_1_b3_sync_command(
+        domain_uow=uow,
+        auth_principal=principal,
+        trip=trip,
+        command_type=SyncCommandType.PLAN_TRANSIT_SELECT_OPTION,
+        entity_id=plan_uuid,
+        base_version=int(transit_op["base_version"]),
+        operation_id=transit_op["operation_id"],
+        device_id="dev-parity",
+        canonical_payload=transit_canon,
+        now=now,
+        request_id="req-parity-1",
+        correlation_id="corr-parity-1",
+        ctx=SimpleNamespace(trip=None, affected_entities=None),
+        preview_signer=signer,
+    )
+    after_transit_dto = uow.itinerary.plan.to_sync_dto()
+
+    struct_op = data.get("structure_op")
+    after_struct_rev = None
+    if struct_op is not None:
+        from travel_partner.core.errors import AppError
+        struct_canon = validate_and_canonicalize_r1_1_command(
+            command_type=SyncCommandType.PLAN_STRUCTURE_APPLY,
+            entity_id=plan_uuid,
+            base_version=int(struct_op["base_version"]),
+            raw_payload=struct_op["payload"],
+        )
+        try:
+            await execute_r1_1_b3_sync_command(
+                domain_uow=uow,
+                auth_principal=principal,
+                trip=trip,
+                command_type=SyncCommandType.PLAN_STRUCTURE_APPLY,
+                entity_id=plan_uuid,
+                base_version=int(struct_op["base_version"]),
+                operation_id=struct_op["operation_id"],
+                device_id="dev-parity",
+                canonical_payload=struct_canon,
+                now=now,
+                request_id="req-parity-2",
+                correlation_id="corr-parity-2",
+                ctx=SimpleNamespace(trip=None, affected_entities=None),
+                preview_signer=signer,
+            )
+        except AppError as exc:
+            from travel_partner.modules.itinerary.domain.structure import _plan_snapshot_for_hash
+            raise RuntimeError(
+                f"AppError {exc.code}: {exc.detail} | blocking={exc.extensions.get('blocking_reasons')} "
+                f"| req_hash={struct_canon.get('preview_input_hash')} "
+                f"| backend_hash={(exc.extensions.get('impact_preview') or {}).get('preview_input_hash')} "
+                f"| backend_rev={exc.extensions.get('current_plan_revision')} vs req_base={struct_op['base_version']} "
+                f"| backend_snap={json.dumps(_plan_snapshot_for_hash(uow.itinerary.plan.to_domain(trip_state='PLANNING')), sort_keys=True)}"
+            ) from exc
+        after_struct_rev = uow.itinerary.plan.plan_revision
+
+    print(json.dumps({
+        "after_transit_plan": after_transit_dto,
+        "after_structure_revision": after_struct_rev,
+    }))
+
+asyncio.run(_run())
+`;
+
+/**
+ * Executes a captured `plan.transit.select_option` operation and an optional stacked
+ * `plan.structure.apply` operation directly through the real Python backend
+ * `execute_r1_1_b3_sync_command` handler to prove exact transit override parity and
+ * zero spurious `409 REPREVIEW_REQUIRED` hash drift.
+ */
+export function assertTransitSelectAndStructureConvergeOnBackend(params: {
+  readonly initialPlanDto: Readonly<Record<string, unknown>>;
+  readonly tripCurrency?: string;
+  readonly transitOp: PendingOperationRecord;
+  readonly offlinePlanAfterTransit: Readonly<Record<string, unknown>>;
+  readonly stackedStructureOp?: PendingOperationRecord;
+}): {
+  readonly afterTransitPlan: Readonly<Record<string, unknown>>;
+  readonly afterStructureRevision: number | null;
+} {
+  const res = runBackendPythonJson<{
+    readonly after_transit_plan: Record<string, unknown>;
+    readonly after_structure_revision: number | null;
+  }>(PYTHON_EXECUTION_TRANSIT_AND_STRUCTURE_SCRIPT, {
+    initial_plan_dto: params.initialPlanDto,
+    trip_currency: params.tripCurrency ?? "JPY",
+    transit_op: {
+      operation_id: params.transitOp.operationId,
+      base_version: params.transitOp.baseVersion ?? 1,
+      payload: JSON.parse(params.transitOp.payloadJson) as Record<string, unknown>,
+    },
+    structure_op: params.stackedStructureOp
+      ? {
+          operation_id: params.stackedStructureOp.operationId,
+          base_version: params.stackedStructureOp.baseVersion ?? 1,
+          payload: JSON.parse(params.stackedStructureOp.payloadJson) as Record<string, unknown>,
+        }
+      : null,
+  });
+
+  expect(params.offlinePlanAfterTransit.plan_revision).toBe(res.after_transit_plan.plan_revision);
+
+  const mobileTransits = (params.offlinePlanAfterTransit.inter_leg_transits ?? []) as Array<
+    Record<string, unknown>
+  >;
+  const backendTransits = (res.after_transit_plan.inter_leg_transits ?? []) as Array<
+    Record<string, unknown>
+  >;
+  expect(mobileTransits.length).toBe(backendTransits.length);
+  for (let i = 0; i < backendTransits.length; i += 1) {
+    const m = mobileTransits[i]!;
+    const b = backendTransits[i]!;
+    expect(m.transit_key).toBe(b.transit_key);
+    expect(m.selected_option_id ?? null).toBe(b.selected_option_id ?? null);
+    expect(m.status).toBe(b.status);
+    expect(m.estimated_minor ?? null).toBe(b.estimated_minor ?? null);
+    expect(m.estimated_duration_minutes ?? null).toBe(b.estimated_duration_minutes ?? null);
+    expect(m.departure_day ?? null).toBe(b.departure_day ?? null);
+    expect(m.departure_minute_of_day ?? null).toBe(b.departure_minute_of_day ?? null);
+    expect(Boolean(m.included_in_main_ticket)).toBe(Boolean(b.included_in_main_ticket));
+    expect(m.overnight_kind).toBe(b.overnight_kind);
+    expect(m.overnight_nights).toBe(b.overnight_nights);
+  }
+
+  if (params.stackedStructureOp) {
+    expect(res.after_structure_revision).toBe(Number(res.after_transit_plan.plan_revision) + 1);
+  }
+
+  return {
+    afterTransitPlan: res.after_transit_plan,
+    afterStructureRevision: res.after_structure_revision,
+  };
+}

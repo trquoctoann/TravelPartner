@@ -614,28 +614,34 @@ export function wireTripPlanToDomain(
     }));
 
   const rawBoundaries = Array.isArray(wirePlan.boundary_transits) ? wirePlan.boundary_transits : [];
-  const boundaryTransits: TripBoundaryTransitDto[] = rawBoundaries.map(asRecord).map((bt) => ({
-    boundary_transit_id: asString(bt.boundary_key || bt.boundary_transit_id),
-    boundary_kind: bt.boundary_kind === "END" ? "END" : "START",
-    from_location_code: asString(bt.from_location_code),
-    to_location_code: asString(bt.to_location_code),
-    leg_id: asString(bt.leg_key || bt.leg_id),
-    status: asTransitStatus(bt.status),
-    departure_day: asNullableInt(bt.departure_day),
-  }));
+  const boundaryTransits: TripBoundaryTransitDto[] = rawBoundaries
+    .map(asRecord)
+    .map((bt) => ({
+      boundary_transit_id: asString(bt.boundary_key || bt.boundary_transit_id),
+      boundary_kind: (bt.boundary_kind === "END" ? "END" : "START") as "START" | "END",
+      from_location_code: asString(bt.from_location_code),
+      to_location_code: asString(bt.to_location_code),
+      leg_id: asString(bt.leg_key || bt.leg_id),
+      status: asTransitStatus(bt.status),
+      departure_day: asNullableInt(bt.departure_day),
+    }))
+    .sort((a, b) => compareCodePoint(a.boundary_kind, b.boundary_kind));
 
   const rawDayTrips = Array.isArray(wirePlan.day_trips) ? wirePlan.day_trips : [];
-  const dayTrips: DayTripDestinationDto[] = rawDayTrips.map(asRecord).map((dt) => ({
-    day_trip_id: asString(dt.day_trip_key || dt.day_trip_id),
-    base_leg_id: asString(dt.base_leg_key || dt.base_leg_id),
-    city_code: asString(dt.city_code),
-    country_code: asString(dt.country_code),
-    scheduled_day: asNullableInt(dt.scheduled_day),
-    return_minute_of_day: asNullableInt(dt.return_minute_of_day),
-    place_ids: Array.isArray(dt.place_ids) ? dt.place_ids.map((p) => asString(p)) : [],
-    estimated_minor: asMinorStrOrNull(dt.estimated_minor),
-    notes: asString(dt.notes),
-  }));
+  const dayTrips: DayTripDestinationDto[] = rawDayTrips
+    .map(asRecord)
+    .map((dt) => ({
+      day_trip_id: asString(dt.day_trip_key || dt.day_trip_id),
+      base_leg_id: asString(dt.base_leg_key || dt.base_leg_id),
+      city_code: asString(dt.city_code),
+      country_code: asString(dt.country_code),
+      scheduled_day: asNullableInt(dt.scheduled_day),
+      return_minute_of_day: asNullableInt(dt.return_minute_of_day),
+      place_ids: Array.isArray(dt.place_ids) ? dt.place_ids.map((p) => asString(p)) : [],
+      estimated_minor: asMinorStrOrNull(dt.estimated_minor),
+      notes: asString(dt.notes),
+    }))
+    .sort((a, b) => compareCodePoint(a.day_trip_id, b.day_trip_id));
 
   const bookings: BookingRecordDto[] = Array.isArray(wirePlan.bookings)
     ? (wirePlan.bookings as BookingRecordDto[])

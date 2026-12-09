@@ -49,6 +49,7 @@ import type {
 import { isSyncEntityType, isTripPayload } from "../api/errors";
 import type { EncryptedSqliteAdapter } from "../database/sqlite";
 import {
+  canonicalizeJson,
   compareCursor,
   computeSnapshotChecksumForSnapshot,
   extractTripIdFromScopeId,
@@ -135,6 +136,42 @@ const STRUCTURAL_HASH_BOUND_COMMANDS: ReadonlySet<SyncCommandType> = new Set<Syn
   "plan.structure.apply",
   "plan.dates.materialize",
 ]);
+
+const EXPLORING_ONLY_COMMANDS: ReadonlySet<SyncCommandType> = new Set<SyncCommandType>([
+  "route.create",
+  "route.update_meta",
+  "route.set_anchor",
+  "route.stop.update_details",
+  "route.transit.upsert",
+  "route.day_trip.upsert",
+  "route.cost_line.upsert",
+  "route.cost_line.remove",
+  "route.structure.apply",
+  "route.delete",
+  "trip.finalize_route",
+  "trip.start_known_route",
+]);
+
+export class TripStateGuardError extends Error {
+  readonly code = "TRIP_NOT_IN_EXPLORING_STATE" as const;
+  readonly tripId: string | null;
+  readonly effectiveStatus: TripState | "DELETED" | "UNKNOWN";
+  readonly commandType: SyncCommandType;
+
+  constructor(params: {
+    readonly tripId: string | null;
+    readonly effectiveStatus: TripState | "DELETED" | "UNKNOWN";
+    readonly commandType: SyncCommandType;
+  }) {
+    super(
+      `Cannot queue ${params.commandType} while trip is in ${params.effectiveStatus} state; return to Exploring first.`
+    );
+    this.name = "TripStateGuardError";
+    this.tripId = params.tripId;
+    this.effectiveStatus = params.effectiveStatus;
+    this.commandType = params.commandType;
+  }
+}
 
 const COMMAND_TYPE_CHECK_SQL = ALL_SYNC_COMMAND_TYPES.map((c) => `'${c}'`).join(", ");
 const ENTITY_TYPE_CHECK_SQL =
@@ -977,6 +1014,148 @@ function incrementCandidateRouteRevision(wire: Readonly<Record<string, unknown>>
   };
 }
 
+function normalizeOptionalMinorString(value: unknown): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(Math.trunc(value));
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    return value.trim();
+  }
+  return null;
+}
+
+function normalizeOptionalIntValue(value: unknown): number | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return Math.trunc(value);
+  }
+  if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
+    return Number.parseInt(value.trim(), 10);
+  }
+  return null;
+}
+
+function normalizeParticipantIdsTuple(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.map((entry) => String(entry));
+}
+
+function normalizeTransitOptionForComparison(
+  raw: Readonly<Record<string, unknown>>
+): Record<string, unknown> {
+  const rawSegments = Array.isArray(raw.segments) ? raw.segments : [];
+  const segments = rawSegments.map((segRaw) => {
+    const seg = (segRaw && typeof segRaw === "object" ? segRaw : {}) as Record<string, unknown>;
+    const rawWaypoints = Array.isArray(seg.waypoints) ? seg.waypoints : [];
+    const waypoints = rawWaypoints.map((wpRaw) => {
+      const wp = (wpRaw && typeof wpRaw === "object" ? wpRaw : {}) as Record<string, unknown>;
+      return {
+        waypoint_id: String(wp.waypoint_id ?? ""),
+        city_code: String(wp.city_code ?? ""),
+        country_code: String(wp.country_code ?? ""),
+        layover_minutes: normalizeOptionalIntValue(wp.layover_minutes) ?? 0,
+        transit_hotel_night: Boolean(wp.transit_hotel_night),
+      };
+    });
+    return {
+      segment_id: String(seg.segment_id ?? ""),
+      origin_code: String(seg.origin_code ?? ""),
+      destination_code: String(seg.destination_code ?? ""),
+      mode: String(seg.mode ?? ""),
+      duration_minutes: normalizeOptionalIntValue(seg.duration_minutes) ?? 0,
+      waypoints,
+    };
+  });
+  return {
+    option_id: String(raw.option_id ?? ""),
+    label: String(raw.label ?? ""),
+    mode: String(raw.mode ?? ""),
+    segments,
+    door_to_door_buffer_minutes: normalizeOptionalIntValue(raw.door_to_door_buffer_minutes) ?? 0,
+    overnight_kind: typeof raw.overnight_kind === "string" ? raw.overnight_kind : "NONE",
+    overnight_nights: normalizeOptionalIntValue(raw.overnight_nights) ?? 0,
+    included_in_main_ticket: Boolean(raw.included_in_main_ticket),
+    estimated_minor: normalizeOptionalMinorString(raw.estimated_minor),
+    pricing_basis: typeof raw.pricing_basis === "string" ? raw.pricing_basis : "PER_PERSON",
+    vehicle_capacity: normalizeOptionalIntValue(raw.vehicle_capacity),
+    participant_ids: normalizeParticipantIdsTuple(raw.participant_ids),
+  };
+}
+
+function findTransitOptionById(
+  options: readonly unknown[],
+  optionId: string | null
+): Record<string, unknown> | undefined {
+  if (optionId === null) {
+    return undefined;
+  }
+  return options.find((o) => {
+    const rec = (o && typeof o === "object" ? o : {}) as Record<string, unknown>;
+    return rec.option_id === optionId;
+  }) as Record<string, unknown> | undefined;
+}
+
+function transitOptionPricingChanged(
+  prevOpt: Readonly<Record<string, unknown>> | undefined,
+  nextOpt: Readonly<Record<string, unknown>>
+): boolean {
+  if (!prevOpt) {
+    return true;
+  }
+  if (String(prevOpt.option_id ?? "") !== String(nextOpt.option_id ?? "")) {
+    return true;
+  }
+  if (
+    normalizeOptionalMinorString(prevOpt.estimated_minor) !==
+    normalizeOptionalMinorString(nextOpt.estimated_minor)
+  ) {
+    return true;
+  }
+  const prevBasis = typeof prevOpt.pricing_basis === "string" ? prevOpt.pricing_basis : "PER_PERSON";
+  const nextBasis = typeof nextOpt.pricing_basis === "string" ? nextOpt.pricing_basis : "PER_PERSON";
+  if (prevBasis !== nextBasis) {
+    return true;
+  }
+  const prevParticipants = normalizeParticipantIdsTuple(prevOpt.participant_ids);
+  const nextParticipants = normalizeParticipantIdsTuple(nextOpt.participant_ids);
+  if (
+    prevParticipants.length !== nextParticipants.length ||
+    prevParticipants.some((val, idx) => val !== nextParticipants[idx])
+  ) {
+    return true;
+  }
+  if (
+    normalizeOptionalIntValue(prevOpt.vehicle_capacity) !==
+    normalizeOptionalIntValue(nextOpt.vehicle_capacity)
+  ) {
+    return true;
+  }
+  if (Boolean(prevOpt.included_in_main_ticket) !== Boolean(nextOpt.included_in_main_ticket)) {
+    return true;
+  }
+  return false;
+}
+
+function transitOptionsEqual(
+  prevOpt: Readonly<Record<string, unknown>> | undefined,
+  nextOpt: Readonly<Record<string, unknown>>
+): boolean {
+  if (!prevOpt) {
+    return false;
+  }
+  return (
+    canonicalizeJson(normalizeTransitOptionForComparison(prevOpt)) ===
+    canonicalizeJson(normalizeTransitOptionForComparison(nextOpt))
+  );
+}
+
 function parseBoundaryPointFromWire(raw: unknown): BoundaryPointDto | null {
   if (!raw || typeof raw !== "object") {
     return null;
@@ -1798,6 +1977,123 @@ export class SyncStore {
     return r?.version ?? null;
   }
 
+  private async resolveEffectiveTripStatusInTx(
+    tx: EncryptedSqliteAdapter,
+    tripId: string
+  ): Promise<TripState | "DELETED" | null> {
+    const scopeId = tripScopeId(tripId);
+    const serverTrip = await tx.getFirstAsync<{
+      status: TripState;
+      deleted_at: string | null;
+    }>("SELECT status, deleted_at FROM server_trips WHERE id = ?", tripId);
+    let status: TripState | "DELETED" | null = serverTrip
+      ? serverTrip.deleted_at !== null
+        ? "DELETED"
+        : serverTrip.status
+      : null;
+
+    const [scopePendingRows, reconciledTargetsByOpId] = await Promise.all([
+      tx.getAllAsync<RawPendingRow>(
+        `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations ` +
+          "WHERE scope_id = ? OR (entity_type = 'trip' AND entity_id = ?) ORDER BY seq ASC",
+        scopeId,
+        tripId
+      ),
+      this.loadReconciledTargetsByOpIdInTx(tx, scopeId),
+    ]);
+    const tripTargetKey = `trip:${tripId}`;
+
+    for (const row of scopePendingRows) {
+      const op = mapPendingRow(row);
+      if (op.status !== "PENDING") {
+        continue;
+      }
+      if (isTargetReconciledForOp(reconciledTargetsByOpId, op.operationId, tripTargetKey)) {
+        continue;
+      }
+      if (op.commandType === "trip.create" && (status === null || status === "DELETED")) {
+        status = "EXPLORING";
+      } else if (op.commandType === "trip.delete") {
+        status = "DELETED";
+      } else if (
+        op.commandType === "trip.finalize_route" ||
+        op.commandType === "trip.start_known_route"
+      ) {
+        status = "PLANNING";
+      } else if (op.commandType === "trip.return_to_exploring") {
+        status = "EXPLORING";
+      }
+    }
+
+    return status;
+  }
+
+  private async assertTripExploringInTx(
+    tx: EncryptedSqliteAdapter,
+    tripId: string | null,
+    commandType: SyncCommandType
+  ): Promise<void> {
+    if (!tripId) {
+      throw new TripStateGuardError({
+        tripId: null,
+        effectiveStatus: "UNKNOWN",
+        commandType,
+      });
+    }
+    const effectiveStatus = await this.resolveEffectiveTripStatusInTx(tx, tripId);
+    if (effectiveStatus !== "EXPLORING") {
+      throw new TripStateGuardError({
+        tripId,
+        effectiveStatus: effectiveStatus ?? "UNKNOWN",
+        commandType,
+      });
+    }
+  }
+
+  private async resolveTripIdForCommandInTx(
+    tx: EncryptedSqliteAdapter,
+    params: {
+      readonly entityType: SyncEntityType;
+      readonly entityId: string;
+      readonly scopeId: string;
+      readonly payload: Record<string, unknown>;
+    }
+  ): Promise<string | null> {
+    const fromScope = extractTripIdFromScopeId(params.scopeId);
+    if (fromScope) {
+      return fromScope;
+    }
+    if (typeof params.payload.trip_id === "string" && params.payload.trip_id.trim().length > 0) {
+      return params.payload.trip_id.trim();
+    }
+    if (params.entityType === "trip") {
+      return params.entityId;
+    }
+    if (params.entityType === "candidate_route") {
+      const serverRoute = await tx.getFirstAsync<{ trip_id: string }>(
+        "SELECT trip_id FROM server_candidate_routes WHERE id = ?",
+        params.entityId
+      );
+      if (serverRoute?.trip_id) {
+        return serverRoute.trip_id;
+      }
+      const createOp = await tx.getFirstAsync<{ scope_id: string; payload_json: string }>(
+        "SELECT scope_id, payload_json FROM pending_operations " +
+          "WHERE entity_type = 'candidate_route' AND entity_id = ? AND command_type = 'route.create' " +
+          "ORDER BY seq DESC LIMIT 1",
+        params.entityId
+      );
+      if (createOp) {
+        const p = parseJsonRecord(createOp.payload_json);
+        if (typeof p?.trip_id === "string" && p.trip_id.trim().length > 0) {
+          return p.trip_id.trim();
+        }
+        return extractTripIdFromScopeId(createOp.scope_id);
+      }
+    }
+    return null;
+  }
+
   /**
    * Generic local-first command queue helper for any R1.0 or R1.1 sync command.
    * Writes `sync_protocol_version = 2` by default (while preserving `1` on migrated R1.0 rows).
@@ -1817,6 +2113,16 @@ export class SyncStore {
     const protocolVer = params.syncProtocolVersion ?? 2;
 
     return this.db.withTransactionAsync(async (tx) => {
+      if (EXPLORING_ONLY_COMMANDS.has(params.commandType)) {
+        const targetTripId = await this.resolveTripIdForCommandInTx(tx, {
+          entityType,
+          entityId: params.entityId,
+          scopeId: params.scopeId,
+          payload: params.payload,
+        });
+        await this.assertTripExploringInTx(tx, targetTripId, params.commandType);
+      }
+
       let baseVersion: number | null;
       if (params.baseVersion !== undefined) {
         baseVersion = params.baseVersion;
@@ -2510,6 +2816,7 @@ export class SyncStore {
         typeof effective.wire.trip_id === "string"
           ? effective.wire.trip_id
           : extractTripIdFromScopeId(effective.scopeId);
+      await this.assertTripExploringInTx(tx, tripId, "route.structure.apply");
       const tripRow = tripId
         ? await tx.getFirstAsync<{ base_currency: string }>(
             "SELECT base_currency FROM server_trips WHERE id = ?",
@@ -2992,6 +3299,11 @@ export class SyncStore {
           existingOp.entity_id
         );
         const authoritativeWire = parseJsonRecord(serverRow?.payload_json ?? null);
+        const targetTripId =
+          typeof authoritativeWire?.trip_id === "string"
+            ? authoritativeWire.trip_id
+            : extractTripIdFromScopeId(existingOp.scope_id);
+        await this.assertTripExploringInTx(tx, targetTripId, "route.structure.apply");
         const canRecomputeLocally =
           authoritativeWire !== null &&
           !params.updatedPreviewInputHash &&
@@ -5162,28 +5474,31 @@ export class SyncStore {
             if (!targetKey || key !== targetKey) {
               return item;
             }
-            const nextOptions = Array.isArray(p.options)
-              ? p.options
-              : Array.isArray(item.options)
-                ? item.options
-                : [];
-            const selectedOptionId =
-              typeof p.selected_option_id === "string"
+            const hasOptionsProvided = Object.prototype.hasOwnProperty.call(p, "options");
+            const hasSelectedProvided =
+              Object.prototype.hasOwnProperty.call(p, "selected_option_id") ||
+              Object.prototype.hasOwnProperty.call(p, "option_id");
+            const prevOptions = Array.isArray(item.options) ? item.options : [];
+            const nextOptions =
+              hasOptionsProvided && Array.isArray(p.options) ? p.options : prevOptions;
+            const prevSelectedId =
+              typeof item.selected_option_id === "string" ? item.selected_option_id : null;
+            const nextSelectedId = hasSelectedProvided
+              ? typeof p.selected_option_id === "string"
                 ? p.selected_option_id
                 : typeof p.option_id === "string"
                   ? p.option_id
-                  : item.selected_option_id;
-            const matchedOpt = nextOptions.find((o) => {
-              const rec = (o && typeof o === "object" ? o : {}) as Record<string, unknown>;
-              return rec.option_id === selectedOptionId;
-            }) as Record<string, unknown> | undefined;
+                  : null
+              : prevSelectedId;
+            const prevSelectedOpt = findTransitOptionById(prevOptions, prevSelectedId);
+            const selectedOpt = findTransitOptionById(nextOptions, nextSelectedId);
             const expectedTravelers =
               typeof next.expected_travelers === "number" &&
               Number.isInteger(next.expected_travelers) &&
               next.expected_travelers >= 1
                 ? next.expected_travelers
                 : 1;
-            const hasExplicitMinor = Object.prototype.hasOwnProperty.call(p, "estimated_minor");
+            const explicitEstProvided = Object.prototype.hasOwnProperty.call(p, "estimated_minor");
             const hasExplicitDuration = Object.prototype.hasOwnProperty.call(
               p,
               "estimated_duration_minutes"
@@ -5192,49 +5507,107 @@ export class SyncStore {
               p,
               "included_in_main_ticket"
             );
+            const hasExplicitStatus = Object.prototype.hasOwnProperty.call(p, "status");
+            const hasExplicitOvernightKind = Object.prototype.hasOwnProperty.call(
+              p,
+              "overnight_kind"
+            );
+            const hasExplicitOvernightNights = Object.prototype.hasOwnProperty.call(
+              p,
+              "overnight_nights"
+            );
             const hasExplicitDepDay = Object.prototype.hasOwnProperty.call(p, "departure_day");
             const hasExplicitDepMin = Object.prototype.hasOwnProperty.call(
               p,
               "departure_minute_of_day"
             );
+
+            // Mirror backend `r1_1_b3_handlers.py` recalculation conditions so timing-only or
+            // non-pricing edits preserve existing manual cost/duration overrides identically.
+            const selectedOptionChanged =
+              hasSelectedProvided &&
+              (nextSelectedId !== prevSelectedId ||
+                (!explicitEstProvided && nextSelectedId !== null));
+            const selectedOptionPricingChanged =
+              hasOptionsProvided &&
+              selectedOpt !== undefined &&
+              transitOptionPricingChanged(prevSelectedOpt, selectedOpt);
+            const prevIncluded = Boolean(item.included_in_main_ticket);
+            const includedChanged =
+              hasExplicitIncluded && Boolean(p.included_in_main_ticket) !== prevIncluded;
             const nextIncluded = hasExplicitIncluded
               ? Boolean(p.included_in_main_ticket)
-              : matchedOpt?.included_in_main_ticket !== undefined
-                ? Boolean(matchedOpt.included_in_main_ticket)
-                : Boolean(item.included_in_main_ticket);
-            const resolvedMinor = hasExplicitMinor
+              : (selectedOptionChanged || selectedOptionPricingChanged) && selectedOpt !== undefined
+                ? Boolean(selectedOpt.included_in_main_ticket)
+                : prevIncluded;
+            const pricingRecalcNeeded =
+              explicitEstProvided ||
+              selectedOptionChanged ||
+              selectedOptionPricingChanged ||
+              (hasSelectedProvided && nextSelectedId === null) ||
+              includedChanged;
+            const resolvedMinor = pricingRecalcNeeded
               ? nextIncluded
                 ? "0"
-                : p.estimated_minor
-              : matchedOpt
-                ? computeTransitOptionGroupMinor(matchedOpt, expectedTravelers, nextIncluded)
-                : nextIncluded
-                  ? "0"
-                  : item.estimated_minor;
+                : explicitEstProvided
+                  ? normalizeOptionalMinorString(p.estimated_minor)
+                  : selectedOpt !== undefined
+                    ? computeTransitOptionGroupMinor(selectedOpt, expectedTravelers, false)
+                    : null
+              : item.estimated_minor;
+
+            const optionAttrsChanged =
+              selectedOptionChanged ||
+              (hasOptionsProvided &&
+                selectedOpt !== undefined &&
+                !transitOptionsEqual(prevSelectedOpt, selectedOpt));
             const resolvedDuration = hasExplicitDuration
               ? p.estimated_duration_minutes
-              : matchedOpt
-                ? computeTransitOptionDoorToDoorMinutes(matchedOpt)
+              : optionAttrsChanged && selectedOpt !== undefined
+                ? computeTransitOptionDoorToDoorMinutes(selectedOpt)
                 : item.estimated_duration_minutes;
+
+            const resolvedStatus =
+              hasExplicitStatus && typeof p.status === "string"
+                ? p.status
+                : nextSelectedId !== null ||
+                    nextOptions.length > 0 ||
+                    (resolvedMinor !== null && resolvedMinor !== undefined) ||
+                    (resolvedDuration !== null && resolvedDuration !== undefined)
+                  ? "SPECIFIED"
+                  : typeof item.status === "string"
+                    ? item.status
+                    : "UNSPECIFIED";
+            const resolvedOvernightKind = hasExplicitOvernightKind
+              ? p.overnight_kind
+              : optionAttrsChanged &&
+                  selectedOpt !== undefined &&
+                  selectedOpt.overnight_kind !== undefined
+                ? selectedOpt.overnight_kind
+                : item.overnight_kind;
+            const resolvedOvernightNights = hasExplicitOvernightNights
+              ? p.overnight_nights
+              : optionAttrsChanged &&
+                  selectedOpt !== undefined &&
+                  selectedOpt.overnight_nights !== undefined
+                ? selectedOpt.overnight_nights
+                : item.overnight_nights;
+
             return {
               ...item,
               options: nextOptions,
-              selected_option_id: selectedOptionId ?? null,
-              status: typeof p.status === "string" ? p.status : "SPECIFIED",
+              selected_option_id: nextSelectedId,
+              status: resolvedStatus,
               ...(resolvedMinor !== undefined ? { estimated_minor: resolvedMinor } : {}),
               ...(resolvedDuration !== undefined
                 ? { estimated_duration_minutes: resolvedDuration }
                 : {}),
-              ...(p.overnight_kind !== undefined
-                ? { overnight_kind: p.overnight_kind }
-                : matchedOpt?.overnight_kind !== undefined
-                  ? { overnight_kind: matchedOpt.overnight_kind }
-                  : {}),
-              ...(p.overnight_nights !== undefined
-                ? { overnight_nights: p.overnight_nights }
-                : matchedOpt?.overnight_nights !== undefined
-                  ? { overnight_nights: matchedOpt.overnight_nights }
-                  : {}),
+              ...(resolvedOvernightKind !== undefined
+                ? { overnight_kind: resolvedOvernightKind }
+                : {}),
+              ...(resolvedOvernightNights !== undefined
+                ? { overnight_nights: resolvedOvernightNights }
+                : {}),
               ...(hasExplicitDepDay ? { departure_day: p.departure_day ?? null } : {}),
               ...(hasExplicitDepMin
                 ? { departure_minute_of_day: p.departure_minute_of_day ?? null }

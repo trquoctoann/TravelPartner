@@ -235,6 +235,8 @@ export function StructurePreviewScreen({
     setConfirmRedConflicts(Boolean(preservedDecisions?.confirm_apply_with_red_conflicts));
   };
 
+  const lastPreviewTargetKeyRef = React.useRef<string | null>(null);
+
   useEffect(() => {
     if (sessionPhase === "CHECKING") {
       return;
@@ -246,9 +248,13 @@ export function StructurePreviewScreen({
     ) {
       return;
     }
+    const targetKey = `${repreviewOperationId ?? ""}:${activeDraft?.targetKind ?? ""}:${activeDraft?.entityId ?? ""}:${activeDraft?.summaryLabel ?? ""}`;
     let cancelled = false;
     setLoading(true);
-    setErrorMessage(null);
+    if (lastPreviewTargetKeyRef.current !== targetKey) {
+      lastPreviewTargetKeyRef.current = targetKey;
+      setErrorMessage(null);
+    }
 
     const run = async (): Promise<void> => {
       // Mode A: 409 REPREVIEW_REQUIRED resolution

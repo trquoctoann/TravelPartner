@@ -101,6 +101,7 @@ import {
   type SyncConflictRecord,
   type SyncProtocolState,
   SyncStore,
+  TripStateGuardError,
   type VisibleEntityOverlay,
   type VisibleTripView,
 } from "../platform/sync/syncStore";
@@ -1503,17 +1504,24 @@ export function AppProviders({
       const resolvedScopeId =
         params.scopeId ??
         (params.tripId ? tripScopeId(params.tripId) : `account:${active.accountId}`);
-      await active.store.queueCommand({
-        operationId,
-        commandType: params.commandType,
-        entityType: params.entityType,
-        entityId,
-        scopeId: resolvedScopeId,
-        baseVersion: params.baseVersion,
-        payload: params.payload,
-        clientCreatedAtIso: new Date().toISOString(),
-        syncProtocolVersion: 2,
-      });
+      try {
+        await active.store.queueCommand({
+          operationId,
+          commandType: params.commandType,
+          entityType: params.entityType,
+          entityId,
+          scopeId: resolvedScopeId,
+          baseVersion: params.baseVersion,
+          payload: params.payload,
+          clientCreatedAtIso: new Date().toISOString(),
+          syncProtocolVersion: 2,
+        });
+      } catch (error) {
+        if (error instanceof TripStateGuardError) {
+          await refreshLocalTrips().catch(() => undefined);
+        }
+        throw error;
+      }
       if (!params.skipAutoSync) {
         await refreshLocalTrips();
         if (!isOfflineRef.current) {
@@ -1541,15 +1549,24 @@ export function AppProviders({
         throw new Error("Encrypted account storage is not unlocked.");
       }
       const operationId = await mintUuidV4();
-      const { evaluation } = await active.store.queueOfflineCandidateRouteStructureChange({
-        operationId,
-        routeId: params.routeId,
-        command: params.command,
-        decisions: params.decisions,
-        clientCreatedAtIso: new Date().toISOString(),
-        ruleSetVersion: params.ruleSetVersion,
-        onlinePreviewToken: params.onlinePreviewToken,
-      });
+      let evaluation: OfflineCandidateStructureResult;
+      try {
+        const queued = await active.store.queueOfflineCandidateRouteStructureChange({
+          operationId,
+          routeId: params.routeId,
+          command: params.command,
+          decisions: params.decisions,
+          clientCreatedAtIso: new Date().toISOString(),
+          ruleSetVersion: params.ruleSetVersion,
+          onlinePreviewToken: params.onlinePreviewToken,
+        });
+        evaluation = queued.evaluation;
+      } catch (error) {
+        if (error instanceof TripStateGuardError) {
+          await refreshLocalTrips().catch(() => undefined);
+        }
+        throw error;
+      }
       await refreshLocalTrips();
       if (!isOfflineRef.current) {
         void syncNow({ trigger: "mutation" }).catch(() => undefined);
@@ -1613,11 +1630,18 @@ export function AppProviders({
         throw new Error("Encrypted account storage is not unlocked.");
       }
       const replacementOperationId = await mintUuidV4();
-      await active.store.resolveRepreviewReapply({
-        ...params,
-        replacementOperationId,
-        clientCreatedAtIso: new Date().toISOString(),
-      });
+      try {
+        await active.store.resolveRepreviewReapply({
+          ...params,
+          replacementOperationId,
+          clientCreatedAtIso: new Date().toISOString(),
+        });
+      } catch (error) {
+        if (error instanceof TripStateGuardError) {
+          await refreshLocalTrips().catch(() => undefined);
+        }
+        throw error;
+      }
       await refreshLocalTrips();
       if (!isOfflineRef.current) {
         void syncNow({ trigger: "mutation" }).catch(() => undefined);

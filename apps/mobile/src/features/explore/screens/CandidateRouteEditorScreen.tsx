@@ -151,46 +151,108 @@ export function CandidateRouteEditorScreen({
   const [costCurrency, setCostCurrency] = useState(tripCurrency);
   const [costFxRate, setCostFxRate] = useState("1");
 
+  const META_DIRTY_KEYS = [
+    "meta.title",
+    "meta.totalDays",
+    "meta.travelers",
+    "meta.startBoundaryCode",
+    "meta.startBoundaryCountry",
+    "meta.startBoundaryTz",
+    "meta.endBoundaryCode",
+    "meta.endBoundaryCountry",
+    "meta.endBoundaryTz",
+  ] as const;
+
   const hasLoadedRef = React.useRef(false);
+  const loadedRouteIdRef = React.useRef<string | null>(null);
+  const dirtyFieldsRef = React.useRef<Set<string>>(new Set());
+  const fieldEditSeqRef = React.useRef<Map<string, number>>(new Map());
+
+  const markFieldDirty = (key: string): void => {
+    dirtyFieldsRef.current.add(key);
+    fieldEditSeqRef.current.set(key, (fieldEditSeqRef.current.get(key) ?? 0) + 1);
+  };
+
+  const snapshotFieldSeqs = (keys: readonly string[]): Map<string, number> => {
+    const snap = new Map<string, number>();
+    for (const key of keys) {
+      snap.set(key, fieldEditSeqRef.current.get(key) ?? 0);
+    }
+    return snap;
+  };
+
+  const clearDirtyIfUnchanged = (snapshot: ReadonlyMap<string, number>): void => {
+    for (const [key, seq] of snapshot.entries()) {
+      if ((fieldEditSeqRef.current.get(key) ?? 0) === seq) {
+        dirtyFieldsRef.current.delete(key);
+      }
+    }
+  };
 
   useEffect(() => {
     if (sessionPhase === "CHECKING") {
       return;
     }
     let cancelled = false;
+    const routeSwitched = loadedRouteIdRef.current !== routeId;
+    if (routeSwitched) {
+      dirtyFieldsRef.current.clear();
+      fieldEditSeqRef.current.clear();
+      hasLoadedRef.current = false;
+    }
     if (!hasLoadedRef.current) {
       setLoading(true);
     }
     void loadCandidateRoute(routeId)
       .then((item) => {
         if (!cancelled) {
+          loadedRouteIdRef.current = routeId;
           hasLoadedRef.current = true;
           setRoute(item);
           if (item) {
-            setTitleInput(String(item.data.title ?? ""));
-            setTotalDaysInput(String(item.data.total_days ?? 1));
-            setTravelersInput(String(item.data.expected_travelers ?? 1));
+            const dirty = dirtyFieldsRef.current;
+            if (routeSwitched || !dirty.has("meta.title")) {
+              setTitleInput(String(item.data.title ?? ""));
+            }
+            if (routeSwitched || !dirty.has("meta.totalDays")) {
+              setTotalDaysInput(String(item.data.total_days ?? 1));
+            }
+            if (routeSwitched || !dirty.has("meta.travelers")) {
+              setTravelersInput(String(item.data.expected_travelers ?? 1));
+            }
 
             const sb = readBoundaryFields(item.data.start_boundary);
-            setStartBoundaryCode(sb.code);
-            setStartBoundaryCountry(sb.country);
-            setStartBoundaryTz(sb.timezone);
+            if (routeSwitched || !dirty.has("meta.startBoundaryCode")) {
+              setStartBoundaryCode(sb.code);
+            }
+            if (routeSwitched || !dirty.has("meta.startBoundaryCountry")) {
+              setStartBoundaryCountry(sb.country);
+            }
+            if (routeSwitched || !dirty.has("meta.startBoundaryTz")) {
+              setStartBoundaryTz(sb.timezone);
+            }
 
             const eb = readBoundaryFields(item.data.end_boundary);
-            setEndBoundaryCode(eb.code);
-            setEndBoundaryCountry(eb.country);
-            setEndBoundaryTz(eb.timezone);
+            if (routeSwitched || !dirty.has("meta.endBoundaryCode")) {
+              setEndBoundaryCode(eb.code);
+            }
+            if (routeSwitched || !dirty.has("meta.endBoundaryCountry")) {
+              setEndBoundaryCountry(eb.country);
+            }
+            if (routeSwitched || !dirty.has("meta.endBoundaryTz")) {
+              setEndBoundaryTz(eb.timezone);
+            }
 
             const loadedStops = (
               Array.isArray(item.data.main_stops) ? item.data.main_stops : []
             ) as Record<string, unknown>[];
-            const nextStopDrafts: Record<string, StopDraft> = {};
+            const freshStopDrafts: Record<string, StopDraft> = {};
             const validStopKeys = new Set<string>();
             for (let idx = 0; idx < loadedStops.length; idx += 1) {
               const s = loadedStops[idx]!;
               const sKey = String(s.stop_key ?? s.stop_id ?? `stop-${idx + 1}`);
               validStopKeys.add(sKey);
-              nextStopDrafts[sKey] = {
+              freshStopDrafts[sKey] = {
                 nights: String(typeof s.nights === "number" ? s.nights : 0),
                 estimatedMinor:
                   s.estimated_minor !== null && s.estimated_minor !== undefined
@@ -202,7 +264,34 @@ export function CandidateRouteEditorScreen({
                     : "0",
               };
             }
-            setStopDrafts(nextStopDrafts);
+            for (const key of Array.from(dirty)) {
+              if (key.startsWith("stop:")) {
+                const stopKeyPart = key.slice("stop:".length, key.lastIndexOf(":"));
+                if (!validStopKeys.has(stopKeyPart)) {
+                  dirty.delete(key);
+                }
+              }
+            }
+            setStopDrafts((prev) => {
+              const merged: Record<string, StopDraft> = {};
+              for (const sKey of validStopKeys) {
+                const fresh = freshStopDrafts[sKey]!;
+                const existing = routeSwitched ? undefined : prev[sKey];
+                merged[sKey] = {
+                  nights:
+                    existing && dirty.has(`stop:${sKey}:nights`) ? existing.nights : fresh.nights,
+                  estimatedMinor:
+                    existing && dirty.has(`stop:${sKey}:estimatedMinor`)
+                      ? existing.estimatedMinor
+                      : fresh.estimatedMinor,
+                  overlapLodgingMinor:
+                    existing && dirty.has(`stop:${sKey}:overlapLodgingMinor`)
+                      ? existing.overlapLodgingMinor
+                      : fresh.overlapLodgingMinor,
+                };
+              }
+              return merged;
+            });
 
             if (loadedStops.length > 0) {
               const firstKey = String(
@@ -216,11 +305,13 @@ export function CandidateRouteEditorScreen({
             const loadedTransits = (
               Array.isArray(item.data.transits) ? item.data.transits : []
             ) as Record<string, unknown>[];
-            const nextTransitDrafts: Record<string, TransitDraft> = {};
+            const freshTransitDrafts: Record<string, TransitDraft> = {};
+            const validTransitKeys = new Set<string>();
             for (let idx = 0; idx < loadedTransits.length; idx += 1) {
               const tr = loadedTransits[idx]!;
               const tKey = String(tr.transit_key ?? tr.transit_id ?? `tr-${idx + 1}`);
-              nextTransitDrafts[tKey] = {
+              validTransitKeys.add(tKey);
+              freshTransitDrafts[tKey] = {
                 estimatedMinor:
                   tr.estimated_minor !== null && tr.estimated_minor !== undefined
                     ? String(tr.estimated_minor)
@@ -232,8 +323,41 @@ export function CandidateRouteEditorScreen({
                 includedInMainTicket: Boolean(tr.included_in_main_ticket),
               };
             }
-            setTransitDrafts(nextTransitDrafts);
+            for (const key of Array.from(dirty)) {
+              if (key.startsWith("transit:")) {
+                const transitKeyPart = key.slice("transit:".length, key.lastIndexOf(":"));
+                if (!validTransitKeys.has(transitKeyPart)) {
+                  dirty.delete(key);
+                }
+              }
+            }
+            setTransitDrafts((prev) => {
+              const merged: Record<string, TransitDraft> = {};
+              for (const tKey of validTransitKeys) {
+                const fresh = freshTransitDrafts[tKey]!;
+                const existing = routeSwitched ? undefined : prev[tKey];
+                merged[tKey] = {
+                  estimatedMinor:
+                    existing && dirty.has(`transit:${tKey}:estimatedMinor`)
+                      ? existing.estimatedMinor
+                      : fresh.estimatedMinor,
+                  durationMinutes:
+                    existing && dirty.has(`transit:${tKey}:durationMinutes`)
+                      ? existing.durationMinutes
+                      : fresh.durationMinutes,
+                  includedInMainTicket:
+                    existing && dirty.has(`transit:${tKey}:includedInMainTicket`)
+                      ? existing.includedInMainTicket
+                      : fresh.includedInMainTicket,
+                };
+              }
+              return merged;
+            });
 
+            const loadedTotalDays =
+              typeof item.data.total_days === "number" && Number.isInteger(item.data.total_days)
+                ? Math.max(1, item.data.total_days)
+                : 1;
             const loadedContexts: Record<number, string> = {};
             if (Array.isArray(item.data.day_budget_contexts)) {
               for (const entry of item.data.day_budget_contexts) {
@@ -248,7 +372,31 @@ export function CandidateRouteEditorScreen({
                 }
               }
             }
-            setDayContextsDraft(loadedContexts);
+            for (const key of Array.from(dirty)) {
+              if (key.startsWith("dayContext:")) {
+                const dayNum = Number.parseInt(key.slice("dayContext:".length), 10);
+                if (!Number.isInteger(dayNum) || dayNum < 1 || dayNum > loadedTotalDays) {
+                  dirty.delete(key);
+                }
+              }
+            }
+            setDayContextsDraft((prev) => {
+              const merged: Record<number, string> = { ...loadedContexts };
+              if (!routeSwitched) {
+                for (let day = 1; day <= loadedTotalDays; day += 1) {
+                  const key = `dayContext:${day}`;
+                  if (dirty.has(key)) {
+                    const prevStop = prev[day];
+                    if (prevStop && validStopKeys.has(prevStop)) {
+                      merged[day] = prevStop;
+                    } else {
+                      dirty.delete(key);
+                    }
+                  }
+                }
+              }
+              return merged;
+            });
           }
           setLoading(false);
         }
@@ -373,6 +521,7 @@ export function CandidateRouteEditorScreen({
       return;
     }
 
+    const savedMetaSeqs = snapshotFieldSeqs(META_DIRTY_KEYS);
     try {
       await queueR11CommandLocalFirst({
         commandType: "route.update_meta",
@@ -387,6 +536,7 @@ export function CandidateRouteEditorScreen({
           end_boundary: endBoundaryParsed.value,
         },
       });
+      clearDirtyIfUnchanged(savedMetaSeqs);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
@@ -444,6 +594,9 @@ export function CandidateRouteEditorScreen({
         nextMap[day] = lastStopKey;
       }
     }
+    for (let day = 1; day <= routeTotalDays; day += 1) {
+      markFieldDirty(`dayContext:${day}`);
+    }
     setDayContextsDraft(nextMap);
   };
 
@@ -456,12 +609,15 @@ export function CandidateRouteEditorScreen({
       stops.map((s, idx) => String(s.stop_key ?? s.stop_id ?? `stop-${idx + 1}`))
     );
     const pairs: [number, string][] = [];
+    const dayKeys: string[] = [];
     for (let day = 1; day <= routeTotalDays; day += 1) {
+      dayKeys.push(`dayContext:${day}`);
       const assigned = dayContextsDraft[day];
       if (assigned && validStopKeys.has(assigned)) {
         pairs.push([day, assigned]);
       }
     }
+    const savedDaySeqs = snapshotFieldSeqs(dayKeys);
     try {
       await queueR11CommandLocalFirst({
         commandType: "route.update_meta",
@@ -472,6 +628,7 @@ export function CandidateRouteEditorScreen({
           day_budget_contexts: pairs,
         },
       });
+      clearDirtyIfUnchanged(savedDaySeqs);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
@@ -502,6 +659,11 @@ export function CandidateRouteEditorScreen({
       setActionError(t("explore.validationNonNegativeInt"));
       return;
     }
+    const savedStopSeqs = snapshotFieldSeqs([
+      `stop:${stopKey}:nights`,
+      `stop:${stopKey}:estimatedMinor`,
+      `stop:${stopKey}:overlapLodgingMinor`,
+    ]);
     try {
       await queueR11CommandLocalFirst({
         commandType: "route.stop.update_details",
@@ -515,6 +677,7 @@ export function CandidateRouteEditorScreen({
           overlap_lodging_minor: overlapRaw.length > 0 ? overlapRaw : "0",
         },
       });
+      clearDirtyIfUnchanged(savedStopSeqs);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
@@ -563,6 +726,11 @@ export function CandidateRouteEditorScreen({
         ? "SPECIFIED"
         : "UNSPECIFIED";
 
+    const savedTransitSeqs = snapshotFieldSeqs([
+      `transit:${transitKey}:estimatedMinor`,
+      `transit:${transitKey}:durationMinutes`,
+      `transit:${transitKey}:includedInMainTicket`,
+    ]);
     try {
       await queueR11CommandLocalFirst({
         commandType: "route.transit.upsert",
@@ -580,6 +748,7 @@ export function CandidateRouteEditorScreen({
           included_in_main_ticket: draft.includedInMainTicket,
         },
       });
+      clearDirtyIfUnchanged(savedTransitSeqs);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
@@ -761,7 +930,10 @@ export function CandidateRouteEditorScreen({
           testID="route-editor-title-input"
           label={t("explore.routeTitleLabel")}
           value={titleInput}
-          onChangeText={setTitleInput}
+          onChangeText={(value) => {
+            markFieldDirty("meta.title");
+            setTitleInput(value);
+          }}
           editable={isTripExploring}
         />
         <FormField
@@ -769,7 +941,10 @@ export function CandidateRouteEditorScreen({
           label={t("explore.totalDaysLabel")}
           keyboardType="number-pad"
           value={totalDaysInput}
-          onChangeText={setTotalDaysInput}
+          onChangeText={(value) => {
+            markFieldDirty("meta.totalDays");
+            setTotalDaysInput(value);
+          }}
           editable={isTripExploring}
         />
         <FormField
@@ -777,7 +952,10 @@ export function CandidateRouteEditorScreen({
           label={t("explore.travelersLabel")}
           keyboardType="number-pad"
           value={travelersInput}
-          onChangeText={setTravelersInput}
+          onChangeText={(value) => {
+            markFieldDirty("meta.travelers");
+            setTravelersInput(value);
+          }}
           editable={isTripExploring}
         />
         <FormField
@@ -785,7 +963,10 @@ export function CandidateRouteEditorScreen({
           label={t("explore.startBoundaryCodeLabel")}
           autoCapitalize="characters"
           value={startBoundaryCode}
-          onChangeText={setStartBoundaryCode}
+          onChangeText={(value) => {
+            markFieldDirty("meta.startBoundaryCode");
+            setStartBoundaryCode(value);
+          }}
           editable={isTripExploring}
         />
         <FormField
@@ -793,14 +974,20 @@ export function CandidateRouteEditorScreen({
           label={t("explore.startBoundaryCountryLabel")}
           autoCapitalize="characters"
           value={startBoundaryCountry}
-          onChangeText={setStartBoundaryCountry}
+          onChangeText={(value) => {
+            markFieldDirty("meta.startBoundaryCountry");
+            setStartBoundaryCountry(value);
+          }}
           editable={isTripExploring}
         />
         <FormField
           testID="route-editor-start-boundary-tz-input"
           label={t("explore.startBoundaryTimezoneLabel")}
           value={startBoundaryTz}
-          onChangeText={setStartBoundaryTz}
+          onChangeText={(value) => {
+            markFieldDirty("meta.startBoundaryTz");
+            setStartBoundaryTz(value);
+          }}
           editable={isTripExploring}
         />
         <FormField
@@ -808,7 +995,10 @@ export function CandidateRouteEditorScreen({
           label={t("explore.endBoundaryCodeLabel")}
           autoCapitalize="characters"
           value={endBoundaryCode}
-          onChangeText={setEndBoundaryCode}
+          onChangeText={(value) => {
+            markFieldDirty("meta.endBoundaryCode");
+            setEndBoundaryCode(value);
+          }}
           editable={isTripExploring}
         />
         <FormField
@@ -816,14 +1006,20 @@ export function CandidateRouteEditorScreen({
           label={t("explore.endBoundaryCountryLabel")}
           autoCapitalize="characters"
           value={endBoundaryCountry}
-          onChangeText={setEndBoundaryCountry}
+          onChangeText={(value) => {
+            markFieldDirty("meta.endBoundaryCountry");
+            setEndBoundaryCountry(value);
+          }}
           editable={isTripExploring}
         />
         <FormField
           testID="route-editor-end-boundary-tz-input"
           label={t("explore.endBoundaryTimezoneLabel")}
           value={endBoundaryTz}
-          onChangeText={setEndBoundaryTz}
+          onChangeText={(value) => {
+            markFieldDirty("meta.endBoundaryTz");
+            setEndBoundaryTz(value);
+          }}
           editable={isTripExploring}
         />
         <ActionButton
@@ -877,6 +1073,7 @@ export function CandidateRouteEditorScreen({
                       label={`${stopIdx + 1}. ${cityCode}`}
                       disabled={!isTripExploring}
                       onPress={() => {
+                        markFieldDirty(`dayContext:${day}`);
                         setDayContextsDraft((prev) => ({ ...prev, [day]: stopKey }));
                       }}
                     />
@@ -976,9 +1173,10 @@ export function CandidateRouteEditorScreen({
                 value={draft.nights}
                 editable={isTripExploring}
                 onChangeText={(value) => {
+                  markFieldDirty(`stop:${stopKey}:nights`);
                   setStopDrafts((prev) => ({
                     ...prev,
-                    [stopKey]: { ...draft, nights: value },
+                    [stopKey]: { ...(prev[stopKey] ?? draft), nights: value },
                   }));
                 }}
               />
@@ -989,9 +1187,10 @@ export function CandidateRouteEditorScreen({
                 value={draft.estimatedMinor}
                 editable={isTripExploring}
                 onChangeText={(value) => {
+                  markFieldDirty(`stop:${stopKey}:estimatedMinor`);
                   setStopDrafts((prev) => ({
                     ...prev,
-                    [stopKey]: { ...draft, estimatedMinor: value },
+                    [stopKey]: { ...(prev[stopKey] ?? draft), estimatedMinor: value },
                   }));
                 }}
               />
@@ -1002,9 +1201,10 @@ export function CandidateRouteEditorScreen({
                 value={draft.overlapLodgingMinor}
                 editable={isTripExploring}
                 onChangeText={(value) => {
+                  markFieldDirty(`stop:${stopKey}:overlapLodgingMinor`);
                   setStopDrafts((prev) => ({
                     ...prev,
-                    [stopKey]: { ...draft, overlapLodgingMinor: value },
+                    [stopKey]: { ...(prev[stopKey] ?? draft), overlapLodgingMinor: value },
                   }));
                 }}
               />
@@ -1236,13 +1436,17 @@ export function CandidateRouteEditorScreen({
                   }
                   disabled={!isTripExploring}
                   onPress={() => {
-                    setTransitDrafts((prev) => ({
-                      ...prev,
-                      [transitKey]: {
-                        ...draft,
-                        includedInMainTicket: !draft.includedInMainTicket,
-                      },
-                    }));
+                    markFieldDirty(`transit:${transitKey}:includedInMainTicket`);
+                    setTransitDrafts((prev) => {
+                      const current = prev[transitKey] ?? draft;
+                      return {
+                        ...prev,
+                        [transitKey]: {
+                          ...current,
+                          includedInMainTicket: !current.includedInMainTicket,
+                        },
+                      };
+                    });
                   }}
                 />
                 <FormField
@@ -1252,9 +1456,10 @@ export function CandidateRouteEditorScreen({
                   value={draft.estimatedMinor}
                   editable={isTripExploring && !draft.includedInMainTicket}
                   onChangeText={(value) => {
+                    markFieldDirty(`transit:${transitKey}:estimatedMinor`);
                     setTransitDrafts((prev) => ({
                       ...prev,
-                      [transitKey]: { ...draft, estimatedMinor: value },
+                      [transitKey]: { ...(prev[transitKey] ?? draft), estimatedMinor: value },
                     }));
                   }}
                 />
@@ -1265,9 +1470,10 @@ export function CandidateRouteEditorScreen({
                   value={draft.durationMinutes}
                   editable={isTripExploring}
                   onChangeText={(value) => {
+                    markFieldDirty(`transit:${transitKey}:durationMinutes`);
                     setTransitDrafts((prev) => ({
                       ...prev,
-                      [transitKey]: { ...draft, durationMinutes: value },
+                      [transitKey]: { ...(prev[transitKey] ?? draft), durationMinutes: value },
                     }));
                   }}
                 />

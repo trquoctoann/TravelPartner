@@ -4415,4 +4415,323 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       addEventSpy.mockRestore();
     }
   });
+
+  it("preserves unsaved CandidateRouteEditorScreen fields across sibling form saves and unrelated sync refreshes while updating clean fields", async () => {
+    const fixture = createTrackedFixture({ initialOffline: true });
+    const world = await seedAuthenticatedR11World(fixture, undefined, { tripStatus: "EXPLORING" });
+    const scopeId = tripScopeId(world.tripId);
+
+    const view = renderWithAppProviders(
+      fixture,
+      <ProtectedRouteGate>
+        <>
+          <CandidateRouteEditorScreen tripId={world.tripId} routeId={world.routeCompleteId} />
+          <TripsListScreen />
+        </>
+      </ProtectedRouteGate>,
+      { initialOffline: true }
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("route-editor-screen")).toBeTruthy();
+      expect(screen.getByTestId("route-stop-estimate-input-stop-1")).toBeTruthy();
+    });
+
+    // 1. Edit unsaved fields across metadata, boundaries, day contexts, stop-1, and tr-1
+    fireEvent.changeText(screen.getByTestId("route-editor-title-input"), "Unsaved Draft Title");
+    fireEvent.changeText(screen.getByTestId("route-editor-start-boundary-code-input"), "HAN");
+    fireEvent.changeText(screen.getByTestId("route-stop-estimate-input-stop-1"), "77777");
+    fireEvent.changeText(screen.getByTestId("route-stop-overlap-input-stop-1"), "4321");
+    fireEvent.changeText(screen.getByTestId("route-transit-cost-input-tr-1"), "8888");
+    fireEvent.changeText(screen.getByTestId("route-transit-duration-input-tr-1"), "145");
+    fireEvent.press(screen.getByTestId("route-day-context-1-stop-3"));
+
+    // 2. Trigger A: Edit & save a DIFFERENT form (stop-3 estimate), which bumps localDataRevision
+    fireEvent.changeText(screen.getByTestId("route-stop-estimate-input-stop-3"), "33333");
+    fireEvent.press(screen.getByTestId("route-stop-quick-estimate-stop-3"));
+
+    await waitFor(async () => {
+      const ops = await readPendingOps(fixture);
+      expect(ops.some((o) => o.commandType === "route.stop.update_details")).toBe(true);
+    });
+
+    // All unsaved inputs on other forms MUST survive the sibling-save refresh!
+    expect(screen.getByTestId("route-editor-title-input").props.value).toBe("Unsaved Draft Title");
+    expect(screen.getByTestId("route-editor-start-boundary-code-input").props.value).toBe("HAN");
+    expect(screen.getByTestId("route-stop-estimate-input-stop-1").props.value).toBe("77777");
+    expect(screen.getByTestId("route-stop-overlap-input-stop-1").props.value).toBe("4321");
+    expect(screen.getByTestId("route-transit-cost-input-tr-1").props.value).toBe("8888");
+    expect(screen.getByTestId("route-transit-duration-input-tr-1").props.value).toBe("145");
+    expect(screen.getByText(/Day 1: OSA \(stop-\u200b?3\)/)).toBeTruthy();
+
+    // 3. Trigger B: Unrelated sync update + remote clean-field updates via SyncCoordinator pull
+    //    bumping localDataRevision while user has unsaved dirty edits!
+    let updatedRouteForPull: Record<string, unknown> = {};
+    await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+      const existing = await store.getCandidateRoute(world.routeCompleteId);
+      const baseWire = existing!.data;
+      const updatedStops = (baseWire.main_stops as Array<Record<string, unknown>>).map((s) =>
+        s.stop_key === "stop-2" ? { ...s, estimated_minor: "900" } : s
+      );
+      updatedRouteForPull = {
+        ...baseWire,
+        version: 2,
+        title: "Remote Title Ignored While Dirty",
+        end_boundary: { location_code: "NRT", country_code: "JP", timezone: "Asia/Tokyo" },
+        main_stops: updatedStops,
+      };
+    });
+
+    act(() => {
+      fixture.connectivityMonitor.setOffline(false);
+    });
+    fixture.apiClient.pullSyncChanges.mockResolvedValueOnce({
+      protocol_version: 2,
+      changes: [
+        makeUpsertSyncChange(
+          makeTestTripDto({
+            id: "99999999-9999-4999-8999-999999999991",
+            title: "Unrelated Synced Trip",
+            status: "EXPLORING",
+            version: 1,
+          }),
+          100,
+          "op-unrelated-trip-sync"
+        ),
+        {
+          change_seq: 101,
+          change_type: "UPSERT",
+          cursor: "v2:50:101",
+          entity_type: "candidate_route",
+          entity_id: world.routeCompleteId,
+          entity_version: 2,
+          scope_id: scopeId,
+          origin_operation_id: "op-remote-clean-update",
+          occurred_at: "2026-12-09T03:50:00Z",
+          payload: updatedRouteForPull,
+        },
+      ],
+      next_cursor: "v2:50:101",
+      entitlement_events: [],
+      next_control_cursor: ZERO_CURSOR,
+      has_more: false,
+      server_time: "2026-12-09T03:50:05Z",
+    });
+    fixture.apiClient.executeSyncCommand.mockResolvedValue({
+      operation_id: "op-noop",
+      replayed: false,
+      entity_type: "candidate_route",
+      entity_id: world.routeCompleteId,
+      scope_id: scopeId,
+      version: 3,
+      change_seq: 102,
+      server_trip: makeTestTripDto({
+        id: world.tripId,
+        status: "EXPLORING",
+        base_currency: "JPY",
+        version: 1,
+      }),
+      affected_entities: [
+        {
+          entity_type: "candidate_route",
+          entity_id: world.routeCompleteId,
+          scope_id: scopeId,
+          committed_version: 3,
+          change_seq: 102,
+          deleted_at: null,
+          snapshot: { ...updatedRouteForPull, version: 3 },
+        },
+      ],
+      applied_at: "2026-12-09T03:50:06Z",
+    });
+    fireEvent.press(screen.getByTestId("trips-sync-now-button"));
+
+    await waitFor(
+      () => {
+        // Clean fields refreshed to latest synced values:
+        expect(screen.getByTestId("route-editor-end-boundary-code-input").props.value).toBe("NRT");
+        expect(screen.getByTestId("route-stop-estimate-input-stop-2").props.value).toBe("900");
+        expect(
+          screen.getByTestId("trips-sync-now-button").props.accessibilityState?.disabled
+        ).toBe(false);
+      },
+      { timeout: 4000 }
+    );
+
+    // Dirty unsaved fields MUST still be preserved!
+    expect(screen.getByTestId("route-editor-title-input").props.value).toBe("Unsaved Draft Title");
+    expect(screen.getByTestId("route-editor-start-boundary-code-input").props.value).toBe("HAN");
+    expect(screen.getByTestId("route-stop-estimate-input-stop-1").props.value).toBe("77777");
+    expect(screen.getByTestId("route-stop-overlap-input-stop-1").props.value).toBe("4321");
+    expect(screen.getByTestId("route-transit-cost-input-tr-1").props.value).toBe("8888");
+    expect(screen.getByTestId("route-transit-duration-input-tr-1").props.value).toBe("145");
+    expect(screen.getByText(/Day 1: OSA \(stop-\u200b?3\)/)).toBeTruthy();
+
+    // 4. Saving Meta clears Meta's dirty keys ONLY so future sync updates refresh Meta cleanly
+    //    while still-dirty stop-1 estimate stays preserved!
+    act(() => {
+      fixture.connectivityMonitor.setOffline(true);
+    });
+    fireEvent.press(screen.getByTestId("route-editor-save-meta"));
+    await waitFor(async () => {
+      const ops = await readPendingOps(fixture);
+      expect(ops.some((o) => o.commandType === "route.update_meta")).toBe(true);
+    });
+    expect(screen.getByTestId("route-stop-estimate-input-stop-1").props.value).toBe("77777");
+
+    view.unmount();
+  });
+
+  it("blocks CandidateRoute mutations transactionally if a concurrent pull flips the trip to PLANNING during UUID generation before queueing", async () => {
+    const fixture = createTrackedFixture({ initialOffline: true });
+    const world = await seedAuthenticatedR11World(fixture, undefined, { tripStatus: "EXPLORING" });
+
+    // 1. Race test on CandidateRouteEditorScreen -> queueR11CommandLocalFirst -> queueCommand
+    const editorView = renderWithAppProviders(
+      fixture,
+      <ProtectedRouteGate>
+        <CandidateRouteEditorScreen tripId={world.tripId} routeId={world.routeCompleteId} />
+      </ProtectedRouteGate>,
+      { initialOffline: true }
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("route-editor-screen")).toBeTruthy();
+      expect(screen.getByTestId("route-editor-save-meta").props.accessibilityState?.disabled).toBe(
+        false
+      );
+    });
+
+    const originalRandomBytes = fixture.cipher.randomBytes.bind(fixture.cipher);
+    let flippedDuringMetaRace = false;
+    const randomBytesSpy = jest
+      .spyOn(fixture.cipher, "randomBytes")
+      .mockImplementation(async (length: number) => {
+        if (!flippedDuringMetaRace) {
+          flippedDuringMetaRace = true;
+          // Simulate concurrent background sync flipping the trip to PLANNING after render guard
+          // passed and while provider is awaiting mintUuidV4().
+          await fixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+            await store.applyPullBatch({
+              entitlementEvents: [],
+              nextControlCursor: ZERO_CURSOR,
+              nextCursor: "v2:900:200",
+              changes: [
+                makeUpsertSyncChange(
+                  makeTestTripDto({
+                    id: world.tripId,
+                    status: "PLANNING",
+                    base_currency: "JPY",
+                    version: 3,
+                  }),
+                  200,
+                  "op-concurrent-pull-planning"
+                ),
+              ],
+            });
+          });
+        }
+        return originalRandomBytes(length);
+      });
+
+    try {
+      fireEvent.changeText(screen.getByTestId("route-editor-title-input"), "Stale Race Title");
+      fireEvent.press(screen.getByTestId("route-editor-save-meta"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("route-editor-error-banner")).toBeTruthy();
+        expect(screen.getByTestId("route-editor-non-exploring-banner")).toBeTruthy();
+      });
+      expect(await readPendingOps(fixture)).toEqual([]);
+    } finally {
+      randomBytesSpy.mockRestore();
+      editorView.unmount();
+    }
+
+    // 2. Race test on StructurePreviewScreen -> queueCandidateRouteStructureLocalFirst
+    const structFixture = createTrackedFixture({ initialOffline: true });
+    const structWorld = await seedAuthenticatedR11World(structFixture, undefined, {
+      tripStatus: "EXPLORING",
+    });
+    const onApplied = jest.fn();
+    const previewView = renderWithAppProviders(
+      structFixture,
+      <ProtectedRouteGate>
+        <StructurePreviewScreen
+          tripId={structWorld.tripId}
+          draft={{
+            targetKind: "candidate_route",
+            tripId: structWorld.tripId,
+            entityId: structWorld.routeCompleteId,
+            command: {
+              type: "CandidateInsertStop",
+              insert_index: 3,
+              stop: {
+                stop_key: "stop-race",
+                city_code: "NGO",
+                country_code: "JP",
+                timezone: "Asia/Tokyo",
+                nights: 1,
+                estimated_minor: null,
+                overlap_lodging_minor: "0",
+                notes: "",
+              },
+            },
+            summaryLabel: "Insert NGO",
+          }}
+          onApplied={onApplied}
+        />
+      </ProtectedRouteGate>,
+      { initialOffline: true }
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("structure-preview-apply-button").props.accessibilityState?.disabled
+      ).toBe(false);
+    });
+
+    const originalStructRandom = structFixture.cipher.randomBytes.bind(structFixture.cipher);
+    let flippedDuringStructRace = false;
+    const structSpy = jest
+      .spyOn(structFixture.cipher, "randomBytes")
+      .mockImplementation(async (length: number) => {
+        if (!flippedDuringStructRace) {
+          flippedDuringStructRace = true;
+          await structFixture.seedLocalAccountData("acct-r1-alpha", async (store) => {
+            await store.applyPullBatch({
+              entitlementEvents: [],
+              nextControlCursor: ZERO_CURSOR,
+              nextCursor: "v2:901:201",
+              changes: [
+                makeUpsertSyncChange(
+                  makeTestTripDto({
+                    id: structWorld.tripId,
+                    status: "PLANNING",
+                    base_currency: "JPY",
+                    version: 3,
+                  }),
+                  201,
+                  "op-concurrent-pull-planning-struct"
+                ),
+              ],
+            });
+          });
+        }
+        return originalStructRandom(length);
+      });
+
+    try {
+      fireEvent.press(screen.getByTestId("structure-preview-apply-button"));
+      await waitFor(() => {
+        expect(screen.getByTestId("structure-preview-error-banner")).toBeTruthy();
+        expect(screen.getByTestId("structure-preview-non-exploring-banner")).toBeTruthy();
+      });
+      expect(onApplied).not.toHaveBeenCalled();
+      expect(await readPendingOps(structFixture)).toEqual([]);
+    } finally {
+      structSpy.mockRestore();
+      previewView.unmount();
+    }
+  });
 });
