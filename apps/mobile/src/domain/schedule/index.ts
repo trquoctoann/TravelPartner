@@ -4,3 +4,4 @@
 
 export * from "./types";
 export * from "./conflicts";
+export * from "./transforms";

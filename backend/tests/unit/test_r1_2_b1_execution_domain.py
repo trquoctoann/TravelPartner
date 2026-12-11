@@ -398,3 +398,390 @@ def test_stage_a_r1_1_plan_adapter_and_effective_state_oracle() -> None:
         BookingSnapshot,
     )
     assert isinstance(InterLegTransit("tr-1", "leg-1", "leg-2"), InterLegTransit)
+
+
+def test_stage_b_ripple_ac06_1_keep_needs_review_dst_and_bounds() -> None:
+    from travel_partner.modules.itinerary.domain import (
+        MAX_SCHEDULE_ITEMS_PER_TRIP,
+        LocalTimeResolutionChoice,
+        RippleItemDecision,
+        RippleShiftDecisions,
+        RippleShiftRequest,
+        apply_ripple_shift,
+        preview_ripple_shift,
+    )
+
+    # AC-06.1: Cafe 10:00-11:00, Walk 11:30-13:00 (FLEXIBLE), Museum 13:30-15:30 (HARD_BOOKING)
+    bk_museum = BookingSnapshot(
+        booking_id="bk-museum",
+        title="Tokyo National Museum Ticket",
+        is_hard_booking=True,
+        target_kind="LEG",
+        target_id="leg-tyo",
+        status="ACTIVE",
+        time_basis="FIXED_LOCAL",
+        iana_timezone="Asia/Tokyo",
+        local_date="2026-05-10",
+        local_time="13:30:00",
+        check_in_buffer_minutes=0,
+    )
+    items = (
+        ExecutionScheduleItem(
+            item_id="i-cafe",
+            title="Coffee",
+            kind="SINGLE_PLACE",
+            fixity="FLEXIBLE",
+            execution_status="PLANNED",
+            schedule_status="SCHEDULED",
+            leg_id="leg-tyo",
+            day_index=1,
+            time_basis="FIXED_LOCAL",
+            iana_timezone="Asia/Tokyo",
+            local_date="2026-05-10",
+            local_time="10:00:00",
+            duration_minutes=60,
+            place_id="pl-cafe",
+        ),
+        ExecutionScheduleItem(
+            item_id="i-walk",
+            title="City Walk",
+            kind="SINGLE_PLACE",
+            fixity="FLEXIBLE",
+            execution_status="PLANNED",
+            schedule_status="SCHEDULED",
+            leg_id="leg-tyo",
+            day_index=1,
+            time_basis="FIXED_LOCAL",
+            iana_timezone="Asia/Tokyo",
+            local_date="2026-05-10",
+            local_time="11:30:00",
+            duration_minutes=90,
+            place_id="pl-walk",
+        ),
+        ExecutionScheduleItem(
+            item_id="i-museum",
+            title="Museum Ticket",
+            kind="SINGLE_PLACE",
+            fixity="HARD_BOOKING",
+            execution_status="PLANNED",
+            schedule_status="SCHEDULED",
+            leg_id="leg-tyo",
+            day_index=1,
+            time_basis="FIXED_LOCAL",
+            iana_timezone="Asia/Tokyo",
+            local_date="2026-05-10",
+            local_time="13:30:00",
+            duration_minutes=120,
+            place_id="pl-museum",
+            booking_id="bk-museum",
+        ),
+    )
+    ctx = ExecutionScheduleContext(
+        trip_id="trip-ac061",
+        plan_id="plan-ac061",
+        trip_currency="JPY",
+        source_revisions=SourceRevisions(
+            trip_version=1,
+            plan_revision=1,
+            settings_revision=1,
+            item_revisions=(("i-cafe", 1), ("i-museum", 1), ("i-walk", 1)),
+            booking_revisions=(("bk-museum", 1),),
+            availability_revision="avail-v1",
+            travel_estimates_revision="travel-v1",
+        ),
+        legs=(_tokyo_leg(),),
+        items=items,
+        bookings=(bk_museum,),
+        place_availabilities=(
+            PlaceAvailability("pl-cafe", "2026-05-10", "KNOWN_OPEN", (LocalTimeWindow(480, 1080),)),
+            PlaceAvailability("pl-walk", "2026-05-10", "KNOWN_OPEN", (LocalTimeWindow(480, 1200),)),
+            PlaceAvailability(
+                "pl-museum", "2026-05-10", "KNOWN_OPEN", (LocalTimeWindow(540, 1080),)
+            ),
+        ),
+        travel_estimates=(
+            TravelEstimate("i-cafe", "i-walk", "PUBLIC_TRANSIT", duration_minutes=15),
+            TravelEstimate("i-walk", "i-museum", "PUBLIC_TRANSIT", duration_minutes=0),
+        ),
+        tzdb_version="iana-2026f",
+    )
+    req = RippleShiftRequest(
+        anchor_item_id="i-cafe",
+        delta_minutes=60,
+        scope_leg_id="leg-tyo",
+        scope_day_index=1,
+    )
+    prev = preview_ripple_shift(ctx, req)
+    assert prev.can_apply is False
+    assert prev.blocking_reason_codes == ("RED_CONFLICTS_REQUIRE_DECISION",)
+    assert prev.protected_item_ids == ("i-museum",)
+    assert [r.code for r in prev.resulting_conflicts.red_errors] == ["HARD_BOOKING_ENCROACHMENT"]
+    assert dict(prev.resulting_conflicts.red_errors[0].details)["encroachment_minutes"] == 30
+    # Non-mutating preview: museum and cafe untouched on input context
+    assert ctx.items[0].local_time == "10:00:00"
+    assert ctx.items[2].local_time == "13:30:00"
+
+    # Apply without decision fails closed with DECISION_REQUIRED.
+    with pytest.raises(ExecutionDomainError) as exc_dec:
+        apply_ripple_shift(ctx, req, prev)
+    assert exc_dec.value.code == "DECISION_REQUIRED"
+
+    # KEEP_NEEDS_REVIEW retains the Red finding visibly while leaving Museum untouched.
+    req_knr = replace(
+        req,
+        decisions=RippleShiftDecisions(
+            item_actions={"i-walk": RippleItemDecision(action="KEEP_NEEDS_REVIEW")}
+        ),
+    )
+    prev_knr = preview_ripple_shift(ctx, req_knr)
+    assert prev_knr.can_apply is True
+    assert [r.code for r in prev_knr.resulting_conflicts.red_errors] == [
+        "HARD_BOOKING_ENCROACHMENT"
+    ]
+    applied_knr = apply_ripple_shift(ctx, req_knr, prev_knr)
+    assert applied_knr.updated_context.items[2] == ctx.items[2]  # HardBooking unchanged
+    assert applied_knr.updated_context.bookings == ctx.bookings
+    assert applied_knr.updated_context.items[1].schedule_status == "NEEDS_REVIEW"
+    assert [e.effect_type for e in applied_knr.proposed_effects] == ["NEEDS_REVIEW_FLAG"]
+
+    # Stale revision fails closed with STALE_PREVIEW_REVISION.
+    stale_ctx = replace(
+        ctx,
+        source_revisions=replace(ctx.source_revisions, plan_revision=2),
+    )
+    with pytest.raises(ExecutionDomainError) as exc_stale:
+        apply_ripple_shift(stale_ctx, req_knr, prev_knr)
+    assert exc_stale.value.code == "STALE_PREVIEW_REVISION"
+
+    # DST gap handling in Ripple Shift (America/New_York 2026-03-08 01:30 +60m -> 02:30 gap)
+    ny_leg = LegExecutionContext("leg-ny", "NYC", "US", "America/New_York", 1, 2)
+    ny_ctx = ExecutionScheduleContext(
+        trip_id="trip-ny",
+        plan_id="plan-ny",
+        trip_currency="USD",
+        source_revisions=SourceRevisions(1, 1, 1, (("i-ny", 1),), (), "avail-v1", "travel-v1"),
+        legs=(ny_leg,),
+        items=(
+            ExecutionScheduleItem(
+                item_id="i-ny",
+                title="Late Jazz",
+                kind="FREE_REST",
+                fixity="FLEXIBLE",
+                execution_status="PLANNED",
+                schedule_status="SCHEDULED",
+                leg_id="leg-ny",
+                day_index=1,
+                time_basis="FIXED_LOCAL",
+                iana_timezone="America/New_York",
+                local_date="2026-03-08",
+                local_time="01:30:00",
+                duration_minutes=60,
+            ),
+        ),
+        tzdb_version="iana-2026f",
+    )
+    ny_req = RippleShiftRequest("i-ny", 60, "leg-ny", 1)
+    ny_prev_blocked = preview_ripple_shift(ny_ctx, ny_req)
+    assert ny_prev_blocked.can_apply is False
+    assert ny_prev_blocked.unresolved_dst_item_ids == ("i-ny",)
+
+    ny_req_nv = replace(
+        ny_req,
+        dst_resolutions={"i-ny": LocalTimeResolutionChoice(nonexistent_policy="NEXT_VALID")},
+    )
+    ny_prev_nv = preview_ripple_shift(ny_ctx, ny_req_nv)
+    assert ny_prev_nv.can_apply is True
+    assert ny_prev_nv.shifted_items[0].new_local_time == "03:00:00"
+
+    # ASR-14 0 / 1 / 1,000 / 1,001 item boundary check
+    empty_ctx = replace(ctx, items=(), bookings=(), travel_estimates=())
+    assert evaluate_schedule_conflicts(empty_ctx).ordered_item_ids == ()
+    assert len(ny_ctx.items) == 1
+
+    def _make_n_items(n: int) -> tuple[ExecutionScheduleItem, ...]:
+        return tuple(
+            ExecutionScheduleItem(
+                item_id=f"it-{i:04d}",
+                title=f"Item {i}",
+                kind="FREE_REST",
+                fixity="FLEXIBLE",
+                execution_status="PLANNED",
+                schedule_status="SCHEDULED",
+                leg_id="leg-tyo",
+                day_index=1 + (i % 5),
+                time_basis="RELATIVE_DAY",
+                iana_timezone="Asia/Tokyo",
+                local_time="09:00:00",
+                duration_minutes=30,
+            )
+            for i in range(n)
+        )
+
+    ctx_1000 = replace(empty_ctx, items=_make_n_items(MAX_SCHEDULE_ITEMS_PER_TRIP))
+    assert len(evaluate_schedule_conflicts(ctx_1000).ordered_item_ids) == 1000
+
+    ctx_1001 = replace(empty_ctx, items=_make_n_items(MAX_SCHEDULE_ITEMS_PER_TRIP + 1))
+    with pytest.raises(ExecutionDomainError) as exc_cap:
+        evaluate_schedule_conflicts(ctx_1001)
+    assert exc_cap.value.code == "SCHEDULE_ITEM_LIMIT_EXCEEDED"
+
+
+def test_stage_b_disruption_and_transport_switch_ac06_2() -> None:
+    from travel_partner.modules.itinerary.domain import (
+        DisruptionDecisions,
+        DisruptionItemDecision,
+        DisruptionRecoveryRequest,
+        TransportSwitchRequest,
+        apply_disruption_recovery,
+        apply_transport_switch,
+        preview_disruption_recovery,
+        preview_transport_switch,
+    )
+
+    # AC-06.2: planned Taxi 15m/150,000 VND, realtime quote 350,000 VND, Bus 40m/20,000 VND,
+    # from_item ends 10:00, HardBooking starts 10:45 with 15m check-in buffer -> deadline 10:30,
+    # Bus arrives 10:40 -> exact 10m HardBooking lateness!
+    bk_train = BookingSnapshot(
+        booking_id="bk-train",
+        title="Express Train",
+        is_hard_booking=True,
+        target_kind="TRANSIT",
+        target_id="tr-1",
+        status="ACTIVE",
+        time_basis="FIXED_INSTANT",
+        iana_timezone="Asia/Ho_Chi_Minh",
+        start_utc="2026-05-10T03:45:00Z",  # 10:45 +07:00
+        end_utc="2026-05-10T05:45:00Z",
+        check_in_buffer_minutes=15,
+    )
+    vn_leg = LegExecutionContext(
+        "leg-sgn", "SGN", "VN", "Asia/Ho_Chi_Minh", 1, 3, "TAXI", day_trip_ids=("dt-cuchi",)
+    )
+    ctx = ExecutionScheduleContext(
+        trip_id="trip-ac062",
+        plan_id="plan-ac062",
+        trip_currency="VND",
+        source_revisions=SourceRevisions(
+            1, 1, 1, (("i-hotel", 1), ("i-train", 1)), (("bk-train", 1),), "avail-v1", "travel-v1"
+        ),
+        legs=(vn_leg,),
+        items=(
+            ExecutionScheduleItem(
+                item_id="i-hotel",
+                title="Checkout",
+                kind="SINGLE_PLACE",
+                fixity="FLEXIBLE",
+                execution_status="PLANNED",
+                schedule_status="SCHEDULED",
+                leg_id="leg-sgn",
+                day_index=1,
+                time_basis="FIXED_LOCAL",
+                iana_timezone="Asia/Ho_Chi_Minh",
+                local_date="2026-05-10",
+                local_time="09:00:00",
+                duration_minutes=60,  # ends 10:00 +07:00
+                place_id="pl-hotel",
+                location=GeoPoint("10.7769", "106.7009"),
+            ),
+            ExecutionScheduleItem(
+                item_id="i-train",
+                title="Express Train",
+                kind="SINGLE_PLACE",
+                fixity="HARD_BOOKING",
+                execution_status="PLANNED",
+                schedule_status="SCHEDULED",
+                leg_id="leg-sgn",
+                day_index=1,
+                time_basis="FIXED_INSTANT",
+                iana_timezone="Asia/Ho_Chi_Minh",
+                start_utc="2026-05-10T03:45:00Z",  # 10:45 +07:00
+                end_utc="2026-05-10T05:45:00Z",
+                duration_minutes=120,
+                place_id="pl-station",
+                booking_id="bk-train",
+                incoming_transport_mode="TAXI",
+            ),
+        ),
+        bookings=(bk_train,),
+        place_availabilities=(
+            PlaceAvailability("pl-hotel", "2026-05-10", "KNOWN_OPEN", (LocalTimeWindow(0, 1440),)),
+            PlaceAvailability(
+                "pl-station", "2026-05-10", "KNOWN_OPEN", (LocalTimeWindow(0, 1440),)
+            ),
+        ),
+        travel_estimates=(
+            TravelEstimate("i-hotel", "i-train", "TAXI", 15, 150000, "VND"),
+            TravelEstimate("i-hotel", "i-train", "BUS", 40, 20000, "VND"),
+        ),
+        backup_candidates=(
+            BackupCandidate(
+                "pl-b1", "Cu Chi Backup", "leg-sgn", "dt-cuchi", GeoPoint("11.1424", "106.4622")
+            ),
+            BackupCandidate(
+                "pl-b2", "Central Cafe", "leg-sgn", None, GeoPoint("10.7750", "106.7000")
+            ),
+        ),
+        tzdb_version="iana-2026f",
+    )
+
+    sw_req = TransportSwitchRequest(
+        from_item_id="i-hotel",
+        to_item_id="i-train",
+        planned_mode="TAXI",
+        new_mode="BUS",
+        realtime_quote_minor=350000,
+        realtime_quote_currency="VND",
+        inter_leg_booking_id="bk-train",
+    )
+    sw_prev = preview_transport_switch(ctx, sw_req)
+    assert sw_prev.duration_delta_minutes == 25
+    assert sw_prev.cost_delta_vs_planned_minor_str == "-130000"
+    assert sw_prev.cost_delta_vs_realtime_quote_minor_str == "-330000"
+    assert sw_prev.combined_ripple_eligible is False
+    assert sw_prev.requires_hard_booking_detach_confirmation is True
+    assert sw_prev.can_apply is False
+    assert [r.code for r in sw_prev.resulting_conflicts.red_errors] == ["HARD_BOOKING_ENCROACHMENT"]
+    assert dict(sw_prev.resulting_conflicts.red_errors[0].details)["encroachment_minutes"] == 10
+
+    # Confirming detach + keep needs review applies cleanly with booking record unchanged.
+    sw_req_ok = replace(sw_req, confirm_hard_booking_detach=True, confirm_keep_needs_review=True)
+    sw_prev_ok = preview_transport_switch(ctx, sw_req_ok)
+    assert sw_prev_ok.can_apply is True
+    sw_applied = apply_transport_switch(ctx, sw_req_ok, sw_prev_ok)
+    assert sw_applied.updated_context.bookings == ctx.bookings
+    detach_eff = next(
+        e for e in sw_applied.proposed_effects if e.effect_type == "BOOKING_DETACH_INTENT"
+    )
+    assert dict(detach_eff.details)["external_vendor_cancelled"] is False
+
+    # Disruption PLACE_CLOSED with fallback anchor NEXT_SCHEDULED_ITEM -> SWAP_WITH_BACKUP
+    dis_req = DisruptionRecoveryRequest(
+        trigger="PLACE_CLOSED",
+        scope_leg_id="leg-sgn",
+        scope_day_index=1,
+        resume_after_utc="2026-05-10T01:00:00Z",
+        disrupted_item_id="i-hotel",
+    )
+    dis_prev = preview_disruption_recovery(ctx, dis_req)
+    assert dis_prev.can_apply is False
+    assert dis_prev.backup_anchor_source == "NEXT_SCHEDULED_ITEM"
+    assert dis_prev.backup_anchor_item_id == "i-hotel"
+    assert dis_prev.backup_rankings[0].place_id == "pl-b2"
+
+    dis_req_swap = replace(
+        dis_req,
+        decisions=DisruptionDecisions(
+            item_actions={
+                "i-hotel": DisruptionItemDecision(
+                    action="SWAP_WITH_BACKUP", backup_place_id="pl-b2", return_to_backup=True
+                )
+            }
+        ),
+    )
+    dis_prev_swap = preview_disruption_recovery(ctx, dis_req_swap)
+    assert dis_prev_swap.can_apply is True
+    dis_applied = apply_disruption_recovery(ctx, dis_req_swap, dis_prev_swap)
+    assert dis_applied.updated_context.items[0].place_id == "pl-b2"
+    assert (
+        dis_applied.updated_context.items[1] == ctx.items[1]
+    )  # FIXED_INSTANT HardBooking unchanged
