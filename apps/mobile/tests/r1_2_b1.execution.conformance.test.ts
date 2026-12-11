@@ -1,11 +1,26 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import vm from "node:vm";
+
+import ts from "typescript";
+
 import {
   EXECUTION_RULE_SET_VERSION,
   ExecutionDomainErrorTs,
+  MAX_SCHEDULE_ITEMS_PER_TRIP,
   TimeDomainErrorTs,
+  canonicalizeJcs,
   computeEffectiveTripStateTs,
+  computeJcsSha256,
   evaluateScheduleConflictsTs,
+  normalizeWarningSettingsTs,
   resolveLocalTimeTs,
+  serializeContextCanonicalTs,
+  type DisruptionRecoveryRequestDto,
   type ExecutionScheduleContextDto,
+  type ExecutionScheduleItemDto,
 } from "@/domain";
 
 describe("R1.2-B1 Stage A — Pure TS conflicts, DST resolution, and effective trip state", () => {
@@ -503,5 +518,865 @@ describe("R1.2-B1 Stage B — Ripple Shift, Disruption Recovery, and Transport S
     const disApplied = applyDisruptionRecoveryTs(ctx, disReq, disPrev);
     expect(disApplied.updated_context.items[0]!.place_id).toBe("pl-b2");
     expect(disApplied.updated_context.items[1]).toEqual(ctx.items[1]);
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// Stage C — Shared Conformance Suite (`contracts/conformance/execution-v1.json`)
+// ---------------------------------------------------------------------------
+
+const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
+const MOBILE_ROOT = path.resolve(__dirname, "..");
+const CONFORMANCE_PATH = path.join(REPO_ROOT, "contracts", "conformance", "execution-v1.json");
+
+const EXPECTED_TOP_KEYS = new Set([
+  "fixture_version",
+  "rule_set_version",
+  "provenance",
+  "jcs_hash_vectors",
+  "effective_trip_state_vectors",
+  "dst_resolution_vectors",
+  "conflict_evaluation_vectors",
+  "ripple_shift_vectors",
+  "disruption_recovery_vectors",
+  "transport_switch_vectors",
+  "validation_and_bounds_vectors",
+  "seeded_cross_language_parity_vectors",
+]);
+
+function deepCloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function sortByItemId<T extends { readonly item_id: string }>(arr: readonly T[]): T[] {
+  return [...arr].sort((a, b) => (a.item_id < b.item_id ? -1 : a.item_id > b.item_id ? 1 : 0));
+}
+
+function captureErrorCode(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (err) {
+    if (err instanceof ExecutionDomainErrorTs || err instanceof TimeDomainErrorTs) {
+      return err.code;
+    }
+    throw err;
+  }
+  throw new Error("Expected domain error, but call succeeded.");
+}
+
+describe("R1.2-B1 Stage C — Shared execution-v1.json full cross-language parity", () => {
+  const rawDoc = JSON.parse(fs.readFileSync(CONFORMANCE_PATH, "utf-8")) as Record<string, unknown>;
+
+  it("loads execution-v1.json with exact expected sections and evaluates all 100 vectors without skips", () => {
+    const actualKeys = new Set(Object.keys(rawDoc));
+    expect(actualKeys).toEqual(EXPECTED_TOP_KEYS);
+    expect(rawDoc.fixture_version).toBe("execution-conformance/v1");
+    expect(rawDoc.rule_set_version).toBe(EXECUTION_RULE_SET_VERSION);
+
+    let executed = 0;
+
+    // 1. JCS hash parity vectors
+    const jcsVecs = rawDoc.jcs_hash_vectors as Array<{
+      name: string;
+      payload: Record<string, unknown>;
+      expected_jcs: string;
+      expected_sha256: string;
+    }>;
+    expect(jcsVecs.length).toBeGreaterThanOrEqual(2);
+    for (const v of jcsVecs) {
+      expect(canonicalizeJcs(v.payload)).toBe(v.expected_jcs);
+      expect(computeJcsSha256(v.payload)).toBe(v.expected_sha256);
+      executed += 1;
+    }
+
+    // 2. Effective trip state vectors
+    const stateVecs = rawDoc.effective_trip_state_vectors as Array<{
+      name: string;
+      input: {
+        stored_state: "PLANNING" | "ACTIVE" | "COMPLETED";
+        start_boundary_utc: string;
+        end_boundary_utc: string;
+        now_utc: string;
+        device_timezone: string;
+      };
+      expected_state?: string;
+      expected_error_code?: string;
+    }>;
+    expect(stateVecs.length).toBeGreaterThanOrEqual(9);
+    for (const v of stateVecs) {
+      if (v.expected_error_code) {
+        expect(captureErrorCode(() => computeEffectiveTripStateTs(v.input))).toBe(
+          v.expected_error_code
+        );
+      } else {
+        expect(computeEffectiveTripStateTs(v.input)).toBe(v.expected_state);
+      }
+      executed += 1;
+    }
+
+    // 3. DST resolution vectors
+    const dstVecs = rawDoc.dst_resolution_vectors as Array<{
+      name: string;
+      input: {
+        local_date: string;
+        local_time: string;
+        iana_timezone: string;
+        ambiguous_policy?: "REJECT" | "EARLIER" | "LATER";
+        nonexistent_policy?: "REJECT" | "NEXT_VALID" | "SHIFT_FORWARD";
+      };
+      expected?: {
+        utc_iso: string;
+        local_date: string;
+        local_time: string;
+        offset_seconds: number;
+        fold: 0 | 1;
+      };
+      expected_error_code?: string;
+    }>;
+    expect(dstVecs.length).toBeGreaterThanOrEqual(6);
+    for (const v of dstVecs) {
+      const inp = v.input;
+      if (v.expected_error_code) {
+        expect(
+          captureErrorCode(() =>
+            resolveLocalTimeTs(inp.local_date, inp.local_time, inp.iana_timezone, {
+              ambiguous_policy: inp.ambiguous_policy ?? "REJECT",
+              nonexistent_policy: inp.nonexistent_policy ?? "REJECT",
+            })
+          )
+        ).toBe(v.expected_error_code);
+      } else {
+        const cand = resolveLocalTimeTs(inp.local_date, inp.local_time, inp.iana_timezone, {
+          ambiguous_policy: inp.ambiguous_policy ?? "REJECT",
+          nonexistent_policy: inp.nonexistent_policy ?? "REJECT",
+        });
+        expect({
+          utc_iso: cand.utc_iso,
+          local_date: cand.local_date,
+          local_time: cand.local_time,
+          offset_seconds: cand.offset_seconds,
+          fold: cand.fold,
+        }).toEqual(v.expected);
+      }
+      executed += 1;
+    }
+
+    // 4. Conflict evaluation vectors
+    const conVecs = rawDoc.conflict_evaluation_vectors as Array<{
+      name: string;
+      context: ExecutionScheduleContextDto;
+      expected: {
+        red_errors: unknown[];
+        yellow_warnings: unknown[];
+        dismissed_warnings: unknown[];
+        diagnostics: unknown[];
+      };
+    }>;
+    expect(conVecs.length).toBeGreaterThanOrEqual(18);
+    for (const v of conVecs) {
+      const cloned = deepCloneJson(v.context);
+      const res = evaluateScheduleConflictsTs(cloned);
+      expect(cloned).toEqual(v.context);
+      expect({
+        red_errors: res.red_errors,
+        yellow_warnings: res.yellow_warnings,
+        dismissed_warnings: res.dismissed_warnings,
+        diagnostics: res.diagnostics,
+      }).toEqual(v.expected);
+
+      // Device timezone invariance across Pacific extremes
+      const resKiri = evaluateScheduleConflictsTs({
+        ...v.context,
+        device_timezone: "Pacific/Kiritimati",
+      });
+      const resPago = evaluateScheduleConflictsTs({
+        ...v.context,
+        device_timezone: "Pacific/Pago_Pago",
+      });
+      expect(resKiri).toEqual(resPago);
+      executed += 1;
+    }
+
+    // 5. Ripple Shift vectors
+    const ripVecs = rawDoc.ripple_shift_vectors as Array<{
+      name: string;
+      context: ExecutionScheduleContextDto;
+      request: RippleShiftRequestDto;
+      apply_override?: {
+        context?: ExecutionScheduleContextDto;
+        request?: RippleShiftRequestDto;
+        tamper_hash?: string;
+      } | null;
+      expected_preview_error_code?: string;
+      expected_preview?: Record<string, unknown>;
+      expected_apply?: {
+        expected_error_code?: string;
+        preview_input_hash?: string;
+        proposed_effects?: unknown[];
+        updated_items?: Array<Record<string, unknown> & { readonly item_id: string }>;
+      };
+    }>;
+    expect(ripVecs.length).toBeGreaterThanOrEqual(18);
+    for (const v of ripVecs) {
+      const clonedCtx = deepCloneJson(v.context);
+      const clonedReq = deepCloneJson(v.request);
+      if (v.expected_preview_error_code) {
+        expect(captureErrorCode(() => previewRippleShiftTs(clonedCtx, clonedReq))).toBe(
+          v.expected_preview_error_code
+        );
+        expect(clonedCtx).toEqual(v.context);
+        executed += 1;
+        continue;
+      }
+      const prev = previewRippleShiftTs(clonedCtx, clonedReq);
+      expect(prev).toEqual(v.expected_preview);
+      // Deterministic repeat preview
+      expect(previewRippleShiftTs(clonedCtx, clonedReq)).toEqual(v.expected_preview);
+      expect(clonedCtx).toEqual(v.context);
+      expect(clonedReq).toEqual(v.request);
+
+      const ov = v.apply_override ?? {};
+      const applyCtx = deepCloneJson(ov.context ?? v.context);
+      const applyCtxSnap = deepCloneJson(applyCtx);
+      const applyReq = deepCloneJson(ov.request ?? v.request);
+      const applyPrev = ov.tamper_hash ? { ...prev, preview_input_hash: ov.tamper_hash } : prev;
+      const expApply = v.expected_apply!;
+      if (expApply.expected_error_code) {
+        expect(captureErrorCode(() => applyRippleShiftTs(applyCtx, applyReq, applyPrev))).toBe(
+          expApply.expected_error_code
+        );
+        expect(applyCtx).toEqual(applyCtxSnap);
+      } else {
+        const applied = applyRippleShiftTs(applyCtx, applyReq, applyPrev);
+        expect(applyCtx).toEqual(applyCtxSnap);
+        expect(applied.preview_input_hash).toBe(expApply.preview_input_hash);
+        expect(applied.proposed_effects).toEqual(expApply.proposed_effects);
+        expect(applied.updated_context.items.map((it) => it.item_id)).toEqual(
+          expApply.updated_items!.map((it) => it.item_id)
+        );
+        expect(
+          serializeContextCanonicalTs(
+            applied.updated_context,
+            normalizeWarningSettingsTs(applyCtx.warning_settings),
+            applyCtx.tzdb_version ?? "iana-2026f"
+          ).items
+        ).toEqual(sortByItemId(expApply.updated_items!));
+      }
+      executed += 1;
+    }
+
+    // 6. Disruption Recovery vectors
+    const disVecs = rawDoc.disruption_recovery_vectors as Array<{
+      name: string;
+      context: ExecutionScheduleContextDto;
+      request: DisruptionRecoveryRequestDto;
+      expected_preview: Record<string, unknown>;
+      expected_apply: {
+        expected_error_code?: string;
+        preview_input_hash?: string;
+        proposed_effects?: unknown[];
+        updated_items?: Array<Record<string, unknown> & { readonly item_id: string }>;
+      };
+    }>;
+    expect(disVecs.length).toBeGreaterThanOrEqual(5);
+    for (const v of disVecs) {
+      const clonedCtx = deepCloneJson(v.context);
+      const prev = previewDisruptionRecoveryTs(clonedCtx, v.request);
+      expect(prev).toEqual(v.expected_preview);
+      expect(clonedCtx).toEqual(v.context);
+
+      if (v.expected_apply.expected_error_code) {
+        expect(captureErrorCode(() => applyDisruptionRecoveryTs(clonedCtx, v.request, prev))).toBe(
+          v.expected_apply.expected_error_code
+        );
+        expect(clonedCtx).toEqual(v.context);
+      } else {
+        const applied = applyDisruptionRecoveryTs(clonedCtx, v.request, prev);
+        expect(clonedCtx).toEqual(v.context);
+        expect(applied.preview_input_hash).toBe(v.expected_apply.preview_input_hash);
+        expect(applied.proposed_effects).toEqual(v.expected_apply.proposed_effects);
+        expect(applied.updated_context.items.map((it) => it.item_id)).toEqual(
+          v.expected_apply.updated_items!.map((it) => it.item_id)
+        );
+        expect(
+          serializeContextCanonicalTs(
+            applied.updated_context,
+            normalizeWarningSettingsTs(clonedCtx.warning_settings),
+            clonedCtx.tzdb_version ?? "iana-2026f"
+          ).items
+        ).toEqual(sortByItemId(v.expected_apply.updated_items!));
+      }
+      executed += 1;
+    }
+
+    // 7. Transport Switch vectors
+    const trnVecs = rawDoc.transport_switch_vectors as Array<{
+      name: string;
+      context: ExecutionScheduleContextDto;
+      request: TransportSwitchRequestDto;
+      expected_preview_error_code?: string;
+      expected_preview?: Record<string, unknown>;
+      expected_apply?: {
+        expected_error_code?: string;
+        preview_input_hash?: string;
+        proposed_effects?: unknown[];
+        updated_items?: Array<Record<string, unknown> & { readonly item_id: string }>;
+      };
+    }>;
+    expect(trnVecs.length).toBeGreaterThanOrEqual(9);
+    for (const v of trnVecs) {
+      const clonedCtx = deepCloneJson(v.context);
+      if (v.expected_preview_error_code) {
+        expect(captureErrorCode(() => previewTransportSwitchTs(clonedCtx, v.request))).toBe(
+          v.expected_preview_error_code
+        );
+        expect(clonedCtx).toEqual(v.context);
+        executed += 1;
+        continue;
+      }
+      const prev = previewTransportSwitchTs(clonedCtx, v.request);
+      expect(prev).toEqual(v.expected_preview);
+      expect(clonedCtx).toEqual(v.context);
+
+      const expApply = v.expected_apply!;
+      if (expApply.expected_error_code) {
+        expect(captureErrorCode(() => applyTransportSwitchTs(clonedCtx, v.request, prev))).toBe(
+          expApply.expected_error_code
+        );
+        expect(clonedCtx).toEqual(v.context);
+      } else {
+        const applied = applyTransportSwitchTs(clonedCtx, v.request, prev);
+        expect(clonedCtx).toEqual(v.context);
+        expect(applied.preview_input_hash).toBe(expApply.preview_input_hash);
+        expect(applied.proposed_effects).toEqual(expApply.proposed_effects);
+        expect(applied.updated_context.items.map((it) => it.item_id)).toEqual(
+          expApply.updated_items!.map((it) => it.item_id)
+        );
+        expect(
+          serializeContextCanonicalTs(
+            applied.updated_context,
+            normalizeWarningSettingsTs(clonedCtx.warning_settings),
+            clonedCtx.tzdb_version ?? "iana-2026f"
+          ).items
+        ).toEqual(sortByItemId(expApply.updated_items!));
+      }
+      executed += 1;
+    }
+
+    // 8. Validation and boundary vectors
+    const valVecs = rawDoc.validation_and_bounds_vectors as Array<{
+      name: string;
+      context: ExecutionScheduleContextDto;
+      expected_valid?: boolean;
+      expected_error_code?: string;
+    }>;
+    expect(valVecs.length).toBeGreaterThanOrEqual(13);
+    for (const v of valVecs) {
+      if (v.expected_valid) {
+        const res = evaluateScheduleConflictsTs(v.context);
+        expect(res.red_errors).toEqual([]);
+      } else {
+        expect(captureErrorCode(() => evaluateScheduleConflictsTs(v.context))).toBe(
+          v.expected_error_code
+        );
+      }
+      executed += 1;
+    }
+
+    // 9. Seeded cross-language randomized parity vectors (exact preview + hash parity)
+    const seedVecs = rawDoc.seeded_cross_language_parity_vectors as Array<{
+      name: string;
+      operation: "RIPPLE_SHIFT" | "DISRUPTION_RECOVERY";
+      context: ExecutionScheduleContextDto;
+      request: RippleShiftRequestDto | DisruptionRecoveryRequestDto;
+      expected_preview: Record<string, unknown>;
+    }>;
+    expect(seedVecs.length).toBe(20);
+    for (const v of seedVecs) {
+      if (v.operation === "RIPPLE_SHIFT") {
+        expect(previewRippleShiftTs(v.context, v.request as RippleShiftRequestDto)).toEqual(
+          v.expected_preview
+        );
+      } else if (v.operation === "DISRUPTION_RECOVERY") {
+        expect(
+          previewDisruptionRecoveryTs(v.context, v.request as DisruptionRecoveryRequestDto)
+        ).toEqual(v.expected_preview);
+      } else {
+        throw new Error(`Unknown seeded operation: ${String(v.operation)}`);
+      }
+      executed += 1;
+    }
+
+    const expectedTotal = Object.values(rawDoc)
+      .filter((val) => Array.isArray(val))
+      .reduce((acc, arr) => acc + (arr as unknown[]).length, 0);
+    expect(executed).toBe(expectedTotal);
+    expect(executed).toBe(100);
+  });
+
+  it("enforces ASR-14 0 / 1 / 1,000 / 1,001 item bounds in TypeScript without truncation", () => {
+    const makeCtx = (n: number): ExecutionScheduleContextDto => {
+      const items: ExecutionScheduleItemDto[] = [];
+      for (let i = 0; i < n; i += 1) {
+        items.push({
+          item_id: `ts-it-${String(i).padStart(4, "0")}`,
+          title: `Item ${i}`,
+          kind: "FREE_REST",
+          fixity: "FLEXIBLE",
+          leg_id: "leg-tyo",
+          day_index: 1 + (i % 5),
+          time_basis: "RELATIVE_DAY",
+          iana_timezone: "Asia/Tokyo",
+          local_time: "09:00:00",
+          duration_minutes: 30,
+        });
+      }
+      return {
+        trip_id: "trip-bounds",
+        plan_id: "plan-bounds",
+        trip_currency: "JPY",
+        tzdb_version: "iana-2026f",
+        source_revisions: {
+          trip_version: 1,
+          plan_revision: 1,
+          settings_revision: 1,
+          item_revisions: {},
+          booking_revisions: {},
+          availability_revision: "avail-v1",
+          travel_estimates_revision: "travel-v1",
+        },
+        legs: [
+          {
+            leg_id: "leg-tyo",
+            city_code: "TYO",
+            country_code: "JP",
+            iana_timezone: "Asia/Tokyo",
+            start_day: 1,
+            end_day: 5,
+          },
+        ],
+        items,
+      };
+    };
+
+    expect(evaluateScheduleConflictsTs(makeCtx(0)).ordered_item_ids).toEqual([]);
+    expect(evaluateScheduleConflictsTs(makeCtx(1)).red_errors).toEqual([]);
+    expect(
+      evaluateScheduleConflictsTs(makeCtx(MAX_SCHEDULE_ITEMS_PER_TRIP)).red_errors
+    ).toEqual([]);
+    expect(
+      captureErrorCode(() => evaluateScheduleConflictsTs(makeCtx(MAX_SCHEDULE_ITEMS_PER_TRIP + 1)))
+    ).toBe("SCHEDULE_ITEM_LIMIT_EXCEEDED");
+  });
+});
+
+describe("R1.2-B1 Stage C — TypeScript Compiler AST dependency, purity, and acyclicity (B1-ARCH-01)", () => {
+  const domainRoot = path.join(MOBILE_ROOT, "src", "domain");
+  const scheduleAndTimeFiles = [
+    path.join(domainRoot, "time", "index.ts"),
+    path.join(domainRoot, "schedule", "types.ts"),
+    path.join(domainRoot, "schedule", "conflicts.ts"),
+    path.join(domainRoot, "schedule", "transforms.ts"),
+    path.join(domainRoot, "schedule", "index.ts"),
+  ];
+  const allDomainFiles = [
+    ...scheduleAndTimeFiles,
+    path.join(domainRoot, "money", "index.ts"),
+    path.join(domainRoot, "route", "index.ts"),
+    path.join(domainRoot, "index.ts"),
+  ];
+
+  const FORBIDDEN_IMPORT_PREFIXES = [
+    "react",
+    "react-native",
+    "expo",
+    "@react-",
+    "node:",
+    "fs",
+    "path",
+    "crypto",
+    "buffer",
+    "process",
+    "http",
+    "https",
+    "net",
+    "os",
+    "vm",
+    "sqlite",
+    "axios",
+    "@/components",
+    "@/features",
+    "@/app",
+    "@/theme",
+    "@/tokens",
+    "@/platform/storage",
+    "@/platform/api",
+  ];
+
+  const FORBIDDEN_GLOBAL_IDENTIFIERS = new Set([
+    "Buffer",
+    "process",
+    "require",
+    "fetch",
+    "window",
+    "document",
+    "localStorage",
+    "sessionStorage",
+    "global",
+  ]);
+
+  function resolveLocalTsFile(fromFile: string, specifier: string): string | null {
+    if (!specifier.startsWith(".")) return null;
+    const base = path.resolve(path.dirname(fromFile), specifier);
+    for (const cand of [`${base}.ts`, path.join(base, "index.ts")]) {
+      if (fs.existsSync(cand)) return cand;
+    }
+    return null;
+  }
+
+  it("proves via TS AST zero forbidden imports, zero ambient clocks/Node globals, and zero cycles", () => {
+    const graph = new Map<string, Set<string>>();
+
+    for (const filePath of allDomainFiles) {
+      expect(fs.existsSync(filePath)).toBe(true);
+      const sourceText = fs.readFileSync(filePath, "utf-8");
+      const sf = ts.createSourceFile(filePath, sourceText, ts.ScriptTarget.Latest, true);
+      const edges = new Set<string>();
+      graph.set(filePath, edges);
+
+      const isScheduleOrTime = scheduleAndTimeFiles.includes(filePath);
+
+      const visit = (node: ts.Node): void => {
+        // Check static import / export module specifiers
+        if (
+          (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+          node.moduleSpecifier &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          const spec = node.moduleSpecifier.text;
+          for (const bad of FORBIDDEN_IMPORT_PREFIXES) {
+            if (spec === bad || spec.startsWith(`${bad}/`) || spec.startsWith(bad)) {
+              throw new Error(`Forbidden import '${spec}' in ${path.relative(MOBILE_ROOT, filePath)}`);
+            }
+          }
+          if (isScheduleOrTime && !spec.startsWith(".")) {
+            throw new Error(
+              `Schedule/time pure mirror must only import relative pure domain modules; found '${spec}' in ${path.relative(MOBILE_ROOT, filePath)}`
+            );
+          }
+          const resolved = resolveLocalTsFile(filePath, spec);
+          if (resolved && allDomainFiles.includes(resolved)) {
+            edges.add(resolved);
+          }
+        }
+
+        // Check dynamic import() or require() calls
+        if (ts.isCallExpression(node)) {
+          if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+            throw new Error(`Dynamic import() forbidden in ${path.relative(MOBILE_ROOT, filePath)}`);
+          }
+          if (ts.isIdentifier(node.expression) && node.expression.text === "require") {
+            throw new Error(`require() forbidden in ${path.relative(MOBILE_ROOT, filePath)}`);
+          }
+          // Forbid Date.now() and Math.random() in schedule/time pure mirrors
+          if (isScheduleOrTime && ts.isPropertyAccessExpression(node.expression)) {
+            const obj = node.expression.expression;
+            const prop = node.expression.name.text;
+            if (ts.isIdentifier(obj) && obj.text === "Date" && prop === "now") {
+              throw new Error(`Ambient Date.now() forbidden in ${path.relative(MOBILE_ROOT, filePath)}`);
+            }
+            if (ts.isIdentifier(obj) && obj.text === "Math" && prop === "random") {
+              throw new Error(
+                `Non-deterministic Math.random() forbidden in ${path.relative(MOBILE_ROOT, filePath)}`
+              );
+            }
+          }
+        }
+
+        // Forbid zero-arg `new Date()` ambient clock in schedule/time mirrors
+        if (
+          isScheduleOrTime &&
+          ts.isNewExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === "Date" &&
+          (!node.arguments || node.arguments.length === 0)
+        ) {
+          throw new Error(`Ambient new Date() forbidden in ${path.relative(MOBILE_ROOT, filePath)}`);
+        }
+
+        // Forbid Node / browser globals in schedule/time mirrors (skip property names and type refs)
+        if (isScheduleOrTime && ts.isIdentifier(node) && FORBIDDEN_GLOBAL_IDENTIFIERS.has(node.text)) {
+          const parent = node.parent;
+          const isPropertyName =
+            (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+            (ts.isPropertyAssignment(parent) && parent.name === node) ||
+            (ts.isPropertySignature(parent) && parent.name === node);
+          if (!isPropertyName) {
+            throw new Error(
+              `Forbidden global identifier '${node.text}' in ${path.relative(MOBILE_ROOT, filePath)}`
+            );
+          }
+        }
+
+        ts.forEachChild(node, visit);
+      };
+
+      visit(sf);
+    }
+
+    // DFS cycle check across the entire pure domain module graph
+    const visiting = new Set<string>();
+    const visited = new Set<string>();
+    const dfs = (node: string, stack: string[]): void => {
+      visiting.add(node);
+      stack.push(node);
+      for (const nxt of graph.get(node) ?? []) {
+        if (visiting.has(nxt)) {
+          const cycle = [...stack.slice(stack.indexOf(nxt)), nxt]
+            .map((p) => path.relative(domainRoot, p))
+            .join(" -> ");
+          throw new Error(`Import cycle detected in pure TS domain: ${cycle}`);
+        }
+        if (!visited.has(nxt)) dfs(nxt, stack);
+      }
+      stack.pop();
+      visiting.delete(node);
+      visited.add(node);
+    };
+    for (const node of allDomainFiles) {
+      if (!visited.has(node)) dfs(node, []);
+    }
+  });
+});
+
+describe("R1.2-B1 Stage C — Hermes compiler (hermesc) & Node-global-free VM runtime proof", () => {
+  it("compiles the pure domain bundle to Hermes bytecode and executes AC-06.1/AC-06.2 with zero Node globals", () => {
+    const pureClosureRel = [
+      "src/platform/security/primitives.ts",
+      "src/platform/sync/cursor.ts",
+      "src/domain/money/index.ts",
+      "src/domain/time/index.ts",
+      "src/domain/route/index.ts",
+      "src/domain/schedule/types.ts",
+      "src/domain/schedule/conflicts.ts",
+      "src/domain/schedule/transforms.ts",
+      "src/domain/schedule/index.ts",
+      "src/domain/index.ts",
+    ];
+
+    const resolveModuleId = (fromRel: string, spec: string): string => {
+      if (spec.startsWith("@/")) {
+        const stripped = `src/${spec.slice(2)}`;
+        for (const cand of [`${stripped}.ts`, `${stripped}/index.ts`]) {
+          if (pureClosureRel.includes(cand)) return cand;
+        }
+      } else if (spec.startsWith(".")) {
+        const base = path
+          .posix.normalize(path.posix.join(path.posix.dirname(fromRel), spec))
+          .replace(/\\/g, "/");
+        for (const cand of [`${base}.ts`, `${base}/index.ts`]) {
+          if (pureClosureRel.includes(cand)) return cand;
+        }
+      }
+      throw new Error(`Unmapped or external module '${spec}' required by '${fromRel}'`);
+    };
+
+    // Transpile via the exact Expo/Hermes Babel preset (`babel-preset-expo`) with inline
+    // helpers (`enableBabelRuntime: false`) so zero external runtime or Node imports exist.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const babel = require("@babel/core") as {
+      transformSync: (
+        code: string,
+        opts: Record<string, unknown>
+      ) => { code?: string | null } | null;
+    };
+
+    const moduleDefs: string[] = [];
+    for (const rel of pureClosureRel) {
+      const absPath = path.join(MOBILE_ROOT, rel);
+      const src = fs.readFileSync(absPath, "utf-8");
+      const transformed = babel.transformSync(src, {
+        filename: absPath,
+        babelrc: false,
+        configFile: false,
+        presets: [
+          [
+            "babel-preset-expo",
+            {
+              enableBabelRuntime: false,
+              jsxRuntime: "automatic",
+            },
+          ],
+        ],
+        caller: {
+          name: "metro",
+          platform: "android",
+          engine: "hermes",
+          isDev: false,
+        },
+      });
+      if (!transformed?.code) {
+        throw new Error(`Babel transform returned empty code for ${rel}`);
+      }
+      // Rewrite static require("...") calls to canonical pure-closure IDs
+      const rewritten = transformed.code.replace(
+        /require\((["'])([^"']+)\1\)/g,
+        (_match, _quote: string, spec: string) => {
+          const targetId = resolveModuleId(rel, spec);
+          return `__tpRequire(${JSON.stringify(targetId)})`;
+        }
+      );
+      moduleDefs.push(
+        `${JSON.stringify(rel)}: function(exports, module, __tpRequire) {\n${rewritten}\n}`
+      );
+    }
+
+    const bundleSource = `
+(function() {
+  var __modules = {\n${moduleDefs.join(",\n")}\n  };
+  var __cache = Object.create(null);
+  function __tpRequire(id) {
+    if (__cache[id]) return __cache[id].exports;
+    if (!__modules[id]) throw new Error("Missing pure module: " + id);
+    var mod = { exports: {} };
+    __cache[id] = mod;
+    __modules[id](mod.exports, mod, __tpRequire);
+    return mod.exports;
+  }
+  return __tpRequire("src/domain/index.ts");
+})();
+`;
+
+    // 1. Real Hermes compiler bytecode verification (`hermesc -emit-binary`)
+    const hermescCandidates: Record<string, string> = {
+      win32: path.join(
+        MOBILE_ROOT,
+        "node_modules",
+        "react-native",
+        "sdks",
+        "hermesc",
+        "win64-bin",
+        "hermesc.exe"
+      ),
+      linux: path.join(
+        MOBILE_ROOT,
+        "node_modules",
+        "react-native",
+        "sdks",
+        "hermesc",
+        "linux64-bin",
+        "hermesc"
+      ),
+      darwin: path.join(
+        MOBILE_ROOT,
+        "node_modules",
+        "react-native",
+        "sdks",
+        "hermesc",
+        "osx-bin",
+        "hermesc"
+      ),
+    };
+    const hermescPath = hermescCandidates[process.platform];
+    expect(hermescPath && fs.existsSync(hermescPath)).toBe(true);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tp-hermes-domain-"));
+    try {
+      const jsPath = path.join(tmpDir, "pure-domain-bundle.js");
+      const hbcPath = path.join(tmpDir, "pure-domain-bundle.hbc");
+      fs.writeFileSync(jsPath, bundleSource, "utf-8");
+      const res = spawnSync(hermescPath!, ["-emit-binary", "-out", hbcPath, jsPath], {
+        encoding: "utf-8",
+      });
+      expect(res.error).toBeUndefined();
+      if (res.status !== 0) {
+        throw new Error(`hermesc exited ${res.status}: ${res.stderr || res.stdout}`);
+      }
+      expect(res.status).toBe(0);
+      const hbcStat = fs.statSync(hbcPath);
+      expect(hbcStat.size).toBeGreaterThan(10_000);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 2. Node-global-stripped VM execution proof (ZERO Buffer/process/require/global/crypto/fetch)
+    const pureSandbox = vm.createContext({
+      Intl,
+      Math,
+      Date,
+      JSON,
+      Object,
+      Array,
+      Map,
+      Set,
+      BigInt,
+      Number,
+      String,
+      Boolean,
+      Error,
+      TypeError,
+      RangeError,
+      RegExp,
+      Uint8Array,
+      Uint32Array,
+      Int16Array,
+      Int32Array,
+      DataView,
+      ArrayBuffer,
+      Symbol,
+      encodeURIComponent,
+      decodeURIComponent,
+      isFinite,
+      isNaN,
+      parseInt,
+      parseFloat,
+    });
+    const domainExports = vm.runInContext(bundleSource, pureSandbox) as {
+      computeEffectiveTripStateTs: typeof computeEffectiveTripStateTs;
+      evaluateScheduleConflictsTs: typeof evaluateScheduleConflictsTs;
+      previewRippleShiftTs: typeof previewRippleShiftTs;
+      applyRippleShiftTs: typeof applyRippleShiftTs;
+      previewDisruptionRecoveryTs: typeof previewDisruptionRecoveryTs;
+      previewTransportSwitchTs: typeof previewTransportSwitchTs;
+    };
+
+    const doc = JSON.parse(fs.readFileSync(CONFORMANCE_PATH, "utf-8")) as {
+      ripple_shift_vectors: Array<{
+        name: string;
+        context: ExecutionScheduleContextDto;
+        request: RippleShiftRequestDto;
+        expected_preview: Record<string, unknown>;
+      }>;
+      transport_switch_vectors: Array<{
+        name: string;
+        context: ExecutionScheduleContextDto;
+        request: TransportSwitchRequestDto;
+        expected_preview: Record<string, unknown>;
+      }>;
+    };
+
+    const ac061 = doc.ripple_shift_vectors.find(
+      (v) => v.name === "ac06_1_preview_30m_encroachment_blocked"
+    )!;
+    const ac062 = doc.transport_switch_vectors.find(
+      (v) => v.name === "ac06_2_taxi_to_bus_exact_deltas_and_10m_lateness"
+    )!;
+
+    expect(
+      domainExports.computeEffectiveTripStateTs({
+        stored_state: "PLANNING",
+        start_boundary_utc: "2026-05-10T13:00:00Z",
+        end_boundary_utc: "2026-05-15T13:00:00Z",
+        now_utc: "2026-05-10T13:00:00Z",
+        device_timezone: "Pacific/Kiritimati",
+      })
+    ).toBe("ACTIVE");
+
+    const vmAc061 = domainExports.previewRippleShiftTs(ac061.context, ac061.request);
+    expect(vmAc061).toEqual(ac061.expected_preview);
+
+    const vmAc062 = domainExports.previewTransportSwitchTs(ac062.context, ac062.request);
+    expect(vmAc062).toEqual(ac062.expected_preview);
   });
 });

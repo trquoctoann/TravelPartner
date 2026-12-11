@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import json
+from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, date, datetime, time
+from pathlib import Path
+from typing import Any
 
 import pytest
 
+from travel_partner.modules.exploration.domain.entities import (
+    canonicalize_jcs,
+    compute_jcs_sha256,
+)
 from travel_partner.modules.itinerary.domain.entities import (
     BookingRecord,
     DayTripDestination,
@@ -785,3 +793,448 @@ def test_stage_b_disruption_and_transport_switch_ac06_2() -> None:
     assert (
         dis_applied.updated_context.items[1] == ctx.items[1]
     )  # FIXED_INSTANT HardBooking unchanged
+
+
+# ---------------------------------------------------------------------------
+# Stage C — Shared Conformance Suite (`contracts/conformance/execution-v1.json`)
+# ---------------------------------------------------------------------------
+
+_CONFORMANCE_PATH = (
+    Path(__file__).resolve().parents[3] / "contracts" / "conformance" / "execution-v1.json"
+)
+_EXPECTED_CONFORMANCE_TOP_KEYS = {
+    "fixture_version",
+    "rule_set_version",
+    "provenance",
+    "jcs_hash_vectors",
+    "effective_trip_state_vectors",
+    "dst_resolution_vectors",
+    "conflict_evaluation_vectors",
+    "ripple_shift_vectors",
+    "disruption_recovery_vectors",
+    "transport_switch_vectors",
+    "validation_and_bounds_vectors",
+    "seeded_cross_language_parity_vectors",
+}
+
+
+def _load_execution_conformance() -> dict[str, Any]:
+    raw: dict[str, Any] = json.loads(_CONFORMANCE_PATH.read_text(encoding="utf-8"))
+    actual_keys = set(raw.keys())
+    assert actual_keys == _EXPECTED_CONFORMANCE_TOP_KEYS, (
+        f"Unexpected or missing top-level sections in execution-v1.json: "
+        f"missing={_EXPECTED_CONFORMANCE_TOP_KEYS - actual_keys}, "
+        f"unknown={actual_keys - _EXPECTED_CONFORMANCE_TOP_KEYS}"
+    )
+    assert raw["fixture_version"] == "execution-conformance/v1"
+    assert raw["rule_set_version"] == EXECUTION_RULE_SET_VERSION
+    return raw
+
+
+def _parse_ripple_request(raw: dict[str, Any]) -> Any:
+    from travel_partner.modules.itinerary.domain import (
+        LocalTimeResolutionChoice,
+        RippleItemDecision,
+        RippleShiftDecisions,
+        RippleShiftRequest,
+    )
+
+    dst = None
+    if raw.get("dst_resolutions"):
+        dst = {
+            k: LocalTimeResolutionChoice(
+                ambiguous_policy=v.get("ambiguous_policy", "REJECT"),
+                nonexistent_policy=v.get("nonexistent_policy", "REJECT"),
+            )
+            for k, v in raw["dst_resolutions"].items()
+        }
+    decs = None
+    if raw.get("decisions") is not None:
+        item_actions = {
+            k: RippleItemDecision(
+                action=v["action"],
+                new_duration_minutes=v.get("new_duration_minutes"),
+                return_to_backup=v.get("return_to_backup", True),
+            )
+            for k, v in raw["decisions"].get("item_actions", {}).items()
+        }
+        decs = RippleShiftDecisions(item_actions=item_actions)
+    return RippleShiftRequest(
+        anchor_item_id=raw["anchor_item_id"],
+        delta_minutes=raw["delta_minutes"],
+        scope_leg_id=raw["scope_leg_id"],
+        scope_day_index=raw["scope_day_index"],
+        scope_day_trip_id=raw.get("scope_day_trip_id"),
+        cutoff_utc=raw.get("cutoff_utc"),
+        dst_resolutions=dst,
+        decisions=decs,
+    )
+
+
+def _parse_disruption_request(raw: dict[str, Any]) -> Any:
+    from travel_partner.modules.itinerary.domain import (
+        DisruptionDecisions,
+        DisruptionItemDecision,
+        DisruptionRecoveryRequest,
+        LocalTimeResolutionChoice,
+    )
+
+    dst = None
+    if raw.get("dst_resolutions"):
+        dst = {
+            k: LocalTimeResolutionChoice(
+                ambiguous_policy=v.get("ambiguous_policy", "REJECT"),
+                nonexistent_policy=v.get("nonexistent_policy", "REJECT"),
+            )
+            for k, v in raw["dst_resolutions"].items()
+        }
+    decs = None
+    if raw.get("decisions") is not None:
+        item_actions = {
+            k: DisruptionItemDecision(
+                action=v["action"],
+                new_duration_minutes=v.get("new_duration_minutes"),
+                return_to_backup=v.get("return_to_backup", True),
+                target_day_index=v.get("target_day_index"),
+                backup_place_id=v.get("backup_place_id"),
+            )
+            for k, v in raw["decisions"].get("item_actions", {}).items()
+        }
+        decs = DisruptionDecisions(item_actions=item_actions)
+    loc = raw.get("current_location")
+    return DisruptionRecoveryRequest(
+        trigger=raw["trigger"],
+        scope_leg_id=raw["scope_leg_id"],
+        scope_day_index=raw["scope_day_index"],
+        resume_after_utc=raw["resume_after_utc"],
+        scope_day_trip_id=raw.get("scope_day_trip_id"),
+        disrupted_item_id=raw.get("disrupted_item_id"),
+        delay_minutes=raw.get("delay_minutes", 0),
+        current_location=GeoPoint(loc["lat"], loc["lon"]) if loc else None,
+        current_location_day_trip_id=raw.get("current_location_day_trip_id"),
+        dst_resolutions=dst,
+        decisions=decs,
+    )
+
+
+def _parse_transport_request(raw: dict[str, Any]) -> Any:
+    from travel_partner.modules.itinerary.domain import (
+        LocalTimeResolutionChoice,
+        TransportSwitchRequest,
+    )
+    from travel_partner.modules.itinerary.domain.execution_types import fx_snapshot_from_dict
+
+    dst = None
+    if raw.get("dst_resolutions"):
+        dst = {
+            k: LocalTimeResolutionChoice(
+                ambiguous_policy=v.get("ambiguous_policy", "REJECT"),
+                nonexistent_policy=v.get("nonexistent_policy", "REJECT"),
+            )
+            for k, v in raw["dst_resolutions"].items()
+        }
+    return TransportSwitchRequest(
+        from_item_id=raw["from_item_id"],
+        to_item_id=raw["to_item_id"],
+        planned_mode=raw["planned_mode"],
+        new_mode=raw["new_mode"],
+        planned_duration_minutes=raw.get("planned_duration_minutes"),
+        new_duration_minutes=raw.get("new_duration_minutes"),
+        planned_cost_minor=(
+            int(raw["planned_cost_minor"]) if raw.get("planned_cost_minor") is not None else None
+        ),
+        planned_cost_currency=raw.get("planned_cost_currency"),
+        planned_fx_snapshot=fx_snapshot_from_dict(raw.get("planned_fx_snapshot")),
+        realtime_quote_minor=(
+            int(raw["realtime_quote_minor"])
+            if raw.get("realtime_quote_minor") is not None
+            else None
+        ),
+        realtime_quote_currency=raw.get("realtime_quote_currency"),
+        realtime_quote_fx_snapshot=fx_snapshot_from_dict(raw.get("realtime_quote_fx_snapshot")),
+        new_cost_minor=(
+            int(raw["new_cost_minor"]) if raw.get("new_cost_minor") is not None else None
+        ),
+        new_cost_currency=raw.get("new_cost_currency"),
+        new_fx_snapshot=fx_snapshot_from_dict(raw.get("new_fx_snapshot")),
+        new_check_in_buffer_minutes=raw.get("new_check_in_buffer_minutes"),
+        apply_ripple_shift=raw.get("apply_ripple_shift", False),
+        inter_leg_booking_id=raw.get("inter_leg_booking_id"),
+        confirm_hard_booking_detach=raw.get("confirm_hard_booking_detach", False),
+        confirm_keep_needs_review=raw.get("confirm_keep_needs_review", False),
+        dst_resolutions=dst,
+    )
+
+
+def test_stage_c_shared_conformance_execution_v1_complete_parity() -> None:
+    """Independently evaluate all 100 vectors across all 9 sections of execution-v1.json."""
+    from travel_partner.modules.itinerary.domain import (
+        apply_disruption_recovery,
+        apply_ripple_shift,
+        apply_transport_switch,
+        execution_context_from_dict,
+        preview_disruption_recovery,
+        preview_ripple_shift,
+        preview_transport_switch,
+        resolve_local_time,
+    )
+    from travel_partner.modules.itinerary.domain.execution_types import parse_utc_instant_strict
+    from travel_partner.modules.itinerary.domain.temporal import TimeDomainError, format_utc_iso
+
+    doc = _load_execution_conformance()
+    executed = 0
+
+    # 1. JCS hash parity vectors
+    jcs_vecs = doc["jcs_hash_vectors"]
+    assert len(jcs_vecs) >= 2
+    for v in jcs_vecs:
+        assert canonicalize_jcs(v["payload"]) == v["expected_jcs"], v["name"]
+        assert compute_jcs_sha256(v["payload"]) == v["expected_sha256"], v["name"]
+        executed += 1
+
+    # 2. Effective trip state vectors
+    state_vecs = doc["effective_trip_state_vectors"]
+    assert len(state_vecs) >= 9
+    for v in state_vecs:
+        inp = v["input"]
+        sb_dt = parse_utc_instant_strict(inp["start_boundary_utc"], "start")[0]
+        eb_dt = parse_utc_instant_strict(inp["end_boundary_utc"], "end")[0]
+        sb = FixedInstantEvent(
+            event_id="start",
+            title="start",
+            utc_instant=sb_dt,
+            iana_timezone="UTC",
+            original_local_date=sb_dt.date(),
+            original_local_time=sb_dt.time().replace(tzinfo=None),
+            offset_at_confirmation_seconds=0,
+            tzdb_version="iana-2026f",
+        )
+        eb = FixedInstantEvent(
+            event_id="end",
+            title="end",
+            utc_instant=eb_dt,
+            iana_timezone="UTC",
+            original_local_date=eb_dt.date(),
+            original_local_time=eb_dt.time().replace(tzinfo=None),
+            offset_at_confirmation_seconds=0,
+            tzdb_version="iana-2026f",
+        )
+        now_dt = datetime.fromisoformat(inp["now_utc"].replace("Z", "+00:00"))
+        if "expected_error_code" in v:
+            with pytest.raises(TimeDomainError) as exc_s:
+                compute_effective_trip_state(
+                    stored_state=inp["stored_state"],
+                    start_boundary=sb,
+                    end_boundary=eb,
+                    now_utc=now_dt,
+                    device_timezone=inp["device_timezone"],
+                )
+            assert exc_s.value.code == v["expected_error_code"], v["name"]
+        else:
+            got_state = compute_effective_trip_state(
+                stored_state=inp["stored_state"],
+                start_boundary=sb,
+                end_boundary=eb,
+                now_utc=now_dt,
+                device_timezone=inp["device_timezone"],
+            )
+            assert got_state == v["expected_state"], v["name"]
+        executed += 1
+
+    # 3. DST resolution vectors
+    dst_vecs = doc["dst_resolution_vectors"]
+    assert len(dst_vecs) >= 6
+    for v in dst_vecs:
+        inp = v["input"]
+        d = date.fromisoformat(inp["local_date"])
+        t = time.fromisoformat(inp["local_time"])
+        if "expected_error_code" in v:
+            with pytest.raises(TimeDomainError) as exc_d:
+                resolve_local_time(
+                    d,
+                    t,
+                    inp["iana_timezone"],
+                    ambiguous_policy=inp.get("ambiguous_policy", "REJECT"),
+                    nonexistent_policy=inp.get("nonexistent_policy", "REJECT"),
+                )
+            assert exc_d.value.code == v["expected_error_code"], v["name"]
+        else:
+            cand = resolve_local_time(
+                d,
+                t,
+                inp["iana_timezone"],
+                ambiguous_policy=inp.get("ambiguous_policy", "REJECT"),
+                nonexistent_policy=inp.get("nonexistent_policy", "REJECT"),
+            )
+            exp = v["expected"]
+            assert format_utc_iso(cand.utc_instant) == exp["utc_iso"], v["name"]
+            assert cand.local_date.isoformat() == exp["local_date"], v["name"]
+            assert cand.local_time.isoformat(timespec="seconds") == exp["local_time"], v["name"]
+            assert cand.offset_seconds == exp["offset_seconds"], v["name"]
+            assert cand.fold == exp["fold"], v["name"]
+        executed += 1
+
+    # 4. Conflict evaluation vectors
+    con_vecs = doc["conflict_evaluation_vectors"]
+    assert len(con_vecs) >= 18
+    for v in con_vecs:
+        raw_ctx = deepcopy(v["context"])
+        ctx = execution_context_from_dict(raw_ctx)
+        res = evaluate_schedule_conflicts(ctx)
+        assert raw_ctx == v["context"], f"{v['name']} mutated raw context"
+        exp = v["expected"]
+        assert [r.to_canonical_dict() for r in res.red_errors] == exp["red_errors"], v["name"]
+        assert [y.to_canonical_dict() for y in res.yellow_warnings] == exp["yellow_warnings"], v[
+            "name"
+        ]
+        assert [d.to_canonical_dict() for d in res.dismissed_warnings] == exp[
+            "dismissed_warnings"
+        ], v["name"]
+        assert [d.to_canonical_dict() for d in res.diagnostics] == exp["diagnostics"], v["name"]
+        # Device-timezone invariance check
+        ctx_kiri = replace(ctx, device_timezone="Pacific/Kiritimati")
+        ctx_pago = replace(ctx, device_timezone="Pacific/Pago_Pago")
+        assert (
+            evaluate_schedule_conflicts(ctx_kiri).to_canonical_dict()
+            == evaluate_schedule_conflicts(ctx_pago).to_canonical_dict()
+        ), f"{v['name']} violated device timezone invariance"
+        executed += 1
+
+    # 5. Ripple Shift vectors
+    rip_vecs = doc["ripple_shift_vectors"]
+    assert len(rip_vecs) >= 18
+    for v in rip_vecs:
+        raw_ctx = deepcopy(v["context"])
+        raw_req = deepcopy(v["request"])
+        ctx = execution_context_from_dict(raw_ctx)
+        req = _parse_ripple_request(raw_req)
+        if "expected_preview_error_code" in v:
+            with pytest.raises(ExecutionDomainError) as exc_p:
+                preview_ripple_shift(ctx, req)
+            assert exc_p.value.code == v["expected_preview_error_code"], v["name"]
+            assert raw_ctx == v["context"]
+            executed += 1
+            continue
+
+        prev = preview_ripple_shift(ctx, req)
+        assert prev.to_canonical_dict() == v["expected_preview"], v["name"]
+        # Deterministic repeat preview
+        assert preview_ripple_shift(ctx, req).to_canonical_dict() == v["expected_preview"]
+        assert raw_ctx == v["context"]
+        assert raw_req == v["request"]
+
+        ov = v.get("apply_override") or {}
+        apply_ctx = execution_context_from_dict(ov["context"]) if "context" in ov else ctx
+        apply_req = _parse_ripple_request(ov["request"]) if "request" in ov else req
+        apply_prev = (
+            replace(prev, preview_input_hash=ov["tamper_hash"]) if "tamper_hash" in ov else prev
+        )
+        exp_apply = v["expected_apply"]
+        if "expected_error_code" in exp_apply:
+            before_canon = apply_ctx.to_canonical_dict(tzdb_version=apply_ctx.tzdb_version)
+            with pytest.raises(ExecutionDomainError) as exc_a:
+                apply_ripple_shift(apply_ctx, apply_req, apply_prev)
+            assert exc_a.value.code == exp_apply["expected_error_code"], v["name"]
+            assert apply_ctx.to_canonical_dict(tzdb_version=apply_ctx.tzdb_version) == before_canon
+        else:
+            applied = apply_ripple_shift(apply_ctx, apply_req, apply_prev)
+            assert applied.preview_input_hash == exp_apply["preview_input_hash"], v["name"]
+            assert [e.to_canonical_dict() for e in applied.proposed_effects] == exp_apply[
+                "proposed_effects"
+            ], v["name"]
+            assert [it.to_canonical_dict() for it in applied.updated_context.items] == exp_apply[
+                "updated_items"
+            ], v["name"]
+        executed += 1
+
+    # 6. Disruption Recovery vectors
+    dis_vecs = doc["disruption_recovery_vectors"]
+    assert len(dis_vecs) >= 5
+    for v in dis_vecs:
+        raw_ctx = deepcopy(v["context"])
+        ctx = execution_context_from_dict(raw_ctx)
+        req = _parse_disruption_request(v["request"])
+        dis_prev = preview_disruption_recovery(ctx, req)
+        assert dis_prev.to_canonical_dict() == v["expected_preview"], v["name"]
+        assert raw_ctx == v["context"]
+
+        exp_apply = v["expected_apply"]
+        if "expected_error_code" in exp_apply:
+            with pytest.raises(ExecutionDomainError) as exc_da:
+                apply_disruption_recovery(ctx, req, dis_prev)
+            assert exc_da.value.code == exp_apply["expected_error_code"], v["name"]
+        else:
+            applied = apply_disruption_recovery(ctx, req, dis_prev)
+            assert applied.preview_input_hash == exp_apply["preview_input_hash"], v["name"]
+            assert [e.to_canonical_dict() for e in applied.proposed_effects] == exp_apply[
+                "proposed_effects"
+            ], v["name"]
+            assert [it.to_canonical_dict() for it in applied.updated_context.items] == exp_apply[
+                "updated_items"
+            ], v["name"]
+        executed += 1
+
+    # 7. Transport Switch vectors
+    trn_vecs = doc["transport_switch_vectors"]
+    assert len(trn_vecs) >= 9
+    for v in trn_vecs:
+        raw_ctx = deepcopy(v["context"])
+        ctx = execution_context_from_dict(raw_ctx)
+        req = _parse_transport_request(v["request"])
+        if "expected_preview_error_code" in v:
+            with pytest.raises(ExecutionDomainError) as exc_tp:
+                preview_transport_switch(ctx, req)
+            assert exc_tp.value.code == v["expected_preview_error_code"], v["name"]
+            executed += 1
+            continue
+
+        trn_prev = preview_transport_switch(ctx, req)
+        assert trn_prev.to_canonical_dict() == v["expected_preview"], v["name"]
+        assert raw_ctx == v["context"]
+
+        exp_apply = v["expected_apply"]
+        if "expected_error_code" in exp_apply:
+            with pytest.raises(ExecutionDomainError) as exc_ta:
+                apply_transport_switch(ctx, req, trn_prev)
+            assert exc_ta.value.code == exp_apply["expected_error_code"], v["name"]
+        else:
+            applied = apply_transport_switch(ctx, req, trn_prev)
+            assert applied.preview_input_hash == exp_apply["preview_input_hash"], v["name"]
+            assert [e.to_canonical_dict() for e in applied.proposed_effects] == exp_apply[
+                "proposed_effects"
+            ], v["name"]
+            assert [it.to_canonical_dict() for it in applied.updated_context.items] == exp_apply[
+                "updated_items"
+            ], v["name"]
+        executed += 1
+
+    # 8. Validation and boundary vectors
+    val_vecs = doc["validation_and_bounds_vectors"]
+    assert len(val_vecs) >= 13
+    for v in val_vecs:
+        if v.get("expected_valid"):
+            res = evaluate_schedule_conflicts(execution_context_from_dict(v["context"]))
+            assert res.red_errors == (), v["name"]
+        else:
+            with pytest.raises(ExecutionDomainError) as exc_v:
+                evaluate_schedule_conflicts(execution_context_from_dict(v["context"]))
+            assert exc_v.value.code == v["expected_error_code"], v["name"]
+        executed += 1
+
+    # 9. Seeded cross-language randomized parity vectors
+    seed_vecs = doc["seeded_cross_language_parity_vectors"]
+    assert len(seed_vecs) == 20
+    for v in seed_vecs:
+        ctx = execution_context_from_dict(v["context"])
+        if v["operation"] == "RIPPLE_SHIFT":
+            got_rip = preview_ripple_shift(ctx, _parse_ripple_request(v["request"]))
+            assert got_rip.to_canonical_dict() == v["expected_preview"], v["name"]
+        elif v["operation"] == "DISRUPTION_RECOVERY":
+            got_dis = preview_disruption_recovery(ctx, _parse_disruption_request(v["request"]))
+            assert got_dis.to_canonical_dict() == v["expected_preview"], v["name"]
+        else:
+            raise AssertionError(f"Unknown seeded operation: {v['operation']}")
+        executed += 1
+
+    expected_total = sum(len(v) for v in doc.values() if isinstance(v, list))
+    assert executed == expected_total == 100

@@ -214,3 +214,93 @@ def test_mobile_contract_and_ci_boundaries() -> None:
     assert "pnpm test" in mobile_ci
     assert "pnpm run check:bundle:android" in mobile_ci
     assert "version: 9.15.4" in mobile_ci
+
+
+EXECUTION_DOMAIN_PURE_FORBIDDEN_IMPORTS = MODULE_DOMAIN_FORBIDDEN_IMPORTS | {
+    "asyncio",
+    "http",
+    "os",
+    "pathlib",
+    "random",
+    "requests",
+    "secrets",
+    "socket",
+    "sqlite3",
+    "subprocess",
+    "sys",
+    "time",
+    "urllib",
+    "uuid",
+}
+
+
+def test_r1_2_b1_execution_domain_purity_and_acyclicity() -> None:
+    """Enforce pure-domain AST boundaries and acyclic helper reuse for R1.2-B1 (B1-ARCH-01)."""
+    itinerary_domain = SRC_ROOT / "modules" / "itinerary" / "domain"
+    execution_files = (
+        itinerary_domain / "execution_types.py",
+        itinerary_domain / "execution_conflicts.py",
+        itinerary_domain / "execution_transforms.py",
+    )
+    for py_file in execution_files:
+        assert py_file.exists(), f"Missing R1.2-B1 domain file: {py_file}"
+        imported = _iter_imported_modules(py_file)
+        violations = [
+            mod
+            for mod in sorted(imported)
+            if _matches_forbidden(mod, EXECUTION_DOMAIN_PURE_FORBIDDEN_IMPORTS)
+        ]
+        assert not violations, (
+            f"Pure execution domain import violation in {py_file.name}: {violations}"
+        )
+
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"now", "utcnow", "today"}
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in {"datetime", "date"}
+            ):
+                raise AssertionError(
+                    f"Ambient clock call {node.func.value.id}.{node.func.attr}() forbidden "
+                    f"in {py_file.name}:{node.lineno}"
+                )
+
+    # Verify the internal pure domain import graph across modules is strictly acyclic.
+    domain_files: dict[str, Path] = {}
+    modules_dir = SRC_ROOT / "modules"
+    for py_file in sorted(modules_dir.rglob("domain/*.py")):
+        rel = py_file.relative_to(SRC_ROOT).with_suffix("")
+        parts = list(rel.parts)
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        mod_name = "travel_partner." + ".".join(parts)
+        domain_files[mod_name] = py_file
+
+    graph: dict[str, set[str]] = {mod: set() for mod in domain_files}
+    for mod_name, py_file in domain_files.items():
+        for imp in _iter_imported_modules(py_file):
+            if imp in domain_files and imp != mod_name:
+                graph[mod_name].add(imp)
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _dfs(node: str, stack: list[str]) -> None:
+        visiting.add(node)
+        stack.append(node)
+        for nxt in sorted(graph[node]):
+            if nxt in visiting:
+                cycle = " -> ".join([*stack[stack.index(nxt) :], nxt])
+                raise AssertionError(f"Cycle detected in pure Python domain modules: {cycle}")
+            if nxt not in visited:
+                _dfs(nxt, stack)
+        stack.pop()
+        visiting.remove(node)
+        visited.add(node)
+
+    for mod in sorted(graph):
+        if mod not in visited:
+            _dfs(mod, [])
