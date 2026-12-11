@@ -99,8 +99,10 @@ async def test_b0_job05_real_dlq_cli_auth_audit_rollback_guards_and_standing_cou
     """B0-JOB-05 / EXP-JOB-05: Real CLI list/replay/discard, fail-closed auth, audit rollback."""
     prefix = f"b0j5-{uuid4().hex[:8]}"
     jt = f"b0j5.{uuid4().hex[:8]}.job"
-    now = datetime(2026, 12, 10, 16, 0, 0, tzinfo=UTC)
-    clock = FixedClock(now)
+    # Anchor seeded timestamps on a single captured real UTC baseline so the future PENDING
+    # guard job stays strictly ahead of the real CLI subprocess's SystemUtcClock on any date.
+    baseline_now = datetime.now(UTC)
+    clock = FixedClock(baseline_now)
 
     mig_engine = create_async_db_engine(
         migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
@@ -144,12 +146,12 @@ async def test_b0_job05_real_dlq_cli_auth_audit_rollback_guards_and_standing_cou
                         status="DEAD_LETTER",
                         attempt_count=3,
                         max_attempts=3,
-                        available_at=now - timedelta(minutes=10),
+                        available_at=baseline_now - timedelta(minutes=10),
                         last_error_code="PERMANENT_FAIL",
                         last_error_summary=f"Injected Bearer {_JWT_SECRET}",
-                        created_at=now - timedelta(minutes=15),
-                        updated_at=now - timedelta(minutes=10),
-                        dead_lettered_at=now - timedelta(minutes=10),
+                        created_at=baseline_now - timedelta(minutes=15),
+                        updated_at=baseline_now - timedelta(minutes=10),
+                        dead_lettered_at=baseline_now - timedelta(minutes=10),
                     ),
                     JobRecordModel(
                         id=job2_id,
@@ -160,12 +162,12 @@ async def test_b0_job05_real_dlq_cli_auth_audit_rollback_guards_and_standing_cou
                         status="DEAD_LETTER",
                         attempt_count=1,
                         max_attempts=3,
-                        available_at=now - timedelta(minutes=5),
+                        available_at=baseline_now - timedelta(minutes=5),
                         last_error_code="UNKNOWN_HANDLER",
                         last_error_summary="No handler registered for job type.",
-                        created_at=now - timedelta(minutes=8),
-                        updated_at=now - timedelta(minutes=5),
-                        dead_lettered_at=now - timedelta(minutes=5),
+                        created_at=baseline_now - timedelta(minutes=8),
+                        updated_at=baseline_now - timedelta(minutes=5),
+                        dead_lettered_at=baseline_now - timedelta(minutes=5),
                     ),
                     JobRecordModel(
                         id=pending_job_id,
@@ -176,9 +178,9 @@ async def test_b0_job05_real_dlq_cli_auth_audit_rollback_guards_and_standing_cou
                         status="PENDING",
                         attempt_count=0,
                         max_attempts=3,
-                        available_at=now + timedelta(hours=1),
-                        created_at=now,
-                        updated_at=now,
+                        available_at=baseline_now + timedelta(hours=1),
+                        created_at=baseline_now,
+                        updated_at=baseline_now,
                     ),
                 ]
             )
@@ -368,11 +370,16 @@ async def test_b0_job05_real_dlq_cli_auth_audit_rollback_guards_and_standing_cou
         assert res_repeat_replay.returncode != 0
         assert "VERSION_CONFLICT" in res_repeat_replay.stderr
 
-        await collect_job_queue_snapshot(sf, clock=clock, metrics=metrics)
-        assert metrics.job_dead_letter_count.labels(job_type=jt)._value.get() == 1.0
+        post_replay_now = max(baseline_now, datetime.now(UTC)) + timedelta(seconds=5)
+        assert post_replay_now < baseline_now + timedelta(hours=1)
+        run_clock = FixedClock(post_replay_now)
 
-        # Execute replayed job1 once idempotently to SUCCEEDED (use real now so job is due).
-        run_clock = FixedClock(datetime.now(UTC) + timedelta(seconds=5))
+        await collect_job_queue_snapshot(sf, clock=run_clock, metrics=metrics)
+        assert metrics.job_dead_letter_count.labels(job_type=jt)._value.get() == 1.0
+        assert metrics.job_pending.labels(job_type=jt)._value.get() == 1.0
+        assert metrics.job_scheduled_future.labels(job_type=jt)._value.get() == 1.0
+
+        # Execute replayed job1 once idempotently to SUCCEEDED while pending_job_id stays future.
 
         async def _replay_ok(ctx: JobContext) -> None:
             replayed_keys.append(ctx.dedup_key)
@@ -380,7 +387,7 @@ async def test_b0_job05_real_dlq_cli_auth_audit_rollback_guards_and_standing_cou
         reg = JobHandlerRegistry()
         reg.register(jt, _replay_ok)
         runner = JobRunner(sf, registry=reg, clock=run_clock, worker_id=f"rep-{prefix}")
-        # Execute only job1 (pending_job_id is at +1h so won't be claimed).
+        # Execute only job1 (pending_job_id is at baseline_now + 1h so won't be claimed).
         outcomes = await runner.run_batch(max_slots=5)
         assert outcomes == ["succeeded"]
         assert replayed_keys == [f"{prefix}-dlq-1"]
@@ -413,8 +420,10 @@ async def test_b0_job05_real_dlq_cli_auth_audit_rollback_guards_and_standing_cou
         assert res_replay_discarded.returncode != 0
         assert "VERSION_CONFLICT" in res_replay_discarded.stderr
 
-        await collect_job_queue_snapshot(sf, clock=clock, metrics=metrics)
+        post_discard_clock = FixedClock(max(baseline_now, datetime.now(UTC)) + timedelta(seconds=5))
+        await collect_job_queue_snapshot(sf, clock=post_discard_clock, metrics=metrics)
         assert metrics.job_dead_letter_count.labels(job_type=jt)._value.get() == 0.0
+        assert metrics.job_scheduled_future.labels(job_type=jt)._value.get() == 1.0
 
         # 7. Verify timestamps and exact canonical immutable audit_events rows in PostgreSQL.
         async with SqlAlchemyUnitOfWork(
@@ -437,6 +446,15 @@ async def test_b0_job05_real_dlq_cli_auth_audit_rollback_guards_and_standing_cou
             assert j2.status == "DISCARDED"
             assert j2.dead_lettered_at is not None
             assert j2.resolved_at is not None
+            assert j2.resolved_at >= j2.dead_lettered_at
+
+            pending_row = (
+                await uow.session.scalars(
+                    select(JobRecordModel).where(JobRecordModel.id == pending_job_id)
+                )
+            ).one()
+            assert pending_row.status == "PENDING"
+            assert pending_row.attempt_count == 0
 
             audits = (
                 await uow.session.scalars(

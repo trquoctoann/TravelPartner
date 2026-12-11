@@ -180,8 +180,12 @@ class WorkerRuntime:
                     db_engine=db_engine,
                 )
                 await metrics_server.start()
-        except Exception:
-            await db_engine.dispose()
+        except BaseException:
+            try:
+                if metrics_server is not None:
+                    await metrics_server.close()
+            finally:
+                await db_engine.dispose()
             raise
 
         resources = WorkerResources(
@@ -198,34 +202,34 @@ class WorkerRuntime:
             metrics_server=metrics_server,
         )
         self._resources = resources
-        # Prime standing gauges immediately on startup so unresolved DLQ/overdue counts survive
-        # worker restarts before the first poll sleep; swallow transient errors safely.
         try:
-            await collect_worker_standing_snapshots(
-                session_factory,
-                clock=self._clock,
-                metrics=self._metrics,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
+            # Prime standing gauges immediately on startup so unresolved DLQ/overdue counts survive
+            # worker restarts before the first poll sleep; swallow transient errors safely.
+            try:
+                await collect_worker_standing_snapshots(
+                    session_factory,
+                    clock=self._clock,
+                    metrics=self._metrics,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log_event(
+                    self._logger,
+                    logging.WARNING,
+                    "worker.initial_metrics_snapshot_failed",
+                    stage="runner",
+                    worker_id=self._worker_id,
+                    outcome="error",
+                    exception_type=type(exc).__name__,
+                )
             log_event(
                 self._logger,
-                logging.WARNING,
-                "worker.initial_metrics_snapshot_failed",
-                stage="runner",
+                logging.INFO,
+                "worker.started",
                 worker_id=self._worker_id,
-                outcome="error",
-                exception_type=type(exc).__name__,
+                config_summary=self._settings.redacted_summary(),
             )
-        log_event(
-            self._logger,
-            logging.INFO,
-            "worker.started",
-            worker_id=self._worker_id,
-            config_summary=self._settings.redacted_summary(),
-        )
-        try:
             yield resources
         finally:
             try:
