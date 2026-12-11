@@ -4,4 +4,5 @@
 
 export * from "./money";
 export * from "./route";
+export * from "./schedule";
 export * from "./time";
