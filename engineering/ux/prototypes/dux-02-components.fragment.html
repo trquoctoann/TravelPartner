@@ -1,0 +1,211 @@
+<style>
+#tp-dux02-components .study-label { margin-bottom:12px; }
+#tp-dux02-components .stage { display:flex; justify-content:center; padding:20px 0; }
+#tp-dux02-components .product {
+  --paper:light-dark(#ffffff,#1b1c1e); --ink:light-dark(#202120,#f2f1ee);
+  --quiet:light-dark(#6e706e,#b9bbb7); --soft:light-dark(#f5f5f3,#292b2b);
+  --line:light-dark(#e9e9e5,#3f4140); --action:light-dark(#282a28,#f0f0eb);
+  --on-action:light-dark(#ffffff,#202220); --orange:light-dark(#b95209,#ffad6e);
+  --orange-soft:light-dark(#fff0e2,#422e22); --nav:light-dark(#2b2d2b,#e7e7e1);
+  --nav-text:light-dark(#cbceca,#4e524e); --nav-selected:light-dark(#ffffff,#171b17);
+  --nav-chip:light-dark(#444744,#d3d6cf); --error:light-dark(#a63830,#ffb1a3);
+  --blue:light-dark(#426277,#bbd2e0); --blue-soft:light-dark(#edf3f6,#25343c);
+  --scale:1; box-sizing:border-box; width:360px; max-width:100%; padding:22px; border:1px solid var(--line);
+  border-radius:22px; background:var(--paper); color:var(--ink);
+  font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
+  font-size:calc(16px * var(--scale)); line-height:1.5; overflow-wrap:anywhere;
+}
+#tp-dux02-components .product * { box-sizing:border-box; }
+#tp-dux02-components .product h2, #tp-dux02-components .product p { margin:0; }
+#tp-dux02-components .product h2 { font-size:1.35em; line-height:1.25; font-weight:500; letter-spacing:-.025em; }
+#tp-dux02-components .product button, #tp-dux02-components .product input { font:inherit; color:inherit; }
+#tp-dux02-components .product section { padding:18px 0; border-bottom:1px solid var(--line); display:flex; flex-direction:column; gap:12px; }
+#tp-dux02-components .product section:last-child { border:0; padding-bottom:0; }
+#tp-dux02-components .product .label { color:var(--quiet); font-size:.78em; font-weight:500; }
+#tp-dux02-components .product .action { display:flex; align-items:center; justify-content:center; gap:8px; width:100%; min-height:52px; padding:12px 18px; border:0; border-radius:999px; background:var(--action); color:var(--on-action); font-size:.87em; font-weight:500; }
+#tp-dux02-components .product .secondary { background:var(--soft); color:var(--ink); }
+#tp-dux02-components .product .action:active:not(:disabled) { background:var(--ink); color:var(--paper); }
+#tp-dux02-components .product .action.secondary:active:not(:disabled) { background:var(--line); color:var(--ink); }
+#tp-dux02-components .product button:disabled { opacity:.42; }
+#tp-dux02-components .product button[aria-busy=true] { opacity:1; }
+#tp-dux02-components .product .button-label { min-width:0; }
+#tp-dux02-components .product .busy-mark { display:inline-flex; flex-shrink:0; }
+#tp-dux02-components .product .button-reason { color:var(--quiet); font-size:.78em; }
+#tp-dux02-components .product svg { width:20px; height:20px; flex-shrink:0; }
+#tp-dux02-components .product label.field { display:flex; flex-direction:column; gap:8px; font-size:.83em; font-weight:500; }
+#tp-dux02-components .product input { width:100%; min-height:50px; padding:12px; border:1px solid var(--quiet); border-radius:14px; background:var(--soft); font-size:max(16px,1em); }
+#tp-dux02-components .product input[aria-invalid=true] { border-color:var(--error); }
+#tp-dux02-components .product .error { font-size:.78em; color:var(--error); }
+#tp-dux02-components .product .row { display:flex; gap:10px; align-items:center; justify-content:space-between; width:100%; min-height:52px; background:transparent; border:0; padding:10px 0; text-align:left; font-size:.87em; }
+#tp-dux02-components .product .row span { flex:1; }
+#tp-dux02-components .product .row:active:not(:disabled) { background:var(--soft); }
+#tp-dux02-components .product .days { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+#tp-dux02-components .product .day { min-height:62px; padding:10px 6px; background:var(--paper); color:var(--ink); border:1px solid var(--quiet); border-radius:16px; font-size:.76em; }
+#tp-dux02-components .product .day[aria-pressed=true] { background:var(--action); color:var(--on-action); border-color:transparent; }
+#tp-dux02-components .product .day:active:not(:disabled) { background:var(--soft); }
+#tp-dux02-components .product .day[aria-pressed=true]:active:not(:disabled) { background:var(--ink); color:var(--paper); }
+#tp-dux02-components .product .status { display:flex; align-items:flex-start; gap:8px; color:var(--quiet); font-size:.78em; }
+#tp-dux02-components .product .status.conflict { padding:12px; border-radius:13px; color:var(--ink); background:var(--orange-soft); }
+#tp-dux02-components .product .status.conflict .status-icon { color:var(--orange); }
+#tp-dux02-components .product .status.offline { color:var(--blue); }
+#tp-dux02-components .product .bottom-nav { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:2px; padding:7px 5px; border-radius:27px; background:var(--nav); }
+#tp-dux02-components .product .bottom-nav button { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:5px; min-height:58px; padding:8px 2px; background:transparent; border:0; color:var(--nav-text); border-radius:21px; font-size:.69em; }
+#tp-dux02-components .product .bottom-nav button[aria-current=page] { color:var(--nav-selected); background:var(--nav-chip); }
+#tp-dux02-components .product .locked { display:flex; flex-direction:column; gap:14px; padding:16px 0; }
+#tp-dux02-components .product [hidden] { display:none !important; }
+</style>
+<div id="tp-dux02-components">
+  <p class="study-label">DUX-02 · Native-font component adaptation · Browser study</p>
+  <div class="viz-controls">
+    <label class="form-label">State
+      <select class="form-select" data-control="state">
+        <option value="ready">Ready</option><option value="busy">Saving</option><option value="unavailable">Unavailable</option>
+        <option value="invalid">Validation error</option><option value="offline">Offline draft</option>
+        <option value="conflict">Conflict</option><option value="locked">Locked</option>
+      </select>
+    </label>
+    <label class="form-label">Layout study
+      <select class="form-select" data-control="layout">
+        <option value="360-1">360px · 100% text</option><option value="407-1">407px · 100% text</option>
+        <option value="360-2">360px · 200% text</option><option value="407-2">407px · 200% text</option>
+      </select>
+    </label>
+  </div>
+  <div class="stage viz-dotted-background">
+    <div class="product" aria-label="TravelPartner component study">
+      <div data-view="content">
+        <h2>Japan journey</h2>
+        <section>
+          <p class="label">Actions</p>
+          <button type="button" class="action cursor-interaction" data-action="save" aria-describedby="dux02-button-reason"><span class="busy-mark" data-view="busy-mark" hidden><i data-lucide="loader-circle" aria-hidden="true"></i></span><span class="button-label" data-view="save-label">Save changes</span></button>
+          <p id="dux02-button-reason" class="button-reason" hidden>Choose a planning day before saving.</p>
+          <button type="button" class="action secondary cursor-interaction" data-action="review">Review changes</button>
+        </section>
+        <section>
+          <p class="label">Input and navigation row</p>
+          <label class="field">Trip name<input data-field="name" value="Japan journey" aria-describedby="dux02-field-error"></label>
+          <p id="dux02-field-error" class="error" role="alert" hidden>Enter a trip name. Your other changes are kept.</p>
+          <button type="button" class="row cursor-interaction" data-action="travelers"><span>Travelers · 2 people</span><i data-lucide="chevron-right" aria-hidden="true"></i></button>
+        </section>
+        <section>
+          <p class="label">Day selection</p>
+          <div class="days" role="group" aria-label="Planning day">
+            <button type="button" class="day cursor-interaction" data-day="1" aria-pressed="true">Day 1<br>Tokyo</button>
+            <button type="button" class="day cursor-interaction" data-day="2" aria-pressed="false">Day 2<br>Tokyo</button>
+          </div>
+        </section>
+        <section>
+          <p class="label">Inline status</p>
+          <div class="status" data-view="status" role="status"><span class="status-icon" data-view="status-icon" hidden><i data-lucide="triangle-alert" aria-hidden="true"></i></span><span data-view="status-label">All changes synced</span></div>
+        </section>
+        <section>
+          <p class="label">Global navigation</p>
+          <nav class="bottom-nav" aria-label="Component navigation sample">
+            <button type="button" class="cursor-interaction" data-nav="Trips" aria-current="page"><i data-lucide="house" aria-hidden="true"></i>Trips</button>
+            <button type="button" class="cursor-interaction" data-nav="Saved"><i data-lucide="bookmark" aria-hidden="true"></i>Saved</button>
+            <button type="button" class="cursor-interaction" data-nav="Profile"><i data-lucide="user-round" aria-hidden="true"></i>Profile</button>
+          </nav>
+        </section>
+      </div>
+      <div class="locked" data-view="locked" hidden>
+        <h2>Unlock TravelPartner</h2>
+        <p>Sign in again to view your trips.</p>
+        <button type="button" class="action cursor-interaction" data-action="unlock">Sign in again</button>
+      </div>
+    </div>
+  </div>
+  <p class="text-small text-muted" data-view="result" aria-live="polite">System-font browser study · Android glyph/layout validation remains separate</p>
+</div>
+<script>
+(() => {
+  const root = document.getElementById('tp-dux02-components');
+  const stateControl = root.querySelector('[data-control="state"]');
+  const layoutControl = root.querySelector('[data-control="layout"]');
+  const product = root.querySelector('.product');
+  const content = root.querySelector('[data-view="content"]');
+  const locked = root.querySelector('[data-view="locked"]');
+  const status = root.querySelector('[data-view="status"]');
+  const statusLabel = root.querySelector('[data-view="status-label"]');
+  const statusIcon = root.querySelector('[data-view="status-icon"]');
+  const result = root.querySelector('[data-view="result"]');
+  const save = root.querySelector('[data-action="save"]');
+  const saveLabel = root.querySelector('[data-view="save-label"]');
+  const busyMark = root.querySelector('[data-view="busy-mark"]');
+  const buttonReason = root.querySelector('#dux02-button-reason');
+  const review = root.querySelector('[data-action="review"]');
+  const name = root.querySelector('[data-field="name"]');
+  const error = root.querySelector('#dux02-field-error');
+  const modes = ['ready','busy','unavailable','invalid','offline','conflict','locked'];
+  const layouts = ['360-1','407-1','360-2','407-2'];
+  const state = { mode:'ready', layout:'360-1', day:'1', nav:'Trips', name:'Japan journey' };
+  let pendingTimer = null;
+  function restore(saved) {
+    const model = saved?.modelContent || {};
+    const privateState = saved?.privateContent || {};
+    if (modes.includes(model.state)) state.mode = model.state;
+    if (layouts.includes(model.layout)) state.layout = model.layout;
+    if (['1','2',''].includes(privateState.day)) state.day = privateState.day;
+    if (['Trips','Saved','Profile'].includes(privateState.nav)) state.nav = privateState.nav;
+    if (typeof privateState.name === 'string') state.name = privateState.name.slice(0,120);
+    if (state.mode === 'unavailable') state.day = '';
+    else if (!state.day) state.day = '1';
+  }
+  function persist() {
+    if (window.openai?.setWidgetState) window.openai.setWidgetState({modelContent:{design:'DUX-02 component study',revision:2,typography:'Native system sans-serif adaptation',state:state.mode,layout:state.layout},privateContent:{day:state.day,nav:state.nav,name:state.name}}).catch(() => {});
+  }
+  function render() {
+    const [width,scale] = state.layout.split('-');
+    product.style.width = width + 'px';
+    product.style.setProperty('--scale',scale);
+    stateControl.value = state.mode;
+    layoutControl.value = state.layout;
+    const isLocked = state.mode === 'locked';
+    const busy = state.mode === 'busy';
+    const unavailable = state.mode === 'unavailable';
+    content.hidden = isLocked;
+    locked.hidden = !isLocked;
+    save.disabled = busy || unavailable;
+    save.setAttribute('aria-busy',String(busy));
+    saveLabel.textContent = busy ? 'Saving…' : state.mode === 'offline' ? 'Save on device' : state.mode === 'conflict' ? 'Review conflict' : 'Save changes';
+    busyMark.hidden = !busy;
+    buttonReason.hidden = !unavailable;
+    review.textContent = state.mode === 'conflict' ? 'Keep draft' : 'Review changes';
+    review.disabled = busy;
+    name.disabled = busy;
+    if (name.value !== state.name) name.value = state.name;
+    name.setAttribute('aria-invalid',String(state.mode === 'invalid'));
+    error.hidden = state.mode !== 'invalid';
+    status.className = 'status' + (state.mode === 'offline' ? ' offline' : state.mode === 'conflict' ? ' conflict' : '');
+    statusIcon.hidden = state.mode !== 'conflict';
+    statusLabel.textContent = ({ready:'All changes synced',busy:'Saving your changes…',unavailable:'Draft kept · choose a planning day to continue',invalid:'Draft kept · trip name needs attention',offline:'Offline · changes stay on this device until you reconnect',conflict:'Changes need review before they can sync',locked:''})[state.mode];
+    root.querySelectorAll('[data-day]').forEach(button => { button.disabled=busy; button.setAttribute('aria-pressed',String(button.dataset.day === state.day)); });
+    root.querySelectorAll('[data-nav]').forEach(button => {
+      if (button.dataset.nav === state.nav) button.setAttribute('aria-current','page');
+      else button.removeAttribute('aria-current');
+    });
+  }
+  stateControl.addEventListener('change',() => { clearTimeout(pendingTimer); state.mode=stateControl.value; if (state.mode==='invalid') state.name=''; if (state.mode==='unavailable') state.day=''; else if (!state.day) state.day='1'; render(); persist(); result.textContent='Component state: '+stateControl.options[stateControl.selectedIndex].text; });
+  layoutControl.addEventListener('change',() => { state.layout=layoutControl.value; render(); persist(); result.textContent='Browser layout study · not a native measurement'; });
+  name.addEventListener('input',() => { state.name=name.value; if (state.mode==='invalid' && name.value.trim()) { state.mode='ready'; render(); } persist(); });
+  root.addEventListener('click',event => {
+    const button = event.target.closest('button');
+    if (!button || !root.contains(button) || button.disabled) return;
+    if (button.dataset.day) { state.day=button.dataset.day; if (state.mode==='unavailable') state.mode='ready'; result.textContent='Day '+state.day+' selected in this study'; }
+    else if (button.dataset.nav) { state.nav=button.dataset.nav; result.textContent=state.nav+' navigation state selected · component preview only'; }
+    else if (button.dataset.action==='unlock') { state.mode='ready'; result.textContent='Unlocked sample · no real authentication performed'; }
+    else if (button.dataset.action==='save') {
+      if (!state.name.trim()) { state.mode='invalid'; result.textContent='Trip name is required'; }
+      else if (state.mode==='conflict') result.textContent='Conflict review destination · existing app recovery flow remains authoritative';
+      else if (state.mode==='offline') result.textContent='Local-save feedback preview · no storage write performed';
+      else {
+        state.mode='busy'; result.textContent='Loading state preview';
+        pendingTimer=setTimeout(() => { state.mode='ready'; render(); persist(); result.textContent='Preview completed · no application write performed'; },900);
+      }
+    } else if (button.dataset.action==='travelers') result.textContent='Travelers edit destination · component preview only';
+    else if (button.dataset.action==='review') result.textContent=state.mode==='conflict' ? 'Draft kept in this preview · conflict remains unresolved' : 'Review changes destination · component preview only';
+    render(); persist();
+  });
+  restore(window.openai?.widgetState); render();
+  window.addEventListener('openai:set_globals',event => { if (event.detail?.globals?.widgetState) { clearTimeout(pendingTimer); restore(event.detail.globals.widgetState); render(); } });
+})();
+</script>

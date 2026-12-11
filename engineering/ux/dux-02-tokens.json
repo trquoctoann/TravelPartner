@@ -1,0 +1,496 @@
+{
+  "package": "DUX-02",
+  "status": "ACCEPTED — COMPLETE component foundations; not production integration acceptance",
+  "baseline": "Monochrome Journeys revision 3",
+  "source": "engineering/ux/prototypes/dux-01-base.css",
+  "source_sha256": "622f53c871b2b90ef0e11c385d9c3a7331525c9d2001d651fb027db5d7f84625",
+  "colors": {
+    "paper": {
+      "light": "#ffffff",
+      "dark": "#1b1c1e"
+    },
+    "ink": {
+      "light": "#202120",
+      "dark": "#f2f1ee"
+    },
+    "quiet": {
+      "light": "#6e706e",
+      "dark": "#b9bbb7"
+    },
+    "soft": {
+      "light": "#f5f5f3",
+      "dark": "#292b2b"
+    },
+    "line": {
+      "light": "#e9e9e5",
+      "dark": "#3f4140"
+    },
+    "action": {
+      "light": "#282a28",
+      "dark": "#f0f0eb"
+    },
+    "on-action": {
+      "light": "#ffffff",
+      "dark": "#202220"
+    },
+    "orange": {
+      "light": "#b95209",
+      "dark": "#ffad6e"
+    },
+    "orange-soft": {
+      "light": "#fff0e2",
+      "dark": "#422e22"
+    },
+    "nav": {
+      "light": "#2b2d2b",
+      "dark": "#e7e7e1"
+    },
+    "nav-text": {
+      "light": "#cbceca",
+      "dark": "#4e524e"
+    },
+    "nav-selected": {
+      "light": "#ffffff",
+      "dark": "#171b17"
+    },
+    "nav-chip": {
+      "light": "#444744",
+      "dark": "#d3d6cf"
+    },
+    "error": {
+      "light": "#a63830",
+      "dark": "#ffb1a3"
+    },
+    "blue": {
+      "light": "#426277",
+      "dark": "#bbd2e0"
+    },
+    "blue-soft": {
+      "light": "#edf3f6",
+      "dark": "#25343c"
+    }
+  },
+  "brand": {
+    "charcoal": "#1c1c1c",
+    "white": "#ffffff",
+    "apricot": "#fb9441"
+  },
+  "typography_reference": {
+    "family": "Poppins",
+    "weights": [
+      400,
+      500
+    ],
+    "base_px": 16,
+    "title_em": 1.67,
+    "section_em": 1.17,
+    "button_em": 0.87,
+    "small_em": 0.78,
+    "tiny_em": 0.7,
+    "native_current_family": "sans-serif",
+    "native_font_change_authorized": false
+  },
+  "shape_reference": {
+    "panel_radius": 22,
+    "button_radius": 999,
+    "field_radius": 14,
+    "filter_radius": 999
+  },
+  "geometry_reference": {
+    "content_padding": 22,
+    "primary_min_height": 52,
+    "field_min_height": 50,
+    "icon_visual_target": 46,
+    "filter_visual_target": 44,
+    "day_min_height": 62,
+    "navigation_min_height": 58
+  },
+  "targets": {
+    "native_touch_dp": 48,
+    "normal_text_contrast": 4.5,
+    "essential_control_boundary_contrast": 3
+  },
+  "contrast_audit": [
+    {
+      "name": "Primary text",
+      "foreground": "ink",
+      "background": "paper",
+      "kind": "text",
+      "light": {
+        "ratio": 16.156,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 15.098,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Secondary text",
+      "foreground": "quiet",
+      "background": "paper",
+      "kind": "text",
+      "light": {
+        "ratio": 4.993,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 8.815,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Secondary on muted",
+      "foreground": "quiet",
+      "background": "soft",
+      "kind": "text",
+      "light": {
+        "ratio": 4.574,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 7.361,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Primary action",
+      "foreground": "on-action",
+      "background": "action",
+      "kind": "text",
+      "light": {
+        "ratio": 14.462,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 14.01,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Navigation",
+      "foreground": "nav-text",
+      "background": "nav",
+      "kind": "text",
+      "light": {
+        "ratio": 8.738,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 6.405,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Selected navigation",
+      "foreground": "nav-selected",
+      "background": "nav-chip",
+      "kind": "text",
+      "light": {
+        "ratio": 9.415,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 11.853,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Warning text",
+      "foreground": "orange",
+      "background": "orange-soft",
+      "kind": "text",
+      "light": {
+        "ratio": 4.402,
+        "meets_target": false
+      },
+      "dark": {
+        "ratio": 6.961,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Error text",
+      "foreground": "error",
+      "background": "paper",
+      "kind": "text",
+      "light": {
+        "ratio": 6.502,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 9.801,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Information text",
+      "foreground": "blue",
+      "background": "blue-soft",
+      "kind": "text",
+      "light": {
+        "ratio": 5.779,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 8.2,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Control boundary",
+      "foreground": "line",
+      "background": "paper",
+      "kind": "boundary",
+      "light": {
+        "ratio": 1.217,
+        "meets_target": false
+      },
+      "dark": {
+        "ratio": 1.658,
+        "meets_target": false
+      }
+    }
+  ],
+  "limits": [
+    "Opaque flat pairs only; images, opacity and actual focus appearance are not blanket compliance proof.",
+    "Dark palette is a study, not native dark-mode acceptance.",
+    "HTML text scaling and RN host rendering are not Android glyph/pixel evidence.",
+    "Inactive disabled control contrast is excluded; busy primary remains opaque and fully readable."
+  ],
+  "revision": 2,
+  "resolved_roles": {
+    "warning_text": "ink",
+    "warning_icon": "orange",
+    "warning_surface": "orange-soft",
+    "control_border": "quiet",
+    "decorative_separator": "line",
+    "primary_pressed_surface": "ink",
+    "primary_pressed_text": "paper",
+    "secondary_pressed_surface": "line",
+    "secondary_pressed_text": "ink"
+  },
+  "typography_decision": {
+    "status": "RESOLVED — retain current native font contract",
+    "android_family": "sans-serif",
+    "other_platforms": "platform system font",
+    "browser_study_family": "system-ui",
+    "dux01_reference_family": "Poppins (frozen reference only)",
+    "font_asset_or_dependency_change": false,
+    "remote_font_required": false,
+    "weights": [
+      400,
+      500
+    ],
+    "base_reference": 16,
+    "allow_font_scaling": true,
+    "max_font_size_multiplier": 2,
+    "fixed_native_line_height": false,
+    "limits": "Browser system fonts vary by host; host renderer tests do not prove Android glyph or pixel layout."
+  },
+  "button_states": {
+    "ready": {
+      "enabled": true,
+      "busy": false
+    },
+    "busy": {
+      "enabled": false,
+      "busy": true,
+      "label": "Saving…",
+      "keep_primary_contrast": true,
+      "indicator": "static loading mark plus text"
+    },
+    "unavailable": {
+      "enabled": false,
+      "busy": false,
+      "visible_reason_required": true,
+      "recovery": "select a planning day"
+    },
+    "pressed": {
+      "layout_change": false,
+      "style": "opaque existing neutral surface"
+    },
+    "focus": {
+      "style": "preserve platform/browser focus; do not remove outline"
+    },
+    "conflict": {
+      "primary_action": "Review conflict",
+      "secondary_action": "Keep draft",
+      "must_not_overwrite": true
+    },
+    "offline": {
+      "primary_action": "Save on device",
+      "must_not_claim_server_success": true
+    }
+  },
+  "resolved_contrast_audit": [
+    {
+      "name": "Warning text",
+      "foreground": "ink",
+      "background": "orange-soft",
+      "target": 4.5,
+      "light": {
+        "ratio": 14.475,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 11.298,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Warning icon",
+      "foreground": "orange",
+      "background": "orange-soft",
+      "target": 3,
+      "light": {
+        "ratio": 4.402,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 6.961,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Field boundary",
+      "foreground": "quiet",
+      "background": "soft",
+      "target": 3,
+      "light": {
+        "ratio": 4.574,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 7.361,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Day selection boundary",
+      "foreground": "quiet",
+      "background": "paper",
+      "target": 3,
+      "light": {
+        "ratio": 4.993,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 8.815,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Primary action text",
+      "foreground": "on-action",
+      "background": "action",
+      "target": 4.5,
+      "light": {
+        "ratio": 14.462,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 14.01,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Pressed primary text",
+      "foreground": "paper",
+      "background": "ink",
+      "target": 4.5,
+      "light": {
+        "ratio": 16.156,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 15.098,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Secondary action text",
+      "foreground": "ink",
+      "background": "soft",
+      "target": 4.5,
+      "light": {
+        "ratio": 14.8,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 12.607,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Pressed secondary text",
+      "foreground": "ink",
+      "background": "line",
+      "target": 4.5,
+      "light": {
+        "ratio": 13.272,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 9.107,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Inline status",
+      "foreground": "quiet",
+      "background": "paper",
+      "target": 4.5,
+      "light": {
+        "ratio": 4.993,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 8.815,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Error message",
+      "foreground": "error",
+      "background": "paper",
+      "target": 4.5,
+      "light": {
+        "ratio": 6.502,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 9.801,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Navigation text",
+      "foreground": "nav-text",
+      "background": "nav",
+      "target": 4.5,
+      "light": {
+        "ratio": 8.738,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 6.405,
+        "meets_target": true
+      }
+    },
+    {
+      "name": "Selected navigation text",
+      "foreground": "nav-selected",
+      "background": "nav-chip",
+      "target": 4.5,
+      "light": {
+        "ratio": 9.415,
+        "meets_target": true
+      },
+      "dark": {
+        "ratio": 11.853,
+        "meets_target": true
+      }
+    }
+  ]
+}

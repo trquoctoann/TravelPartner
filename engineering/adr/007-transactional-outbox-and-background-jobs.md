@@ -3,16 +3,16 @@
 | Attribute | Value |
 | --- | --- |
 | Date / Version | `2026-12-09` / `v1.0` |
-| Status | **Accepted for production design — Option A / Candidate 1.** R1.1 accepted locally at `93fdc28`; JOB-01 accepted locally at `28be72d`. B0 production implementation, verification and independent acceptance remain pending; no deployment approval is implied. |
+| Status | **Accepted for production design — Option A / Candidate 1.** R1.1 accepted locally at `93fdc28`; JOB-01 accepted locally at `28be72d`. B0 production foundation accepted locally at `05c6435` on 2026-12-11 after independent review; B3 business activation remains pending and no deployment approval is implied. |
 | Owners | Backend + Technical Architect + Operations |
 | Spike Plan & Evidence | `JOB-01` — [JOB-01 Gap Analysis & Bounded Spike Plan](../spikes/job-01-plan.md), [JOB-01 Spike Execution Evidence](../spikes/job-01-evidence.md) |
 | Related | [ADR-003 (Accepted)](003-postgres-rls-and-data-access.md), [ADR-004 (Accepted)](004-sync-protocol-and-offline-engine.md), [ADR-005 (Accepted)](005-route-time-and-money-invariants.md), [ADR-006 (Accepted)](006-offline-security-and-private-vault-storage.md), [Reliability Contracts](../reliability-contracts.md), [R1.2 Execute Solo Plan](../r1-2-execute-solo-implementation-plan.md) |
 
 > [!IMPORTANT]
-> **Decision Status — Production Design Accepted; B0 Unimplemented**:
+> **Decision Status — Production Design and B0 Foundation Accepted Locally**:
 > - **Isolated `JOB-01` Acceptance (`28be72d`)**: All 8 isolated `JOB-01` experiments (`EXP-JOB-01`–`EXP-JOB-08`) passed on real local PostgreSQL `17.11` (`travel_partner_test`) and were accepted locally at commit **`28be72d`** ([job-01-evidence.md](../spikes/job-01-evidence.md)), with zero production schema or code changes.
 > - **Candidate 1 Selected for Production**: Dedicated `tp_worker` plus five `tp_migrator`-owned narrow `SECURITY DEFINER` functions. Candidate 2 is retained below as an evaluated alternative, not a runtime fallback.
-> - **Production Promotion Settled (2026-12-09)**: The Architect records acceptance using the prior R1.1 local acceptance at `93fdc28` ([evidence §6.7](../r1-1-explore-and-plan-evidence.md#67-final-local-acceptance-record-2026-12-09)). B0 implementation and all production-path checks remain pending under the [bounded assignment](../r1-2-b0-implementation-prompt.md) and [acceptance checklist](../r1-2-b0-acceptance-checklist.md). No new runtime experiments were run to record this decision.
+> - **Production Promotion Settled (2026-12-09)**: The Architect records acceptance using the prior R1.1 local acceptance at `93fdc28` ([evidence §6.7](../r1-1-explore-and-plan-evidence.md#67-final-local-acceptance-record-2026-12-09)). The architecture decision did not itself execute runtime checks. The subsequent bounded implementation and all applicable [B0 acceptance checks](../r1-2-b0-acceptance-checklist.md) were accepted locally at `05c6435` on 2026-12-11 ([independent review](../r1-2-b0-review-2026-12-11.md)); initial business schedules remain disabled until B3.
 
 ---
 
@@ -31,7 +31,7 @@
 
 | Option | Summary | Key Trade-offs | Current Assessment |
 | --- | --- | --- | --- |
-| **Option A — Extend Existing PostgreSQL 17 Transactional Outbox + `FOR UPDATE SKIP LOCKED` Worker (`FND-08`) with Periodic Sweeper, Lease Heartbeat & Scoped Worker RLS** | Reuses verified `outbox_messages`, `job_records`, `OutboxDispatcher`, `JobRunner`, `WorkerRuntime`, and `WorkerMetrics`; adds delayed-job cancellation/superseding, a leader-safe `job_schedules` periodic sweeper, automatic lease renewal heartbeat, audited DLQ CLI, and least-privilege cross-account worker DB access. | Polling latency (`~1–2s` configurable) is higher than in-memory brokers, and high-throughput fan-out (`> 1,000` jobs/s) would eventually warrant partitioning or a dedicated broker — completely acceptable for R1/R2 Solo & small-group workloads with atomic single-DB ACID transactions, single-DB backup/PITR, and `$0` extra infra. | **Selected for production design (v1.0); B0 unimplemented** |
+| **Option A — Extend Existing PostgreSQL 17 Transactional Outbox + `FOR UPDATE SKIP LOCKED` Worker (`FND-08`) with Periodic Sweeper, Lease Heartbeat & Scoped Worker RLS** | Reuses verified `outbox_messages`, `job_records`, `OutboxDispatcher`, `JobRunner`, `WorkerRuntime`, and `WorkerMetrics`; adds delayed-job cancellation/superseding, a leader-safe `job_schedules` periodic sweeper, automatic lease renewal heartbeat, audited DLQ CLI, and least-privilege cross-account worker DB access. | Polling latency (`~1–2s` configurable) is higher than in-memory brokers, and high-throughput fan-out (`> 1,000` jobs/s) would eventually warrant partitioning or a dedicated broker — completely acceptable for R1/R2 Solo & small-group workloads with atomic single-DB ACID transactions, single-DB backup/PITR, and `$0` extra infra. | **Selected for production design (v1.0); B0 accepted locally at `05c6435`** |
 | **Option B — Redis + Celery / ARQ / Dramatiq** | Adds Redis as a separate broker alongside PostgreSQL. | Loses single-transaction atomicity (still requires PostgreSQL `outbox_messages` to prevent dual-write loss!), adds Redis persistence/eviction failure modes, adds a second stateful store to backup/monitor, and duplicates already-built `FND-08` lease/DLQ machinery. | **Rejected for R1** |
 | **Option C — Cloud Managed Queues / Schedulers (AWS SQS + EventBridge Scheduler / Cloud Tasks)** | Managed delayed delivery and retries. | Violates zero-AWS credit non-dependency and local-first zero-cloud parity; still requires transactional outbox in PostgreSQL for domain atomicity. | **Rejected for R1** |
 

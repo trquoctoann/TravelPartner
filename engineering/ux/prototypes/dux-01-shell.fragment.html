@@ -1,0 +1,75 @@
+__TP_BASE_STYLE__
+<style>
+#tp-dux02 .phone strong, #tp-dux02 .phone h1, #tp-dux02 .phone h2, #tp-dux02 .phone h3 { font-weight:500; }
+#tp-dux02 .phone button, #tp-dux02 .phone input, #tp-dux02 .phone select { max-width:100%; }
+#tp-dux02 .phone .tiny, #tp-dux02 .phone .pill { font-size:max(11px,.7em); }
+#tp-dux02 .phone .brand-lockup { display:flex; align-items:center; gap:10px; min-height:48px; }
+#tp-dux02 .phone .brand-symbol { width:36px; height:36px; border-radius:9px; }
+#tp-dux02 .phone .wordmark { font-weight:500; letter-spacing:-.025em; }
+#tp-dux02 .phone .overview-photo { height:130px; border-radius:var(--rounding); }
+#tp-dux02 .phone .facts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px 14px; }
+#tp-dux02 .phone .facts strong { font-size:.84em; overflow-wrap:anywhere; }
+#tp-dux02 .phone .overview-budget { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto; align-items:center; gap:10px; border-block:1px solid var(--line); padding:16px 0; }
+#tp-dux02 .phone .overview-budget strong { font-size:.87em; }
+#tp-dux02 .phone .sync { width:100%; min-height:44px; padding:9px 0; background:transparent; border:0; font-size:max(11px,.72em); }
+#tp-dux02 .phone .idea-card { display:flex; flex-direction:column; gap:12px; padding:17px; border:1px solid var(--line); border-radius:var(--rounding); background:var(--paper); }
+#tp-dux02 .phone .compare-choice { display:flex; align-items:center; gap:8px; font-size:.8em; min-height:44px; }
+#tp-dux02 .phone .idea-card h2 { font-size:1em; }
+#tp-dux02 .phone .confirm-inline { padding:18px; background:var(--soft); border-radius:var(--rounding); }
+#tp-dux02 .phone .line-item { display:flex; align-items:start; justify-content:space-between; gap:14px; }
+#tp-dux02 .phone .line-item strong { text-align:right; }
+#tp-dux02 .phone small { display:block; font-size:11px; }
+#tp-dux02 .phone .day-navigation { display:grid; grid-template-columns:46px minmax(0,1fr) 46px; align-items:center; gap:8px; }
+#tp-dux02 .phone .day-picker { display:flex; justify-content:space-between; align-items:center; gap:8px; min-height:68px; padding:10px; border:0; border-radius:16px; background:var(--soft); text-align:left; }
+#tp-dux02 .phone .days-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:9px; }
+#tp-dux02 .phone .days-grid .day { align-items:center; min-height:76px; }
+#tp-dux02 .phone .cluster { flex-wrap:wrap; }
+#tp-dux02 .phone .day[aria-pressed=true] .quiet { color:var(--on-action); }
+#tp-dux02 .phone .form-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+#tp-dux02 .phone .field { min-width:0; }
+#tp-dux02 .phone .field select { white-space:normal; }
+#tp-dux02 .phone .search-form { display:flex; align-items:end; gap:8px; }
+#tp-dux02 .phone .place-result { display:flex; align-items:start; gap:13px; padding:20px 0; border-bottom:1px solid var(--line); }
+#tp-dux02 .phone .place-glyph { width:56px; height:62px; display:flex; align-items:center; justify-content:center; border-radius:16px; background:var(--soft); flex-shrink:0; }
+#tp-dux02 .phone .place-detail-art { min-height:120px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; border-radius:var(--rounding); background:var(--soft); color:var(--quiet); font-size:.78em; }
+#tp-dux02 .phone .system-block { display:flex; flex-direction:column; gap:8px; padding:15px; background:var(--soft); border-radius:15px; font-size:.82em; }
+#tp-dux02 .phone .system-block > span { display:flex; align-items:center; gap:9px; flex-wrap:wrap; }
+#tp-dux02 .phone .error-box { display:flex; flex-direction:column; gap:10px; border-left:3px solid var(--error); padding:10px 14px; color:var(--error); font-size:.82em; }
+#tp-dux02 .phone .compare { table-layout:fixed; overflow-wrap:anywhere; }
+#tp-dux02 .phone .compare th[scope=row] { color:var(--quiet); padding:14px 5px; border-top:1px solid var(--line); }
+#tp-dux02 .phone .logo-showcase { display:flex; flex-direction:column; align-items:center; gap:24px; padding:32px 12px; }
+#tp-dux02 .phone .logo-showcase img { width:180px; height:180px; }
+#tp-dux02 .phone.wireframe { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; box-shadow:none; }
+#tp-dux02 .phone.wireframe .photo { background-image:none; position:relative; background-color:var(--soft); border:1px dashed var(--quiet); }
+#tp-dux02 .phone.wireframe .photo::before { content:'Destination image'; position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:var(--quiet); font-size:.82em; }
+#tp-dux02 .phone.wireframe .brand-symbol { filter:grayscale(1); }
+#tp-dux02 .preview-tools { display:flex; flex-wrap:wrap; gap:10px; padding-bottom:12px; }
+#tp-dux02 .preview-tools > label { flex:1; min-width:140px; }
+@media(max-width:360px) {
+  #tp-dux02 .phone .form-pair { grid-template-columns:minmax(0,1fr); }
+  #tp-dux02 .phone .compare { font-size:.76em; }
+  #tp-dux02 .phone .row { flex-wrap:wrap; }
+}
+</style>
+<div id="tp-dux02">
+  <div class="concept-head">
+    <span class="text-small text-muted" id="tp-dux02-caption">DUX-01 revision 3 · Synthetic data</span>
+    <div class="concept-switch" role="group" aria-label="Trip review scenario">
+      <button type="button" class="btn" data-scenario="exploring" aria-pressed="true">Exploring</button>
+      <button type="button" class="btn" data-scenario="planning" aria-pressed="false">Planning</button>
+    </div>
+  </div>
+  <div class="preview-tools">
+    <label class="form-label">View<select class="form-select" data-preview-mode><option value="concept">Concept</option><option value="wireframes">Wireframes</option></select></label>
+    <label class="form-label">Review state<select class="form-select" data-preview-state><option value="normal">Normal</option><option value="offline">Offline</option><option value="conflict">Sync conflict</option><option value="locked">Session locked</option></select></label>
+  </div>
+  <div class="stage viz-dotted-background">
+    <div class="phone" id="tp-dux02-phone" aria-label="TravelPartner revised journey design">
+      <div class="device"><span>9:41</span><span class="cluster"><i data-lucide="signal" aria-hidden="true"></i><i data-lucide="wifi" aria-hidden="true"></i><i data-lucide="battery-full" aria-hidden="true"></i></span></div>
+      <div id="tp-dux02-app"></div>
+    </div>
+  </div>
+</div>
+<script>
+__TP_SCRIPT__
+</script>

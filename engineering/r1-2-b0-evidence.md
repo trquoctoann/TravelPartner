@@ -8,7 +8,7 @@
 | Execution Window (`+07:00`) | `2026-12-09 16:31:26+07:00` – `2026-12-11 10:52:00+07:00` *(includes `2026-12-11` P2 review-fix closure on `921fdc1`)* |
 | Execution Environments | (1) Windows `win32` host (`Python 3.14.3` standard GIL, `uv`, local Docker `travel-partner-postgres` `postgis/postgis:17-3.5-alpine`); (2) Local native Linux Docker container (`ghcr.io/astral-sh/uv:0.10.9-python3.14-trixie-slim`, `platform linux`, fresh disposable `postgis/postgis:17-3.5-alpine`); (3) Remote GitHub Actions Linux CI (`ubuntu-latest`, `Backend CI Harness`) |
 | Schema Revision | `20261209_0008` (packaged in `backend/src/travel_partner/platform/schema_manifest.json`; zero Alembic/ORM/manifest drift) |
-| Implementation Disposition | **READY FOR INDEPENDENT REVIEW** *(Not self-accepted; R1.2-B1..B6 not started)* |
+| Implementation Disposition | **ACCEPTED LOCALLY at `05c6435` by independent review (2026-12-11)** — [review record](r1-2-b0-review-2026-12-11.md); R1.2-B1..B6 not started |
 
 ---
 
@@ -166,7 +166,7 @@ All destructive integration checks targeted strictly guarded, isolated `travel_p
 
 ## 6. Residual Gates & Next-Batch Boundaries
 
-- **Independent Review of `R1.2-B0`**: Pending reviewer sign-off against [R1.2-B0 Acceptance Checklist](r1-2-b0-acceptance-checklist.md). This report does not self-accept `R1.2-B0`.
+- **Independent Review of `R1.2-B0` — ACCEPTED LOCALLY (`05c6435`, 2026-12-11)**: The reviewer closed both P2 findings and all [B0 acceptance checks](r1-2-b0-acceptance-checklist.md). See the [independent review record](r1-2-b0-review-2026-12-11.md) for fresh reviewer results and verified remote CI. This disposition was added by the reviewer after verification, not self-accepted by the implementer.
 - **Deferred to `R1.2-B1`–`R1.2-B6`**: Trip execution, manual lifecycle/settings APIs, source-mutation outbox/cancellation hooks, real recurring business handlers, and enabling `job_schedules` (`R1.2-B3`).
 - **Deferred to `R1.3` / `DOC-01`**: Irreversible 30-day soft-deleted Trip/Account/Vault hard purge (with deletion tombstones) and reminder delivery/UI.
 - **Unrelated Tracks**: Mobile UX redesign (`DUX-01`), Expo/RN/MapLibre/SQLCipher upgrades, and cloud deployment remain outside `R1.2-B0`.

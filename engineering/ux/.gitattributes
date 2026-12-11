@@ -1,0 +1,4 @@
+# Preserve the accepted source bytes and published SHA-256 values on every platform.
+prototypes/dux-01-base.css -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+prototypes/dux-01-journeys.js -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+prototypes/dux-01-review.fragment.html -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
