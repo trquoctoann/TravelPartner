@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from travel_partner.modules.itinerary.domain.execution_types import (
@@ -349,6 +349,93 @@ def _normalized_overnight_tails(windows: tuple[LocalTimeWindow, ...]) -> list[Lo
     return tails
 
 
+def _decompose_visit_local_second_segments(
+    res: ResolvedExecutionItem,
+    *,
+    tz_provider: TzProvider,
+) -> tuple[tuple[int, int], ...]:
+    """Decompose a dated visit `[start_utc, end_utc)` into constant-offset local-second segments.
+
+    Splitting at every exact UTC offset transition inside `(start_utc, end_utc)` guarantees
+    whole-visit opening and peak-hour evaluation across DST folds and spring-forward gaps.
+    """
+    if res.start_utc is None or res.end_utc is None or res.local_date is None:
+        return ()
+    start_sec = int(res.start_utc.timestamp())
+    end_sec = int(res.end_utc.timestamp())
+    if end_sec <= start_sec:
+        return ()
+
+    d = parse_iso_date_strict(res.local_date, "local_date")
+    base_epoch_sec = int(datetime(d.year, d.month, d.day, tzinfo=UTC).timestamp())
+    tz = tz_provider.get_tzinfo(res.item.iana_timezone)
+
+    def _offset_at(epoch_sec: int) -> int:
+        off_td = datetime.fromtimestamp(epoch_sec, tz=UTC).astimezone(tz).utcoffset()
+        return int(off_td.total_seconds()) if off_td is not None else 0
+
+    segments: list[tuple[int, int]] = []
+    t_cur = start_sec
+    off_cur = _offset_at(t_cur)
+    last_inside = end_sec - 1
+    prev_t = t_cur
+    step = 1800
+
+    while prev_t < last_inside:
+        probe = min(prev_t + step, last_inside)
+        probe_off = _offset_at(probe)
+        if probe_off != off_cur:
+            lo, hi = prev_t, probe
+            while lo + 1 < hi:
+                mid = (lo + hi) // 2
+                if _offset_at(mid) == off_cur:
+                    lo = mid
+                else:
+                    hi = mid
+            t_trans = hi
+            seg_start = (t_cur + off_cur) - base_epoch_sec
+            segments.append((seg_start, seg_start + (t_trans - t_cur)))
+            t_cur = t_trans
+            off_cur = _offset_at(t_trans)
+            prev_t = t_trans
+        else:
+            prev_t = probe
+
+    final_start = (t_cur + off_cur) - base_epoch_sec
+    segments.append((final_start, final_start + (end_sec - t_cur)))
+    return tuple(segments)
+
+
+def _is_visit_contained_in_windows(
+    segments: tuple[tuple[int, int], ...],
+    windows: list[LocalTimeWindow],
+) -> bool:
+    """Return True iff every constant-offset sub-interval lies within a single opening window."""
+    if not segments:
+        return False
+    return any(
+        all(
+            w.start_minute * 60 <= seg_s and seg_e <= w.end_minute * 60 for seg_s, seg_e in segments
+        )
+        for w in windows
+    )
+
+
+def _peak_overlap_minutes(
+    segments: tuple[tuple[int, int], ...],
+    peak_window: LocalTimeWindow,
+) -> int:
+    """Compute exact real elapsed minutes of overlap across all constant-offset segments."""
+    pw_s = peak_window.start_minute * 60
+    pw_e = peak_window.end_minute * 60
+    overlap_sec = 0
+    for seg_s, seg_e in segments:
+        part = min(seg_e, pw_e) - max(seg_s, pw_s)
+        if part > 0:
+            overlap_sec += part
+    return (overlap_sec + 59) // 60 if overlap_sec > 0 else 0
+
+
 def _select_override(
     overrides_by_key: dict[tuple[str, str], PlaceOpeningOverride],
     place_id: str,
@@ -480,6 +567,7 @@ def evaluate_schedule_conflicts(
         avail = avail_by_key.get((it.place_id, res.local_date))
         avail_for_item[it.item_id] = avail
         override = _select_override(override_by_key, it.place_id, res.local_date)
+        visit_segments = _decompose_visit_local_second_segments(res, tz_provider=tz_provider)
 
         # Effective opening hours: trip-only override takes strict precedence.
         if override is not None:
@@ -513,11 +601,7 @@ def evaluate_schedule_conflicts(
                     else []
                 )
                 windows = list(override.windows) + overnight_tails
-                contained = any(
-                    w.start_minute <= res.local_start_minute
-                    and res.local_end_minute <= w.end_minute
-                    for w in windows
-                )
+                contained = _is_visit_contained_in_windows(visit_segments, windows)
                 if not contained:
                     red_findings.append(
                         make_conflict_finding(
@@ -579,10 +663,7 @@ def evaluate_schedule_conflicts(
             windows = list(avail.opening_windows) + _normalized_overnight_tails(
                 avail.previous_day_overnight_windows
             )
-            contained = any(
-                w.start_minute <= res.local_start_minute and res.local_end_minute <= w.end_minute
-                for w in windows
-            )
+            contained = _is_visit_contained_in_windows(visit_segments, windows)
             if not contained:
                 red_findings.append(
                     make_conflict_finding(
@@ -616,9 +697,7 @@ def evaluate_schedule_conflicts(
         ):
             max_overlap = 0
             for pw in avail.peak_windows:
-                overlap = min(res.local_end_minute, pw.end_minute) - max(
-                    res.local_start_minute, pw.start_minute
-                )
+                overlap = _peak_overlap_minutes(visit_segments, pw)
                 if overlap > max_overlap:
                     max_overlap = overlap
             if max_overlap > 0:

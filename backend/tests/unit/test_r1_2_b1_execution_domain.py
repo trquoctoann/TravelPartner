@@ -1149,11 +1149,19 @@ def test_stage_c_shared_conformance_execution_v1_complete_parity() -> None:
 
     # 6. Disruption Recovery vectors
     dis_vecs = doc["disruption_recovery_vectors"]
-    assert len(dis_vecs) >= 5
+    assert len(dis_vecs) >= 7
     for v in dis_vecs:
         raw_ctx = deepcopy(v["context"])
         ctx = execution_context_from_dict(raw_ctx)
         req = _parse_disruption_request(v["request"])
+        if "expected_preview_error_code" in v:
+            with pytest.raises(ExecutionDomainError) as exc_dp:
+                preview_disruption_recovery(ctx, req)
+            assert exc_dp.value.code == v["expected_preview_error_code"], v["name"]
+            assert raw_ctx == v["context"]
+            executed += 1
+            continue
+
         dis_prev = preview_disruption_recovery(ctx, req)
         assert dis_prev.to_canonical_dict() == v["expected_preview"], v["name"]
         assert raw_ctx == v["context"]
@@ -1237,4 +1245,126 @@ def test_stage_c_shared_conformance_execution_v1_complete_parity() -> None:
         executed += 1
 
     expected_total = sum(len(v) for v in doc.values() if isinstance(v, list))
-    assert executed == expected_total == 100
+    assert executed == expected_total == 111
+
+
+def test_f1_f2_f3_review_regressions_exact_invariants() -> None:
+    """Explicit regression assertions for independent review findings F1, F2, and F3."""
+    from travel_partner.modules.itinerary.domain import (
+        DisruptionDecisions,
+        DisruptionItemDecision,
+        DisruptionRecoveryRequest,
+        apply_disruption_recovery,
+        apply_ripple_shift,
+        execution_context_from_dict,
+        preview_disruption_recovery,
+        preview_ripple_shift,
+    )
+    from travel_partner.modules.itinerary.domain.execution_conflicts import resolve_execution_item
+
+    doc = _load_execution_conformance()
+
+    # F1: Exact UTC interval 05:45Z..06:15Z across 2026-11-01 America/New_York fold
+    fold_vec = next(
+        v
+        for v in doc["conflict_evaluation_vectors"]
+        if v["name"] == "dst_fold_visit_crosses_closing_time_place_closed"
+    )
+    fold_ctx = execution_context_from_dict(fold_vec["context"])
+    resolved_fold = resolve_execution_item(fold_ctx.items[0], booking_by_id={})
+    assert resolved_fold.start_utc_iso == "2026-11-01T05:45:00Z"
+    assert resolved_fold.end_utc_iso == "2026-11-01T06:15:00Z"
+    fold_eval = evaluate_schedule_conflicts(fold_ctx)
+    assert [r.code for r in fold_eval.red_errors] == ["PLACE_CLOSED"]
+
+    # F1 peak across fold: 01:45..01:50 EDT = 5 real minutes
+    peak_vec = next(
+        v
+        for v in doc["conflict_evaluation_vectors"]
+        if v["name"] == "dst_fold_visit_contained_in_overnight_tail_with_5m_peak_overlap"
+    )
+    peak_eval = evaluate_schedule_conflicts(execution_context_from_dict(peak_vec["context"]))
+    assert peak_eval.red_errors == ()
+    assert [y.code for y in peak_eval.yellow_warnings] == ["PEAK_HOURS_OVERLAP"]
+    assert dict(peak_eval.yellow_warnings[0].details)["overlap_minutes"] == 5
+
+    # F2: Positive & negative RELATIVE_DAY start overflows fail closed even under KEEP_NEEDS_REVIEW
+    for vec_name in (
+        "ripple_relative_day_positive_start_overflow_blocks_keep_needs_review",
+        "ripple_relative_day_negative_start_overflow_blocks_keep_needs_review",
+    ):
+        v = next(x for x in doc["ripple_shift_vectors"] if x["name"] == vec_name)
+        ctx = execution_context_from_dict(v["context"])
+        req = _parse_ripple_request(v["request"])
+        prev = preview_ripple_shift(ctx, req)
+        assert prev.can_apply is False
+        assert "UNREPRESENTABLE_RELATIVE_DAY_START" in prev.blocking_reason_codes
+        assert prev.shifted_items == ()
+        with pytest.raises(ExecutionDomainError) as exc_info:
+            apply_ripple_shift(ctx, req, prev)
+        assert exc_info.value.code == "DECISION_REQUIRED"
+
+    # F2: Representable RELATIVE_DAY start + end-only overflow preserves exact time & seconds
+    rep_vec_name = (
+        "ripple_relative_day_representable_start_end_overflow_keep_needs_review_preserves_seconds"
+    )
+    rep_vec = next(x for x in doc["ripple_shift_vectors"] if x["name"] == rep_vec_name)
+    rep_ctx = execution_context_from_dict(rep_vec["context"])
+    rep_req = _parse_ripple_request(rep_vec["request"])
+    rep_prev = preview_ripple_shift(rep_ctx, rep_req)
+    assert rep_prev.can_apply is True
+    rep_applied = apply_ripple_shift(rep_ctx, rep_req, rep_prev)
+    upd = rep_applied.updated_context.items[0]
+    assert upd.local_time == "23:30:15"
+    assert upd.day_index == 1
+    assert upd.duration_minutes == 60
+    assert upd.local_date is None
+    assert upd.start_utc is None
+    assert upd.end_utc is None
+    assert upd.schedule_status == "NEEDS_REVIEW"
+    assert [r.code for r in rep_applied.resulting_conflicts.red_errors] == ["DAY_BOUNDARY_OVERFLOW"]
+
+    # F2 in Disruption DELAY: unrepresentable RELATIVE_DAY start blocked until DEFER_TO_DAY
+    pos_ctx = execution_context_from_dict(
+        next(
+            x
+            for x in doc["ripple_shift_vectors"]
+            if x["name"] == "ripple_relative_day_positive_start_overflow_blocks_keep_needs_review"
+        )["context"]
+    )
+    dis_delay_req = DisruptionRecoveryRequest(
+        trigger="DELAY",
+        scope_leg_id="leg-nyc",
+        scope_day_index=1,
+        resume_after_utc="2026-05-10T00:00:00Z",
+        delay_minutes=60,
+    )
+    dis_prev_blk = preview_disruption_recovery(pos_ctx, dis_delay_req)
+    assert dis_prev_blk.can_apply is False
+    assert "UNREPRESENTABLE_RELATIVE_DAY_START" in dis_prev_blk.blocking_reason_codes
+    dis_defer_req = replace(
+        dis_delay_req,
+        decisions=DisruptionDecisions(
+            item_actions={
+                "i-rel-late": DisruptionItemDecision(action="DEFER_TO_DAY", target_day_index=2)
+            }
+        ),
+    )
+    dis_prev_ok = preview_disruption_recovery(pos_ctx, dis_defer_req)
+    assert dis_prev_ok.can_apply is True
+    dis_applied = apply_disruption_recovery(pos_ctx, dis_defer_req, dis_prev_ok)
+    assert dis_applied.updated_context.items[0].day_index == 2
+    assert dis_applied.updated_context.items[0].schedule_status == "UNSCHEDULED"
+
+    # F3: Foreign Day-Trip disrupted_item_id fails with CROSS_SCOPE_REFERENCE & zero mutation
+    f3_vec = next(
+        x
+        for x in doc["disruption_recovery_vectors"]
+        if x["name"] == "disruption_foreign_day_trip_disrupted_item_rejected_cross_scope"
+    )
+    f3_ctx = execution_context_from_dict(f3_vec["context"])
+    f3_before = f3_ctx.to_canonical_dict(tzdb_version=f3_ctx.tzdb_version)
+    with pytest.raises(ExecutionDomainError) as exc_f3:
+        preview_disruption_recovery(f3_ctx, _parse_disruption_request(f3_vec["request"]))
+    assert exc_f3.value.code == "CROSS_SCOPE_REFERENCE"
+    assert f3_ctx.to_canonical_dict(tzdb_version=f3_ctx.tzdb_version) == f3_before

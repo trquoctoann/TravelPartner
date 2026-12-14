@@ -296,6 +296,91 @@ function normalizedOvernightTailsTs(
   return tails;
 }
 
+/**
+ * Decompose a dated visit `[start_utc, end_utc)` into constant-offset local-second segments.
+ *
+ * Splitting at every exact UTC offset transition inside `(start_utc, end_utc)` guarantees
+ * whole-visit opening and peak-hour evaluation across DST folds and spring-forward gaps,
+ * matching Python `_decompose_visit_local_second_segments` bit-for-bit.
+ */
+function decomposeVisitLocalSecondSegmentsTs(
+  res: ResolvedExecutionItemTs
+): ReadonlyArray<readonly [number, number]> {
+  if (res.start_utc_ms === null || res.end_utc_ms === null || res.local_date === null) {
+    return [];
+  }
+  const startSec = Math.floor(res.start_utc_ms / 1000);
+  const endSec = Math.floor(res.end_utc_ms / 1000);
+  if (endSec <= startSec) {
+    return [];
+  }
+  const [yStr, mStr, dStr] = res.local_date.split("-");
+  const baseEpochSec = Math.floor(Date.UTC(Number(yStr), Number(mStr) - 1, Number(dStr)) / 1000);
+  const tz = res.item.iana_timezone;
+
+  const offsetAt = (epochSec: number): number => offsetSecondsAtUtcTs(epochSec * 1000, tz);
+
+  const segments: Array<readonly [number, number]> = [];
+  let tCur = startSec;
+  let offCur = offsetAt(tCur);
+  const lastInside = endSec - 1;
+  let prevT = tCur;
+  const step = 1800;
+
+  while (prevT < lastInside) {
+    const probe = Math.min(prevT + step, lastInside);
+    const probeOff = offsetAt(probe);
+    if (probeOff !== offCur) {
+      let lo = prevT;
+      let hi = probe;
+      while (lo + 1 < hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (offsetAt(mid) === offCur) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      const tTrans = hi;
+      const segStart = tCur + offCur - baseEpochSec;
+      segments.push([segStart, segStart + (tTrans - tCur)]);
+      tCur = tTrans;
+      offCur = offsetAt(tTrans);
+      prevT = tTrans;
+    } else {
+      prevT = probe;
+    }
+  }
+
+  const finalStart = tCur + offCur - baseEpochSec;
+  segments.push([finalStart, finalStart + (endSec - tCur)]);
+  return segments;
+}
+
+function isVisitContainedInWindowsTs(
+  segments: ReadonlyArray<readonly [number, number]>,
+  windows: readonly LocalTimeWindowDto[]
+): boolean {
+  if (segments.length === 0) return false;
+  return windows.some((w) =>
+    segments.every(([segS, segE]) => w.start_minute * 60 <= segS && segE <= w.end_minute * 60)
+  );
+}
+
+function peakOverlapMinutesTs(
+  segments: ReadonlyArray<readonly [number, number]>,
+  peakWindow: LocalTimeWindowDto
+): number {
+  const pwS = peakWindow.start_minute * 60;
+  const pwE = peakWindow.end_minute * 60;
+  let overlapSec = 0;
+  for (const [segS, segE] of segments) {
+    const part = Math.min(segE, pwE) - Math.max(segS, pwS);
+    if (part > 0) overlapSec += part;
+  }
+  return overlapSec > 0 ? Math.floor((overlapSec + 59) / 60) : 0;
+}
+
 function canonicalOverrideDict(ov: PlaceOpeningOverrideDto): Record<string, unknown> {
   return {
     is_closed: ov.is_closed ?? false,
@@ -444,7 +529,8 @@ export function evaluateScheduleConflictsTs(
           ...(override.windows ?? []),
           ...(avail ? normalizedOvernightTailsTs(avail.previous_day_overnight_windows) : []),
         ];
-        const contained = windows.some((w) => w.start_minute <= vStart && vEnd <= w.end_minute);
+        const visitSegments = decomposeVisitLocalSecondSegmentsTs(res);
+        const contained = isVisitContainedInWindowsTs(visitSegments, windows);
         if (!contained) {
           redFindings.push(
             makeConflictFindingTs({
@@ -507,7 +593,8 @@ export function evaluateScheduleConflictsTs(
         ...(avail.opening_windows ?? []),
         ...normalizedOvernightTailsTs(avail.previous_day_overnight_windows),
       ];
-      const contained = windows.some((w) => w.start_minute <= vStart && vEnd <= w.end_minute);
+      const visitSegments = decomposeVisitLocalSecondSegmentsTs(res);
+      const contained = isVisitContainedInWindowsTs(visitSegments, windows);
       if (!contained) {
         redFindings.push(
           makeConflictFindingTs({
@@ -539,9 +626,10 @@ export function evaluateScheduleConflictsTs(
     }
 
     if (settings.peak_overlap_enabled && avail && (avail.peak_windows?.length ?? 0) > 0) {
+      const visitSegments = decomposeVisitLocalSecondSegmentsTs(res);
       let maxOverlap = 0;
       for (const pw of avail.peak_windows ?? []) {
-        const overlap = Math.min(vEnd, pw.end_minute) - Math.max(vStart, pw.start_minute);
+        const overlap = peakOverlapMinutesTs(visitSegments, pw);
         if (overlap > maxOverlap) maxOverlap = overlap;
       }
       if (maxOverlap > 0) {

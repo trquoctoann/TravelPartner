@@ -271,21 +271,27 @@ def _shift_relative_day_item(
     *,
     delta_minutes: int,
     new_duration_minutes: int,
-) -> tuple[ExecutionScheduleItem, ScheduleConflictFinding | None]:
-    """Shift a RELATIVE_DAY item in pure local minutes without fabricating UTC."""
+) -> tuple[ExecutionScheduleItem | None, ScheduleConflictFinding | None, bool]:
+    """Shift a RELATIVE_DAY item in pure local seconds without fabricating UTC or clamping.
+
+    If the shifted start falls outside `[00:00:00, 23:59:59]` on the relative day, fail closed
+    (`updated_item=None`, `unrepresentable_start=True`) rather than silently clamping the shift.
+    """
     if item.local_time is None:
         raise ExecutionDomainError(
             "RELATIVE_DAY_UNMATERIALIZED",
             f"RELATIVE_DAY item {item.item_id} has no local_time to shift.",
         )
     orig_t, _ = parse_local_time_strict(item.local_time, "item.local_time")
-    orig_start_min = orig_t.hour * 60 + orig_t.minute
-    new_start_min = orig_start_min + delta_minutes
+    orig_start_sec = orig_t.hour * 3600 + orig_t.minute * 60 + orig_t.second
+    new_start_sec = orig_start_sec + delta_minutes * 60
+    new_end_sec = new_start_sec + new_duration_minutes * 60
+    new_start_min = orig_t.hour * 60 + orig_t.minute + delta_minutes
     new_end_min = new_start_min + new_duration_minutes
 
+    unrepresentable_start = new_start_sec < 0 or new_start_sec >= 86400
     overflow_finding: ScheduleConflictFinding | None = None
-    clamped_start = new_start_min
-    if new_start_min < 0 or new_end_min > 1440:
+    if unrepresentable_start or new_end_sec > 86400:
         overflow_finding = make_conflict_finding(
             code="DAY_BOUNDARY_OVERFLOW",
             severity="RED",
@@ -295,22 +301,28 @@ def _shift_relative_day_item(
                 "day_index": item.day_index,
                 "new_end_minute": new_end_min,
                 "new_start_minute": new_start_min,
+                "requested_delta_minutes": delta_minutes,
+                "unrepresentable_relative_start": unrepresentable_start,
             },
             details={
                 "day_index": item.day_index,
                 "new_end_minute": new_end_min,
                 "new_start_minute": new_start_min,
+                "requested_delta_minutes": delta_minutes,
+                "unrepresentable_relative_start": unrepresentable_start,
             },
         )
-        clamped_start = max(0, min(1439, new_start_min))
+    if unrepresentable_start:
+        return None, overflow_finding, True
 
-    hh, mm = divmod(clamped_start, 60)
+    hh, rem = divmod(new_start_sec, 3600)
+    mm, ss = divmod(rem, 60)
     updated_item = replace(
         item,
-        local_time=f"{hh:02d}:{mm:02d}:00",
+        local_time=f"{hh:02d}:{mm:02d}:{ss:02d}",
         duration_minutes=new_duration_minutes,
     )
-    return updated_item, overflow_finding
+    return updated_item, overflow_finding, False
 
 
 def _is_protected_item(item: ExecutionScheduleItem) -> bool:
@@ -654,6 +666,7 @@ def _compute_ripple_state(
     shifted_deltas: list[ShiftedItemDelta] = []
     extra_red: list[ScheduleConflictFinding] = []
     unresolved_dst: list[str] = []
+    unrepresentable_relative: list[str] = []
     effects: list[ProposedDomainEffect] = []
     extra_diags: list[ExecutionDiagnostic] = []
     keep_needs_review_ids: set[str] = set()
@@ -739,11 +752,28 @@ def _compute_ripple_state(
             if overflow_finding is not None:
                 extra_red.append(overflow_finding)
         else:
-            shifted_it, overflow_finding = _shift_relative_day_item(
+            shifted_rel, overflow_finding, unrep_start = _shift_relative_day_item(
                 it, delta_minutes=delta, new_duration_minutes=new_dur
             )
             if overflow_finding is not None:
                 extra_red.append(overflow_finding)
+            if unrep_start or shifted_rel is None:
+                unrepresentable_relative.append(it.item_id)
+                extra_diags.append(
+                    ExecutionDiagnostic(
+                        code="UNREPRESENTABLE_RELATIVE_DAY_START",
+                        affected_item_ids=(it.item_id,),
+                        detail_key=f"rel_overflow:{it.item_id}:{it.day_index}",
+                        details=(
+                            ("day_index", it.day_index),
+                            ("item_id", it.item_id),
+                            ("requested_delta_minutes", delta),
+                        ),
+                    )
+                )
+                updated_items.append(it)
+                continue
+            shifted_it = shifted_rel
 
         if item_dec is not None and item_dec.action == "KEEP_NEEDS_REVIEW":
             shifted_it = replace(shifted_it, schedule_status="NEEDS_REVIEW")
@@ -777,6 +807,8 @@ def _compute_ripple_state(
     blocking_codes: list[str] = []
     if unresolved_dst:
         blocking_codes.append("UNRESOLVED_DST_TIME")
+    if unrepresentable_relative:
+        blocking_codes.append("UNREPRESENTABLE_RELATIVE_DAY_START")
 
     # Red errors touching an eligible/shifted item block apply unless kept in Needs Review.
     unacknowledged_red = False
@@ -1225,6 +1257,13 @@ def _compute_disruption_state(
             f"leg {scope_leg.leg_id}.",
         )
 
+    def _in_scope(it: ExecutionScheduleItem) -> bool:
+        return (
+            it.leg_id == request.scope_leg_id
+            and it.day_index == scope_day
+            and (request.scope_day_trip_id is None or it.day_trip_id == request.scope_day_trip_id)
+        )
+
     item_by_id = {it.item_id: it for it in context.items}
     if request.trigger == "PLACE_CLOSED" and request.disrupted_item_id is None:
         raise ExecutionDomainError(
@@ -1232,7 +1271,7 @@ def _compute_disruption_state(
         )
     if request.disrupted_item_id is not None:
         d_item = item_by_id.get(request.disrupted_item_id)
-        if d_item is None or d_item.leg_id != scope_leg.leg_id or d_item.day_index != scope_day:
+        if d_item is None or not _in_scope(d_item):
             raise ExecutionDomainError(
                 "CROSS_SCOPE_REFERENCE",
                 f"disrupted_item_id={request.disrupted_item_id} is outside scope.",
@@ -1245,13 +1284,6 @@ def _compute_disruption_state(
         it.item_id: resolve_execution_item(it, booking_by_id=booking_by_id, tz_provider=tz_provider)
         for it in context.items
     }
-
-    def _in_scope(it: ExecutionScheduleItem) -> bool:
-        return (
-            it.leg_id == request.scope_leg_id
-            and it.day_index == scope_day
-            and (request.scope_day_trip_id is None or it.day_trip_id == request.scope_day_trip_id)
-        )
 
     scope_resolved = [resolved_by_id[it.item_id] for it in context.items if _in_scope(it)]
     eligible_ids: set[str] = set()
@@ -1357,6 +1389,7 @@ def _compute_disruption_state(
     updated_items: list[ExecutionScheduleItem] = []
     extra_red: list[ScheduleConflictFinding] = []
     unresolved_dst: list[str] = []
+    unrepresentable_relative: list[str] = []
     effects: list[ProposedDomainEffect] = []
 
     for it in context.items:
@@ -1446,6 +1479,30 @@ def _compute_disruption_state(
                     swapped = shifted_s
                     if overflow_f is not None:
                         extra_red.append(overflow_f)
+            elif delay > 0 and swapped.time_basis == "RELATIVE_DAY":
+                shifted_rel_s, overflow_f, unrep_s = _shift_relative_day_item(
+                    swapped,
+                    delta_minutes=delay,
+                    new_duration_minutes=swapped.duration_minutes,
+                )
+                if overflow_f is not None:
+                    extra_red.append(overflow_f)
+                if unrep_s or shifted_rel_s is None:
+                    unrepresentable_relative.append(it.item_id)
+                    extra_diags.append(
+                        ExecutionDiagnostic(
+                            code="UNREPRESENTABLE_RELATIVE_DAY_START",
+                            affected_item_ids=(it.item_id,),
+                            detail_key=f"rel_overflow:{it.item_id}:{it.day_index}",
+                            details=(
+                                ("day_index", it.day_index),
+                                ("item_id", it.item_id),
+                                ("requested_delta_minutes", delay),
+                            ),
+                        )
+                    )
+                else:
+                    swapped = shifted_rel_s
             updated_items.append(swapped)
             effects.append(
                 ProposedDomainEffect(
@@ -1512,12 +1569,28 @@ def _compute_disruption_state(
                 if overflow_f is not None:
                     extra_red.append(overflow_f)
         elif delay > 0 and it.time_basis == "RELATIVE_DAY":
-            shifted_it, overflow_f = _shift_relative_day_item(
+            shifted_rel, overflow_f, unrep_rel = _shift_relative_day_item(
                 it, delta_minutes=delay, new_duration_minutes=new_dur
             )
-            updated_items.append(shifted_it)
             if overflow_f is not None:
                 extra_red.append(overflow_f)
+            if unrep_rel or shifted_rel is None:
+                unrepresentable_relative.append(it.item_id)
+                extra_diags.append(
+                    ExecutionDiagnostic(
+                        code="UNREPRESENTABLE_RELATIVE_DAY_START",
+                        affected_item_ids=(it.item_id,),
+                        detail_key=f"rel_overflow:{it.item_id}:{it.day_index}",
+                        details=(
+                            ("day_index", it.day_index),
+                            ("item_id", it.item_id),
+                            ("requested_delta_minutes", delay),
+                        ),
+                    )
+                )
+                updated_items.append(it)
+            else:
+                updated_items.append(shifted_rel)
         else:
             updated_items.append(replace(it, duration_minutes=new_dur))
 
@@ -1622,6 +1695,8 @@ def _compute_disruption_state(
     blocking_codes: list[str] = []
     if unresolved_dst:
         blocking_codes.append("UNRESOLVED_DST_TIME")
+    if unrepresentable_relative:
+        blocking_codes.append("UNREPRESENTABLE_RELATIVE_DAY_START")
     if any(iid in eligible_ids for iid in red_item_ids):
         blocking_codes.append("RED_CONFLICTS_REQUIRE_DECISION")
 
@@ -2080,6 +2155,7 @@ def _compute_transport_switch_state(
 
     shifted_items: tuple[ShiftedItemDelta, ...] = ()
     unresolved_dst: tuple[str, ...] = ()
+    ripple_unrepresentable_relative = False
     extra_red: list[ScheduleConflictFinding] = []
     if request.apply_ripple_shift and duration_delta is not None and duration_delta > 0:
         ripple_req = RippleShiftRequest(
@@ -2107,6 +2183,9 @@ def _compute_transport_switch_state(
             )
         shifted_items = ripple_prev.shifted_items
         unresolved_dst = ripple_prev.unresolved_dst_item_ids
+        ripple_unrepresentable_relative = (
+            "UNREPRESENTABLE_RELATIVE_DAY_START" in ripple_prev.blocking_reason_codes
+        )
         diagnostics.extend(ripple_prev.diagnostics)
         extra_red.extend(
             r
@@ -2160,6 +2239,8 @@ def _compute_transport_switch_state(
     blocking_codes: list[str] = []
     if unresolved_dst:
         blocking_codes.append("UNRESOLVED_DST_TIME")
+    if ripple_unrepresentable_relative:
+        blocking_codes.append("UNREPRESENTABLE_RELATIVE_DAY_START")
     if requires_detach and not request.confirm_hard_booking_detach:
         blocking_codes.append("HARD_BOOKING_DETACH_CONFIRMATION_REQUIRED")
     if resulting_conflicts.red_errors and not request.confirm_keep_needs_review:

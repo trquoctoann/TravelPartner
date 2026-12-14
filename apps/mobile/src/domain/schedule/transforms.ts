@@ -270,8 +270,9 @@ function shiftRelativeDayItemTs(
   deltaMinutes: number,
   newDurationMinutes: number
 ): {
-  readonly updatedItem: ExecutionScheduleItemDto;
+  readonly updatedItem: ExecutionScheduleItemDto | null;
   readonly overflowFinding: ScheduleConflictFindingDto | null;
+  readonly unrepresentableStart: boolean;
 } {
   if (!item.local_time) {
     throw new ExecutionDomainErrorTs(
@@ -280,12 +281,15 @@ function shiftRelativeDayItemTs(
     );
   }
   const origT = parseLocalTimeStrictTs(item.local_time, "item.local_time");
-  const origStartMin = origT.hour * 60 + origT.minute;
-  const newStartMin = origStartMin + deltaMinutes;
+  const origStartSec = origT.hour * 3600 + origT.minute * 60 + origT.second;
+  const newStartSec = origStartSec + deltaMinutes * 60;
+  const newEndSec = newStartSec + newDurationMinutes * 60;
+  const newStartMin = origT.hour * 60 + origT.minute + deltaMinutes;
   const newEndMin = newStartMin + newDurationMinutes;
+  const unrepresentableStart = newStartSec < 0 || newStartSec >= 86400;
+
   let overflowFinding: ScheduleConflictFindingDto | null = null;
-  let clampedStart = newStartMin;
-  if (newStartMin < 0 || newEndMin > 1440) {
+  if (unrepresentableStart || newEndSec > 86400) {
     overflowFinding = makeConflictFindingTs({
       code: "DAY_BOUNDARY_OVERFLOW",
       severity: "RED",
@@ -295,24 +299,33 @@ function shiftRelativeDayItemTs(
         day_index: item.day_index,
         new_end_minute: newEndMin,
         new_start_minute: newStartMin,
+        requested_delta_minutes: deltaMinutes,
+        unrepresentable_relative_start: unrepresentableStart,
       },
       details: {
         day_index: item.day_index,
         new_end_minute: newEndMin,
         new_start_minute: newStartMin,
+        requested_delta_minutes: deltaMinutes,
+        unrepresentable_relative_start: unrepresentableStart,
       },
     });
-    clampedStart = Math.max(0, Math.min(1439, newStartMin));
   }
-  const hh = Math.floor(clampedStart / 60);
-  const mm = clampedStart % 60;
+  if (unrepresentableStart) {
+    return { updatedItem: null, overflowFinding, unrepresentableStart: true };
+  }
+  const hh = Math.floor(newStartSec / 3600);
+  const rem = newStartSec % 3600;
+  const mm = Math.floor(rem / 60);
+  const ss = rem % 60;
   return {
     updatedItem: {
       ...item,
-      local_time: `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:00`,
+      local_time: `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`,
       duration_minutes: newDurationMinutes,
     },
     overflowFinding,
+    unrepresentableStart: false,
   };
 }
 
@@ -663,6 +676,7 @@ function computeRippleStateTs(
   const shiftedDeltas: ShiftedItemDeltaDto[] = [];
   const extraRed: ScheduleConflictFindingDto[] = [];
   const unresolvedDst: string[] = [];
+  const unrepresentableRelative: string[] = [];
   const effects: ProposedDomainEffectDto[] = [];
   const extraDiags: ExecutionDiagnosticDto[] = [];
   const keepNeedsReviewIds = new Set<string>();
@@ -737,8 +751,23 @@ function computeRippleStateTs(
       if (res.overflowFinding) extraRed.push(res.overflowFinding);
     } else {
       const res = shiftRelativeDayItemTs(it, delta, newDur);
-      shiftedIt = res.updatedItem;
       if (res.overflowFinding) extraRed.push(res.overflowFinding);
+      if (res.unrepresentableStart || !res.updatedItem) {
+        unrepresentableRelative.push(it.item_id);
+        extraDiags.push({
+          affected_item_ids: [it.item_id],
+          code: "UNREPRESENTABLE_RELATIVE_DAY_START",
+          detail_key: `rel_overflow:${it.item_id}:${it.day_index}`,
+          details: {
+            day_index: it.day_index,
+            item_id: it.item_id,
+            requested_delta_minutes: delta,
+          },
+        });
+        updatedItems.push(it);
+        continue;
+      }
+      shiftedIt = res.updatedItem;
     }
 
     if (dec && dec.action === "KEEP_NEEDS_REVIEW") {
@@ -768,6 +797,9 @@ function computeRippleStateTs(
 
   const blockingCodes: string[] = [];
   if (unresolvedDst.length > 0) blockingCodes.push("UNRESOLVED_DST_TIME");
+  if (unrepresentableRelative.length > 0) {
+    blockingCodes.push("UNREPRESENTABLE_RELATIVE_DAY_START");
+  }
 
   let unacknowledgedRed = false;
   const needsReviewCodesByItem = new Map<string, Set<string>>();
@@ -1163,6 +1195,11 @@ function computeDisruptionStateTs(
     );
   }
 
+  const inScope = (it: ExecutionScheduleItemDto): boolean =>
+    it.leg_id === request.scope_leg_id &&
+    it.day_index === scopeDay &&
+    (!request.scope_day_trip_id || it.day_trip_id === request.scope_day_trip_id);
+
   const itemById = new Map(context.items.map((it) => [it.item_id, it]));
   if (trigger === "PLACE_CLOSED" && !request.disrupted_item_id) {
     throw new ExecutionDomainErrorTs(
@@ -1172,7 +1209,7 @@ function computeDisruptionStateTs(
   }
   if (request.disrupted_item_id) {
     const dItem = itemById.get(request.disrupted_item_id);
-    if (!dItem || dItem.leg_id !== scopeLeg.leg_id || dItem.day_index !== scopeDay) {
+    if (!dItem || !inScope(dItem)) {
       throw new ExecutionDomainErrorTs(
         "CROSS_SCOPE_REFERENCE",
         `disrupted_item_id=${request.disrupted_item_id} is outside scope.`
@@ -1192,11 +1229,6 @@ function computeDisruptionStateTs(
   const resolvedById = new Map<string, ResolvedExecutionItemTs>(
     context.items.map((it) => [it.item_id, resolveExecutionItemTs(it, bookingById)])
   );
-
-  const inScope = (it: ExecutionScheduleItemDto): boolean =>
-    it.leg_id === request.scope_leg_id &&
-    it.day_index === scopeDay &&
-    (!request.scope_day_trip_id || it.day_trip_id === request.scope_day_trip_id);
 
   const scopeResolved = context.items
     .filter(inScope)
@@ -1338,6 +1370,7 @@ function computeDisruptionStateTs(
   const updatedItems: ExecutionScheduleItemDto[] = [];
   const extraRed: ScheduleConflictFindingDto[] = [];
   const unresolvedDst: string[] = [];
+  const unrepresentableRelative: string[] = [];
   const effects: ProposedDomainEffectDto[] = [];
 
   for (const it of context.items) {
@@ -1414,6 +1447,24 @@ function computeDisruptionStateTs(
           swapped = res.updatedItem;
           if (res.overflowFinding) extraRed.push(res.overflowFinding);
         }
+      } else if (delay > 0 && swapped.time_basis === "RELATIVE_DAY") {
+        const res = shiftRelativeDayItemTs(swapped, delay, swapped.duration_minutes);
+        if (res.overflowFinding) extraRed.push(res.overflowFinding);
+        if (res.unrepresentableStart || !res.updatedItem) {
+          unrepresentableRelative.push(it.item_id);
+          extraDiags.push({
+            affected_item_ids: [it.item_id],
+            code: "UNREPRESENTABLE_RELATIVE_DAY_START",
+            detail_key: `rel_overflow:${it.item_id}:${it.day_index}`,
+            details: {
+              day_index: it.day_index,
+              item_id: it.item_id,
+              requested_delta_minutes: delay,
+            },
+          });
+        } else {
+          swapped = res.updatedItem;
+        }
       }
       updatedItems.push(swapped);
       effects.push({
@@ -1470,8 +1521,23 @@ function computeDisruptionStateTs(
       }
     } else if (delay > 0 && it.time_basis === "RELATIVE_DAY") {
       const res = shiftRelativeDayItemTs(it, delay, newDur);
-      updatedItems.push(res.updatedItem);
       if (res.overflowFinding) extraRed.push(res.overflowFinding);
+      if (res.unrepresentableStart || !res.updatedItem) {
+        unrepresentableRelative.push(it.item_id);
+        extraDiags.push({
+          affected_item_ids: [it.item_id],
+          code: "UNREPRESENTABLE_RELATIVE_DAY_START",
+          detail_key: `rel_overflow:${it.item_id}:${it.day_index}`,
+          details: {
+            day_index: it.day_index,
+            item_id: it.item_id,
+            requested_delta_minutes: delay,
+          },
+        });
+        updatedItems.push(it);
+      } else {
+        updatedItems.push(res.updatedItem);
+      }
     } else {
       updatedItems.push({ ...it, duration_minutes: newDur });
     }
@@ -1566,6 +1632,9 @@ function computeDisruptionStateTs(
 
   const blockingCodes: string[] = [];
   if (unresolvedDst.length > 0) blockingCodes.push("UNRESOLVED_DST_TIME");
+  if (unrepresentableRelative.length > 0) {
+    blockingCodes.push("UNREPRESENTABLE_RELATIVE_DAY_START");
+  }
   for (const iid of redItemIds) {
     if (eligibleIds.has(iid)) {
       blockingCodes.push("RED_CONFLICTS_REQUIRE_DECISION");
@@ -2000,6 +2069,7 @@ function computeTransportSwitchStateTs(
 
   let shiftedItems: readonly ShiftedItemDeltaDto[] = [];
   let unresolvedDst: readonly string[] = [];
+  let rippleUnrepresentableRelative = false;
   const extraRed: ScheduleConflictFindingDto[] = [];
 
   if (applyRipple && durationDelta !== null && durationDelta > 0) {
@@ -2028,6 +2098,9 @@ function computeTransportSwitchStateTs(
     }
     shiftedItems = rippleOut.preview.shifted_items;
     unresolvedDst = rippleOut.preview.unresolved_dst_item_ids;
+    rippleUnrepresentableRelative = rippleOut.preview.blocking_reason_codes.includes(
+      "UNREPRESENTABLE_RELATIVE_DAY_START"
+    );
     diagnostics.push(...rippleOut.preview.diagnostics);
     extraRed.push(
       ...rippleOut.preview.resulting_conflicts.red_errors.filter(
@@ -2079,6 +2152,9 @@ function computeTransportSwitchStateTs(
     (interLegBk.status ?? "ACTIVE") === "ACTIVE";
   const blockingCodes: string[] = [];
   if (unresolvedDst.length > 0) blockingCodes.push("UNRESOLVED_DST_TIME");
+  if (rippleUnrepresentableRelative) {
+    blockingCodes.push("UNREPRESENTABLE_RELATIVE_DAY_START");
+  }
   if (requiresDetach && !confirmDetach) {
     blockingCodes.push("HARD_BOOKING_DETACH_CONFIRMATION_REQUIRED");
   }

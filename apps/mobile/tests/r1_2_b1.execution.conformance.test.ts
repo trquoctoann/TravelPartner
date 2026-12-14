@@ -771,33 +771,43 @@ describe("R1.2-B1 Stage C — Shared execution-v1.json full cross-language parit
       name: string;
       context: ExecutionScheduleContextDto;
       request: DisruptionRecoveryRequestDto;
-      expected_preview: Record<string, unknown>;
-      expected_apply: {
+      expected_preview_error_code?: string;
+      expected_preview?: Record<string, unknown>;
+      expected_apply?: {
         expected_error_code?: string;
         preview_input_hash?: string;
         proposed_effects?: unknown[];
         updated_items?: Array<Record<string, unknown> & { readonly item_id: string }>;
       };
     }>;
-    expect(disVecs.length).toBeGreaterThanOrEqual(5);
+    expect(disVecs.length).toBeGreaterThanOrEqual(7);
     for (const v of disVecs) {
       const clonedCtx = deepCloneJson(v.context);
+      if (v.expected_preview_error_code) {
+        expect(captureErrorCode(() => previewDisruptionRecoveryTs(clonedCtx, v.request))).toBe(
+          v.expected_preview_error_code
+        );
+        expect(clonedCtx).toEqual(v.context);
+        executed += 1;
+        continue;
+      }
       const prev = previewDisruptionRecoveryTs(clonedCtx, v.request);
       expect(prev).toEqual(v.expected_preview);
       expect(clonedCtx).toEqual(v.context);
 
-      if (v.expected_apply.expected_error_code) {
+      const expApply = v.expected_apply!;
+      if (expApply.expected_error_code) {
         expect(captureErrorCode(() => applyDisruptionRecoveryTs(clonedCtx, v.request, prev))).toBe(
-          v.expected_apply.expected_error_code
+          expApply.expected_error_code
         );
         expect(clonedCtx).toEqual(v.context);
       } else {
         const applied = applyDisruptionRecoveryTs(clonedCtx, v.request, prev);
         expect(clonedCtx).toEqual(v.context);
-        expect(applied.preview_input_hash).toBe(v.expected_apply.preview_input_hash);
-        expect(applied.proposed_effects).toEqual(v.expected_apply.proposed_effects);
+        expect(applied.preview_input_hash).toBe(expApply.preview_input_hash);
+        expect(applied.proposed_effects).toEqual(expApply.proposed_effects);
         expect(applied.updated_context.items.map((it) => it.item_id)).toEqual(
-          v.expected_apply.updated_items!.map((it) => it.item_id)
+          expApply.updated_items!.map((it) => it.item_id)
         );
         expect(
           serializeContextCanonicalTs(
@@ -805,7 +815,7 @@ describe("R1.2-B1 Stage C — Shared execution-v1.json full cross-language parit
             normalizeWarningSettingsTs(clonedCtx.warning_settings),
             clonedCtx.tzdb_version ?? "iana-2026f"
           ).items
-        ).toEqual(sortByItemId(v.expected_apply.updated_items!));
+        ).toEqual(sortByItemId(expApply.updated_items!));
       }
       executed += 1;
     }
@@ -912,7 +922,86 @@ describe("R1.2-B1 Stage C — Shared execution-v1.json full cross-language parit
       .filter((val) => Array.isArray(val))
       .reduce((acc, arr) => acc + (arr as unknown[]).length, 0);
     expect(executed).toBe(expectedTotal);
-    expect(executed).toBe(100);
+    expect(executed).toBe(111);
+  });
+
+  it("enforces F1 (DST fold whole-visit), F2 (no relative-day clamping + seconds), and F3 (Day-Trip scope) invariants", () => {
+    const conVecs = rawDoc.conflict_evaluation_vectors as Array<{
+      name: string;
+      context: ExecutionScheduleContextDto;
+    }>;
+    const ripVecs = rawDoc.ripple_shift_vectors as Array<{
+      name: string;
+      context: ExecutionScheduleContextDto;
+      request: RippleShiftRequestDto;
+    }>;
+    const disVecs = rawDoc.disruption_recovery_vectors as Array<{
+      name: string;
+      context: ExecutionScheduleContextDto;
+      request: DisruptionRecoveryRequestDto;
+    }>;
+
+    // F1: DST fold visit 01:45 EARLIER + 30m -> 05:45Z..06:15Z fails 01:30-01:50 window
+    const foldCtx = conVecs.find(
+      (v) => v.name === "dst_fold_visit_crosses_closing_time_place_closed"
+    )!.context;
+    const foldRes = evaluateScheduleConflictsTs(foldCtx);
+    expect(foldRes.red_errors.map((r) => r.code)).toEqual(["PLACE_CLOSED"]);
+
+    // F1 peak across fold = 5 real minutes
+    const peakCtx = conVecs.find(
+      (v) => v.name === "dst_fold_visit_contained_in_overnight_tail_with_5m_peak_overlap"
+    )!.context;
+    const peakRes = evaluateScheduleConflictsTs(peakCtx);
+    expect(peakRes.red_errors).toEqual([]);
+    expect(peakRes.yellow_warnings.map((y) => y.code)).toEqual(["PEAK_HOURS_OVERLAP"]);
+    expect(peakRes.yellow_warnings[0]!.details.overlap_minutes).toBe(5);
+
+    // F2: Positive & negative RELATIVE_DAY start overflows fail closed even with KEEP_NEEDS_REVIEW
+    for (const vecName of [
+      "ripple_relative_day_positive_start_overflow_blocks_keep_needs_review",
+      "ripple_relative_day_negative_start_overflow_blocks_keep_needs_review",
+    ]) {
+      const vec = ripVecs.find((v) => v.name === vecName)!;
+      const prev = previewRippleShiftTs(vec.context, vec.request);
+      expect(prev.can_apply).toBe(false);
+      expect(prev.blocking_reason_codes).toContain("UNREPRESENTABLE_RELATIVE_DAY_START");
+      expect(prev.shifted_items).toEqual([]);
+      expect(captureErrorCode(() => applyRippleShiftTs(vec.context, vec.request, prev))).toBe(
+        "DECISION_REQUIRED"
+      );
+    }
+
+    // F2: Representable start + end-only overflow preserves exact time, seconds, and undated fields
+    const repVec = ripVecs.find(
+      (v) =>
+        v.name ===
+        "ripple_relative_day_representable_start_end_overflow_keep_needs_review_preserves_seconds"
+    )!;
+    const repPrev = previewRippleShiftTs(repVec.context, repVec.request);
+    expect(repPrev.can_apply).toBe(true);
+    const repApplied = applyRippleShiftTs(repVec.context, repVec.request, repPrev);
+    const upd = repApplied.updated_context.items[0]!;
+    expect(upd.local_time).toBe("23:30:15");
+    expect(upd.day_index).toBe(1);
+    expect(upd.duration_minutes).toBe(60);
+    expect(upd.local_date ?? null).toBeNull();
+    expect(upd.start_utc ?? null).toBeNull();
+    expect(upd.end_utc ?? null).toBeNull();
+    expect(upd.schedule_status).toBe("NEEDS_REVIEW");
+    expect(repApplied.resulting_conflicts.red_errors.map((r) => r.code)).toEqual([
+      "DAY_BOUNDARY_OVERFLOW",
+    ]);
+
+    // F3: Foreign Day-Trip disrupted_item_id rejected with CROSS_SCOPE_REFERENCE & zero mutation
+    const f3Vec = disVecs.find(
+      (v) => v.name === "disruption_foreign_day_trip_disrupted_item_rejected_cross_scope"
+    )!;
+    const f3Snap = deepCloneJson(f3Vec.context);
+    expect(captureErrorCode(() => previewDisruptionRecoveryTs(f3Snap, f3Vec.request))).toBe(
+      "CROSS_SCOPE_REFERENCE"
+    );
+    expect(f3Snap).toEqual(f3Vec.context);
   });
 
   it("enforces ASR-14 0 / 1 / 1,000 / 1,001 item bounds in TypeScript without truncation", () => {
