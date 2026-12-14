@@ -6,11 +6,17 @@
 
 | Package / artifact | Current disposition |
 | --- | --- |
-| [DUX-03 detailed specification](dux-03-screen-specs.md) | Detailed package complete; ready for owner walkthrough. Original design retained; no production UI integration |
-| [DUX-03 review tasks](dux-03-walkthrough.md) | 12 synthetic task cases; new owner walkthrough and DUX-04/05 gates pending |
+| [DUX-04 final acceptance](dux-04-acceptance.md) | ACCEPTED — COMPLETE for the bounded design/prototype round, owner pilot and representative Android checks. Final delay regression and cleanup verified |
+| [DUX-04 protocol](dux-04-usability-protocol.md) | Round complete within its defined scope. First-time-user, full assistive-technology and product-integration evidence retain explicit gates |
+| [DUX-04 findings](dux-04-findings.md) | Reproduced focus, announcement/form-error and Active-place action corrections; original visual concept retained |
+| [DUX-04 evidence](dux-04-evidence.md) | Source/host/native/participant evidence separated; no first-time-user or full accessibility result inferred |
+| [DUX-04 interaction corrections](dux-04-interaction-refinements.md) | Owner U01–U05 refinements: Current route vs In comparison, distinct save/schedule, direct same-day entry and one ordinary save, one delay workspace, per-change recovery |
+| [DUX-04 owner pilot](dux-04-owner-pilot.json) | Five initial tasks, two correction retests and final owner feedback retained. Delay exception closed by Architect after source/host/Android verification, with no invented owner retest |
+| [DUX-03 detailed specification](dux-03-screen-specs.md) | Detailed package complete, with later DUX-04 owner-pilot corrections accepted. Original design retained; no production UI integration |
+| [DUX-03 review tasks](dux-03-walkthrough.md) | 12 synthetic task cases; bounded owner-pilot results recorded separately in DUX-04. DUX-05 handoff remains next |
 | [DUX-03 state/release matrix](dux-03-state-and-release-matrix.md) | Remaining R1 screen/input/exception contracts; R2/R3 concepts; clickable vs specified depth explicit |
-| [DUX-03 machine screen matrix](dux-03-screen-matrix.json) | All 77 registered renderers mapped; no claim of 77 validated native screens |
-| [DUX-03 evidence](dux-03-evidence.md) | 1,188 source/JSDOM assertions; original DUX-01/02 checks pass; pixels/native/users not newly checked |
+| [DUX-03 machine screen matrix](dux-03-screen-matrix.json) | Original 77-renderer snapshot plus the DUX-04 per-change detail (78 current renderers); no native-screen count claim |
+| [DUX-03 evidence](dux-03-evidence.md) | Original snapshot: 1,188 source/JSDOM assertions, no new pixel/native/participant check at that checkpoint. Later results are in DUX-04 evidence |
 | [DUX-03 detailed sample](prototypes/dux-03-review.fragment.html) | Synthetic clickable design, isolated from application sources; current and R1.3 cases separated |
 | [DUX-01 final acceptance](dux-01-acceptance.md) | Complete: IA, core flows and representative R1 wireframes; owner-only acceptance |
 | [DUX-02 acceptance](dux-02-acceptance.md) | COMPLETE: bounded component foundations, Architect acceptance under the approved design brief |
@@ -36,10 +42,10 @@ The accepted CSS, journey script and canonical fragment retain their original by
 
 The sample uses synthetic data and simulated normal/offline/conflict/lock states, with no API/storage/security/sync integration. Generated imagery is illustrative. Its 38 renderers represent the core planning slice plus supporting content sketches; they do not constitute every completed R1 native workflow.
 
-**DUX-02 is ACCEPTED — COMPLETE** for contrast roles, system-font direction, component states and bounded source/host/physical Android feasibility. The approved layout and palette remain frozen. **DUX-03 detailed package is complete and ready for owner walkthrough**, with its synthetic evidence limits explicit. DUX-04 representative usability/full native accessibility and DUX-05 bounded implementation handoff retain their own gates. No Design-ready or application implementation is claimed.
+**DUX-02 is ACCEPTED — COMPLETE** for contrast roles, system-font direction, component states and bounded source/host/physical Android feasibility. The approved layout and palette remain frozen. **DUX-03 detailed package is complete**, followed by the owner pilot and **DUX-04 bounded round acceptance**. DUX-05 is the next UX stage for an explicit Design-ready handoff. Unobserved first-time-user, full assistive-technology and product-native validation retain their own gates.
 
-Build the separate detailed sample with `backend/.venv/Scripts/python.exe engineering/ux/prototypes/build-dux03.py`; check it with `node engineering/ux/prototypes/verify-dux03.cjs`. Its default is the selected concept with system-font/component adaptations, not a new visual variant. See the evidence file for reproducible checks and the exact C/S boundary. The independent B1 review requested three P2 fixes; this design work does not accept or fix that batch.
+Build the separate detailed sample with `backend/.venv/Scripts/python.exe engineering/ux/prototypes/build-dux03.py`; check it with `node engineering/ux/prototypes/verify-dux03.cjs`. Its default is the selected concept with system-font/component adaptations, not a new visual variant. See the evidence file for reproducible checks and the exact C/S boundary. B1 fixes and acceptance are recorded in the independent engineering review; this design work does not change that batch.
 
 Owner-requested cleanup removes the rejected Warm/small-control specifications, experimental styles/checker, superseded TP logo and generated logo exploration. The accepted design sources, canonical Wayfold assets, restoration provenance and reproducible DUX-02 proofs remain. Only final review mirrors and the two original restoration snapshots are retained in the conversation's visualization directory.
 
-R1.1 remains accepted with documented platform deferrals; B0 is accepted locally at `05c6435` after independent review. Gemini's execution-domain work is separate and is not reviewed by this decision. Native/offline/security/domain and release boundaries remain fixed. The cleaned English engineering/UX package is committed at the owner's request; it includes no production application/DB/native/service changes. The separate synthetic Android proof was removed after testing. Ignored Vietnamese working documents remain local/unpublished; `.vscode/` is preserved.
+R1.1 remains accepted with documented platform deferrals. B0 and B1 acceptance are recorded in their independent engineering reviews. Gemini's B2 work continues separately. Native/offline/security/domain and release boundaries remain fixed. DUX-03 was committed at the owner's request as `44d743c`. Subsequent DUX-04 artifacts remain a separate working change. DUX-02 and final DUX-04 proof cleanup are verified, including original display values and removal of the separate proof package. Ignored Vietnamese working documents remain local/unpublished, and `.vscode/` is preserved.

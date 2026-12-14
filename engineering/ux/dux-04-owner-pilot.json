@@ -1,0 +1,169 @@
+{
+  "schema": "travelpartner.dux04.pilot/v1",
+  "date": "2026-12-14",
+  "participant_category": "OWNER_PILOT",
+  "representative_first_time_user": false,
+  "consent": "Owner volunteered in this chat for a 10 to 15 minute pilot on a synthetic separate Android proof",
+  "timing": "NOT_MEASURED",
+  "status": "BOUNDED_ROUND_COMPLETE_ARCHITECT_ACCEPTED",
+  "final_review": {
+    "status": "OWNER_APPROVED_WITH_DELAY_FINDING",
+    "artifact_apk_sha256": "49e78f0cc0249749459e85d212fcd7bb7b9ee747e5cf3ac796bae9fea799295c",
+    "starting_case": "Multi-change recovery, initialized externally; three synthetic entries",
+    "requested_checks": [
+      "Inspect each change, keep the conflicted draft and return to Plan; explain per-change state and what must precede reapplication",
+      "Inspect Overview -> Route ideas -> comparison; assess Current route versus In comparison clarity"
+    ],
+    "participant_report": "Owner says the broader DUX-04 is satisfactory. Delay choices cannot be clearly undone or cancelled, still require Apply day change, while Keep original schedule immediately exits. Requests consistent behavior.",
+    "finding": "DUX04-18",
+    "qualification": "General owner approval with a specific exception. No new task-level success, duration comprehension or first-time-user metric is inferred. The revised delay interaction has not yet been retested by the owner. Prior installed proof removal and original display restoration were verified before the delay rebuild."
+  },
+  "architect_closure": {
+    "date": "2026-12-14",
+    "status": "ACCEPTED_COMPLETE_BOUNDED_DESIGN_PROTOTYPE_ROUND",
+    "basis": "Owner approved the broader round and requested the corrected delay interaction be checked on Android before completion",
+    "decision_record": "dux-04-acceptance.md",
+    "finding_closed": "DUX04-18",
+    "artifact_apk_sha256": "6af1f6a8251db05f83fc4887d0543ab3a6cd49f7b2cb487f67822101851e9cbd",
+    "proof_source_sha256": "04e1894e2491bfe53d74a375c4c6233de0e98c475d1e9ab22670923631c48aad",
+    "native_receipt": "run-20261214T033322Z",
+    "native_result": "PASS: two delay layout cases, 46 measurements and three scripted journeys",
+    "control_contrast": "Eight enabled opaque control samples; minimum 14.800:1",
+    "behavior_verified": [
+      "Undo restores unresolved conflict; Reset stays in the editor and Cancel returns to Today with zero writes",
+      "Save writes once, shifts the flexible walk to 12:30-13:30 and leaves the 13:30-15:30 museum booking unchanged",
+      "Reset/Cancel preserve earlier saved work and pending state; Skip remains a draft until Save and retains history"
+    ],
+    "cleanup": {
+      "font_scale": "1.0",
+      "physical_size": "1220x2712",
+      "physical_density": "480",
+      "proof_installed": false,
+      "production_unchanged": true,
+      "cleanup_errors": []
+    },
+    "qualification": "Architect acceptance after automated native proof verification, not a new participant attempt. Final delay labels have no separate owner retest. Physical Cancel and host-tested Back are distinct. Earlier task outcomes, unobserved duration comprehension, first-time-user and full accessibility/product-integration limits remain unchanged."
+  },
+  "tasks": [
+    {
+      "id": "U01",
+      "outcome": "NOT_COMPLETED",
+      "comprehension": "INCORRECT",
+      "assistance": [],
+      "participant_report": "Compared Cities & a mountain stay with Two cities, fewer moves. Reported the 8-day scenic idea as shorter; correctly said browsing does not replace the plan; could not match Overview to its candidate.",
+      "device_end_state": {
+        "screen": "overview",
+        "writes": 0,
+        "pending": false
+      },
+      "task_presented": true,
+      "chosen_route_comprehension": "CORRECT: comparison does not replace it",
+      "duration_comprehension": "INCORRECT: compared scenic (8 days) with direct (7 days), but reported scenic as shorter",
+      "findings": ["DUX04-10", "DUX04-11"]
+    },
+    {
+      "id": "U02",
+      "outcome": "NOT_COMPLETED",
+      "comprehension": "INCORRECT",
+      "assistance": [],
+      "participant_report": "Asked to save without scheduling, but added the place to Day 1 and confirmed it appeared in the itinerary. Reported the add-to-day steps as cumbersome. Requested a direct time form on the current Plan day and ordinary category plus Must-go filters.",
+      "device_end_state": {
+        "screen": "place",
+        "saved": true,
+        "scheduled": true,
+        "day": 1,
+        "start": "10:00",
+        "duration": "90",
+        "pending": true,
+        "writes": 1
+      },
+      "task_presented": true,
+      "findings": ["DUX04-12"]
+    },
+    {
+      "id": "U03",
+      "outcome": "UNAIDED_SUCCESS",
+      "comprehension": "CORRECT",
+      "assistance": [],
+      "participant_report": "Owner says the separate preview is unnecessary for an ordinary add and correctly identifies the state as device-local only.",
+      "device_end_state": {
+        "screen": "plan",
+        "entry": "plan",
+        "day": 2,
+        "scheduled": true,
+        "scheduledDay": 2,
+        "start": "10:00",
+        "duration": "90",
+        "pending": true,
+        "writes": 1
+      },
+      "task_presented": true,
+      "finding": "DUX04-14"
+    },
+    {
+      "id": "U04",
+      "outcome": "UNAIDED_SUCCESS",
+      "comprehension": "CORRECT",
+      "assistance": [],
+      "participant_report": "Owner reports the walk at 12:30\u201313:30, museum unchanged, and too many unnecessary steps.",
+      "device_end_state": {
+        "screen": "today",
+        "shifted": true,
+        "pending": true,
+        "writes": 2
+      },
+      "finding": "DUX04-15"
+    },
+    {
+      "id": "U05",
+      "outcome": "INCONCLUSIVE",
+      "comprehension": "CORRECT",
+      "assistance": [],
+      "participant_report": "Owner says draft remains and is not synced, but cannot distinguish Review kept draft from Load supplied stale and asks about multiple changes in one trip.",
+      "device_end_state": {
+        "screen": "conflict",
+        "pending": true,
+        "conflict": true,
+        "writes": 0
+      },
+      "finding": "DUX04-16",
+      "qualification": "Retention and unsynced state were understood and corroborated; final screen was Conflict, so return-to-plan completion is not inferred."
+    }
+  ],
+  "limits": [
+    "Self-report and device end state are distinct evidence",
+    "No first-time-user success rate inferred",
+    "Native proof is a bounded subset of DUX-03",
+    "No account/provider/domain/sync/security integration"
+  ],
+  "artifact_apk_sha256": "31271d25e327eb7ab1e6ef3d8854ea620f56ca2399b866af8a3681d15c220f5e",
+  "retests": [
+    {
+      "id": "U01-R1",
+      "artifact_apk_sha256": "dac8efe9ebf04c4584b8dddf32839dbbd7281b0ba504d6b11c642a8ef9ccbc9b",
+      "outcome": "INCONCLUSIVE",
+      "comprehension": "NOT_OBSERVED",
+      "prior_feedback": "Owner was informed that direct is 7 days and scenic 8; retest is not independent first-time comprehension",
+      "route_identity": "CORRECT: owner says chosen route is now easier to identify",
+      "participant_report": "Owner says identity is easier, but Selected in comparison feels like the route adopted for the trip. No duration numbers were reported in the retest.",
+      "finding": "DUX04-13"
+    },
+    {
+      "id": "U02-R1",
+      "artifact_apk_sha256": "dac8efe9ebf04c4584b8dddf32839dbbd7281b0ba504d6b11c642a8ef9ccbc9b",
+      "outcome": "UNAIDED_SUCCESS",
+      "comprehension": "CORRECT",
+      "prior_feedback": "Owner requested and was told about separate save/schedule and direct Plan-day entry refinements",
+      "participant_report": "Owner says saving without scheduling is much clearer.",
+      "device_end_state": {
+        "screen": "plan",
+        "saved": true,
+        "scheduled": false,
+        "day": 2,
+        "pending": true,
+        "writes": 0
+      },
+      "qualification": "No in-attempt navigation assistance; owner had prior feedback and familiarity, so this is not first-time independent evidence"
+    }
+  ]
+}

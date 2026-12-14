@@ -30,7 +30,7 @@
     const initialRoutes = JSON.parse(JSON.stringify(routes));
     const initialPlaces = JSON.parse(JSON.stringify(places));
     const resetFixtures = () => { routes.splice(0, routes.length, ...clone(initialRoutes)); places.splice(0, places.length, ...clone(initialPlaces)); };
-    const makeState = () => ({ screen: 'overview', phase: 'exploring', name: 'A week in Japan', days: 8, people: 1, currency: 'JPY', origin: 'Tokyo', end: 'Kyoto', plan: null, baseline: null, date: '', day: 1, candidate: 'scenic', pair: ['scenic', 'direct'], confirm: null, known: false, activities: [], wishlist: { sensoji: 'must', ueno: 'backup', nikko: 'backup' }, customPlaces: [], placeId: 'sensoji', city: 'Tokyo', visit: 'tokyo-a', placeTab: 'discover', category: 'All', search: '', picker: false, savedFrom: 'places', schedule: { day: 1, time: '10:00', duration: 90 }, draft: null, manual: null, dayTrips: [], hotel: false, needsReview: false, decision: false, pending: false, conflict: false, toast: '', fresh: false, returnTo: 'ideas', dateDraft: '2027-04-09', impactKind: 'route', editNights: 3, transport: null, stay: null, forms: {}, includeDayTrips: false, editingId: null, sequence: 0 });
+    const makeState = () => ({ screen: 'overview', phase: 'exploring', name: 'A week in Japan', days: 8, people: 1, currency: 'JPY', origin: 'Tokyo', end: 'Kyoto', plan: null, baseline: null, date: '', day: 1, candidate: 'scenic', pair: ['scenic', 'direct'], confirm: null, known: false, activities: [], wishlist: { sensoji: 'must', ueno: 'backup', nikko: 'backup' }, customPlaces: [], placeId: 'sensoji', city: 'Tokyo', visit: 'tokyo-a', placeTab: 'discover', category: 'All', search: '', picker: false, savedFrom: 'places', schedule: { day: 1, time: '10:00', duration: 90 }, draft: null, manual: null, dayTrips: [], hotel: false, needsReview: false, decision: false, pending: false, conflict: false, toast: '', fresh: false, returnTo: 'ideas', dateDraft: '2027-04-09', impactKind: 'route', editNights: 3, transport: null, stay: null, forms: {}, includeDayTrips: false, mustOnly: false, editingId: null, sequence: 0 });
     let s = makeState();
     const preview = { network: 'normal', wireframe: false, reading: 16, rounding: 22 };
     const getRoute = id => routes.find(r => r.id === id) || routes[0];
@@ -94,12 +94,12 @@
     function overview() {
         const r = s.plan;
         const budget = r ? (r.complete ? yen(r.total) : 'Needs updating') : 'No chosen route';
-        return page(esc(s.name), `${s.phase === 'planning' ? 'Planning' : 'Exploring'} · ${s.date ? `${dateFor(1)} — ${dateFor(s.days)}` : 'Dates not set'}`, `<div class="overview-photo photo" role="img" aria-label="Illustrative destination image"></div><section class="facts" aria-label="Trip facts"><div class="tight"><span class="quiet tiny">Duration</span><strong>${s.days} days · ${s.days - 1} nights</strong></div><div class="tight"><span class="quiet tiny">Travelers & currency</span><strong>${s.people} traveler${s.people > 1 ? 's' : ''} · ${s.currency}</strong></div><div class="tight"><span class="quiet tiny">Starts in</span><strong>${esc(s.origin) || 'Choose departure place'}</strong></div><div class="tight"><span class="quiet tiny">Ends in</span><strong>${esc(s.end) || 'Choose end place'}</strong></div></section>${!r ? btn('Set trip essentials', 'go:essentials', 'plain') : ''}<section class="tight"><h2>${r ? 'Your chosen route' : 'Find the route that fits'}</h2><p>${r ? routeText(r) : `${routes.length} saved ideas · No route chosen yet`}</p><p class="small quiet">${r ? `${r.legs.length} stays · ${s.activities.length} scheduled items` : 'Compare duration, pace and total cost before choosing.'}</p></section><div class="overview-budget"><div class="tight"><span class="quiet tiny">Current estimate</span><strong>${budget}</strong></div><div class="tight"><span class="quiet tiny">Original budget</span><strong>${s.baseline === null ? 'Not set' : yen(s.baseline)}</strong></div>${btn(icon('chevron-right'), 'go:money', 'plain', 'aria-label="View budget"')}</div>${s.needsReview ? `<div class="note">Some records need review.${btn('Review records', 'go:reservation', 'plain')}</div>` : ''}${s.conflict ? `<div class="note">Your draft is kept. Review the newer plan before applying.${btn('Review conflict', 'go:conflict', 'plain')}</div>` : ''}${btn(r && s.phase === 'planning' ? 'Continue planning your days' : 'Explore route ideas', r && s.phase === 'planning' ? 'go:plan' : 'go:ideas')}${!s.date && (!s.plan || writable()) ? btn('Add dates when ready', 'go:dates', 'secondary') : ''}${row('git-compare-arrows', 'Route ideas', `${routes.length} ideas · Browsing keeps your chosen plan intact`, 'go:ideas')}`, 'trips', 'Trips');
+        return page(esc(s.name), `${s.phase === 'planning' ? 'Planning' : 'Exploring'} · ${s.date ? `${dateFor(1)} — ${dateFor(s.days)}` : 'Dates not set'}`, `<div class="overview-photo photo" role="img" aria-label="Illustrative destination image"></div><section class="facts" aria-label="Trip facts"><div class="tight"><span class="quiet tiny">Duration</span><strong>${s.days} days · ${s.days - 1} nights</strong></div><div class="tight"><span class="quiet tiny">Travelers & currency</span><strong>${s.people} traveler${s.people > 1 ? 's' : ''} · ${s.currency}</strong></div><div class="tight"><span class="quiet tiny">Starts in</span><strong>${esc(s.origin) || 'Choose departure place'}</strong></div><div class="tight"><span class="quiet tiny">Ends in</span><strong>${esc(s.end) || 'Choose end place'}</strong></div></section>${!r ? btn('Set trip essentials', 'go:essentials', 'plain') : ''}<section class="tight"><h2>${r ? 'Your current route' : 'Find the route that fits'}</h2>${r ? `<h3>${esc(r.name)}</h3>` : ''}<p>${r ? routeText(r) : `${routes.length} saved ideas · No route chosen yet`}</p><p class="small quiet">${r ? `${r.legs.length} stays · ${s.activities.length} scheduled items` : 'Compare duration, pace and total cost before choosing.'}</p></section><div class="overview-budget"><div class="tight"><span class="quiet tiny">Current estimate</span><strong>${budget}</strong></div><div class="tight"><span class="quiet tiny">Original budget</span><strong>${s.baseline === null ? 'Not set' : yen(s.baseline)}</strong></div>${btn(icon('chevron-right'), 'go:money', 'plain', 'aria-label="View budget"')}</div>${s.needsReview ? `<div class="note">Some records need review.${btn('Review records', 'go:reservation', 'plain')}</div>` : ''}${s.conflict ? `<div class="note">Your draft is kept. Review the newer plan before applying.${btn('Review conflict', 'go:conflict', 'plain')}</div>` : ''}${btn(r && s.phase === 'planning' ? 'Continue planning your days' : 'Explore route ideas', r && s.phase === 'planning' ? 'go:plan' : 'go:ideas')}${!s.date && (!s.plan || writable()) ? btn('Add dates when ready', 'go:dates', 'secondary') : ''}${row('git-compare-arrows', 'Route ideas', `${routes.length} ideas · Browsing keeps your chosen plan intact`, 'go:ideas')}`, 'trips', 'Trips');
     }
     function essentials() { return page('The trip essentials.', 'Departure and end places anchor fair route comparisons.', `<form data-form="essentials" class="stack"><label class="field">Departure place<input name="origin" required value="${esc(s.origin || 'Tokyo')}"></label><label class="field">End place<input name="end" required value="${esc(s.end || 'Kyoto')}"></label><p class="quiet small">This review sample contains Japan routes from Tokyo to Kyoto. Exact boundary dates, times and timezones are a separate planning step.</p><button class="primary cursor-interaction" type="submit">Save essentials</button></form>`); }
     function ideaMetrics(r) { return `<span class="small">${r.days} days · ${r.people} traveler${r.people > 1 ? 's' : ''}</span><strong>${r.complete ? yen(r.total) : 'Incomplete estimate'}</strong><span class="quiet small">${yen(r.total / r.people)} / person · ${yen(r.total / r.people / r.days)} / person / day</span>`; }
     function ideas() {
-        return page('One trip. More possibilities.', 'Keep your ideas together. Select any two for a detailed comparison.', `<p class="small quiet">Departure: ${esc(s.origin) || 'Not set'} · End: ${esc(s.end) || 'Not set'} · JPY</p><section class="stack">${routes.map(r => `<article class="idea-card"><div class="row"><h2>${r.name}</h2>${s.plan?.id === r.id ? pill('Chosen') : r.id === 'scenic' ? pill('Anchor') : ''}</div><p class="small quiet">${routeText(r)}</p><div class="tight">${ideaMetrics(r)}</div><div class="row"><label class="compare-choice"><input type="checkbox" data-pair="${r.id}" ${s.pair.includes(r.id) ? 'checked' : ''} ${s.pair.length === 2 && !s.pair.includes(r.id) ? 'disabled' : ''}>Compare</label>${btn('Open idea ' + icon('arrow-up-right'), 'idea:' + r.id, 'plain')}</div></article>`).join('')}</section><div class="tight"><p aria-live="polite">${s.pair.length} of 2 selected</p>${btn('Compare selected ideas', 'go:compare', 'primary', s.pair.length === 2 && s.origin && s.end ? '' : 'disabled')}${!s.origin || !s.end ? btn('Set departure and end places', 'go:essentials', 'secondary') : ''}${s.pair.length === 2 ? btn('Clear selection', 'clear-pair', 'plain') : ''}<p class="quiet small">To compare a different idea, deselect one or clear the pair. The anchor is a comparison reference, separate from your original budget.</p></div>`, 'overview');
+        return page('One trip. More possibilities.', 'Keep your ideas together. Select any two for a detailed comparison.', `<p class="small quiet">Departure: ${esc(s.origin) || 'Not set'} · End: ${esc(s.end) || 'Not set'} · JPY</p><section class="stack">${routes.map(r => `<article class="idea-card"><div class="row"><h2>${r.name}</h2>${s.plan?.id === r.id ? pill('Current route') : r.id === 'scenic' ? pill('Anchor') : ''}</div><p class="small quiet">${routeText(r)}</p><div class="tight">${ideaMetrics(r)}</div><div class="row"><label class="compare-choice"><input type="checkbox" data-pair="${r.id}" ${s.pair.includes(r.id) ? 'checked' : ''} ${s.pair.length === 2 && !s.pair.includes(r.id) ? 'disabled' : ''}>Compare this idea</label>${btn('Open idea ' + icon('arrow-up-right'), 'idea:' + r.id, 'plain')}</div></article>`).join('')}</section><div class="tight"><p aria-live="polite">${s.pair.length} of 2 in comparison</p>${btn('Compare these 2 ideas', 'go:compare', 'primary', s.pair.length === 2 && s.origin && s.end ? '' : 'disabled')}${!s.origin || !s.end ? btn('Set departure and end places', 'go:essentials', 'secondary') : ''}${s.pair.length === 2 ? btn('Clear comparison', 'clear-pair', 'plain') : ''}<p class="quiet small">To compare a different idea, deselect one or clear the pair. The anchor is a comparison reference, separate from your original budget.</p></div>`, 'overview');
     }
     function confirmation(r) {
         if (s.confirm !== r.id)
@@ -115,7 +115,7 @@
             return ideas();
         const pair = s.pair.map(getRoute);
         const rows = [['Starts / ends', r => `${r.legs[0].city} / ${r.legs[r.legs.length - 1].city}`], ['Duration', r => `${r.days} days / ${r.days - 1} nights`], ['Travelers', r => `${r.people} · Estimate only`], ['Group total', r => yen(r.total)], ['Per person', r => yen(r.total / r.people)], ['Per person / day', r => yen(r.total / r.people / r.days)], ['Inter-city travel', r => yen(r.transit)], ['Visa / documents', r => `${yen(r.visa)} allowance`], ['Estimate coverage', r => r.complete ? 'All cost categories' : 'Incomplete'], ['Route', routeText]];
-        return page('Which journey fits?', 'Change either idea without losing the others.', `<div class="form-pair">${pair.map((r, i) => `<label class="field">${i === 0 ? 'Left' : 'Right'} idea<select data-compare-slot="${i}">${routes.map(option => `<option value="${option.id}" ${option.id === r.id ? 'selected' : ''} ${option.id === pair[1 - i].id ? 'disabled' : ''}>${option.name}</option>`).join('')}</select></label>`).join('')}</div><table class="compare"><thead><tr><th scope="col">Compare</th>${pair.map(r => `<th scope="col">${r.name}</th>`).join('')}</tr></thead><tbody>${rows.map(([label, value]) => `<tr><th scope="row">${label}</th>${pair.map(r => `<td>${value(r)}</td>`).join('')}</tr>`).join('')}</tbody></table><p class="quiet small">Illustrative manual estimates · 11 Dec 2026 · JPY, no FX conversion. Different traveler counts are shown explicitly. Visa eligibility is not assessed without nationality/residence.</p>${pair.map(r => btn('View ' + r.name, 'idea:' + r.id, 'secondary')).join('')}`, 'ideas', 'All route ideas');
+        return page('Which journey fits?', 'Change either idea without losing the others.', `<div class="form-pair">${pair.map((r, i) => `<label class="field">${i === 0 ? 'Left' : 'Right'} idea<select data-compare-slot="${i}">${routes.map(option => `<option value="${option.id}" ${option.id === r.id ? 'selected' : ''} ${option.id === pair[1 - i].id ? 'disabled' : ''}>${option.name}</option>`).join('')}</select></label>`).join('')}</div><p class="quiet small">${pair[0].days === pair[1].days ? 'Both ideas have the same number of days.' : `Shorter duration: ${esc(pair[0].days < pair[1].days ? pair[0].name : pair[1].name)} · ${Math.min(pair[0].days, pair[1].days)} days.`}</p><table class="compare"><thead><tr><th scope="col">Compare</th>${pair.map(r => `<th scope="col">${r.name}</th>`).join('')}</tr></thead><tbody>${rows.map(([label, value]) => `<tr><th scope="row">${label}</th>${pair.map(r => `<td>${label === 'Duration' ? `<strong>${value(r)}</strong>` : value(r)}</td>`).join('')}</tr>`).join('')}</tbody></table><p class="quiet small">Illustrative manual estimates · 11 Dec 2026 · JPY, no FX conversion. Different traveler counts are shown explicitly. Visa eligibility is not assessed without nationality/residence.</p>${pair.map(r => btn('View ' + r.name, 'idea:' + r.id, 'secondary')).join('')}`, 'ideas', 'All route ideas');
     }
     function costs() {
         const r = candidate();
@@ -130,7 +130,7 @@
         const c = dayContext();
         const events = s.activities.filter(a => a.day === s.day);
         const ro = !writable();
-        return page(s.phase === 'exploring' ? 'Your reference plan.' : 'Make room for the good parts.', routeText(s.plan), `${ro ? `<p class="note">${s.conflict ? 'Your draft needs review before applying changes.' : 'Read-only while you explore. Confirm a route to resume planning.'}</p>` : ''}<div class="day-navigation">${btn(icon('chevron-left'), 'day-prev', 'icon-btn', `${s.day === 1 ? 'disabled' : ''} aria-label="Previous day"`)}${btn(`<span class="tight"><strong>Day ${s.day} of ${s.days}</strong><span class="quiet small">${dateFor(s.day)}</span></span>${icon('chevron-down')}`, 'go:days', 'day-picker')}${btn(icon('chevron-right'), 'day-next', 'icon-btn', `${s.day === s.days ? 'disabled' : ''} aria-label="Next day"`)}</div><section class="tight"><h2>${c.transfer ? `${c.previous.city} → ${c.leg.city}` : visitLabel(c.leg)}</h2><p class="quiet small">${c.transfer ? 'Transfer day · Activities stay with the correct visit' : 'A day in this stay'} · Local time: Asia/Tokyo</p></section>${c.transfer ? `<div class="system-block"><span>${icon('train-front')}Travel to ${c.leg.city}</span><span class="quiet small">${s.transport?.day === s.day ? `${s.transport.depart}–${s.transport.arrive} · ${esc(s.transport.mode)}` : 'Time not set'} · ${!ro ? btn(s.transport?.day === s.day ? 'Edit transport' : 'Set transport', 'go:transport', 'plain') : ''}</span></div>` : ''}${s.stay && s.stay.legId === c.leg.id ? `<div class="system-block">${icon('bed-double')}<span>${esc(s.stay.name)} · ${esc(s.stay.checkin)} check-in</span></div>` : ''}${s.dayTrips.filter(t => t.day === s.day).map(t => `<div class="system-block"><strong>${t.city} return day trip</strong><span>${t.depart}–${t.return} · Travel included</span></div>`).join('')}${events.length ? `<section aria-label="Day schedule">${events.sort((a, b) => a.time.localeCompare(b.time)).map(a => `<article class="timeline-row"><span class="time">${esc(a.time)}</span><div class="event tight"><h3>${esc(a.name)}</h3><p class="quiet small">${a.kind === 'place' ? `${esc(a.city)} · Linked place` : a.kind === 'tour' ? 'Booked tour · Fixed pickup' : 'Free time / rest'} · ${a.duration} min</p>${a.dayTripId ? pill('Return day trip') : ''}${a.fixed ? pill('Fixed time') : ''}${!ro ? `<div class="cluster">${a.fixed ? btn('Booking details', 'go:reservation', 'plain small') : btn('Edit day or time', 'edit-activity:' + a.id, 'plain small')}${!a.fixed ? btn('Remove', 'remove:' + a.id, 'plain small') : ''}</div>` : ''}</div></article>`).join('')}</section>` : `<div class="empty">${icon('calendar-plus')}<h2>This day is yours.</h2><p class="quiet small">Choose a place or leave breathing room. We will not fill your days automatically.</p></div>`}${!ro ? btn(icon('plus') + 'Add to this day', 'go:add') : btn('View route ideas', 'go:ideas')}<details><summary>Trip structure & stays</summary><section class="stack">${routeDiagram(s.plan)}${!ro ? btn('Edit route or stay length', 'go:edit', 'secondary') : ''}${!ro ? btn('Add accommodation', 'go:stay', 'secondary') : ''}${btn('Saved route ideas', 'go:ideas', 'plain')}</section></details>`, 'overview');
+        return page(s.phase === 'exploring' ? 'Your reference plan.' : 'Make room for the good parts.', routeText(s.plan), `${ro ? `<p class="note">${s.conflict ? 'Your draft needs review before applying changes.' : 'Read-only while you explore. Confirm a route to resume planning.'}</p>` : ''}<div class="day-navigation">${btn(icon('chevron-left'), 'day-prev', 'icon-btn', `${s.day === 1 ? 'disabled' : ''} aria-label="Previous day"`)}${btn(`<span class="tight"><strong>Day ${s.day} of ${s.days}</strong><span class="quiet small">${dateFor(s.day)}</span></span>${icon('chevron-down')}`, 'go:days', 'day-picker')}${btn(icon('chevron-right'), 'day-next', 'icon-btn', `${s.day === s.days ? 'disabled' : ''} aria-label="Next day"`)}</div><section class="tight"><h2>${c.transfer ? `${c.previous.city} → ${c.leg.city}` : visitLabel(c.leg)}</h2><p class="quiet small">${c.transfer ? 'Transfer day · Activities stay with the correct visit' : 'A day in this stay'} · Local time: Asia/Tokyo</p></section>${c.transfer ? `<div class="system-block"><span>${icon('train-front')}Travel to ${c.leg.city}</span><span class="quiet small">${s.transport?.day === s.day ? `${s.transport.depart}–${s.transport.arrive} · ${esc(s.transport.mode)}` : 'Time not set'} · ${!ro ? btn(s.transport?.day === s.day ? 'Edit transport' : 'Set transport', 'go:transport', 'plain') : ''}</span></div>` : ''}${s.stay && s.stay.legId === c.leg.id ? `<div class="system-block">${icon('bed-double')}<span>${esc(s.stay.name)} · ${esc(s.stay.checkin)} check-in</span></div>` : ''}${s.dayTrips.filter(t => t.day === s.day).map(t => `<div class="system-block"><strong>${t.city} return day trip</strong><span>${t.depart}–${t.return} · Travel included</span></div>`).join('')}${events.length ? `<section aria-label="Day schedule">${events.sort((a, b) => a.time.localeCompare(b.time)).map(a => `<article class="timeline-row"><span class="time">${esc(a.time)}</span><div class="event tight"><h3>${esc(a.name)}</h3><p class="quiet small">${a.kind === 'place' ? `${esc(a.city)} · Linked place` : a.kind === 'tour' ? 'Booked tour · Fixed pickup' : 'Free time / rest'} · ${a.duration} min${a.needsReview ? ' · Needs review' : ''}</p>${a.dayTripId ? pill('Return day trip') : ''}${a.fixed ? pill('Fixed time') : ''}${!ro ? `<div class="cluster">${a.fixed ? btn('Booking details', 'go:reservation', 'plain small') : btn('Edit day or time', 'edit-activity:' + a.id, 'plain small')}${!a.fixed ? btn('Remove', 'remove:' + a.id, 'plain small') : ''}</div>` : ''}</div></article>`).join('')}</section>` : `<div class="empty">${icon('calendar-plus')}<h2>This day is yours.</h2><p class="quiet small">Choose a place or leave breathing room. We will not fill your days automatically.</p></div>`}${!ro ? btn(icon('plus') + 'Add to this day', 'go:add') : btn('View route ideas', 'go:ideas')}<details><summary>Trip structure & stays</summary><section class="stack">${routeDiagram(s.plan)}${!ro ? btn('Edit route or stay length', 'go:edit', 'secondary') : ''}${!ro ? btn('Add accommodation', 'go:stay', 'secondary') : ''}${btn('Saved route ideas', 'go:ideas', 'plain')}</section></details>`, 'overview');
     }
     function days() {
         const groups = s.plan.legs.map(l => ({ leg: l, days: [] }));
@@ -147,7 +147,7 @@
         return `<label class="field">City / visit<select data-visit>${r.legs.map(l => `<option value="${l.id}" ${l.id === s.visit ? 'selected' : ''}>${visitLabel(l, r)}</option>`).join('')}</select></label>`;
     }
     function visiblePlaces() {
-        return places.filter(p => (p.city === s.city || (s.includeDayTrips && p.parent === s.city)) && (s.placeTab !== 'saved' || s.wishlist[p.id]) && (s.category === 'All' || p.category === s.category) && (!s.search || normalize(`${p.name} ${p.address}`).includes(normalize(s.search))));
+        return places.filter(p => (p.city === s.city || (s.includeDayTrips && p.parent === s.city)) && (s.placeTab !== 'saved' || s.wishlist[p.id]) && (!s.mustOnly || s.wishlist[p.id] === 'must') && (s.category === 'All' || p.category === s.category) && (!s.search || normalize(`${p.name} ${p.address}`).includes(normalize(s.search))));
     }
     function placeCards() {
         const list = visiblePlaces();
@@ -157,13 +157,13 @@
         }).join('') : `<div class="empty"><h2>${s.placeTab === 'saved' ? 'Nothing saved for this city yet.' : 'No matching places.'}</h2><p class="quiet small">${s.placeTab === 'saved' ? 'Discover a place, then save it as Must-go or Backup.' : 'Try another category, search or create a private place.'}</p>${s.placeTab === 'saved' ? btn('Discover places', 'tab:discover', 'secondary') : ''}</div>`;
     }
     function placesPage(picker = false) {
-        return page(picker ? 'Choose a place.' : 'Places worth making time for.', picker ? `For Day ${s.day} · Choose a place before setting its time.` : 'Discover → save for this trip → add to a day.', `${cityField()}<label class="compare-choice"><input type="checkbox" data-daytrip-discovery ${s.includeDayTrips ? 'checked' : ''}>Include nearby day-trip places</label><div class="filter-row" role="group" aria-label="Place collection">${btn('Discover', 'tab:discover', 'filter', `aria-pressed="${s.placeTab === 'discover'}"`)}${btn('Saved for this trip', 'tab:saved', 'filter', `aria-pressed="${s.placeTab === 'saved'}"`)}</div><form data-form="search" class="search-form"><label class="field grow">Search in ${s.city}<input name="query" value="${esc(s.search)}" placeholder="Place name or address"></label><button class="icon-btn cursor-interaction" type="submit" aria-label="Search places">${icon('search')}</button></form><div class="filter-row" role="group" aria-label="Place category">${['All', 'Culture', 'Nature'].map(category => btn(category, 'category:' + category, 'filter', `aria-pressed="${s.category === category}"`)).join('')}</div><p class="quiet small">${preview.network === 'offline' ? 'Offline: saved sample details only. Live discovery is unavailable.' : 'Illustrative local results · No live provider search.'}</p><section>${placeCards()}</section>${btn(icon('plus') + 'Create a private place', 'go:manual', 'secondary')}<p class="quiet small">Must-go and Backup belong to this trip. Saving a place does not schedule it. Your personal collection is separate in global Saved.</p>`, picker ? 'add' : 'overview', picker ? 'Add to day' : 'Trip overview');
+        return page(picker ? 'Choose a place.' : 'Places worth making time for.', picker ? `For Day ${s.day} · Choose a place before setting its time.` : 'Discover → save for this trip → add to a day.', `${cityField()}<label class="compare-choice"><input type="checkbox" data-daytrip-discovery ${s.includeDayTrips ? 'checked' : ''}>Include nearby day-trip places</label><div class="filter-row" role="group" aria-label="Place collection">${btn('Discover', 'tab:discover', 'filter', `aria-pressed="${s.placeTab === 'discover'}"`)}${btn('Saved for this trip', 'tab:saved', 'filter', `aria-pressed="${s.placeTab === 'saved'}"`)}</div><form data-form="search" class="search-form"><label class="field grow">Search in ${s.city}<input name="query" value="${esc(s.search)}" placeholder="Place name or address"></label><button class="icon-btn cursor-interaction" type="submit" aria-label="Search places">${icon('search')}</button></form><div class="filter-row" role="group" aria-label="Place category">${['All', 'Culture', 'Nature'].map(category => btn(category, 'category:' + category, 'filter', `aria-pressed="${s.category === category}"`)).join('')}${btn('Must-go', 'filter:must', 'filter', `aria-pressed="${Boolean(s.mustOnly)}"`)}</div><p class="quiet small">${preview.network === 'offline' ? 'Offline: saved sample details only. Live discovery is unavailable.' : 'Illustrative local results · No live provider search.'}</p><section>${placeCards()}</section>${btn(icon('plus') + 'Create a private place', 'go:manual', 'secondary')}<p class="quiet small">Must-go and Backup belong to this trip. Saving a place does not schedule it. Your personal collection is separate in global Saved.</p>`, picker ? 'add' : 'overview', picker ? 'Add to day' : 'Trip overview');
     }
     function placeDetail() {
         const p = place();
         const saved = s.wishlist[p.id];
         const done = s.activities.filter(a => a.placeId === p.id);
-        return page(esc(p.name), `${p.city} · ${p.category}`, `<div class="place-detail-art">${icon(p.category === 'Nature' ? 'trees' : 'landmark')}<span>Place image unavailable</span></div><p>${p.note}</p><div class="facts"><div class="tight"><span class="quiet tiny">Address</span><strong>${esc(p.address)}</strong></div><div class="tight"><span class="quiet tiny">Suggested visit</span><strong>${p.duration} minutes</strong></div></div><div class="panel tight"><h3>Check before you go</h3><p class="small quiet">Hours, peak times, advance booking and admission prices are not verified in this sample. Check an official source before relying on these details.</p></div><div class="filter-row" role="group" aria-label="Save for this trip">${btn('Must-go', 'save:must', 'filter', `aria-pressed="${saved === 'must'}"`)}${btn('Backup', 'save:backup', 'filter', `aria-pressed="${saved === 'backup'}"`)}${saved ? btn('Unsave', 'save:none', 'filter') : ''}</div>${done.length ? `<p class="small quiet">Scheduled: ${done.map(a => `Day ${a.day} · ${visitLabel(current().legs.find(l => l.id === a.legId) || current().legs[0])}`).join('; ')}. You can visit again on another stay.</p>` : ''}${writable() ? btn('Add to a day', 'begin-schedule') : btn('Choose a route to start scheduling', 'go:ideas')}<p class="quiet small">${p.parent ? 'Outside the selected city: create or select a return day trip before adding.' : 'Choose the day and time next. This keeps the place linked to your plan.'}</p>`, s.picker ? 'picker' : 'places', s.picker ? 'Choose a place' : 'Places');
+        return page(esc(p.name), `${p.city} · ${p.category}`, `<div class="place-detail-art">${icon(p.category === 'Nature' ? 'trees' : 'landmark')}<span>Place image unavailable</span></div><p>${p.note}</p><div class="facts"><div class="tight"><span class="quiet tiny">Address</span><strong>${esc(p.address)}</strong></div><div class="tight"><span class="quiet tiny">Suggested visit</span><strong>${p.duration} minutes</strong></div></div><div class="panel tight"><h3>Check before you go</h3><p class="small quiet">Hours, peak times, advance booking and admission prices are not verified in this sample. Check an official source before relying on these details.</p></div><div class="filter-row" role="group" aria-label="Save for this trip">${btn(saved === 'must' ? 'Saved as Must-go' : 'Save as Must-go', 'save:must', 'primary', `aria-pressed="${saved === 'must'}"`)}${btn(saved === 'backup' ? 'Saved as Backup' : 'Save as Backup', 'save:backup', 'secondary', `aria-pressed="${saved === 'backup'}"`)}${saved ? btn('Unsave', 'save:none', 'filter') : ''}</div>${!done.length ? '<p class="quiet small">Not in your day plan. Saving a place does not schedule it.</p>' : ''}${done.length ? `<p class="small quiet">Scheduled: ${done.map(a => `Day ${a.day} · ${visitLabel(current().legs.find(l => l.id === a.legId) || current().legs[0])}`).join('; ')}. You can visit again on another stay.</p>` : ''}${writable() ? btn('Schedule a visit', 'begin-schedule', 'secondary') : btn('Choose a route to start scheduling', 'go:ideas')}<p class="quiet small">${p.parent ? 'Outside the selected city: create or select a return day trip before adding.' : 'Choose the day and time next. This keeps the place linked to your plan.'}</p>`, s.picker ? 'picker' : 'places', s.picker ? 'Choose a place' : 'Places');
     }
     function manualPlace() {
         return page('A place of your own.', 'Private and unverified. You can use it immediately.', `<form data-form="manual" class="stack"><label class="field">Place name<input name="name" required maxlength="80" placeholder="Place name"></label><label class="field">City<input name="city" value="${esc(s.city)}" required></label><label class="field">Address or map coordinates<input name="address" required placeholder="Address or coordinates"></label><label class="field">Source link (optional)<input name="source" type="url" placeholder="https://…"></label><p class="quiet small">For this sample, entering Senso-ji in Tokyo illustrates a nearby matching place. No map location is inferred from text.</p><button type="submit" class="primary cursor-interaction">Save private place</button></form>`, s.picker ? 'picker' : 'places', 'Places');
@@ -185,19 +185,19 @@
         const days = eligibleDays(p);
         const c = dayContext(s.schedule.day);
         const cross = c.transfer && (p.city === c.previous?.city || p.parent === c.previous?.city);
-        return page('Make time for this place.', esc(p.name), `<form data-form="schedule" class="stack"><label class="field">Day / visit<select name="day" data-schedule-day>${days.map(d => `<option value="${d}" ${d === s.schedule.day ? 'selected' : ''}>Day ${d} · ${dateFor(d)} · ${dayContext(d).transfer ? `${dayContext(d).previous.city} → ` : ''}${dayContext(d).leg.city}</option>`).join('')}</select></label>${c.transfer ? `<p class="note">${cross ? 'Before departure from ' + c.previous.city : 'After arrival in ' + c.leg.city}. Set connection times before validating travel feasibility.</p>` : ''}<div class="form-pair"><label class="field">Start time<input name="time" type="time" required value="${s.schedule.time}"></label><label class="field">Duration (minutes)<input name="duration" type="number" min="15" max="720" required value="${s.schedule.duration}"></label></div><p class="small quiet">Local time: Asia/Tokyo · Linked to ${esc(p.name)}${p.parent ? ' and its return day trip' : ''}. Travel time is checked separately; unknown travel times stay unverified.</p><button class="primary cursor-interaction" type="submit">Preview in my day</button></form>`, 'place', 'Place details');
+        return page('Make time for this place.', esc(p.name), `<form data-form="schedule" class="stack">${s.picker ? `<details><summary>Place details and source checks</summary><p class="quiet small">${esc(p.address)} · ${esc(p.note)} Opening hours and admission details remain unverified.</p></details>` : ''}${s.picker && !s.editingId ? `<p class="quiet small">For Day ${s.schedule.day} · ${dateFor(s.schedule.day)} · ${visitLabel(assignmentLeg(s.schedule.day,p) || c.leg)}<input type="hidden" name="day" value="${s.schedule.day}" aria-label="Selected day"></p>` : `<label class="field">Day / visit<select name="day" data-schedule-day>${days.map(d => `<option value="${d}" ${d === s.schedule.day ? 'selected' : ''}>Day ${d} · ${dateFor(d)} · ${dayContext(d).transfer ? `${dayContext(d).previous.city} → ` : ''}${dayContext(d).leg.city}</option>`).join('')}</select></label>`}${c.transfer ? `<p class="note">${cross ? 'Before departure from ' + c.previous.city : 'After arrival in ' + c.leg.city}. Set connection times before validating travel feasibility.</p>` : ''}<div class="form-pair"><label class="field">Start time<input name="time" type="time" required value="${s.schedule.time}"></label><label class="field">Duration (minutes)<input name="duration" type="number" min="15" max="720" required value="${s.schedule.duration}"></label></div><p class="small quiet">Local time: Asia/Tokyo · Linked to ${esc(p.name)}${p.parent ? ' and its return day trip' : ''}. Opening hours and travel time are unverified. This visit stays Needs review until checked; saving never implies confirmed feasibility.</p><button class="primary cursor-interaction" type="submit">${s.editingId || p.parent ? 'Review changes' : 'Add to Day ' + s.schedule.day}</button></form>`, s.picker ? 'picker' : 'place', s.picker ? 'Choose another place' : 'Place details');
     }
     function daytrip() {
         const p = place();
         const mother = current().legs.find(l => l.id === s.visit && l.city === p.parent) || current().legs.find(l => l.city === p.parent);
-        const existing = s.dayTrips.filter(t => t.city === p.city && t.legId === mother?.id);
+        const existing = s.dayTrips.filter(t => t.city === p.city && t.legId === mother?.id && (!s.picker || t.day === s.day));
         const available = [];
         for (let d = 1; d <= s.days; d++) {
             const c = dayContext(d);
             if (c.leg.id === mother?.id && !c.transfer)
                 available.push(d);
         }
-        return page('A return trip from ' + p.parent, `${p.city} · Keep your overnight stay in ${p.parent}`, `<p class="quiet small">Saving this place did not create a day trip. Choose the mother stay and allow time to go out and return.</p>${existing.map(t => row('route', `Use existing ${t.city} day trip`, `Day ${t.day} · ${t.depart}–${t.return}`, 'use-daytrip:' + t.id)).join('')}<form data-form="daytrip" class="stack"><h2>Create a return day trip</h2><label class="field">Mother stay<select name="legId" data-daytrip-leg>${current().legs.filter(l => l.city === p.parent).map(l => `<option value="${l.id}" ${l.id === mother?.id ? 'selected' : ''}>${visitLabel(l)}</option>`).join('')}</select></label><label class="field">Day<select name="day">${available.map(d => `<option value="${d}">Day ${d} · ${dateFor(d)}</option>`).join('')}</select></label><div class="form-pair"><label class="field">Leave mother city<input name="depart" type="time" value="07:30" required></label><label class="field">Return to mother city<input name="return" type="time" value="19:00" required></label></div><label class="field">Round-trip travel allowance (minutes)<input name="travel" type="number" min="1" value="240" required></label><label class="choice"><input name="feasible" type="checkbox" required><span class="small">I checked travel feasibility and the available day. Long travel, border or timezone changes also need entry, checklist and cost review.</span></label><button class="primary cursor-interaction" type="submit" ${available.length ? '' : 'disabled'}>Create day-trip draft & choose time</button></form>`, 'place', 'Place details');
+        return page('A return trip from ' + p.parent, `${p.city} · Keep your overnight stay in ${p.parent}`, `<p class="quiet small">Saving this place did not create a day trip. Choose the mother stay and allow time to go out and return.</p>${existing.map(t => row('route', `Use existing ${t.city} day trip`, `Day ${t.day} · ${t.depart}–${t.return}`, 'use-daytrip:' + t.id)).join('')}<form data-form="daytrip" class="stack"><h2>Create a return day trip</h2><label class="field">Mother stay<select name="legId" data-daytrip-leg>${current().legs.filter(l => l.city === p.parent).map(l => `<option value="${l.id}" ${l.id === mother?.id ? 'selected' : ''}>${visitLabel(l)}</option>`).join('')}</select></label>${s.picker ? `<p class="quiet small">For Day ${s.day}<input type="hidden" name="day" value="${s.day}" aria-label="Selected day"></p>` : `<label class="field">Day<select name="day">${available.map(d => `<option value="${d}">Day ${d} · ${dateFor(d)}</option>`).join('')}</select></label>`}<div class="form-pair"><label class="field">Leave mother city<input name="depart" type="time" value="07:30" required></label><label class="field">Return to mother city<input name="return" type="time" value="19:00" required></label></div><label class="field">Round-trip travel allowance (minutes)<input name="travel" type="number" min="1" value="240" required></label><label class="choice"><input name="feasible" type="checkbox" required><span class="small">I checked travel feasibility and the available day. Long travel, border or timezone changes also need entry, checklist and cost review.</span></label><button class="primary cursor-interaction" type="submit" ${available.length ? '' : 'disabled'}>Create day-trip draft & choose time</button></form>`, 'place', 'Place details');
     }
     function simpleActivity(kind) {
         const tour = kind === 'tour';
@@ -282,7 +282,7 @@
       s.toast = ''; details.ensure();
       if (details.change(action)) return;
       if (['locked', 'revoked'].includes(preview.network)) return;
-      if (['completed', 'cancelled', 'archived', 'active'].includes(s.phase) && !/^(go:|nav:|day:|place:|idea:|tab:|filter:|category:)/.test(action)) {
+      if (['completed', 'cancelled', 'archived', 'active'].includes(s.phase) && !(s.phase === 'active' && action.startsWith('save:')) && !/^(go:|nav:|day:|place:|idea:|tab:|filter:|category:)/.test(action)) {
         s.toast = 'Open a planning trip to change this part of the plan.'; return;
       }
       const before = details.fingerprint(); coreChange(action); details.afterCore(before);
@@ -292,9 +292,13 @@
       if (['locked', 'revoked'].includes(preview.network)) return;
       if (details.submit(id, values)) return;
       if (['completed', 'cancelled', 'archived', 'active'].includes(s.phase) && !['search', 'manual'].includes(id)) { s.toast = 'This part of the trip is read-only.'; return; }
+      s.detail.error = '';
       const before = details.fingerprint(); coreSubmit(id, values); details.ensure(); details.afterCore(before);
     }
     function render() {
+        const focused = app.contains(document.activeElement) ? document.activeElement : null;
+        const focusKey = focused?.dataset.focusKey;
+        const selection = focused && ['text', 'search'].includes(focused.type) ? [focused.selectionStart, focused.selectionEnd] : null;
         details.ensure(); details.syncControls();
         phone.style.setProperty('--reading', preview.reading + 'px');
         phone.style.setProperty('--rounding', preview.rounding + 'px');
@@ -302,6 +306,10 @@
         caption.textContent = 'DUX-03 · Detailed journeys · Synthetic data';
         if (s.detail.release !== 'R1.3' && ['expense', 'expense-review', 'documents', 'document', 'document-view', 'document-form', 'reminders', 'reminder-form'].includes(s.screen)) s.screen = 'more';
         app.innerHTML = ['locked', 'revoked'].includes(preview.network) ? details.gate() : (renderers[s.screen] || overview)();
+        if (s.detail.error && !app.querySelector?.('#tp-dux03-form-error')) {
+            const form = app.querySelector?.('form');
+            if (form) form.insertAdjacentHTML('beforebegin', `<p class="note error" id="tp-dux03-form-error" role="alert">${esc(s.detail.error)}</p>`);
+        }
         if (s.toast && !['locked', 'revoked'].includes(preview.network))
             app.insertAdjacentHTML('afterbegin', `<div class="feedback" role="status">${esc(s.toast)}</div>`);
         root.querySelectorAll('[data-scenario]').forEach(el => el.setAttribute('aria-pressed', String(el.dataset.scenario === s.phase)));
@@ -309,6 +317,7 @@
         if (mode)
             mode.value = preview.wireframe ? 'wireframes' : 'concept';
         for (const form of app.querySelectorAll?.('form[data-form]') || []) {
+            if (s.detail.error) form.setAttribute('aria-describedby', 'tp-dux03-form-error');
             const values = s.forms?.[form.dataset.form];
             if (!values)
                 continue;
@@ -321,6 +330,17 @@
                     field.value = values[field.name];
             }
         }
+        const controls = [...(app.querySelectorAll?.('button,input,select') || [])];
+        for (const [index, control] of controls.entries()) {
+            control.dataset.focusKey = control.dataset.action || (control.name ? `${control.closest('form')?.dataset.form || 'choice'}:${control.name}` : control.dataset.recordChoice || `control:${index}`);
+        }
+        if (focused) {
+            const target = controls.find(control => control.dataset.focusKey === focusKey && !control.disabled) || controls.find(control => !control.disabled);
+            target?.focus({ preventScroll: true });
+            if (selection && target?.setSelectionRange && ['text', 'search'].includes(target.type)) target.setSelectionRange(...selection);
+        }
+        const announcement = root.querySelector('[data-dux3-announcement]');
+        if (announcement) announcement.textContent = ['locked', 'revoked'].includes(preview.network) ? 'Sign in again to continue.' : [app.querySelector?.('h1')?.textContent, s.detail.error, s.toast].filter(Boolean).join('. ');
         if (globalThis.lucide)
             globalThis.lucide.createIcons({ attrs: { width: 18, height: 18 } });
     }
@@ -438,7 +458,8 @@
         if (key === 'pick-place') {
             s.picker = true;
             s.screen = 'picker';
-            s.placeTab = 'saved';
+            s.placeTab = 'discover';
+            s.mustOnly = false;
             const c = dayContext();
             s.city = c.leg.city;
             s.visit = c.leg.id;
@@ -449,11 +470,13 @@
             s.includeDayTrips = !s.includeDayTrips;
         if (key === 'tab')
             s.placeTab = value;
+        if (key === 'filter' && value === 'must') s.mustOnly = !s.mustOnly;
         if (key === 'category')
             s.category = value;
         if (key === 'place') {
             s.placeId = value;
             s.screen = 'place';
+            if (s.picker && writable()) coreChange('begin-schedule');
         }
         if (key === 'save') {
             if (value === 'none')
@@ -469,6 +492,7 @@
             const days = eligibleDays(p);
             const preferred = days.filter(d => assignmentLeg(d, p)?.id === s.visit);
             const day = preferred.includes(s.day) ? s.day : preferred[0] || days[0];
+            if (s.picker && !preferred.includes(s.day)) { s.toast = 'This place does not fit the selected day and city visit. Choose another place or explicitly change the day first.'; s.screen = 'place'; return; }
             s.schedule = { day, time: '10:00', duration: p.duration };
             s.forms.schedule = { ...s.schedule };
             s.forms.daytrip = {};
@@ -512,6 +536,7 @@
         if (key === 'use-daytrip') {
             const trip = s.dayTrips.find(t => t.id === value);
             if (trip) {
+                if (s.picker && trip.day !== s.day) { s.toast = 'This return day trip belongs to another day. Change the Plan day explicitly first.'; return; }
                 s.tripDraft = { ...clone(trip), existingId: trip.id };
                 s.schedule = { day: trip.day, time: '10:00', duration: place().duration };
                 s.screen = 'schedule';
@@ -523,6 +548,7 @@
             if (!s.wishlist.sensoji)
                 s.wishlist.sensoji = 'backup';
             markSaved('Existing place reused.');
+            if (s.picker && writable()) coreChange('begin-schedule');
         }
         if (key === 'create-private' && s.manual) {
             const id = 'private-' + places.length;
@@ -533,6 +559,7 @@
             s.placeId = id;
             s.screen = 'place';
             markSaved('Private place saved for this trip.');
+            if (s.picker && writable()) coreChange('begin-schedule');
         }
         if (key === 'apply-activity' && s.draft && writable() && !conflicts(s.draft).length) {
             const d = clone(s.draft);
@@ -670,7 +697,7 @@
             const p = place();
             const d = n(values.day);
             const c = dayContext(d);
-            if (c.leg.id !== values.legId || c.transfer || !values.feasible || minutes(values.return) <= minutes(values.depart)) {
+            if ((s.picker && d !== s.day) || c.leg.id !== values.legId || c.transfer || !values.feasible || minutes(values.return) <= minutes(values.depart)) {
                 s.toast = 'Choose a full day in the mother stay and confirm a valid return window.';
                 return;
             }
@@ -679,8 +706,11 @@
             s.screen = 'schedule';
         }
         if (form === 'schedule') {
+            if (s.screen !== 'schedule') return;
             const p = place();
             const d = n(values.day);
+            if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(values.time || '') || !Number.isInteger(n(values.duration)) || n(values.duration) < 15 || n(values.duration) > 720) { s.detail.error = 'Enter a valid local time and a duration from 15 to 720 whole minutes. Your draft is kept.'; return; }
+            if (s.picker && !s.editingId && d !== s.schedule.day) { s.toast = 'The selected Plan day is retained. Change the day in Plan explicitly before adding elsewhere.'; return; }
             if (!eligibleDays(p).includes(d)) {
                 s.toast = 'Choose a day in this city or its mother stay.';
                 return;
@@ -694,7 +724,12 @@
             const context = (c.leg.city === p.city || p.parent === c.leg.city) ? c.leg : c.previous;
             s.schedule = { day: d, time: values.time, duration: n(values.duration) };
             s.draft = { kind: 'place', placeId: p.id, name: p.name, city: p.city, legId: context.id, day: d, time: values.time, duration: n(values.duration), fixed: false, ...(p.parent ? { dayTrip: clone(s.tripDraft) } : {}) };
-            s.screen = 'activity-preview';
+            if (!p.parent && !s.editingId) {
+                const issues = conflicts(s.draft);
+                if (issues.length) { s.detail.error = issues.join(' '); s.screen = 'schedule'; return; }
+                s.draft.needsReview = true;
+                coreChange('apply-activity');
+            } else s.screen = 'activity-preview';
         }
         if (form === 'rest' || form === 'tour') {
             s.draft = { kind: form, name: String(values.name).trim(), city: dayContext().leg.city, legId: dayContext().leg.id, day: s.day, time: values.time, duration: n(values.duration), fixed: form === 'tour', ...(form === 'tour' ? { pickup: values.pickup, stops: values.stops, meal: Boolean(values.meal) } : {}) };
@@ -823,8 +858,7 @@
         persist();
         render();
     });
-    root.addEventListener('input', event => { const form = event.target.closest?.('[data-form]'); if (form)
-        rememberForm(form.dataset.form, Object.fromEntries(new FormData(form).entries())); });
+    root.addEventListener('input', event => { const form = event.target.closest?.('[data-form]'); if (form) rememberForm(form.dataset.form, Object.fromEntries(new FormData(form).entries())); if (event.target.matches('[data-live-ripple],[data-live-resolution]') && details.changeControl(event.target)) { persist(); render(); } });
     root.addEventListener('submit', event => { const form = event.target.closest('[data-form]'); if (!form)
         return; event.preventDefault(); if (!form.reportValidity())
         return; submit(form.dataset.form, Object.fromEntries(new FormData(form).entries())); persist(); render(); });

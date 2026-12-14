@@ -30,7 +30,29 @@ function createDux03Execution(D) {
   }
   function ripple() {
     const a = selected();
-    return page('Make room for a delay.', 'Only future flexible work in this day and visit can move.', a ? `${note(`Starting with ${esc(a.name)} · Day ${a.day}${a.dayTripId ? ' · Return day trip' : ''}. Fixed bookings and completed items stay unchanged.`)}${form('ripple', `${input('Shift by minutes · use a minus sign for earlier', 'delta', '60', 'number', 'min="-1440" max="1440" step="1" required')}`, 'Preview shift')}` : note('Add an activity before shifting a day.'), 'today', 'Today');
+    if (s().conflict) return page('Your draft is kept.', 'Review the changed trip before applying.', b('Review this change', 'go:conflict'), 'today', 'Today');
+    const delta = s().forms['d-ripple']?.delta ?? '0';
+    if (a && (!e().preview || e().preview.kind !== 'ripple' || e().preview.data.anchor !== a.id)) rebuildRipple(delta);
+    const p = e().preview?.kind === 'ripple' ? e().preview : null;
+    return page('Make room for a delay.', 'Unsaved changes. Save changes updates your day.', a ? `${note(`Starting with ${esc(a.name)} · Day ${a.day}${a.dayTripId ? ' · Return day trip' : ''}. Fixed bookings and completed items stay unchanged.`)}<form data-form="d-ripple" class="stack">${input('Shift by minutes · minus means earlier', 'delta', delta, 'number', 'min="-1440" max="1440" step="1" required data-live-ripple')}</form>${b('Reset changes', 'd:reset-ripple', 'plain')}${p ? `${previewRows(p)}${warnings(p)}${resolutionForm(p)}${b(e().busy ? 'Saving…' : 'Save changes', 'd:apply-ripple', 'primary', !rippleHasChanges(p) || p.model.overflow || unresolved(p).length > 0 || e().rippleDraftInvalid || e().busy, e().busy ? 'aria-busy="true"' : '')}` : ''}${b('Cancel changes', 'd:cancel-ripple', 'secondary')}` : note('Add an activity before shifting a day.'), 'today', 'Cancel changes');
+  }
+  const rippleHasChanges = p => p.model.shifted.some(x => {
+    const current = s().activities.find(a => a.id === x.id);
+    return current && (x.newStart !== minute(current.time) || x.duration !== current.duration || x.execution !== current.execution || x.placeId !== current.placeId || x.name !== current.name || (p.decisions?.[x.id]?.resolution === 'KEEP_NEEDS_REVIEW' && !current.needsReview));
+  });
+  function clearRippleDraft() {
+    if (e().preview?.kind === 'ripple') e().preview = null;
+    delete s().forms['d-ripple']; delete s().forms['d-ripple-resolution'];
+    e().rippleDraftInvalid = false; e().dirtyForm = ''; e().error = '';
+  }
+  function rebuildRipple(delta) {
+    e().rippleDraftInvalid = true;
+    if (String(delta).trim() === '') { e().preview = null; e().error = 'Enter a whole-minute shift. Your original schedule is kept.'; return; }
+    const data = {delta, anchor: selected()?.id}, model = calculateRipple(data);
+    if (!model) { e().preview = null; return; }
+    e().returnScreen = 'today';
+    startPreview('ripple', data, 'Review day change.', [], {screen: 'ripple', model, sourceModel: clone(model), affectedIds: [...new Set(model.reds.map(x => x.item))]});
+    e().rippleDraftInvalid = false;
   }
   function collisionModel(rows, anchor) {
     const live = rows.filter(x => !['SKIPPED', 'DEFERRED'].includes(x.execution));
@@ -48,17 +70,33 @@ function createDux03Execution(D) {
     const rows = s().activities.filter(x => inScope(x, a) && !protectedItem(x) && !['SKIPPED', 'DEFERRED'].includes(x.execution) && minute(x.time) >= minute(a.time)).map(x => ({...x, newStart: minute(x.time) + delta}));
     return collisionModel(rows, a);
   }
-  const requiredIds = p => [...new Set([...(p.kind === 'disruption' ? [p.data.item] : []), ...p.model.reds.map(r => r.item)])];
+  const requiredIds = p => [...new Set([...(p.affectedIds || []), ...(p.kind === 'disruption' ? [p.data.item] : []), ...p.model.reds.map(r => r.item)])];
   const unresolved = p => requiredIds(p).filter(id => p.model.reds.some(r => r.item === id) ? p.decisions?.[id]?.resolution !== 'KEEP_NEEDS_REVIEW' : !p.decisions?.[id]);
   function resolutionForm(p) {
     const ids = requiredIds(p);
     if (!ids.length) return '';
-    return form(p.kind + '-resolution', ids.map(id => {
-      const x = p.model.shifted.find(x => x.id === id), choice = p.decisions?.[id] || {};
+    const live = p.kind === 'ripple', draft = live ? s().forms['d-ripple-resolution'] || {} : {};
+    const content = ids.map(id => {
+      const x = (p.sourceModel || p.model).shifted.find(x => x.id === id);
+      const choice = draft['resolution.' + id] !== undefined ? {resolution: draft['resolution.' + id], duration: draft['duration.' + id], day: draft['day.' + id], backup: draft['backup.' + id]} : p.decisions?.[id] || {};
       const closed = p.kind === 'disruption' && p.data.trigger === 'PLACE_CLOSED' && id === p.data.item;
-      const opts = [['', 'Choose a decision'], ...(!closed ? [['SHORTEN', 'Shorten this flexible activity']] : []), ['SKIP_TO_BACKUP', 'Skip this activity'], ...(p.kind === 'disruption' ? [['DEFER_TO_DAY', 'Move to another day, unscheduled'], ['SWAP_WITH_BACKUP', 'Choose supplied Backup for this visit']] : []), ...(!closed ? [['KEEP_NEEDS_REVIEW', 'Keep this timing with Needs review']] : [])];
-      return `<fieldset class="stack"><legend>${esc(x.name)}</legend>${select('Decision for this activity', 'resolution.' + id, opts, choice.resolution || '')}${input('Duration if shortening · minutes', 'duration.' + id, choice.duration || Math.max(1, x.duration - 30), 'number', 'min="1"')}${p.kind === 'disruption' ? select('Destination day if moving', 'day.' + id, Array.from({length: s().days}, (_, i) => [String(i + 1), 'Day ' + (i + 1)]), choice.day || String(Math.min(s().days, x.day + 1))) : ''}${check('backup.' + id, 'Return the previous place to Backup if skipped or replaced', Boolean(choice.backup))}</fieldset>`;
-    }).join(''), 'Update decisions');
+      const opts = [['', live && choice.resolution ? 'Undo this choice' : 'Choose a decision'], ...(!closed ? [['SHORTEN', 'Shorten this flexible activity']] : []), ['SKIP_TO_BACKUP', 'Skip this activity'], ...(p.kind === 'disruption' ? [['DEFER_TO_DAY', 'Move to another day, unscheduled'], ['SWAP_WITH_BACKUP', 'Choose supplied Backup for this visit']] : []), ...(!closed ? [['KEEP_NEEDS_REVIEW', 'Keep this timing with Needs review']] : [])];
+      return `<fieldset class="stack"><legend>${esc(x.name)}</legend>${select('Decision for this activity', 'resolution.' + id, opts, choice.resolution || '', live ? 'data-live-resolution' : '')}${!live || choice.resolution === 'SHORTEN' ? input('Duration if shortening · minutes', 'duration.' + id, choice.duration || Math.max(1, x.duration - 30), 'number', live ? 'min="1" data-live-resolution' : 'min="1"') : ''}${p.kind === 'disruption' ? select('Destination day if moving', 'day.' + id, Array.from({length: s().days}, (_, i) => [String(i + 1), 'Day ' + (i + 1)]), choice.day || String(Math.min(s().days, x.day + 1))) : ''}${!live || choice.resolution === 'SKIP_TO_BACKUP' ? check('backup.' + id, 'Return the previous place to Backup if skipped or replaced', Boolean(choice.backup), live ? 'data-live-resolution' : '') : ''}</fieldset>`;
+    }).join('');
+    return live ? `<form data-form="d-ripple-resolution" class="stack">${content}</form>` : form(p.kind + '-resolution', content, 'Update decisions');
+  }
+  function updateRippleDecisions(values) {
+    const p = e().preview;
+    if (p?.kind !== 'ripple') return;
+    e().rippleDraftInvalid = true; e().error = '';
+    const v = {...values}, ids = requiredIds(p);
+    p.model = clone(p.sourceModel || p.model); p.decisions = {}; p.resolved = false;
+    for (const id of ids) if (v['resolution.' + id] === 'SHORTEN' && v['duration.' + id] === undefined) v['duration.' + id] = String(Math.max(1, (p.sourceModel || p.model).shifted.find(x => x.id === id).duration - 30));
+    s().forms['d-ripple-resolution'] = v;
+    if (ids.some(id => !v['resolution.' + id])) return;
+    const next = {...p, model: clone(p.sourceModel || p.model), decisions: {}};
+    changeRows(next, v);
+    if (!e().error) { p.model = next.model; p.decisions = next.decisions; p.resolved = next.resolved; e().rippleDraftInvalid = false; }
   }
   function changeRows(p, v) {
     const ids = requiredIds(p), rows = clone(p.model.shifted), choices = clone(p.decisions || {});
@@ -104,9 +142,7 @@ function createDux03Execution(D) {
     }
   }
   function ripplePreview() {
-    const p = e().preview;
-    if (p?.kind !== 'ripple') return ripple();
-    return page('Review the shift.', 'Fixed bookings and completed items stay unchanged.', `${previewRows(p)}${warnings(p)}${resolutionForm(p)}${b(e().busy ? 'Saving…' : 'Apply shift', 'd:apply-ripple', 'primary', p.model.overflow || unresolved(p).length > 0 || e().busy, e().busy ? 'aria-busy="true"' : '')}${b('Change the shift', 'go:ripple', 'secondary')}${b('Cancel', 'd:cancel', 'plain')}`, 'ripple', 'Shift time');
+    return ripple();
   }
 
   function disruption() {
@@ -154,12 +190,14 @@ function createDux03Execution(D) {
     return page(gap ? 'This local time does not exist.' : 'This local time occurs twice.', 'America/New_York · explicit time resolution', gap ? `${note('14 Mar 2027, 02:30 is inside a daylight-saving gap. Choose the supplied valid alternative; no silent correction is made.', 'error')}${b('Use next valid 03:00 · UTC−04:00', 'd:dst:NEXT_VALID')}${b('Shift by the gap to 03:30 · UTC−04:00', 'd:dst:SHIFT_FORWARD', 'secondary')}` : `${note('7 Nov 2027, 01:30 has two different UTC instants. Fixed-instant bookings will keep their original instant.')}${b('First 01:30 · UTC−04:00 · 05:30Z', 'd:dst:EARLIER')}${b('Second 01:30 · UTC−05:00 · 06:30Z', 'd:dst:LATER', 'secondary')}`, 'dates', 'Date preview');
   }
   function change(a) {
+    if (a === 'd:reset-ripple') { if (!guard()) return true; clearRippleDraft(); s().forms['d-ripple'] = {delta:'0'}; rebuildRipple('0'); return true; }
+    if (a === 'd:cancel-ripple') { clearRippleDraft(); s().toast = 'Changes cancelled. Your saved schedule is unchanged.'; go('today'); return true; }
     if (a.startsWith('d:reschedule:')) { e().selected = a.slice(13); go('reschedule'); return true; }
     if (a === 'd:apply-reschedule') { const p = e().preview; if (!guard() || p?.kind !== 'reschedule') return true; commit(() => { const item = s().activities.find(x => x.id === p.data.item); if (!item || protectedItem(item)) return; Object.assign(item, {time: p.data.time, duration: Number(p.data.duration), unscheduled: false, needsReview: true}); s().day = item.day; save('Activity time saved. Travel and opening details still need review.'); go('today'); }); return true; }
     if (a.startsWith('d:item:')) { e().selected = a.slice(7); e().targetDayTrip = selected()?.dayTripId || null; go('execution-item'); return true; }
     if (a.startsWith('d:done:')) { if (!guard()) return true; const x = s().activities.find(x => x.id === a.slice(7)); if (x && x.execution !== 'DONE') { x.execution = 'DONE'; save('Activity marked done. Booking details are unchanged.'); } go('today'); return true; }
     if (a === 'd:report') { e().selected = s().activities.find(x => !protectedItem(x) && x.execution !== 'SKIPPED')?.id || ''; e().targetDayTrip = selected()?.dayTripId || null; e().returnScreen = 'today'; go('disruption'); return true; }
-    if (a === 'd:apply-ripple' || a === 'd:apply-disruption') { const p = e().preview, kind = a === 'd:apply-ripple' ? 'ripple' : 'disruption'; if (!guard() || p?.kind !== kind || p.model.overflow || unresolved(p).length || (kind === 'disruption' && !p.resolved)) return true; commit(() => { applyRows(p); save('Day updates saved. Original fixed bookings and completed items are unchanged.'); go('today'); }); return true; }
+    if (a === 'd:apply-ripple' || a === 'd:apply-disruption') { const p = e().preview, kind = a === 'd:apply-ripple' ? 'ripple' : 'disruption'; if (!guard() || p?.kind !== kind || p.model.overflow || (kind === 'ripple' && (e().rippleDraftInvalid || !rippleHasChanges(p))) || unresolved(p).length || (kind === 'disruption' && !p.resolved)) return true; commit(() => { applyRows(p); save('Day updates saved. Original fixed bookings and completed items are unchanged.'); if (kind === 'ripple') clearRippleDraft(); go('today'); }); return true; }
 
     if (a === 'd:apply-switch') { const p = e().preview; const late = p && Number(p.data.duration) > 30; if (!guard() || p?.kind !== 'switch' || p.data.combined || (late && !e().choices.keepReview)) return true; commit(() => { e().travelChoice = clone(p.data); if (late) { const record = e().bookings.find(x => x.type === 'TRANSIT'); if (record) record.status = 'NEEDS_REVIEW'; }; save('Travel choice saved. The destination booking was not cancelled.'); go('today'); }); return true; }
     if (a === 'd:apply-booked-switch') { if (!guard() || !e().choices.detach || e().preview?.kind !== 'booked-switch') return true; commit(() => { const record = e().bookings.find(x => x.type === 'TRANSIT'); if (record) record.status = 'NEEDS_REVIEW'; e().replacementService = clone(e().preview.data); save('Replacement saved; original booking kept separate for review. No provider cancellation was sent.'); go('bookings'); }); return true; }
@@ -171,8 +209,9 @@ function createDux03Execution(D) {
     if (!['reschedule', 'ripple', 'ripple-resolution', 'disruption', 'disruption-resolution', 'switch', 'booked-switch', 'dates'].includes(id)) return false;
     if (!guard(id === 'dates' ? 'dates' : 'trip')) return true;
     if (id === 'reschedule') { const item = selected(), start = minute(v.time), duration = Number(v.duration); if (!item || protectedItem(item) || !Number.isInteger(start) || start < 0 || start >= 1440 || !Number.isInteger(duration) || duration <= 0 || start + duration > 1440) { e().error = 'Choose a valid interval within this local day.'; return true; } if (s().activities.some(x => x.id !== item.id && inScope(x, item) && !x.unscheduled && x.execution !== 'SKIPPED' && start < end(x) && start + duration > minute(x.time))) { e().error = 'This time overlaps another activity or protected booking. Choose another interval.'; return true; } startPreview('reschedule', {...v, item: item.id}, 'Review new time.', [['Activity', item.name], ['Day', `Day ${item.day}`], ['Time', `${v.time} · ${duration} min`]], {screen: 'reschedule-preview'}); }
-    if (id === 'ripple') { const data = { delta: v.delta, anchor: selected()?.id }; const model = calculateRipple(data); if (model) { e().returnScreen = 'today'; startPreview('ripple', data, 'Review shift.', [], { screen: 'ripple-preview', model }); } }
-    if (id === 'ripple-resolution' || id === 'disruption-resolution') { const p = e().preview; if (!p || p.kind !== id.replace('-resolution', '')) { e().error = 'Open a new preview first.'; return true; } changeRows(p, v); }
+    if (id === 'ripple') rebuildRipple(v.delta);
+    if (id === 'ripple-resolution') updateRippleDecisions(v);
+    if (id === 'disruption-resolution') { const p = e().preview; if (!p || p.kind !== 'disruption') { e().error = 'Open a new preview first.'; return true; } changeRows(p, v); }
     if (id === 'disruption') { const x = selected(); if (!x || protectedItem(x) || ['DONE', 'SKIPPED'].includes(x.execution)) { e().error = 'Choose a remaining flexible activity. Fixed bookings are protected.'; return true; } if (x.day !== s().day || x.legId !== api.dayContext().leg.id || (x.dayTripId || null) !== (e().targetDayTrip || null)) { e().error = 'This activity belongs to another day, city visit or return day trip.'; return true; } if (!/^\d+$/.test(v.delay) || Number(v.delay) > 1440) { e().error = 'Enter a delay from 0 to 1440 whole minutes.'; return true; } const data = {...v, item: x.id, anchor: x.id, day: x.day, visit: x.legId, dayTrip: x.dayTripId || null}; const model = calculateRipple({anchor: x.id, delta: v.delay}); startPreview('disruption', data, 'Review recovery.', [], {screen: 'disruption-preview', model, decisions: {}}); }
 
     if (id === 'switch') { if (!/^\d+$/.test(v.duration) || (v.cost && !/^(0|[1-9]\d*)$/.test(v.cost)) || (v.quote && !/^(0|[1-9]\d*)$/.test(v.quote))) { e().error = 'Use whole minutes and non-negative whole VND amounts. Leave unknown prices empty.'; return true; } startPreview('switch', v, 'Review travel.', [], { screen: 'switch-preview' }); }
@@ -180,5 +219,5 @@ function createDux03Execution(D) {
     if (id === 'dates') { if (s().phase === 'active' || ['completed', 'cancelled', 'archived'].includes(s().phase)) { e().error = 'Calendar rematerialization is unavailable here. Review lawful future boundaries instead.'; return true; } e().dateContext = v.context; e().returnScreen = 'plan'; if (v.context !== 'ordinary') go('dst-choice'); else startPreview('dates', v, 'Review dates.', [], { screen: 'date-preview' }); }
     return true;
   }
-  return { renderers: { plan, today, reschedule, 'reschedule-preview': reschedulePreview, 'execution-item': item, ripple, 'ripple-preview': ripplePreview, disruption, 'disruption-preview': disruptionPreview, switch: travelSwitch, 'switch-preview': switchPreview, 'booked-switch': bookedSwitch, 'booked-preview': bookedPreview, dates, 'date-preview': datePreview, 'dst-choice': dstChoice }, change, submit, control(el) { if (el.matches('[data-switch-review]')) { e().choices.keepReview = el.checked; return true; } if (el.matches('[data-detach-booking]')) { e().choices.detach = el.checked; return true; } return false; } };
+  return { renderers: { plan, today, reschedule, 'reschedule-preview': reschedulePreview, 'execution-item': item, ripple, 'ripple-preview': ripplePreview, disruption, 'disruption-preview': disruptionPreview, switch: travelSwitch, 'switch-preview': switchPreview, 'booked-switch': bookedSwitch, 'booked-preview': bookedPreview, dates, 'date-preview': datePreview, 'dst-choice': dstChoice }, change, submit, leaveRipple: clearRippleDraft, control(el) { if (el.matches('[data-live-ripple]')) { if (guard()) rebuildRipple(el.value); return true; } if (el.matches('[data-live-resolution]')) { if (guard()) updateRippleDecisions(s().forms['d-ripple-resolution'] || {}); return true; } if (el.matches('[data-switch-review]')) { e().choices.keepReview = el.checked; return true; } if (el.matches('[data-detach-booking]')) { e().choices.detach = el.checked; return true; } return false; } };
 }

@@ -5,7 +5,7 @@
   "concept": "Monochrome Journeys revision 3 with accepted DUX-02 adaptations",
   "runtime": "isolated synthetic design, not production integration",
   "tasks": 12,
-  "renderer_count": 77,
+  "renderer_count": 78,
   "screens": [
     {
       "renderer": "activity-preview",
@@ -256,7 +256,7 @@
       "release": "R1.1",
       "specification": "dux-03-screen-specs.md",
       "flow": "Ideas \u00e2\u2020\u2019 compare any pair \u00e2\u2020\u2019 inline confirm; independent candidate edit",
-      "visible_contract": "Ordered visits, assumptions, complete/unknown costs, anchor vs chosen",
+      "visible_contract": "Ordered visits, assumptions, complete/unknown costs, anchor vs chosen; aligned metric rows and explicit duration summary",
       "states": [
         "normal",
         "empty-or-unavailable",
@@ -1026,7 +1026,29 @@
       "release": "R1.1",
       "specification": "dux-03-screen-specs.md",
       "flow": "Creation \u00e2\u2020\u2019 essentials \u00e2\u2020\u2019 ideas or day plan",
-      "visible_contract": "Name, relative duration, traveler count, currency, places, phase and budgets",
+      "visible_contract": "Name, relative duration, traveler count, currency, places, phase and budgets; actual chosen candidate name and matching identity in Route ideas",
+      "states": [
+        "normal",
+        "empty-or-unavailable",
+        "validation",
+        "busy-or-loading",
+        "offline",
+        "stale-basis",
+        "read-only",
+        "lock-before-content"
+      ],
+      "evidence": "synthetic representative renderer; conditional branches may fall back to their parent screen",
+      "remaining_details": "dux-03-state-and-release-matrix.md",
+      "auxiliary": false
+    },
+    {
+      "renderer": "pending-change",
+      "family": "S13",
+      "family_title": "Recovery and account",
+      "release": "R1.1",
+      "specification": "dux-03-screen-specs.md",
+      "flow": "Changes on this device \u2192 per-change status and dependency \u2192 safe return or independent checklist; never force stale apply",
+      "visible_contract": "One change identity, trip/independent scope, waiting reason, server acknowledgment still pending; actual queue integration remains a separate gate",
       "states": [
         "normal",
         "empty-or-unavailable",
@@ -1047,7 +1069,7 @@
       "family_title": "Trip places",
       "release": "R1.1",
       "specification": "dux-03-screen-specs.md",
-      "flow": "Discover/saved \u00e2\u2020\u2019 actual place \u00e2\u2020\u2019 Must-go/Backup or schedule",
+      "flow": "Plan selected day/visit \u2192 ordinary categories plus Must-go \u2192 choose a place \u2192 same-day time form directly; preserve explicit day-trip/private identity branches",
       "visible_contract": "Identity, visit, source/unknown facts, eligible day and interval",
       "states": [
         "normal",
@@ -1070,7 +1092,7 @@
       "release": "R1.1",
       "specification": "dux-03-screen-specs.md",
       "flow": "Discover/saved \u00e2\u2020\u2019 actual place \u00e2\u2020\u2019 Must-go/Backup or schedule",
-      "visible_contract": "Identity, visit, source/unknown facts, eligible day and interval",
+      "visible_contract": "Place identity/source facts; primary Save as Must-go with explicit unscheduled/scheduled state; separate Schedule a visit action",
       "states": [
         "normal",
         "empty-or-unavailable",
@@ -1311,7 +1333,7 @@
       "family_title": "Shift and disruption",
       "release": "R1.2",
       "specification": "dux-03-screen-specs.md",
-      "flow": "Report \u00e2\u2020\u2019 proposed remaining work \u00e2\u2020\u2019 per-item decisions \u00e2\u2020\u2019 apply",
+      "flow": "One workspace: reversible delay/choice edits, Reset stays open, Save changes commits once and returns to Today, Cancel changes/Back return without saving; edits invalidate old choices and preserve protected originals",
       "visible_contract": "Exact scope and displacement, red conflicts, protected originals, Backup",
       "states": [
         "normal",
@@ -1333,7 +1355,7 @@
       "family_title": "Shift and disruption",
       "release": "R1.2",
       "specification": "dux-03-screen-specs.md",
-      "flow": "Report \u00e2\u2020\u2019 proposed remaining work \u00e2\u2020\u2019 per-item decisions \u00e2\u2020\u2019 apply",
+      "flow": "Compatibility renderer for the same unified delay workspace, not an extra confirmation step",
       "visible_contract": "Exact scope and displacement, red conflicts, protected originals, Backup",
       "states": [
         "normal",
@@ -1347,7 +1369,7 @@
       ],
       "evidence": "synthetic representative renderer; conditional branches may fall back to their parent screen",
       "remaining_details": "dux-03-state-and-release-matrix.md",
-      "auxiliary": false
+      "auxiliary": true
     },
     {
       "renderer": "route",
@@ -1421,7 +1443,7 @@
       "family_title": "Trip places",
       "release": "R1.1",
       "specification": "dux-03-screen-specs.md",
-      "flow": "Discover/saved \u00e2\u2020\u2019 actual place \u00e2\u2020\u2019 Must-go/Backup or schedule",
+      "flow": "Places chooses eligible day/time; Plan retains existing day and asks time/duration; ordinary valid new visit saves once after checks with no separate preview page; consequential impacts retain explicit review",
       "visible_contract": "Identity, visit, source/unknown facts, eligible day and interval",
       "states": [
         "normal",
@@ -1701,5 +1723,6 @@
       "remaining_details": "dux-03-state-and-release-matrix.md",
       "auxiliary": false
     }
-  ]
+  ],
+  "refinement_source": "dux-04-interaction-refinements.md"
 }

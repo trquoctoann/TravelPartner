@@ -51,11 +51,10 @@ act('go:compare'); check(text().includes('Per person / day'), 'Comparison preser
 check(state().plan === null && state().baseline === null, 'Browse/compare is pure');
 go('ideas'); act('idea:scenic'); act('use:scenic'); act('finalize');
 check(state().plan.id === 'scenic' && state().baseline === 186000 && state().activities.length === 0 && !state().date, 'Choose creates only relative structure');
-act('go:add'); act('pick-place'); act('tab:discover'); act('place:sensoji'); act('save:must');
+go('places'); act('place:sensoji'); act('save:must');
 check(state().wishlist.sensoji === 'must' && state().activities.length === 0, 'Must-go is saved, not scheduled');
-act('begin-schedule'); submit('schedule', {day: 1, time: '10:00', duration: 90});
-check(state().activities.length === 0 && text().includes('Sensō-ji'), 'Preview before linked place is applied');
-act('apply-activity');
+go('plan'); act('go:add'); act('pick-place'); act('place:sensoji'); submit('schedule', {day: 1, time: '10:00', duration: 90});
+check(state().activities.length === 1 && state().screen === 'plan', 'Ordinary place save validates and returns to the day without a separate preview page');
 check(state().activities[0].placeId === 'sensoji' && state().activities[0].legId === 'tokyo-a', 'Schedule retains identity and visit');
 go('days'); check(doc.querySelectorAll('[data-action^="day:"]').length === 8, 'Every relative day reachable');
 act('day:8'); check(state().day === 8, 'Final day selected');
@@ -102,6 +101,19 @@ check(state().activities.find(x=>x.id==='walk').time === '12:30' && state().acti
 check(JSON.stringify(state().activities.find(x=>x.id==='museum')) === fixed, 'Fixed source activity unchanged');
 check(state().activities.find(x=>x.id==='other-visit').time === '11:40' && state().activities.find(x=>x.id==='pinned').time === '18:00', 'Other visit and pinned work unchanged');
 check(state().pending && !text().includes('All changes synced'), 'Local save does not imply acknowledgment');
+const savedShift = JSON.stringify(state().activities), shiftSaves = detail().saves;
+act('d:item:walk'); act('go:ripple'); submit('d-ripple', {delta:10}); act('d:reset-ripple');
+check(state().screen === 'ripple' && doc.querySelector('[name="delta"]').value === '0', 'Reset stays in the delay editor');
+api.change('d:apply-ripple'); flush();
+check(detail().saves === shiftSaves && JSON.stringify(state().activities) === savedShift, 'Reset/zero-change apply cannot overwrite an earlier saved adjustment');
+act('d:cancel-ripple');
+check(state().screen === 'today' && state().pending && JSON.stringify(state().activities) === savedShift, 'Cancel preserves earlier saved timing and pending state');
+task('today'); act('d:item:walk'); act('go:ripple'); submit('d-ripple', {delta:60});
+submit('d-ripple-resolution', {'resolution.walk':'SKIP_TO_BACKUP','backup.walk':true});
+check(state().activities.find(x=>x.id==='walk').execution !== 'SKIPPED', 'Skip remains a proposal before Save changes');
+act('d:apply-ripple'); api.change('d:apply-ripple'); flush();
+check(detail().saves === 1 && state().activities.find(x=>x.id==='walk').execution === 'SKIPPED' && state().wishlist.ueno === 'backup', 'One Save marks skip and returns the place to Backup only on explicit choice');
+check(JSON.stringify(state().activities.find(x=>x.id==='museum')) === fixed && state().screen === 'today', 'Skipped flexible activity keeps the fixed booking and returns to Today');
 
 task('today'); state().activities.find(x=>x.id==='walk').time='23:30'; act('d:item:walk'); act('go:ripple'); submit('d-ripple', {delta:60});
 check(text().includes('23:59') && doc.querySelector('[data-action="d:apply-ripple"]').disabled, 'Cross-day shift cannot silently clamp');

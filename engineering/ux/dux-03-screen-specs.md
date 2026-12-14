@@ -1,6 +1,8 @@
 # DUX-03 — Detailed Screen and Interaction Specification
 
-2026-12-14, Asia/Bangkok. **Detailed package complete; ready for owner walkthrough.** Architect review covers the design package and synthetic interactions. Owner acceptance, DUX-04 usability/native accessibility and DUX-05 Design-ready implementation handoff are separate decisions.
+2026-12-14, Asia/Bangkok. **Detailed package complete.** Architect review covers the design package and synthetic interactions. The later [DUX-04 bounded round](dux-04-acceptance.md) is accepted following the owner pilot, interaction corrections and representative Android checks. Remaining participant/accessibility gates and the DUX-05 Design-ready implementation handoff retain their separate decisions.
+
+The later [DUX-04 owner-pilot refinements](dux-04-interaction-refinements.md) supersede the place-entry steps, chosen-route identity, comparison/large-text presentation and delay completion actions where specified. They follow new explicit owner feedback and do not reopen the original concept decision.
 
 ## 1. Authority and boundaries
 
@@ -81,6 +83,8 @@ Unanchored offline time after restart has a concise visible note. Today, valid s
 ### S09 — Ripple Shift and disruption recovery
 
 Ripple starts from a remaining flexible activity and previews shifts only in that day, visit and optional day-trip scope. Show each changed interval/duration, protected records and remaining Red conflicts. Never silently clip a relative-day overflow to 23:59; block and keep the proposal. Fixed, pinned, DONE and unrelated scope remain unchanged.
+
+Per DUX-04 owner feedback, all delay choices are reversible unsaved edits. Reset changes clears the proposal and stays here. Save changes commits once and returns to Today. Cancel changes or Back returns to Today without saving. Reset/cancel retain the latest saved timings and older pending work. An unchanged or unresolved draft cannot save. Skip affects a flexible activity's execution status and preserves history.
 
 Each affected flexible activity has its own decision. Shorten must be positive, less than the current duration, and revalidated; Skip offers a separate Return to Backup choice; explicit timing Keep with Needs review leaves the conflict visible. A decision for one Red item cannot acknowledge another. Apply once against the current basis, or cancel without mutation.
 

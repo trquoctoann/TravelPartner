@@ -10,6 +10,7 @@ function createDux03Details(api) {
       release: 'R1.2', clock: 'verified', early: false, archivePrevious: null,
       bookings: [], tasks: [], documents: [],
       expenses: [], reminders: [], preview: null, lastPreview: null, choices: {}, busyToken: 0,
+      changeQueue: [], changeId: '',
       lifecycleAction: '', signedOut: false, dirtyForm: '', leaveTarget: '', history: []
     };
     return e();
@@ -33,7 +34,7 @@ function createDux03Details(api) {
   const select = (label, name, options, value, attrs = '') => `<label class="field">${label}<select name="${name}" ${attrs}>${options.map(([id, title]) => `<option value="${esc(id)}" ${id === value ? 'selected' : ''}>${esc(title)}</option>`).join('')}</select></label>`;
   const check = (name, label, checked = false, attrs = '') => `<label class="choice"><input type="checkbox" name="${name}" ${checked ? 'checked' : ''} ${attrs}><span>${label}</span></label>`;
   const note = (text, severity = '') => `<p class="note ${severity}" ${severity === 'error' ? 'role="alert"' : ''}>${text}</p>`;
-  const error = () => e().error ? note(esc(e().error), 'error') : '';
+  const error = () => e().error ? `<p class="note error" id="tp-dux03-form-error" role="alert">${esc(e().error)}</p>` : '';
   const form = (id, body, label = 'Save changes') => `<form data-form="d-${id}" class="stack">${body}<button type="submit" class="primary cursor-interaction" ${e().busy ? 'disabled aria-busy="true"' : ''}>${e().busy ? 'Saving…' : label}</button></form>`;
   const page = (title, sub, body, back = 'overview', label = 'Trip overview', global = false) => api.page(esc(title), esc(sub), error() + body, back, label, global);
   const go = screen => { e().error = ''; s().screen = screen; };
@@ -117,6 +118,14 @@ function createDux03Details(api) {
       ];
       e().bookings[0].target = 'museum';
       s().screen = task === 'transport' ? 'switch' : task === 'lifecycle' ? 'lifecycle' : task === 'recovery' ? 'sync' : 'today';
+      if (task === 'recovery') {
+        s().pending = true; s().conflict = true;
+        e().changeQueue = [
+          {id:'delay',title:'Day plan: one-hour delay',scope:'Trip plan',status:'Needs review',kind:'head'},
+          {id:'travel',title:'Travel choice update',scope:'Trip plan',status:'Waiting for the earlier day-plan change',kind:'dependent'},
+          {id:'task',title:'Keep the museum ticket ready',scope:'Checklist',status:'Saved on this device · Waiting to sync',kind:'independent'}
+        ];
+      }
     }
     if (task === 'bookings') s().screen = 'bookings';
     if (task === 'checklist') s().screen = 'checklist';
@@ -137,6 +146,10 @@ function createDux03Details(api) {
     ensure();
     if (e().busy) return true;
     if (['locked', 'revoked'].includes(api.preview.network) && action !== 'd:unlock') return true;
+    if (['ripple', 'ripple-preview'].includes(s().screen) && !s().conflict && (action.startsWith('nav:') || (action.startsWith('go:') && !['ripple', 'ripple-preview'].includes(action.slice(3))))) {
+      features.forEach(f => f.leaveRipple?.());
+      s().toast = 'Changes cancelled. Your saved schedule is unchanged.';
+    }
     if (action.startsWith('d:')) {
       e().error = '';
       for (const f of features) if (f.change(action)) return true;
@@ -174,7 +187,7 @@ function createDux03Details(api) {
     fingerprint: () => JSON.stringify([s().plan, s().activities, s().date]),
     navFor(screen) {
       if (['today', 'execution-item', 'reschedule', 'reschedule-preview', 'ripple', 'ripple-preview', 'disruption', 'disruption-preview', 'switch', 'switch-preview', 'booked-switch', 'booked-preview', 'dates', 'date-preview', 'dst-choice', 'boundary-transit', 'structure-detail', 'route-builder'].includes(screen)) return 'plan';
-      if (['bookings', 'booking-form', 'booking-detail', 'booking-impact', 'checklist', 'task-form', 'trip-settings', 'boundaries', 'lifecycle', 'archive-review', 'documents', 'document', 'document-view', 'document-form', 'reminders', 'reminder-form', 'detail-preview', 'leave-edit'].includes(screen)) return 'more';
+      if (['bookings', 'booking-form', 'booking-detail', 'booking-impact', 'checklist', 'task-form', 'trip-settings', 'boundaries', 'lifecycle', 'archive-review', 'documents', 'document', 'document-view', 'document-form', 'reminders', 'reminder-form', 'detail-preview', 'leave-edit', 'pending-change'].includes(screen)) return 'more';
       if (['devices', 'device-detail', 'signout', 'preferences', 'entry-profile'].includes(screen)) return 'profile';
       if (['expense', 'expense-review'].includes(screen)) return 'money';
       return null;
