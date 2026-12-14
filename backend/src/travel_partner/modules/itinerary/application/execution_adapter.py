@@ -93,6 +93,7 @@ from travel_partner.modules.itinerary.domain.temporal import (
     NonexistentPolicy,
     TzProvider,
     format_utc_iso,
+    probe_local_time,
 )
 from travel_partner.modules.places.domain.entities import (
     StoredPlace,
@@ -1196,10 +1197,10 @@ def compute_local_window_seconds(
     reference_date: date | None = None,
     tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
 ) -> tuple[int, int]:
-    """Compute `(start_sec, end_sec)` in `leg_timezone` relative to `reference_date`.
+    """Compute actual local `(start_sec, end_sec)` in `leg_timezone` relative to `reference_date`.
 
-    Preserves exact `HH:MM:SS` precision, catches midnight rollover into a following calendar day,
-    and accounts for real elapsed duration across DST fall-back folds.
+    Preserves exact `HH:MM:SS` precision and calendar-day offsets without fabricating wall-clock
+    endpoints from elapsed duration across DST transitions.
     """
     if start_utc is not None and end_utc is not None:
         tz_info = tz_provider.get_tzinfo(leg_timezone)
@@ -1212,14 +1213,85 @@ def compute_local_window_seconds(
             start_day_diff * 86400 + s_local.hour * 3600 + s_local.minute * 60 + s_local.second
         )
         end_sec = end_day_diff * 86400 + e_local.hour * 3600 + e_local.minute * 60 + e_local.second
-        elapsed_sec = int((end_utc - start_utc).total_seconds())
-        if elapsed_sec > 0 and end_sec < start_sec:
-            end_sec = start_sec + elapsed_sec
         return start_sec, end_sec
     if local_time_obj is not None:
         start_sec = local_time_obj.hour * 3600 + local_time_obj.minute * 60 + local_time_obj.second
         return start_sec, start_sec + duration_minutes * 60
     return start_min_fallback * 60, end_min_fallback * 60
+
+
+def resolve_day_trip_cutoff_utc(
+    *,
+    reference_date: date,
+    cutoff_minute: int,
+    leg_timezone: str,
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+) -> datetime:
+    """Resolve a Day-Trip's local return cutoff minute on `reference_date` to UTC."""
+    hh, mm = divmod(cutoff_minute, 60)
+    probe = probe_local_time(
+        reference_date,
+        time(hh, mm, 0),
+        leg_timezone,
+        tz_provider=tz_provider,
+    )
+    if probe.status == "UNAMBIGUOUS":
+        return probe.candidates[0].utc_instant
+    if probe.status == "AMBIGUOUS_LOCAL_TIME":
+        return probe.candidates[-1].utc_instant
+    if probe.next_valid_after_gap is not None:
+        return probe.next_valid_after_gap.utc_instant
+    raise RuntimeError(
+        f"Unexpected empty probe for Day-Trip cutoff {reference_date} {hh:02d}:{mm:02d} "
+        f"in {leg_timezone}."
+    )
+
+
+def evaluate_day_trip_return_window(
+    *,
+    cutoff_minute: int,
+    leg_timezone: str,
+    start_utc: datetime | None,
+    end_utc: datetime | None,
+    local_time_obj: time | None,
+    duration_minutes: int,
+    start_min_fallback: int = 0,
+    end_min_fallback: int = 0,
+    reference_date: date | None = None,
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+) -> tuple[bool, int, int]:
+    """Check whether an interval exceeds `cutoff_minute` in `leg_timezone`.
+
+    For dated/instant intervals (`start_utc` and `end_utc` known), resolves the cutoff on
+    `reference_date` in `leg_timezone` via `probe_local_time` and compares exact UTC instants
+    (exact across DST fall-back folds, spring-forward gaps, midnight rollover, and seconds).
+    For dateless `RELATIVE_DAY` intervals, compares exact local seconds without fabricating UTC.
+    Returns `(exceeded, local_start_sec, local_end_sec)`.
+    """
+    start_sec, end_sec = compute_local_window_seconds(
+        leg_timezone=leg_timezone,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        local_time_obj=local_time_obj,
+        duration_minutes=duration_minutes,
+        start_min_fallback=start_min_fallback,
+        end_min_fallback=end_min_fallback,
+        reference_date=reference_date,
+        tz_provider=tz_provider,
+    )
+    if start_utc is not None and end_utc is not None:
+        tz_info = tz_provider.get_tzinfo(leg_timezone)
+        ref = reference_date if reference_date is not None else start_utc.astimezone(tz_info).date()
+        cutoff_utc = resolve_day_trip_cutoff_utc(
+            reference_date=ref,
+            cutoff_minute=cutoff_minute,
+            leg_timezone=leg_timezone,
+            tz_provider=tz_provider,
+        )
+        return (start_utc > cutoff_utc or end_utc > cutoff_utc), start_sec, end_sec
+
+    cutoff_sec = cutoff_minute * 60
+    return (start_sec > cutoff_sec or end_sec > cutoff_sec), start_sec, end_sec
 
 
 def find_day_trip_return_window_violations(
@@ -1305,7 +1377,8 @@ def find_day_trip_return_window_violations(
             if 0 <= h <= 23:
                 lt_obj = time(h, m, s)
 
-        start_sec, end_sec = compute_local_window_seconds(
+        exceeded, start_sec, end_sec = evaluate_day_trip_return_window(
+            cutoff_minute=cutoff_minute,
             leg_timezone=leg_timezone,
             start_utc=resolved.start_utc,
             end_utc=resolved.end_utc,
@@ -1316,8 +1389,7 @@ def find_day_trip_return_window_violations(
             reference_date=ref_date,
             tz_provider=tz_provider,
         )
-        cutoff_sec = cutoff_minute * 60
-        if start_sec > cutoff_sec or end_sec > cutoff_sec:
+        if exceeded:
             hh, mm = divmod(cutoff_minute, 60)
             violations.append(
                 DayTripReturnWindowViolation(

@@ -3150,3 +3150,476 @@ async def test_b2_rereview_f3_execution_day_trip_window_and_f5_needs_review_guar
                 ).resolution_status
                 == "OPEN"
             )
+
+
+async def test_b2_rereview_f6_dst_fallback_day_trip_return_window() -> None:
+    """Unit/API regression suite for R1.2-B2 re-review finding F6 (DST fall-back return cutoff)."""
+    from travel_partner.modules.itinerary.application.execution_adapter import (
+        evaluate_day_trip_return_window,
+    )
+
+    # Pure helper controls: cross-fold valid, exact cutoff, genuine overflow, spring gap, midnight.
+    # 2026-11-01 America/New_York: 02:00-05:00 = 07:00:00Z (unambiguous).
+    ex_ord, _, _ = evaluate_day_trip_return_window(
+        cutoff_minute=120,
+        leg_timezone="America/New_York",
+        start_utc=datetime(2026, 11, 1, 4, 45, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 11, 1, 5, 15, 0, tzinfo=UTC),
+        local_time_obj=None,
+        duration_minutes=30,
+        reference_date=date(2026, 11, 1),
+    )
+    assert ex_ord is False
+
+    # Cross-fold 05:45Z -> 06:15Z (01:45-04:00 -> 01:15-05:00): ends 45m before 07:00Z!
+    ex_fold, s_fold, e_fold = evaluate_day_trip_return_window(
+        cutoff_minute=120,
+        leg_timezone="America/New_York",
+        start_utc=datetime(2026, 11, 1, 5, 45, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 11, 1, 6, 15, 0, tzinfo=UTC),
+        local_time_obj=None,
+        duration_minutes=30,
+        reference_date=date(2026, 11, 1),
+    )
+    assert ex_fold is False
+    assert (s_fold, e_fold) == (6300, 4500)  # Honest actual local wall-clock seconds, not 8100!
+
+    # Exact cutoff 06:30Z -> 07:00Z (01:30-05:00 -> 02:00-05:00)
+    ex_exact, _, _ = evaluate_day_trip_return_window(
+        cutoff_minute=120,
+        leg_timezone="America/New_York",
+        start_utc=datetime(2026, 11, 1, 6, 30, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 11, 1, 7, 0, 0, tzinfo=UTC),
+        local_time_obj=None,
+        duration_minutes=30,
+        reference_date=date(2026, 11, 1),
+    )
+    assert ex_exact is False
+
+    # Exact-second overflow 07:00:01Z > 07:00:00Z
+    ex_1s, _, _ = evaluate_day_trip_return_window(
+        cutoff_minute=120,
+        leg_timezone="America/New_York",
+        start_utc=datetime(2026, 11, 1, 6, 30, 1, tzinfo=UTC),
+        end_utc=datetime(2026, 11, 1, 7, 0, 1, tzinfo=UTC),
+        local_time_obj=None,
+        duration_minutes=30,
+        reference_date=date(2026, 11, 1),
+    )
+    assert ex_1s is True
+
+    # Genuine overflow 06:45Z -> 07:15Z (01:45-05:00 -> 02:15-05:00)
+    ex_late, _, _ = evaluate_day_trip_return_window(
+        cutoff_minute=120,
+        leg_timezone="America/New_York",
+        start_utc=datetime(2026, 11, 1, 6, 45, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 11, 1, 7, 15, 0, tzinfo=UTC),
+        local_time_obj=None,
+        duration_minutes=30,
+        reference_date=date(2026, 11, 1),
+    )
+    assert ex_late is True
+
+    # Spring-forward gap 2026-03-08 America/New_York (01:45-05:00 -> 03:15-04:00 = 06:45Z..07:15Z)
+    ex_gap_ok, _, _ = evaluate_day_trip_return_window(
+        cutoff_minute=210,  # 03:30-04:00 = 07:30Z
+        leg_timezone="America/New_York",
+        start_utc=datetime(2026, 3, 8, 6, 45, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 3, 8, 7, 15, 0, tzinfo=UTC),
+        local_time_obj=None,
+        duration_minutes=30,
+        reference_date=date(2026, 3, 8),
+    )
+    assert ex_gap_ok is False
+    ex_gap_bad, _, _ = evaluate_day_trip_return_window(
+        cutoff_minute=180,  # 03:00-04:00 = 07:00Z
+        leg_timezone="America/New_York",
+        start_utc=datetime(2026, 3, 8, 6, 45, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 3, 8, 7, 15, 0, tzinfo=UTC),
+        local_time_obj=None,
+        duration_minutes=30,
+        reference_date=date(2026, 3, 8),
+    )
+    assert ex_gap_bad is True
+
+    # Midnight rollover on dated day still caught!
+    ex_mid, _, _ = evaluate_day_trip_return_window(
+        cutoff_minute=23 * 60 + 55,
+        leg_timezone="Asia/Tokyo",
+        start_utc=datetime(2026, 12, 22, 15, 30, 0, tzinfo=UTC),  # 2026-12-23 00:30 JST
+        end_utc=datetime(2026, 12, 22, 16, 0, 0, tzinfo=UTC),  # 2026-12-23 01:00 JST
+        local_time_obj=None,
+        duration_minutes=30,
+        reference_date=date(2026, 12, 22),
+    )
+    assert ex_mid is True
+
+    # Full HTTP API regression: America/New_York DayTrip (2026-11-01, return 02:00)
+    now = datetime(2026, 12, 14, 16, 0, 0, tzinfo=UTC)
+    clock = FixedClock(now)
+    accounts_store = _InMemoryAccountsStore()
+    sync_store = _InMemorySyncStore(accounts_store)
+    uow_factory = _InMemorySyncUoWFactory(sync_store)
+    authorizer = R1PolicyAuthorizer()
+    signer = PreviewTokenSigner.generate()
+    protector = AesGcmBookingRefProtector.from_encoded_key(TEST_KEY_HEX)
+    accounts_service = AccountsService(
+        uow_factory=_InMemoryAccountsUoWFactory(accounts_store),
+        authorizer=authorizer,
+        clock=clock,
+    )
+    trips_service = TripsService(uow_factory=uow_factory, authorizer=authorizer)
+    sync_service = SyncService(
+        uow_factory=uow_factory,
+        idempotency_coordinator=_InMemoryIdempotencyCoordinator(sync_store, uow_factory),
+        authorizer=authorizer,
+        clock=clock,
+        preview_token_signer=signer,
+        booking_ref_protector=protector,
+    )
+    exploration_service = ExplorationService(
+        uow_factory=uow_factory, authorizer=authorizer, clock=clock, preview_token_signer=signer
+    )
+    itinerary_service = ItineraryService(
+        uow_factory=uow_factory, authorizer=authorizer, clock=clock, preview_token_signer=signer
+    )
+    execution_service = ExecutionService(
+        uow_factory=uow_factory, authorizer=authorizer, clock=clock
+    )
+    finance_service = FinanceService(uow_factory=uow_factory, authorizer=authorizer)
+
+    with _running_ec_jwks() as (jwks_server, ec_priv):
+        settings = load_app_settings(
+            env_file=None,
+            auth_enabled=True,
+            auth_issuer=jwks_server.issuer,
+            auth_jwks_url=jwks_server.jwks_url,
+            auth_audience=("authenticated",),
+            auth_algorithms=(AuthAlgorithm.ES256,),
+            database_enabled=False,
+        )
+        app = create_app(
+            settings=settings,
+            clock=clock,
+            authorizer=authorizer,
+            accounts_service=accounts_service,
+            trips_service=trips_service,
+            sync_service=sync_service,
+            exploration_service=exploration_service,
+            itinerary_service=itinerary_service,
+            execution_service=execution_service,
+            finance_service=finance_service,
+            preview_token_signer=signer,
+            booking_ref_protector=protector,
+        )
+        token = _mint_jwt(
+            ec_priv,
+            issuer=jwks_server.issuer,
+            subject="sub-b2-f6-dst",
+            session_id="sess-b2-f6-dst",
+            iat=now,
+            exp=now + timedelta(hours=1),
+            role="authenticated",
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            boot = await client.post(
+                "/api/v1/account/bootstrap",
+                json={"device_id": "dev-b2-f6", "preferred_currency": "USD"},
+                headers=headers,
+            )
+            assert boot.status_code == 201
+            account_id = UUID(boot.json()["account_id"])
+
+            trip, plan, _budget, _place1, _wl1 = _seed_planning_trip(
+                sync_store, account_id=account_id, now=now
+            )
+            ny_trip = dc_replace(
+                trip,
+                start_timezone="America/New_York",
+                end_timezone="America/New_York",
+                start_at_utc=datetime(2026, 11, 1, 4, 0, 0, tzinfo=UTC),
+                end_at_utc=datetime(2026, 11, 5, 4, 0, 0, tzinfo=UTC),
+            )
+            sync_store.trips[trip.id] = ny_trip
+            leg_ny = StoredTripLeg(
+                id=plan.legs[0].id,
+                plan_id=plan.id,
+                leg_key="leg-ny",
+                position=0,
+                city_code="NYC",
+                country_code="US",
+                timezone="America/New_York",
+                start_day=1,
+                end_day=3,
+                nights=2,
+                started=False,
+                estimated_minor=20000,
+                source_stop_key=None,
+            )
+            dt_hudson = StoredDayTripDestination(
+                id=uuid4(),
+                plan_id=plan.id,
+                day_trip_key="dt-hudson",
+                base_leg_key="leg-ny",
+                city_code="HUD",
+                country_code="US",
+                scheduled_day=1,
+                return_minute_of_day=120,  # 02:00 America/New_York -> 07:00:00Z on 2026-11-01
+                place_ids=(),
+                estimated_minor=2000,
+                notes="",
+            )
+            sync_store.r1_1.plans[plan.id] = dc_replace(
+                plan,
+                legs=(leg_ny,),
+                inter_leg_transits=(),
+                day_trips=(dt_hudson,),
+            )
+
+            async def _cmd(
+                op_id: str,
+                ctype: str,
+                eid: UUID,
+                payload: dict[str, Any],
+                *,
+                base_version: int | None,
+            ) -> httpx.Response:
+                body: dict[str, Any] = {
+                    "operation_id": op_id,
+                    "device_id": "dev-b2-f6",
+                    "sync_protocol_version": 3,
+                    "command_type": ctype,
+                    "entity_id": str(eid),
+                    "client_created_at": now.isoformat(),
+                    "payload": payload,
+                }
+                if base_version is not None:
+                    body["base_version"] = base_version
+                return await client.post("/api/v1/sync/commands", json=body, headers=headers)
+
+            # 1) Ordinary control: 04:45Z-05:15Z (00:45-04:00 -> 01:15-04:00) -> 201
+            r_ord = await _cmd(
+                "f6-bk-ord",
+                "booking.upsert",
+                uuid4(),
+                {
+                    "trip_id": str(trip.id),
+                    "booking_key": "bk-ny-ord",
+                    "title": "Early Ferry",
+                    "is_hard_booking": True,
+                    "target_kind": "DAY_TRIP",
+                    "target_id": "dt-hudson",
+                    "scheduled_day": 1,
+                    "time_basis": "FIXED_INSTANT",
+                    "start_utc": "2026-11-01T04:45:00Z",
+                    "end_utc": "2026-11-01T05:15:00Z",
+                    "iana_timezone": "America/New_York",
+                },
+                base_version=0,
+            )
+            assert r_ord.status_code == 201, r_ord.text
+
+            # 2) Exact reviewer F6 repro: cross-fold 05:45Z-06:15Z -> 201!
+            bk_fold_id = uuid4()
+            r_fold = await _cmd(
+                "f6-bk-fold",
+                "booking.upsert",
+                bk_fold_id,
+                {
+                    "trip_id": str(trip.id),
+                    "booking_key": "bk-ny-fold",
+                    "title": "Cross-Fold Late Train",
+                    "is_hard_booking": True,
+                    "target_kind": "DAY_TRIP",
+                    "target_id": "dt-hudson",
+                    "scheduled_day": 1,
+                    "time_basis": "FIXED_INSTANT",
+                    "start_utc": "2026-11-01T05:45:00Z",
+                    "end_utc": "2026-11-01T06:15:00Z",
+                    "iana_timezone": "America/New_York",
+                },
+                base_version=0,
+            )
+            assert r_fold.status_code == 201, r_fold.text
+            assert sync_store.r1_1.bookings[bk_fold_id].status == "ACTIVE"
+
+            # 3) Exact cutoff: 06:30Z-07:00Z (01:30-05:00 -> 02:00-05:00) -> 201
+            r_ex = await _cmd(
+                "f6-bk-exact",
+                "booking.upsert",
+                uuid4(),
+                {
+                    "trip_id": str(trip.id),
+                    "booking_key": "bk-ny-exact",
+                    "title": "Exact Return Train",
+                    "is_hard_booking": True,
+                    "target_kind": "DAY_TRIP",
+                    "target_id": "dt-hudson",
+                    "scheduled_day": 1,
+                    "time_basis": "FIXED_INSTANT",
+                    "start_utc": "2026-11-01T06:30:00Z",
+                    "end_utc": "2026-11-01T07:00:00Z",
+                    "iana_timezone": "America/New_York",
+                },
+                base_version=0,
+            )
+            assert r_ex.status_code == 201, r_ex.text
+
+            # 4) Exact-second overflow: 06:30:05Z-07:00:05Z -> 422 DAY_TRIP_RETURN_WINDOW_EXCEEDED
+            r_5s = await _cmd(
+                "f6-bk-5s",
+                "booking.upsert",
+                uuid4(),
+                {
+                    "trip_id": str(trip.id),
+                    "booking_key": "bk-ny-5s",
+                    "title": "Five Seconds Past",
+                    "is_hard_booking": True,
+                    "target_kind": "DAY_TRIP",
+                    "target_id": "dt-hudson",
+                    "scheduled_day": 1,
+                    "time_basis": "FIXED_INSTANT",
+                    "start_utc": "2026-11-01T06:30:05Z",
+                    "end_utc": "2026-11-01T07:00:05Z",
+                    "iana_timezone": "America/New_York",
+                },
+                base_version=0,
+            )
+            assert r_5s.status_code == 422
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_5s.json()["blocking_reasons"]
+
+            # 5) Actual overflow control: 06:45Z-07:15Z (01:45-05:00 -> 02:15-05:00) -> 422
+            r_late = await _cmd(
+                "f6-bk-late",
+                "booking.upsert",
+                uuid4(),
+                {
+                    "trip_id": str(trip.id),
+                    "booking_key": "bk-ny-late",
+                    "title": "Too Late Train",
+                    "is_hard_booking": True,
+                    "target_kind": "DAY_TRIP",
+                    "target_id": "dt-hudson",
+                    "scheduled_day": 1,
+                    "time_basis": "FIXED_INSTANT",
+                    "start_utc": "2026-11-01T06:45:00Z",
+                    "end_utc": "2026-11-01T07:15:00Z",
+                    "iana_timezone": "America/New_York",
+                },
+                base_version=0,
+            )
+            assert r_late.status_code == 422
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_late.json()["blocking_reasons"]
+
+            # 6) Shared Preview + locked-Apply path across the 2026-11-01 fall-back fold!
+            for op_c, bk_k in (("f6-can-fold", "bk-ny-fold"), ("f6-can-ex", "bk-ny-exact")):
+                bk_obj = next(b for b in sync_store.r1_1.bookings.values() if b.booking_key == bk_k)
+                assert (
+                    await _cmd(
+                        op_c,
+                        "booking.cancel",
+                        bk_obj.id,
+                        {"remove_linked_schedule_items": True},
+                        base_version=bk_obj.version,
+                    )
+                ).status_code == 200
+
+            flex_ny_id = uuid4()
+            r_flex = await _cmd(
+                "f6-flex-create",
+                "schedule.item.create",
+                flex_ny_id,
+                {
+                    "trip_id": str(trip.id),
+                    "item_key": "it-ny-flex",
+                    "title": "Hudson Walk",
+                    "leg_key": "leg-ny",
+                    "day_trip_key": "dt-hudson",
+                    "day_index": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-11-01",
+                    "local_time": "00:15:00",
+                    "iana_timezone": "America/New_York",
+                    "duration_minutes": 30,
+                },
+                base_version=0,
+            )
+            assert r_flex.status_code == 201, r_flex.text
+
+            # Shift +90m with LATER -> 01:45-05:00 -> 02:15-05:00 (06:45Z-07:15Z) -> BLOCKED!
+            rip_later = {
+                "anchor_item_id": "it-ny-flex",
+                "delta_minutes": 90,
+                "scope_leg_id": "leg-ny",
+                "scope_day_index": 1,
+                "scope_day_trip_id": "dt-hudson",
+                "dst_resolutions": {
+                    "it-ny-flex": {"ambiguous_policy": "LATER", "nonexistent_policy": "REJECT"}
+                },
+            }
+            rp_later = (
+                await client.post(
+                    f"/api/v1/trips/{trip.id}/schedule/ripple-shift/preview",
+                    json={"request": rip_later},
+                    headers=headers,
+                )
+            ).json()
+            assert rp_later["can_apply"] is False
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in rp_later["blocking_reason_codes"]
+            rev_pre_later = sync_store.r1_1.plans[plan.id].plan_revision
+            r_app_later = await _cmd(
+                "f6-rip-later",
+                "schedule.ripple_shift.apply",
+                plan.id,
+                {
+                    "preview_input_hash": rp_later["preview_input_hash"],
+                    "preview_token": rp_later["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": rip_later,
+                },
+                base_version=rev_pre_later,
+            )
+            assert r_app_later.status_code == 422
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_app_later.json()["blocking_reasons"]
+            assert sync_store.r1_1.plans[plan.id].plan_revision == rev_pre_later
+
+            # Shift +90m with EARLIER -> 01:45-04:00 -> 01:15-05:00 (05:45Z-06:15Z) -> VALID!
+            rip_earlier = {
+                **rip_later,
+                "dst_resolutions": {
+                    "it-ny-flex": {"ambiguous_policy": "EARLIER", "nonexistent_policy": "REJECT"}
+                },
+            }
+            rp_earlier = (
+                await client.post(
+                    f"/api/v1/trips/{trip.id}/schedule/ripple-shift/preview",
+                    json={"request": rip_earlier},
+                    headers=headers,
+                )
+            ).json()
+            assert rp_earlier["can_apply"] is True
+            r_app_earlier = await _cmd(
+                "f6-rip-earlier",
+                "schedule.ripple_shift.apply",
+                plan.id,
+                {
+                    "preview_input_hash": rp_earlier["preview_input_hash"],
+                    "preview_token": rp_earlier["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": rip_earlier,
+                },
+                base_version=rev_pre_later,
+            )
+            assert r_app_earlier.status_code == 200, r_app_earlier.text
+            saved_ny = sync_store.r1_1.schedule_items[flex_ny_id]
+            assert saved_ny.start_utc == datetime(2026, 11, 1, 5, 45, 0, tzinfo=UTC)
+            assert saved_ny.end_utc == datetime(2026, 11, 1, 6, 15, 0, tzinfo=UTC)
+            assert saved_ny.fold == 0

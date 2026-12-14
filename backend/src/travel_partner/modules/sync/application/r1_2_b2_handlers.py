@@ -77,8 +77,8 @@ from travel_partner.modules.itinerary.application.execution_adapter import (
     apply_b1_context_to_stored_items,
     apply_day_trip_return_window_to_preview,
     build_authoritative_execution_context,
-    compute_local_window_seconds,
     day_trip_return_cutoff_minute,
+    evaluate_day_trip_return_window,
     find_day_trip_return_window_violations,
     map_execution_domain_error,
     parse_disruption_recovery_request,
@@ -448,7 +448,6 @@ def _validate_day_trip_return_window(
     cutoff_minute = day_trip_return_cutoff_minute(plan=plan, day_trip=day_trip)
     if day_trip is None or cutoff_minute is None:
         return
-    cutoff_sec = cutoff_minute * 60
 
     start_utc: datetime | None = None
     end_utc: datetime | None = None
@@ -494,7 +493,8 @@ def _validate_day_trip_return_window(
         )
         else None
     )
-    start_sec, end_sec = compute_local_window_seconds(
+    exceeded, _, _ = evaluate_day_trip_return_window(
+        cutoff_minute=cutoff_minute,
         leg_timezone=leg_timezone,
         start_utc=start_utc,
         end_utc=end_utc,
@@ -506,7 +506,7 @@ def _validate_day_trip_return_window(
         tz_provider=tz_provider,
     )
 
-    if start_sec > cutoff_sec or end_sec > cutoff_sec:
+    if exceeded:
         reasons = (
             [error_code, "DAY_TRIP_RETURN_WINDOW_EXCEEDED"]
             if error_code != "DAY_TRIP_RETURN_WINDOW_EXCEEDED"
