@@ -44,6 +44,13 @@ class FxRateSnapshotModel(Base):
     __tablename__ = "fx_rate_snapshots"
     __table_args__ = (
         UniqueConstraint("trip_id", "snapshot_key", name="uq_fx_rate_snapshots_trip_key"),
+        UniqueConstraint(
+            "id",
+            "trip_id",
+            "scope_id",
+            "owner_account_id",
+            name="uq_fx_rate_snapshots_id_trip_owner",
+        ),
         ForeignKeyConstraint(
             ["trip_id", "scope_id", "owner_account_id"],
             ["trips.id", "trips.scope_id", "trips.owner_account_id"],
@@ -101,6 +108,13 @@ class TripBudgetStateModel(Base):
     __tablename__ = "trip_budget_states"
     __table_args__ = (
         UniqueConstraint("trip_id", name="uq_trip_budget_states_trip_id"),
+        UniqueConstraint(
+            "id",
+            "trip_id",
+            "scope_id",
+            "owner_account_id",
+            name="uq_trip_budget_states_id_trip_owner",
+        ),
         ForeignKeyConstraint(
             ["trip_id", "scope_id", "owner_account_id"],
             ["trips.id", "trips.scope_id", "trips.owner_account_id"],
@@ -335,6 +349,117 @@ class BudgetEstimateItemModel(Base):
         nullable=False,
         server_default=sa.text("''"),
     )
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.text("now()"),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.text("now()"),
+    )
+
+
+class BudgetBookingCommitmentModel(Base):
+    """Persisted CurrentForecast booking commitment replacing linked estimates (AC-07.7)."""
+
+    __tablename__ = "budget_booking_commitments"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["budget_state_id", "trip_id", "scope_id", "owner_account_id"],
+            [
+                "trip_budget_states.id",
+                "trip_budget_states.trip_id",
+                "trip_budget_states.scope_id",
+                "trip_budget_states.owner_account_id",
+            ],
+            name="fk_budget_booking_commitments_budget_trip_owner",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["booking_id", "trip_id", "scope_id", "owner_account_id"],
+            [
+                "bookings.id",
+                "bookings.trip_id",
+                "bookings.scope_id",
+                "bookings.owner_account_id",
+            ],
+            name="fk_budget_booking_commitments_booking_trip_owner",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["fx_snapshot_id", "trip_id", "scope_id", "owner_account_id"],
+            [
+                "fx_rate_snapshots.id",
+                "fx_rate_snapshots.trip_id",
+                "fx_rate_snapshots.scope_id",
+                "fx_rate_snapshots.owner_account_id",
+            ],
+            name="fk_budget_booking_commitments_fx_trip_owner",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["trip_id", "scope_id", "owner_account_id"],
+            ["trips.id", "trips.scope_id", "trips.owner_account_id"],
+            name="fk_budget_booking_commitments_trip_owner",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("btrim(booking_key) <> ''", name="booking_key_non_blank"),
+        CheckConstraint("status IN ('CONFIRMED', 'CANCELLED')", name="status_valid"),
+        CheckConstraint("source_amount_minor >= 0", name="source_amount_non_negative"),
+        CheckConstraint("source_currency ~ '^[A-Z]{3}$'", name="source_currency_upper"),
+        CheckConstraint("converted_trip_minor >= 0", name="converted_amount_non_negative"),
+        CheckConstraint("trip_currency ~ '^[A-Z]{3}$'", name="trip_currency_upper"),
+        CheckConstraint(
+            "linked_estimate_key IS NULL OR btrim(linked_estimate_key) <> ''",
+            name="linked_estimate_key_non_blank",
+        ),
+        CheckConstraint(
+            "leg_key IS NULL OR btrim(leg_key) <> ''",
+            name="leg_key_non_blank",
+        ),
+        CheckConstraint(
+            "country_code IS NULL OR country_code ~ '^[A-Z]{2}$'",
+            name="country_code_upper",
+        ),
+        Index(
+            "uq_budget_booking_commitments_active_booking",
+            "budget_state_id",
+            "booking_id",
+            unique=True,
+            postgresql_where=sa.text("deleted_at IS NULL"),
+        ),
+        Index("ix_budget_booking_commitments_budget", "budget_state_id"),
+        Index("ix_budget_booking_commitments_trip", "trip_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    budget_state_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    booking_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    trip_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    scope_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    owner_account_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    booking_key: Mapped[str] = mapped_column(String(96), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        server_default=sa.text("'CONFIRMED'"),
+    )
+    source_amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    source_currency: Mapped[str] = mapped_column(CHAR(3), nullable=False)
+    converted_trip_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    trip_currency: Mapped[str] = mapped_column(CHAR(3), nullable=False)
+    currency_registry_version: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default=sa.text("'iso4217-subset/v1'"),
+    )
+    fx_snapshot_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    linked_estimate_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    leg_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    country_code: Mapped[str | None] = mapped_column(CHAR(2), nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

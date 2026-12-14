@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from travel_partner.modules.exploration.domain.entities import (
     BookingStatus,
@@ -41,6 +41,18 @@ NeedsReviewResolutionStatus = Literal["OPEN", "RESOLVED"]
 MaterializedTimeBasis = Literal["FIXED_INSTANT", "FIXED_LOCAL", "CALENDAR_DATE_ONLY"]
 MaterializedAmbiguousPolicy = Literal["REJECT", "EARLIER", "LATER"]
 MaterializedNonexistentPolicy = Literal["REJECT", "NEXT_VALID", "SHIFT_FORWARD"]
+
+EXECUTION_BACKFILL_UUID_NAMESPACE = UUID("6b8b4567-327b-5c9e-a731-1f8e2c9a4b01")
+
+
+def deterministic_booking_uuid(plan_id: UUID, booking_key: str) -> UUID:
+    """Deterministic UUIDv5 for a normalized booking derived from `(plan_id, booking_key)`."""
+    return uuid5(EXECUTION_BACKFILL_UUID_NAMESPACE, f"booking:{plan_id}:{booking_key}")
+
+
+def deterministic_schedule_item_uuid(plan_id: UUID, item_key: str) -> UUID:
+    """Deterministic UUIDv5 for a normalized schedule item derived from `(plan_id, item_key)`."""
+    return uuid5(EXECUTION_BACKFILL_UUID_NAMESPACE, f"schedule_item:{plan_id}:{item_key}")
 
 
 @dataclass(frozen=True, slots=True)

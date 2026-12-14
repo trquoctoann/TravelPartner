@@ -19,6 +19,7 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.types import NullType
 
 import travel_partner.modules.accounts.infrastructure.models
+import travel_partner.modules.execution.infrastructure.models
 import travel_partner.modules.exploration.infrastructure.models
 import travel_partner.modules.finance.infrastructure.models
 import travel_partner.modules.itinerary.infrastructure.models
@@ -135,6 +136,11 @@ async def test_alembic_migration_from_clean_state_and_readonly_version_table(
         "trip_wishlist_items",
         "map_provider_cache",
         "job_schedules",
+        "bookings",
+        "schedule_items",
+        "trip_lodgings",
+        "checklist_items",
+        "budget_booking_commitments",
     ):
         assert f"CREATE TABLE {r1_1_table}" in offline_up.stdout
 

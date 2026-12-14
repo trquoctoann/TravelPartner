@@ -542,8 +542,8 @@ async def test_b0_db02_db03_migration_0008_populated_reversibility_and_fail_clos
                     is False
                 )
 
-        # Final upgrade to 20261209_0008 and inspect catalog, constraints, indexes, and zero drift.
-        final_up = run_alembic_cli(migrator_db_url, "upgrade", "head")
+        # Upgrade to 20261209_0008 and inspect catalog, constraints, indexes, and fail-closed abort.
+        final_up = run_alembic_cli(migrator_db_url, "upgrade", "20261209_0008")
         assert final_up.returncode == 0, final_up.stderr
 
         # Catalog proof: exactly 5 worker_* functions, all tp_migrator-owned SECURITY DEFINER.
@@ -712,7 +712,10 @@ async def test_b0_db02_db03_migration_0008_populated_reversibility_and_fail_clos
             )
             assert await conn.scalar(text("SELECT to_regclass('public.job_schedules')")) is not None
 
-        # Zero Alembic autogenerate / ORM / schema_manifest drift at head.
+        # Upgrade to current head (20261214_0009) and verify zero autogenerate / manifest drift.
+        head_up = run_alembic_cli(migrator_db_url, "upgrade", "head")
+        assert head_up.returncode == 0, head_up.stderr
+
         chk = run_alembic_cli(migrator_db_url, "check")
         assert chk.returncode == 0, f"Unexpected Alembic drift: {chk.stdout}\n{chk.stderr}"
 
@@ -720,9 +723,9 @@ async def test_b0_db02_db03_migration_0008_populated_reversibility_and_fail_clos
         heads = ScriptDirectory.from_config(
             AlembicConfig(str(BACKEND_ROOT / "alembic.ini"))
         ).get_heads()
-        assert heads == ["20261209_0008"]
-        assert "20261209_0008" in manifest.compatible_revisions
-        assert manifest.minimum_revision == "20261209_0008"
+        assert heads == ["20261214_0009"]
+        assert "20261214_0009" in manifest.compatible_revisions
+        assert manifest.minimum_revision == "20261214_0009"
 
         sync_engine = create_engine(migrator_db_url, echo=False)
         try:

@@ -15,8 +15,10 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    SmallInteger,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
     text,
 )
@@ -33,6 +35,7 @@ class PlaceModel(Base):
 
     __tablename__ = "places"
     __table_args__ = (
+        UniqueConstraint("id", "owner_account_id", name="uq_places_id_owner"),
         CheckConstraint("btrim(display_name) <> ''", name="display_name_non_blank"),
         CheckConstraint("btrim(normalized_name) <> ''", name="normalized_name_non_blank"),
         CheckConstraint("btrim(city) <> ''", name="city_non_blank"),
@@ -61,6 +64,14 @@ class PlaceModel(Base):
             name="source_type_allowed",
         ),
         CheckConstraint("version >= 1", name="version_positive"),
+        CheckConstraint(
+            "advance_booking_lead_days IS NULL OR advance_booking_lead_days BETWEEN 0 AND 365",
+            name="advance_booking_lead_days_range",
+        ),
+        CheckConstraint(
+            "suggested_duration_minutes IS NULL OR suggested_duration_minutes BETWEEN 5 AND 1440",
+            name="suggested_duration_range",
+        ),
         Index("ix_places_owner", "owner_account_id"),
         Index(
             "ix_places_owner_city",
@@ -117,6 +128,17 @@ class PlaceModel(Base):
         server_default=text("false"),
     )
     opening_hours_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(astext_type=Text()),
+        nullable=True,
+    )
+    requires_advance_booking: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("false"),
+    )
+    advance_booking_lead_days: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    suggested_duration_minutes: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    peak_hours_json: Mapped[dict[str, Any] | None] = mapped_column(
         JSONB(astext_type=Text()),
         nullable=True,
     )

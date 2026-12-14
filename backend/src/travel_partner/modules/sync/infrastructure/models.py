@@ -75,7 +75,8 @@ class SyncChangeModel(Base):
     __table_args__ = (
         CheckConstraint(
             "entity_type IN ('trip', 'candidate_route', 'trip_plan', "
-            "'trip_budget', 'place', 'wishlist_item')",
+            "'trip_budget', 'place', 'wishlist_item', "
+            "'booking', 'schedule_item', 'trip_lodging', 'checklist_item')",
             name="entity_type",
         ),
         CheckConstraint("change_type IN ('UPSERT', 'TOMBSTONE')", name="type"),
