@@ -713,7 +713,7 @@ class ItineraryService:
             preview, proposed_ctx = preview_ripple_shift_with_context(
                 ctx, domain_req, tz_provider=self._tz_provider
             )
-            dt_violations = find_day_trip_return_window_violations(
+            dt_violations, dt_unresolved = find_day_trip_return_window_violations(
                 trip=trip,
                 plan=plan,
                 existing_items=items,
@@ -721,7 +721,7 @@ class ItineraryService:
                 proposed_context=proposed_ctx,
                 tz_provider=self._tz_provider,
             )
-            preview = apply_day_trip_return_window_to_preview(preview, dt_violations)
+            preview = apply_day_trip_return_window_to_preview(preview, dt_violations, dt_unresolved)
         except ExecutionDomainError as exc:
             raise map_execution_domain_error(exc, field="body.request") from exc
 
@@ -813,7 +813,7 @@ class ItineraryService:
             preview, proposed_ctx = preview_disruption_recovery_with_context(
                 ctx, domain_req, tz_provider=self._tz_provider
             )
-            dt_violations = find_day_trip_return_window_violations(
+            dt_violations, dt_unresolved = find_day_trip_return_window_violations(
                 trip=trip,
                 plan=plan,
                 existing_items=items,
@@ -821,7 +821,7 @@ class ItineraryService:
                 proposed_context=proposed_ctx,
                 tz_provider=self._tz_provider,
             )
-            preview = apply_day_trip_return_window_to_preview(preview, dt_violations)
+            preview = apply_day_trip_return_window_to_preview(preview, dt_violations, dt_unresolved)
         except ExecutionDomainError as exc:
             raise map_execution_domain_error(exc, field="body.request") from exc
 
@@ -902,7 +902,7 @@ class ItineraryService:
             preview, proposed_ctx = preview_transport_switch_with_context(
                 ctx, domain_req, tz_provider=self._tz_provider
             )
-            dt_violations = find_day_trip_return_window_violations(
+            dt_violations, dt_unresolved = find_day_trip_return_window_violations(
                 trip=trip,
                 plan=plan,
                 existing_items=items,
@@ -910,7 +910,7 @@ class ItineraryService:
                 proposed_context=proposed_ctx,
                 tz_provider=self._tz_provider,
             )
-            preview = apply_day_trip_return_window_to_preview(preview, dt_violations)
+            preview = apply_day_trip_return_window_to_preview(preview, dt_violations, dt_unresolved)
         except ExecutionDomainError as exc:
             raise map_execution_domain_error(exc, field="body.request") from exc
 

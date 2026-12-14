@@ -26,6 +26,7 @@ from travel_partner.modules.finance.domain.money import (
     get_currency_spec,
 )
 from travel_partner.modules.itinerary.domain.execution_conflicts import (
+    ExecutionDiagnostic,
     ScheduleConflictFinding,
     make_conflict_finding,
     resolve_execution_item,
@@ -83,6 +84,7 @@ from travel_partner.modules.itinerary.domain.execution_types import (
 from travel_partner.modules.itinerary.domain.records import (
     StoredBooking,
     StoredDayTripDestination,
+    StoredMaterializedEvent,
     StoredScheduleItem,
     StoredTripPlan,
     _format_coord_canonical,
@@ -1162,6 +1164,68 @@ class DayTripReturnWindowViolation:
     cutoff_hhmm: str
     start_sec: int
     end_sec: int
+    cutoff_source_id: str = ""
+    cutoff_utc: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DayTripCutoffUnresolved:
+    """Fail-closed record when a Day-Trip/outgoing-transit cutoff requires a DST decision."""
+
+    item_key: str
+    day_trip_key: str
+    source_item_id: str
+    dst_status: Literal["AMBIGUOUS_LOCAL_TIME", "NONEXISTENT_LOCAL_TIME"]
+    cutoff_minute: int
+    cutoff_hhmm: str
+    leg_timezone: str
+    reference_date: date
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedDayTripCutoff:
+    """Authoritative resolved UTC cutoff for a Day-Trip or same-day outgoing transit."""
+
+    source_item_id: str
+    cutoff_minute: int
+    cutoff_hhmm: str
+    cutoff_utc: datetime
+    leg_timezone: str
+
+
+def _collect_day_trip_cutoff_specs(
+    *,
+    plan: StoredTripPlan,
+    day_trip: StoredDayTripDestination | None,
+) -> tuple[tuple[str, Literal["FIXED_LOCAL", "FIXED_INSTANT"], int, int], ...]:
+    """Return `(source_item_id, expected_basis, day_index, cutoff_minute)` cutoff sources."""
+    if day_trip is None or day_trip.scheduled_day is None:
+        return ()
+    specs: list[tuple[str, Literal["FIXED_LOCAL", "FIXED_INSTANT"], int, int]] = []
+    if day_trip.return_minute_of_day is not None:
+        specs.append(
+            (
+                f"day_trip:{day_trip.day_trip_key}",
+                "FIXED_LOCAL",
+                day_trip.scheduled_day,
+                day_trip.return_minute_of_day,
+            )
+        )
+    for tr in sorted(plan.inter_leg_transits, key=lambda t: t.transit_key):
+        if (
+            tr.from_leg_key == day_trip.base_leg_key
+            and tr.departure_day == day_trip.scheduled_day
+            and tr.departure_minute_of_day is not None
+        ):
+            specs.append(
+                (
+                    f"transit:{tr.transit_key}",
+                    "FIXED_INSTANT",
+                    tr.departure_day,
+                    tr.departure_minute_of_day,
+                )
+            )
+    return tuple(specs)
 
 
 def day_trip_return_cutoff_minute(
@@ -1170,19 +1234,8 @@ def day_trip_return_cutoff_minute(
     day_trip: StoredDayTripDestination | None,
 ) -> int | None:
     """Return the strictest minute-of-day cutoff for a scheduled Day-Trip (`AC-04.17`)."""
-    if day_trip is None or day_trip.scheduled_day is None:
-        return None
-    cutoffs: list[int] = []
-    if day_trip.return_minute_of_day is not None:
-        cutoffs.append(day_trip.return_minute_of_day)
-    for tr in plan.inter_leg_transits:
-        if (
-            tr.from_leg_key == day_trip.base_leg_key
-            and tr.departure_day == day_trip.scheduled_day
-            and tr.departure_minute_of_day is not None
-        ):
-            cutoffs.append(tr.departure_minute_of_day)
-    return min(cutoffs) if cutoffs else None
+    specs = _collect_day_trip_cutoff_specs(plan=plan, day_trip=day_trip)
+    return min(spec[3] for spec in specs) if specs else None
 
 
 def compute_local_window_seconds(
@@ -1220,36 +1273,203 @@ def compute_local_window_seconds(
     return start_min_fallback * 60, end_min_fallback * 60
 
 
-def resolve_day_trip_cutoff_utc(
+def _resolve_single_cutoff_source_utc(
     *,
+    source_item_id: str,
+    expected_basis: Literal["FIXED_LOCAL", "FIXED_INSTANT"],
+    expected_day_index: int,
     reference_date: date,
     cutoff_minute: int,
     leg_timezone: str,
-    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
-) -> datetime:
-    """Resolve a Day-Trip's local return cutoff minute on `reference_date` to UTC."""
+    persisted_event: StoredMaterializedEvent | None,
+    tz_provider: TzProvider,
+) -> tuple[datetime | None, Literal["AMBIGUOUS_LOCAL_TIME", "NONEXISTENT_LOCAL_TIME"] | None]:
+    """Resolve one cutoff source using confirmed persisted provenance or fail closed on DST.
+
+    Never silently guesses `LATER`, `EARLIER`, `NEXT_VALID`, or `SHIFT_FORWARD` when a local
+    cutoff falls inside a DST fold or gap without a validated, non-stale persisted resolution.
+    """
     hh, mm = divmod(cutoff_minute, 60)
-    probe = probe_local_time(
-        reference_date,
-        time(hh, mm, 0),
-        leg_timezone,
-        tz_provider=tz_provider,
+    raw_time = time(hh, mm, 0)
+    probe = probe_local_time(reference_date, raw_time, leg_timezone, tz_provider=tz_provider)
+
+    ev = persisted_event
+    ev_common_ok = (
+        ev is not None
+        and ev.time_basis == expected_basis
+        and ev.day_index in (None, expected_day_index)
+        and ev.iana_timezone == leg_timezone
+        and ev.utc_instant is not None
+        and ev.offset_at_confirmation_seconds is not None
     )
+
     if probe.status == "UNAMBIGUOUS":
-        return probe.candidates[0].utc_instant
+        cand = probe.candidates[0]
+        if (
+            expected_basis == "FIXED_INSTANT"
+            and ev_common_ok
+            and ev is not None
+            and ev.utc_instant is not None
+            and ev.local_date == reference_date.isoformat()
+            and ev.local_time == raw_time.isoformat()
+        ):
+            if ev.tzdb_version == tz_provider.tzdb_version:
+                if (
+                    ev.utc_instant == format_utc_iso(cand.utc_instant)
+                    and ev.offset_at_confirmation_seconds == cand.offset_seconds
+                ):
+                    return cand.utc_instant, None
+            else:
+                try:
+                    return parse_utc_instant_strict(ev.utc_instant, "utc_instant")[0], None
+                except ExecutionDomainError:
+                    pass
+        return cand.utc_instant, None
+
     if probe.status == "AMBIGUOUS_LOCAL_TIME":
-        return probe.candidates[-1].utc_instant
-    if probe.next_valid_after_gap is not None:
-        return probe.next_valid_after_gap.utc_instant
-    raise RuntimeError(
-        f"Unexpected empty probe for Day-Trip cutoff {reference_date} {hh:02d}:{mm:02d} "
-        f"in {leg_timezone}."
-    )
+        if (
+            ev_common_ok
+            and ev is not None
+            and ev.utc_instant is not None
+            and ev.local_date == reference_date.isoformat()
+            and ev.local_time == raw_time.isoformat()
+            and len(probe.candidates) == 2
+        ):
+            earlier, later = probe.candidates[0], probe.candidates[1]
+            if ev.tzdb_version == tz_provider.tzdb_version:
+                if (
+                    ev.disambiguation in (None, "EARLIER")
+                    and ev.fold in (None, earlier.fold)
+                    and ev.offset_at_confirmation_seconds == earlier.offset_seconds
+                    and ev.utc_instant == format_utc_iso(earlier.utc_instant)
+                ):
+                    return earlier.utc_instant, None
+                if (
+                    ev.disambiguation in (None, "LATER")
+                    and ev.fold in (None, later.fold)
+                    and ev.offset_at_confirmation_seconds == later.offset_seconds
+                    and ev.utc_instant == format_utc_iso(later.utc_instant)
+                ):
+                    return later.utc_instant, None
+            elif expected_basis == "FIXED_INSTANT":
+                try:
+                    return parse_utc_instant_strict(ev.utc_instant, "utc_instant")[0], None
+                except ExecutionDomainError:
+                    pass
+        return None, "AMBIGUOUS_LOCAL_TIME"
+
+    # NONEXISTENT_LOCAL_TIME (spring-forward gap)
+    if ev_common_ok and ev is not None and ev.utc_instant is not None:
+        if ev.nonexistent_policy in ("NEXT_VALID", "SHIFT_FORWARD"):
+            gap_cand = (
+                probe.next_valid_after_gap
+                if ev.nonexistent_policy == "NEXT_VALID"
+                else probe.shifted_after_gap
+            )
+            if gap_cand is not None:
+                if ev.tzdb_version == tz_provider.tzdb_version:
+                    if (
+                        ev.local_date == gap_cand.local_date.isoformat()
+                        and ev.local_time == gap_cand.local_time.isoformat()
+                        and ev.offset_at_confirmation_seconds == gap_cand.offset_seconds
+                        and ev.fold in (None, gap_cand.fold)
+                        and ev.utc_instant == format_utc_iso(gap_cand.utc_instant)
+                    ):
+                        return gap_cand.utc_instant, None
+                elif expected_basis == "FIXED_INSTANT" and ev.local_date == (
+                    gap_cand.local_date.isoformat()
+                ):
+                    try:
+                        return parse_utc_instant_strict(ev.utc_instant, "utc_instant")[0], None
+                    except ExecutionDomainError:
+                        pass
+        elif (
+            expected_basis == "FIXED_INSTANT"
+            and ev.tzdb_version != tz_provider.tzdb_version
+            and ev.local_date == reference_date.isoformat()
+            and ev.local_time == raw_time.isoformat()
+        ):
+            try:
+                return parse_utc_instant_strict(ev.utc_instant, "utc_instant")[0], None
+            except ExecutionDomainError:
+                pass
+    return None, "NONEXISTENT_LOCAL_TIME"
+
+
+def resolve_day_trip_cutoffs_utc(
+    *,
+    plan: StoredTripPlan,
+    day_trip: StoredDayTripDestination | None,
+    reference_date: date,
+    leg_timezone: str,
+    item_key: str = "",
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+) -> tuple[ResolvedDayTripCutoff | None, tuple[DayTripCutoffUnresolved, ...]]:
+    """Resolve all applicable Day-Trip/outgoing-transit cutoffs to the strictest UTC instant.
+
+    Honors validated persisted `plan.materialized_events` resolutions (`EARLIER`/`LATER`,
+    `NEXT_VALID`/`SHIFT_FORWARD`, `FIXED_LOCAL` vs `FIXED_INSTANT` authority) and fails closed
+    whenever any applicable cutoff is ambiguous or nonexistent without a valid confirmed choice.
+    """
+    specs = _collect_day_trip_cutoff_specs(plan=plan, day_trip=day_trip)
+    if not specs or day_trip is None:
+        return None, ()
+
+    mat_by_id = {ev.item_id: ev for ev in plan.materialized_events}
+    resolved_list: list[ResolvedDayTripCutoff] = []
+    unresolved_list: list[DayTripCutoffUnresolved] = []
+
+    for src_id, exp_basis, exp_day, cut_min in specs:
+        hh, mm = divmod(cut_min, 60)
+        hhmm = f"{hh:02d}:{mm:02d}"
+        cut_utc, dst_err = _resolve_single_cutoff_source_utc(
+            source_item_id=src_id,
+            expected_basis=exp_basis,
+            expected_day_index=exp_day,
+            reference_date=reference_date,
+            cutoff_minute=cut_min,
+            leg_timezone=leg_timezone,
+            persisted_event=mat_by_id.get(src_id),
+            tz_provider=tz_provider,
+        )
+        if dst_err is not None or cut_utc is None:
+            unresolved_list.append(
+                DayTripCutoffUnresolved(
+                    item_key=item_key,
+                    day_trip_key=day_trip.day_trip_key,
+                    source_item_id=src_id,
+                    dst_status=dst_err or "AMBIGUOUS_LOCAL_TIME",
+                    cutoff_minute=cut_min,
+                    cutoff_hhmm=hhmm,
+                    leg_timezone=leg_timezone,
+                    reference_date=reference_date,
+                )
+            )
+        else:
+            resolved_list.append(
+                ResolvedDayTripCutoff(
+                    source_item_id=src_id,
+                    cutoff_minute=cut_min,
+                    cutoff_hhmm=hhmm,
+                    cutoff_utc=cut_utc,
+                    leg_timezone=leg_timezone,
+                )
+            )
+
+    if unresolved_list:
+        return None, tuple(
+            sorted(unresolved_list, key=lambda u: (u.item_key, u.source_item_id, u.dst_status))
+        )
+
+    strictest = min(resolved_list, key=lambda c: (c.cutoff_utc, c.source_item_id))
+    return strictest, ()
 
 
 def evaluate_day_trip_return_window(
     *,
-    cutoff_minute: int,
+    plan: StoredTripPlan | None = None,
+    day_trip: StoredDayTripDestination | None = None,
+    cutoff_minute: int | None = None,
     leg_timezone: str,
     start_utc: datetime | None,
     end_utc: datetime | None,
@@ -1258,15 +1478,16 @@ def evaluate_day_trip_return_window(
     start_min_fallback: int = 0,
     end_min_fallback: int = 0,
     reference_date: date | None = None,
+    item_key: str = "",
     tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
-) -> tuple[bool, int, int]:
-    """Check whether an interval exceeds `cutoff_minute` in `leg_timezone`.
+) -> tuple[bool, tuple[DayTripCutoffUnresolved, ...], int, int, ResolvedDayTripCutoff | None]:
+    """Evaluate whether an interval exceeds its Day-Trip/outgoing-transit return cutoff.
 
-    For dated/instant intervals (`start_utc` and `end_utc` known), resolves the cutoff on
-    `reference_date` in `leg_timezone` via `probe_local_time` and compares exact UTC instants
-    (exact across DST fall-back folds, spring-forward gaps, midnight rollover, and seconds).
+    For dated/instant intervals (`start_utc` and `end_utc` known), resolves all applicable cutoff
+    sources on `reference_date` in `leg_timezone` using confirmed `plan.materialized_events`
+    provenance (failing closed on unresolved DST folds/gaps) and compares exact UTC instants.
     For dateless `RELATIVE_DAY` intervals, compares exact local seconds without fabricating UTC.
-    Returns `(exceeded, local_start_sec, local_end_sec)`.
+    Returns `(exceeded, unresolved_cutoffs, local_start_sec, local_end_sec, strictest_cutoff)`.
     """
     start_sec, end_sec = compute_local_window_seconds(
         leg_timezone=leg_timezone,
@@ -1282,16 +1503,83 @@ def evaluate_day_trip_return_window(
     if start_utc is not None and end_utc is not None:
         tz_info = tz_provider.get_tzinfo(leg_timezone)
         ref = reference_date if reference_date is not None else start_utc.astimezone(tz_info).date()
-        cutoff_utc = resolve_day_trip_cutoff_utc(
+        if plan is not None and day_trip is not None:
+            strictest, unresolved = resolve_day_trip_cutoffs_utc(
+                plan=plan,
+                day_trip=day_trip,
+                reference_date=ref,
+                leg_timezone=leg_timezone,
+                item_key=item_key,
+                tz_provider=tz_provider,
+            )
+            if unresolved:
+                return False, unresolved, start_sec, end_sec, None
+            if strictest is None:
+                return False, (), start_sec, end_sec, None
+            return (
+                (start_utc > strictest.cutoff_utc or end_utc > strictest.cutoff_utc),
+                (),
+                start_sec,
+                end_sec,
+                strictest,
+            )
+        if cutoff_minute is None:
+            return False, (), start_sec, end_sec, None
+        hh, mm = divmod(cutoff_minute, 60)
+        hhmm = f"{hh:02d}:{mm:02d}"
+        cut_utc, dst_err = _resolve_single_cutoff_source_utc(
+            source_item_id="day_trip:cutoff",
+            expected_basis="FIXED_LOCAL",
+            expected_day_index=1,
             reference_date=ref,
             cutoff_minute=cutoff_minute,
             leg_timezone=leg_timezone,
+            persisted_event=None,
             tz_provider=tz_provider,
         )
-        return (start_utc > cutoff_utc or end_utc > cutoff_utc), start_sec, end_sec
+        if dst_err is not None or cut_utc is None:
+            return (
+                False,
+                (
+                    DayTripCutoffUnresolved(
+                        item_key=item_key,
+                        day_trip_key="",
+                        source_item_id="day_trip:cutoff",
+                        dst_status=dst_err or "AMBIGUOUS_LOCAL_TIME",
+                        cutoff_minute=cutoff_minute,
+                        cutoff_hhmm=hhmm,
+                        leg_timezone=leg_timezone,
+                        reference_date=ref,
+                    ),
+                ),
+                start_sec,
+                end_sec,
+                None,
+            )
+        strict_single = ResolvedDayTripCutoff(
+            source_item_id="day_trip:cutoff",
+            cutoff_minute=cutoff_minute,
+            cutoff_hhmm=hhmm,
+            cutoff_utc=cut_utc,
+            leg_timezone=leg_timezone,
+        )
+        return (
+            (start_utc > cut_utc or end_utc > cut_utc),
+            (),
+            start_sec,
+            end_sec,
+            strict_single,
+        )
 
-    cutoff_sec = cutoff_minute * 60
-    return (start_sec > cutoff_sec or end_sec > cutoff_sec), start_sec, end_sec
+    eff_min = (
+        day_trip_return_cutoff_minute(plan=plan, day_trip=day_trip)
+        if (plan is not None and day_trip is not None)
+        else cutoff_minute
+    )
+    if eff_min is None:
+        return False, (), start_sec, end_sec, None
+    cutoff_sec = eff_min * 60
+    return (start_sec > cutoff_sec or end_sec > cutoff_sec), (), start_sec, end_sec, None
 
 
 def find_day_trip_return_window_violations(
@@ -1302,8 +1590,8 @@ def find_day_trip_return_window_violations(
     before_context: ExecutionScheduleContext,
     proposed_context: ExecutionScheduleContext,
     tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
-) -> tuple[DayTripReturnWindowViolation, ...]:
-    """Detect proposed execution items that exceed their Day-Trip return/outgoing cutoff."""
+) -> tuple[tuple[DayTripReturnWindowViolation, ...], tuple[DayTripCutoffUnresolved, ...]]:
+    """Detect proposed execution items violating or hitting an unresolved Day-Trip cutoff."""
     dt_by_key = {dt.day_trip_key: dt for dt in plan.day_trips}
     leg_by_key = {lg.leg_key: lg for lg in plan.legs}
     existing_by_key = {it.item_key: it for it in existing_items if it.deleted_at is None}
@@ -1312,6 +1600,7 @@ def find_day_trip_return_window_violations(
     proposed_bk_by_key = {bk.booking_id: bk for bk in proposed_context.bookings}
 
     violations: list[DayTripReturnWindowViolation] = []
+    unresolved_all: list[DayTripCutoffUnresolved] = []
     for b1 in proposed_context.items:
         if b1.schedule_status == "UNSCHEDULED" or b1.execution_status == "SKIPPED":
             continue
@@ -1351,8 +1640,11 @@ def find_day_trip_return_window_violations(
         )
         ref_date: date | None = None
         if trip.start_at_utc is not None and dt.scheduled_day is not None:
+            start_tz_name = trip.start_timezone or (
+                plan.legs[0].timezone if plan.legs else leg_timezone
+            )
             trip_start_local = trip.start_at_utc.astimezone(
-                tz_provider.get_tzinfo(trip.start_timezone or leg_timezone)
+                tz_provider.get_tzinfo(start_tz_name)
             ).date()
             ref_date = trip_start_local + timedelta(days=dt.scheduled_day - 1)
         elif before_b1 is not None:
@@ -1377,8 +1669,9 @@ def find_day_trip_return_window_violations(
             if 0 <= h <= 23:
                 lt_obj = time(h, m, s)
 
-        exceeded, start_sec, end_sec = evaluate_day_trip_return_window(
-            cutoff_minute=cutoff_minute,
+        exceeded, unresolved, start_sec, end_sec, strictest = evaluate_day_trip_return_window(
+            plan=plan,
+            day_trip=dt,
             leg_timezone=leg_timezone,
             start_utc=resolved.start_utc,
             end_utc=resolved.end_utc,
@@ -1387,29 +1680,44 @@ def find_day_trip_return_window_violations(
             start_min_fallback=existing.start_minute,
             end_min_fallback=existing.end_minute,
             reference_date=ref_date,
+            item_key=b1.item_id,
             tz_provider=tz_provider,
         )
+        if unresolved:
+            unresolved_all.extend(unresolved)
+            continue
         if exceeded:
-            hh, mm = divmod(cutoff_minute, 60)
+            eff_min = strictest.cutoff_minute if strictest is not None else cutoff_minute
+            hh, mm = divmod(eff_min, 60)
             violations.append(
                 DayTripReturnWindowViolation(
                     item_key=b1.item_id,
                     day_trip_key=dt.day_trip_key,
                     leg_timezone=leg_timezone,
-                    cutoff_minute=cutoff_minute,
+                    cutoff_minute=eff_min,
                     cutoff_hhmm=f"{hh:02d}:{mm:02d}",
                     start_sec=start_sec,
                     end_sec=end_sec,
+                    cutoff_source_id=(
+                        strictest.source_item_id
+                        if strictest is not None
+                        else f"day_trip:{dt.day_trip_key}"
+                    ),
+                    cutoff_utc=strictest.cutoff_utc if strictest is not None else None,
                 )
             )
 
-    return tuple(sorted(violations, key=lambda v: (v.item_key, v.day_trip_key)))
+    return (
+        tuple(sorted(violations, key=lambda v: (v.item_key, v.day_trip_key))),
+        tuple(sorted(unresolved_all, key=lambda u: (u.item_key, u.source_item_id, u.dst_status))),
+    )
 
 
 @overload
 def apply_day_trip_return_window_to_preview(
     preview: RippleShiftPreview,
     violations: Sequence[DayTripReturnWindowViolation],
+    unresolved: Sequence[DayTripCutoffUnresolved] = (),
 ) -> RippleShiftPreview: ...
 
 
@@ -1417,6 +1725,7 @@ def apply_day_trip_return_window_to_preview(
 def apply_day_trip_return_window_to_preview(
     preview: DisruptionRecoveryPreview,
     violations: Sequence[DayTripReturnWindowViolation],
+    unresolved: Sequence[DayTripCutoffUnresolved] = (),
 ) -> DisruptionRecoveryPreview: ...
 
 
@@ -1424,6 +1733,7 @@ def apply_day_trip_return_window_to_preview(
 def apply_day_trip_return_window_to_preview(
     preview: TransportSwitchPreview,
     violations: Sequence[DayTripReturnWindowViolation],
+    unresolved: Sequence[DayTripCutoffUnresolved] = (),
 ) -> TransportSwitchPreview: ...
 
 
@@ -1431,15 +1741,17 @@ def apply_day_trip_return_window_to_preview(
 def apply_day_trip_return_window_to_preview(
     preview: RippleShiftPreview | DisruptionRecoveryPreview | TransportSwitchPreview,
     violations: Sequence[DayTripReturnWindowViolation],
+    unresolved: Sequence[DayTripCutoffUnresolved] = (),
 ) -> RippleShiftPreview | DisruptionRecoveryPreview | TransportSwitchPreview: ...
 
 
 def apply_day_trip_return_window_to_preview(
     preview: RippleShiftPreview | DisruptionRecoveryPreview | TransportSwitchPreview,
     violations: Sequence[DayTripReturnWindowViolation],
+    unresolved: Sequence[DayTripCutoffUnresolved] = (),
 ) -> RippleShiftPreview | DisruptionRecoveryPreview | TransportSwitchPreview:
-    """Attach server Day-Trip return-window blocking & RED findings to an execution preview."""
-    if not violations:
+    """Attach server Day-Trip return-window blocking, RED findings, and DST diagnostics."""
+    if not violations and not unresolved:
         return preview
     extra_red: list[ScheduleConflictFinding] = [
         make_conflict_finding(
@@ -1450,6 +1762,8 @@ def apply_day_trip_return_window_to_preview(
             material_inputs={
                 "cutoff_hhmm": v.cutoff_hhmm,
                 "cutoff_minute": v.cutoff_minute,
+                "cutoff_source_id": v.cutoff_source_id,
+                "cutoff_utc": format_utc_iso(v.cutoff_utc) if v.cutoff_utc is not None else None,
                 "day_trip_key": v.day_trip_key,
                 "item_id": v.item_key,
                 "leg_timezone": v.leg_timezone,
@@ -1459,6 +1773,7 @@ def apply_day_trip_return_window_to_preview(
             details={
                 "cutoff_hhmm": v.cutoff_hhmm,
                 "cutoff_minute": v.cutoff_minute,
+                "cutoff_source_id": v.cutoff_source_id,
                 "day_trip_key": v.day_trip_key,
                 "leg_timezone": v.leg_timezone,
             },
@@ -1472,25 +1787,66 @@ def apply_day_trip_return_window_to_preview(
         )
     )
     updated_conflicts = replace(preview.resulting_conflicts, red_errors=merged_red)
-    merged_blocking = tuple(
-        sorted({*preview.blocking_reason_codes, "DAY_TRIP_RETURN_WINDOW_EXCEEDED"})
+
+    extra_blocking: set[str] = set()
+    if violations:
+        extra_blocking.add("DAY_TRIP_RETURN_WINDOW_EXCEEDED")
+    if unresolved:
+        extra_blocking.add("UNRESOLVED_DST_TIME")
+    merged_blocking = tuple(sorted({*preview.blocking_reason_codes, *extra_blocking}))
+
+    extra_diags: list[ExecutionDiagnostic] = [
+        ExecutionDiagnostic(
+            code="UNRESOLVED_DST_TIME",
+            affected_item_ids=(u.item_key,) if u.item_key else (),
+            detail_key=f"day_trip_cutoff_dst:{u.source_item_id}:{u.dst_status}",
+            details=(
+                ("cutoff_hhmm", u.cutoff_hhmm),
+                ("cutoff_source_id", u.source_item_id),
+                ("day_trip_key", u.day_trip_key),
+                ("dst_status", u.dst_status),
+                ("leg_timezone", u.leg_timezone),
+                ("reference_date", u.reference_date.isoformat()),
+            ),
+        )
+        for u in unresolved
+    ]
+    merged_diags = tuple(
+        sorted(
+            [*preview.diagnostics, *extra_diags],
+            key=lambda d: (d.code, d.affected_item_ids, d.detail_key),
+        )
     )
+    merged_unresolved_ids = tuple(
+        sorted({*preview.unresolved_dst_item_ids, *(u.source_item_id for u in unresolved)})
+    )
+
     if isinstance(preview, DisruptionRecoveryPreview):
         merged_impacted = tuple(
-            sorted({*preview.impacted_item_ids, *(v.item_key for v in violations)})
+            sorted(
+                {
+                    *preview.impacted_item_ids,
+                    *(v.item_key for v in violations),
+                    *(u.item_key for u in unresolved if u.item_key),
+                }
+            )
         )
         return replace(
             preview,
             can_apply=False,
             blocking_reason_codes=merged_blocking,
             impacted_item_ids=merged_impacted,
+            unresolved_dst_item_ids=merged_unresolved_ids,
             resulting_conflicts=updated_conflicts,
+            diagnostics=merged_diags,
         )
     return replace(
         preview,
         can_apply=False,
         blocking_reason_codes=merged_blocking,
+        unresolved_dst_item_ids=merged_unresolved_ids,
         resulting_conflicts=updated_conflicts,
+        diagnostics=merged_diags,
     )
 
 

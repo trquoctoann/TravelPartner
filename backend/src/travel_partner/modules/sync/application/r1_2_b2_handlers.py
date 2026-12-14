@@ -481,10 +481,13 @@ def _validate_day_trip_return_window(
     else:
         return
 
+    start_tz_name = (
+        trip.start_timezone or (plan.legs[0].timezone if plan.legs else leg_timezone)
+        if trip is not None
+        else leg_timezone
+    )
     ref_date = (
-        trip.start_at_utc.astimezone(
-            tz_provider.get_tzinfo(trip.start_timezone or leg_timezone)
-        ).date()
+        trip.start_at_utc.astimezone(tz_provider.get_tzinfo(start_tz_name)).date()
         + timedelta(days=day_trip.scheduled_day - 1)
         if (
             trip is not None
@@ -493,8 +496,9 @@ def _validate_day_trip_return_window(
         )
         else None
     )
-    exceeded, _, _ = evaluate_day_trip_return_window(
-        cutoff_minute=cutoff_minute,
+    exceeded, unresolved, _, _, strictest = evaluate_day_trip_return_window(
+        plan=plan,
+        day_trip=day_trip,
         leg_timezone=leg_timezone,
         start_utc=start_utc,
         end_utc=end_utc,
@@ -503,8 +507,43 @@ def _validate_day_trip_return_window(
         start_min_fallback=start_min_fallback,
         end_min_fallback=end_min_fallback,
         reference_date=ref_date,
+        item_key=item.item_key if item is not None else "",
         tz_provider=tz_provider,
     )
+
+    if unresolved:
+        first_u = unresolved[0]
+        unres_reasons = sorted(
+            {
+                "UNRESOLVED_DST_TIME",
+                *(u.dst_status for u in unresolved),
+                *([error_code] if error_code != "DAY_TRIP_RETURN_WINDOW_EXCEEDED" else []),
+            }
+        )
+        req_decisions = sorted({u.source_item_id for u in unresolved})
+        raise AppError(
+            code=ErrorCode.VALIDATION_ERROR,
+            detail=(
+                f"Day-Trip cutoff '{first_u.source_item_id}' at {first_u.cutoff_hhmm} on "
+                f"{first_u.reference_date.isoformat()} in {first_u.leg_timezone} requires an "
+                f"explicit DST resolution ({first_u.dst_status})."
+            ),
+            validation_issues=(
+                {
+                    "field": f"{field_prefix}.local_time",
+                    "code": first_u.dst_status.lower(),
+                    "message": (
+                        f"Day-Trip cutoff '{first_u.source_item_id}' ({first_u.cutoff_hhmm} in "
+                        f"{first_u.leg_timezone}) has no confirmed DST resolution "
+                        f"({first_u.dst_status})."
+                    ),
+                },
+            ),
+            extensions={
+                "blocking_reasons": unres_reasons,
+                "required_decisions": req_decisions,
+            },
+        )
 
     if exceeded:
         reasons = (
@@ -512,7 +551,8 @@ def _validate_day_trip_return_window(
             if error_code != "DAY_TRIP_RETURN_WINDOW_EXCEEDED"
             else ["DAY_TRIP_RETURN_WINDOW_EXCEEDED"]
         )
-        hh, mm = divmod(cutoff_minute, 60)
+        eff_min = strictest.cutoff_minute if strictest is not None else cutoff_minute
+        hh, mm = divmod(eff_min, 60)
         raise b2_val_err(
             f"{field_prefix}.local_time",
             "value_error",
@@ -3101,7 +3141,7 @@ async def _handle_execution_preview_apply(
             )
         else:
             raise RuntimeError(f"Unexpected execution apply command type: {command_type}")
-        dt_violations = find_day_trip_return_window_violations(
+        dt_violations, dt_unresolved = find_day_trip_return_window_violations(
             trip=trip,
             plan=plan,
             existing_items=items,
@@ -3109,7 +3149,9 @@ async def _handle_execution_preview_apply(
             proposed_context=proposed_ctx,
             tz_provider=tz_provider,
         )
-        fresh_preview = apply_day_trip_return_window_to_preview(fresh_preview, dt_violations)
+        fresh_preview = apply_day_trip_return_window_to_preview(
+            fresh_preview, dt_violations, dt_unresolved
+        )
     except ExecutionDomainError as exc:
         raise map_execution_domain_error(exc, field="body.payload.request") from exc
 
@@ -3184,6 +3226,35 @@ async def _handle_execution_preview_apply(
                     bookings=bookings,
                     schedule_items=items,
                 ),
+            },
+        )
+
+    if dt_unresolved:
+        first_u = dt_unresolved[0]
+        unres_reasons = sorted({"UNRESOLVED_DST_TIME", *(u.dst_status for u in dt_unresolved)})
+        unres_sources = sorted({u.source_item_id for u in dt_unresolved})
+        raise AppError(
+            code=ErrorCode.VALIDATION_ERROR,
+            detail=(
+                f"Day-Trip cutoff '{first_u.source_item_id}' at {first_u.cutoff_hhmm} on "
+                f"{first_u.reference_date.isoformat()} in {first_u.leg_timezone} requires an "
+                f"explicit DST resolution ({first_u.dst_status})."
+            ),
+            validation_issues=(
+                {
+                    "field": "body.payload.request",
+                    "code": first_u.dst_status.lower(),
+                    "message": (
+                        f"Day-Trip cutoff '{first_u.source_item_id}' requires explicit DST "
+                        f"resolution ({first_u.dst_status}) before applying execution changes."
+                    ),
+                },
+            ),
+            extensions={
+                "rule_set_version": execution_rule_set_version,
+                "blocking_reasons": unres_reasons,
+                "required_decisions": unres_sources,
+                "impact_preview": fresh_serialized,
             },
         )
 

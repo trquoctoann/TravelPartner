@@ -3092,3 +3092,767 @@ async def test_b2_rereview_f6_dst_fallback_day_trip_return_window_postgres_db(
                     await mig_engine.dispose()
     finally:
         await _cleanup_b2_and_all(migrator_db_url)
+
+
+async def test_b2_rereview_f7_confirmed_and_unresolved_dst_cutoffs_postgres_db(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    """Real PG17 + HTTP proof for re-review-3 finding F7 (confirmed/unresolved DST cutoffs)."""
+    assert _run_alembic(migrator_db_url, "upgrade", "head").returncode == 0
+    await _cleanup_b2_and_all(migrator_db_url)
+
+    now = datetime(2026, 12, 14, 17, 0, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+
+    try:
+        with _running_ec_jwks() as (jwks_server, ec_priv):
+            settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                auth_enabled=True,
+                auth_issuer=jwks_server.issuer,
+                auth_audience=("authenticated",),
+                auth_jwks_url=jwks_server.jwks_url,
+                auth_algorithms=(AuthAlgorithm.ES256,),
+                booking_ref_encryption_key=_TEST_KEY_HEX,
+            )
+            app = create_app(settings, clock=clock)
+            tok = _sign_es256(
+                ec_priv,
+                issuer=jwks_server.issuer,
+                subject="pg-b2-f7-dst",
+                session_id="pg-b2-sess-f7-dst",
+                iat=now,
+                exp=now + timedelta(hours=1),
+            )
+            hdr = {"Authorization": f"Bearer {tok}"}
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                acct_id_str, _ = await _bootstrap_user(
+                    client,
+                    token=tok,
+                    device_id="pg-b2-dev-f7",
+                    display_name="F7 DST Owner",
+                    preferred_currency="USD",
+                )
+                acct_id = UUID(acct_id_str)
+                trip_id = uuid4()
+                route_id = uuid4()
+                plan_id = uuid4()
+                budget_id = uuid4()
+                scope_id = f"trip:{trip_id}"
+
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-f7-trip",
+                        command_type="trip.create",
+                        entity_id=trip_id,
+                        base_version=0,
+                        now=now,
+                        protocol_version=3,
+                        payload={
+                            "title": "New York Fall Ambiguous Cutoff",
+                            "destination_summary": "New York",
+                            "base_currency": "USD",
+                            "start_timezone": "America/New_York",
+                            "end_timezone": "America/New_York",
+                            "start_at_utc": "2026-11-01T04:00:00Z",
+                            "end_at_utc": "2026-11-04T04:59:59Z",
+                        },
+                    )
+                ).status_code == 201
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-f7-route",
+                        command_type="route.create",
+                        entity_id=route_id,
+                        base_version=0,
+                        now=now,
+                        protocol_version=3,
+                        payload={
+                            "trip_id": str(trip_id),
+                            "title": "NY F7 Route",
+                            "total_days": 3,
+                            "start_boundary": {
+                                "location_code": "JFK",
+                                "country_code": "US",
+                                "timezone": "America/New_York",
+                            },
+                            "end_boundary": {
+                                "location_code": "JFK",
+                                "country_code": "US",
+                                "timezone": "America/New_York",
+                            },
+                            "day_budget_contexts": [
+                                [1, "stop-nyc"],
+                                [2, "stop-nyc"],
+                                [3, "stop-nyc"],
+                            ],
+                            "main_stops": [
+                                {
+                                    "stop_key": "stop-nyc",
+                                    "city_code": "NYC",
+                                    "country_code": "US",
+                                    "timezone": "America/New_York",
+                                    "nights": 2,
+                                    "estimated_minor": "50000",
+                                }
+                            ],
+                            "transits": [],
+                        },
+                    )
+                ).status_code == 201
+                r_fin = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f7-fin",
+                    command_type="trip.finalize_route",
+                    entity_id=trip_id,
+                    base_version=1,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "candidate_route_id": str(route_id),
+                        "plan_id": str(plan_id),
+                        "budget_id": str(budget_id),
+                        "expected_versions": {"candidate_route_version": 1},
+                    },
+                )
+                assert r_fin.status_code == 200, r_fin.text
+                aff = {e["entity_type"]: e for e in r_fin.json()["affected_entities"]}
+                leg_ny_key = aff["trip_plan"]["snapshot"]["legs"][0]["leg_key"]
+
+                # Seed Day-1 DayTrip nyc-night with ambiguous 01:30 return + one early item
+                early_item_id = uuid4()
+                mig_engine = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine.begin() as conn:
+                        await conn.execute(
+                            text(
+                                "INSERT INTO public.day_trip_destinations "
+                                "(id, plan_id, trip_id, scope_id, owner_account_id, day_trip_key, "
+                                "base_leg_key, city_code, country_code, scheduled_day, "
+                                "return_minute_of_day, place_ids_json, estimated_minor, notes, "
+                                "created_at, updated_at) "
+                                "VALUES (:id, :pid, :tid, :sid, :aid, 'nyc-night', :leg, "
+                                "'BK', 'US', 1, 90, '[]'::jsonb, 2000, '', :now, :now)"
+                            ),
+                            {
+                                "id": uuid4(),
+                                "pid": plan_id,
+                                "tid": trip_id,
+                                "sid": scope_id,
+                                "aid": acct_id,
+                                "leg": leg_ny_key,
+                                "now": now,
+                            },
+                        )
+                        await conn.execute(
+                            text(
+                                "INSERT INTO public.schedule_items "
+                                "(id, plan_id, trip_id, scope_id, owner_account_id, item_key, "
+                                "sort_order, leg_key, day_trip_key, title, kind, fixity, "
+                                "plan_status, execution_status, day_index, start_minute, "
+                                "end_minute, time_basis, start_utc, end_utc, local_date, "
+                                "local_time, iana_timezone, offset_seconds, fold, "
+                                "duration_minutes, version, created_at, updated_at) "
+                                "VALUES (:iid, :pid, :tid, :sid, :aid, 'pg-nyc-early', 1, :leg, "
+                                "'nyc-night', 'Midnight Walk', 'SINGLE_PLACE', 'FLEXIBLE', "
+                                "'SCHEDULED', 'PLANNED', 1, 15, 45, 'FIXED_LOCAL', "
+                                "'2026-11-01T04:15:00Z', '2026-11-01T04:45:00Z', "
+                                "DATE '2026-11-01', TIME '00:15:00', 'America/New_York', "
+                                "-14400, 0, 30, 1, :now, :now)"
+                            ),
+                            {
+                                "iid": early_item_id,
+                                "pid": plan_id,
+                                "tid": trip_id,
+                                "sid": scope_id,
+                                "aid": acct_id,
+                                "leg": leg_ny_key,
+                                "now": now,
+                            },
+                        )
+                finally:
+                    await mig_engine.dispose()
+
+                # 1) Unresolved fold cutoff -> ordinary write & execution preview/Apply FAIL CLOSED
+                unres_bk_id = uuid4()
+                r_unres = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f7-bk-unres",
+                    command_type="booking.upsert",
+                    entity_id=unres_bk_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "booking_key": "pg-nyc-unres",
+                        "title": "Unresolved Fold Booking",
+                        "is_hard_booking": True,
+                        "target_kind": "DAY_TRIP",
+                        "target_id": "nyc-night",
+                        "scheduled_day": 1,
+                        "time_basis": "FIXED_INSTANT",
+                        "start_utc": "2026-11-01T05:00:00Z",
+                        "end_utc": "2026-11-01T05:15:00Z",
+                        "iana_timezone": "America/New_York",
+                    },
+                )
+                assert r_unres.status_code == 422, r_unres.text
+                assert set(r_unres.json()["blocking_reasons"]) >= {
+                    "UNRESOLVED_DST_TIME",
+                    "AMBIGUOUS_LOCAL_TIME",
+                }
+                assert r_unres.json()["required_decisions"] == ["day_trip:nyc-night"]
+
+                rip_req = {
+                    "anchor_item_id": "pg-nyc-early",
+                    "delta_minutes": 60,
+                    "scope_leg_id": leg_ny_key,
+                    "scope_day_index": 1,
+                    "scope_day_trip_id": "nyc-night",
+                    "dst_resolutions": {
+                        "pg-nyc-early": {
+                            "ambiguous_policy": "EARLIER",
+                            "nonexistent_policy": "REJECT",
+                        }
+                    },
+                }
+                rp_u = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/schedule/ripple-shift/preview",
+                        json={"request": rip_req},
+                        headers=hdr,
+                    )
+                ).json()
+                assert rp_u["can_apply"] is False
+                assert "UNRESOLVED_DST_TIME" in rp_u["blocking_reason_codes"]
+                assert "day_trip:nyc-night" in rp_u["unresolved_dst_item_ids"]
+                rev_u = (await client.get(f"/api/v1/trips/{trip_id}/plan", headers=hdr)).json()[
+                    "plan_revision"
+                ]
+                r_ra_u = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f7-rip-unres",
+                    command_type="schedule.ripple_shift.apply",
+                    entity_id=plan_id,
+                    base_version=rev_u,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "preview_input_hash": rp_u["preview_input_hash"],
+                        "preview_token": rp_u["preview_token"],
+                        "rule_set_version": "execution-rules/v1",
+                        "request": rip_req,
+                    },
+                )
+                assert r_ra_u.status_code == 422
+                assert set(r_ra_u.json()["blocking_reasons"]) >= {
+                    "UNRESOLVED_DST_TIME",
+                    "AMBIGUOUS_LOCAL_TIME",
+                }
+
+                # 2) Exact reviewer F7 repro: materialize nyc-night with EARLIER (05:30Z, fold=0)!
+                earlier_res = {"day_trip:nyc-night": {"ambiguous_policy": "EARLIER"}}
+                mp_e = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                        json={"trip_start_date": "2026-11-01", "resolutions": earlier_res},
+                        headers=hdr,
+                    )
+                ).json()
+                assert mp_e["can_apply_directly"] is True
+                r_mat_e = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f7-mat-earlier",
+                    command_type="plan.dates.materialize",
+                    entity_id=plan_id,
+                    base_version=rev_u,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_start_date": "2026-11-01",
+                        "rule_set_version": mp_e["rule_set_version"],
+                        "preview_input_hash": mp_e["preview_input_hash"],
+                        "preview_token": mp_e["preview_token"],
+                        "resolutions": earlier_res,
+                    },
+                )
+                assert r_mat_e.status_code == 200, r_mat_e.text
+                plan_after_e = (
+                    await client.get(f"/api/v1/trips/{trip_id}/plan", headers=hdr)
+                ).json()
+                ev_e = next(
+                    ev
+                    for ev in plan_after_e["materialized_events"]
+                    if ev["item_id"] == "day_trip:nyc-night"
+                )
+                assert ev_e["utc_instant"] == "2026-11-01T05:30:00Z"
+                assert ev_e["fold"] == 0
+                assert ev_e["offset_at_confirmation_seconds"] == -14400
+                assert ev_e["disambiguation"] == "EARLIER"
+
+                # Exact repro: 05:40Z-05:50Z ends 20m AFTER confirmed 05:30Z -> 422!
+                repro_bk_id = uuid4()
+                r_repro = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f7-repro-540z",
+                    command_type="booking.upsert",
+                    entity_id=repro_bk_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "booking_key": "pg-nyc-repro-540z",
+                        "title": "Past Confirmed Earlier",
+                        "is_hard_booking": True,
+                        "target_kind": "DAY_TRIP",
+                        "target_id": "nyc-night",
+                        "scheduled_day": 1,
+                        "time_basis": "FIXED_INSTANT",
+                        "start_utc": "2026-11-01T05:40:00Z",
+                        "end_utc": "2026-11-01T05:50:00Z",
+                        "iana_timezone": "America/New_York",
+                    },
+                )
+                assert r_repro.status_code == 422, r_repro.text
+                assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_repro.json()["blocking_reasons"]
+
+                # Exact confirmed EARLIER cutoff 04:45Z-05:30Z (ends at exact 05:30Z) -> 201!
+                ok_e_bk_id = uuid4()
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-f7-earlier-ok",
+                        command_type="booking.upsert",
+                        entity_id=ok_e_bk_id,
+                        base_version=0,
+                        now=now,
+                        protocol_version=3,
+                        payload={
+                            "trip_id": str(trip_id),
+                            "booking_key": "pg-nyc-530z",
+                            "title": "Exact Earlier Cutoff",
+                            "is_hard_booking": True,
+                            "target_kind": "DAY_TRIP",
+                            "target_id": "nyc-night",
+                            "scheduled_day": 1,
+                            "time_basis": "FIXED_INSTANT",
+                            "start_utc": "2026-11-01T04:45:00Z",
+                            "end_utc": "2026-11-01T05:30:00Z",
+                            "iana_timezone": "America/New_York",
+                        },
+                    )
+                ).status_code == 201
+
+                # Ripple Shift +60m EARLIER (05:15Z-05:45Z > 05:30Z) blocked in preview & Apply!
+                rp_e = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/schedule/ripple-shift/preview",
+                        json={"request": rip_req},
+                        headers=hdr,
+                    )
+                ).json()
+                assert rp_e["can_apply"] is False
+                assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in rp_e["blocking_reason_codes"]
+                rev_e = (await client.get(f"/api/v1/trips/{trip_id}/plan", headers=hdr)).json()[
+                    "plan_revision"
+                ]
+                r_ra_e = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f7-rip-e-block",
+                    command_type="schedule.ripple_shift.apply",
+                    entity_id=plan_id,
+                    base_version=rev_e,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "preview_input_hash": rp_e["preview_input_hash"],
+                        "preview_token": rp_e["preview_token"],
+                        "rule_set_version": "execution-rules/v1",
+                        "request": rip_req,
+                    },
+                )
+                assert r_ra_e.status_code == 422
+                assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_ra_e.json()["blocking_reasons"]
+
+                # 3) Explicitly confirmed LATER (06:30Z, fold=1) control via plan.dates.materialize
+                later_res = {"day_trip:nyc-night": {"ambiguous_policy": "LATER"}}
+                mp_l = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                        json={"trip_start_date": "2026-11-01", "resolutions": later_res},
+                        headers=hdr,
+                    )
+                ).json()
+                assert mp_l["can_apply_directly"] is True
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-f7-mat-later",
+                        command_type="plan.dates.materialize",
+                        entity_id=plan_id,
+                        base_version=rev_e,
+                        now=now,
+                        protocol_version=3,
+                        payload={
+                            "trip_start_date": "2026-11-01",
+                            "rule_set_version": mp_l["rule_set_version"],
+                            "preview_input_hash": mp_l["preview_input_hash"],
+                            "preview_token": mp_l["preview_token"],
+                            "resolutions": later_res,
+                        },
+                    )
+                ).status_code == 200
+
+                later_ok_id = uuid4()
+                r_l_ok = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f7-later-ok",
+                    command_type="booking.upsert",
+                    entity_id=later_ok_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "booking_key": "pg-nyc-540z-later",
+                        "title": "Valid Before Confirmed Later",
+                        "is_hard_booking": True,
+                        "target_kind": "DAY_TRIP",
+                        "target_id": "nyc-night",
+                        "scheduled_day": 1,
+                        "time_basis": "FIXED_INSTANT",
+                        "start_utc": "2026-11-01T05:40:00Z",
+                        "end_utc": "2026-11-01T05:50:00Z",
+                        "iana_timezone": "America/New_York",
+                    },
+                )
+                assert r_l_ok.status_code == 201, r_l_ok.text
+
+                later_over_id = uuid4()
+                r_l_over = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f7-later-over",
+                    command_type="booking.upsert",
+                    entity_id=later_over_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "booking_key": "pg-nyc-640z-over",
+                        "title": "Past Confirmed Later",
+                        "is_hard_booking": True,
+                        "target_kind": "DAY_TRIP",
+                        "target_id": "nyc-night",
+                        "scheduled_day": 1,
+                        "time_basis": "FIXED_INSTANT",
+                        "start_utc": "2026-11-01T06:40:00Z",
+                        "end_utc": "2026-11-01T06:50:00Z",
+                        "iana_timezone": "America/New_York",
+                    },
+                )
+                assert r_l_over.status_code == 422
+                assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_l_over.json()["blocking_reasons"]
+
+                # Cancel overlapping bookings so Ripple Shift +60m EARLIER succeeds under LATER!
+                for op_c, bid in (("pg-f7-can-e", ok_e_bk_id), ("pg-f7-can-l", later_ok_id)):
+                    assert (
+                        await _post_cmd(
+                            client,
+                            tok,
+                            op_id=op_c,
+                            command_type="booking.cancel",
+                            entity_id=bid,
+                            base_version=1,
+                            now=now,
+                            protocol_version=3,
+                            payload={"remove_linked_schedule_items": True},
+                        )
+                    ).status_code == 200
+                rev_l = (await client.get(f"/api/v1/trips/{trip_id}/plan", headers=hdr)).json()[
+                    "plan_revision"
+                ]
+                rp_l = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/schedule/ripple-shift/preview",
+                        json={"request": rip_req},
+                        headers=hdr,
+                    )
+                ).json()
+                assert rp_l["can_apply"] is True
+                r_ra_l = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f7-rip-l-ok",
+                    command_type="schedule.ripple_shift.apply",
+                    entity_id=plan_id,
+                    base_version=rev_l,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "preview_input_hash": rp_l["preview_input_hash"],
+                        "preview_token": rp_l["preview_token"],
+                        "rule_set_version": "execution-rules/v1",
+                        "request": rip_req,
+                    },
+                )
+                assert r_ra_l.status_code == 200, r_ra_l.text
+
+                # Verify fall-back Ripple Shift persisted exact EARLIER fold/offset in PostgreSQL!
+                mig_engine = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine.connect() as conn:
+                        row_early = (
+                            await conn.execute(
+                                text(
+                                    "SELECT start_utc, end_utc, fold, offset_seconds "
+                                    "FROM public.schedule_items WHERE id = :id"
+                                ),
+                                {"id": early_item_id},
+                            )
+                        ).one()
+                        assert row_early == (
+                            datetime(2026, 11, 1, 5, 15, 0, tzinfo=UTC),
+                            datetime(2026, 11, 1, 5, 45, 0, tzinfo=UTC),
+                            0,
+                            -14400,
+                        )
+                finally:
+                    await mig_engine.dispose()
+
+                # 4) Spring-forward gap (2026-03-08 America/New_York, DayTrip return 02:30):
+                #    unresolved -> 422, NEXT_VALID -> 07:00Z, SHIFT_FORWARD -> 07:30Z!
+                mig_engine = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine.begin() as conn:
+                        for dt_k, cc in (("nyc-spring-nv", "QN"), ("nyc-spring-sf", "BX")):
+                            await conn.execute(
+                                text(
+                                    "INSERT INTO public.day_trip_destinations "
+                                    "(id, plan_id, trip_id, scope_id, owner_account_id, "
+                                    "day_trip_key, base_leg_key, city_code, country_code, "
+                                    "scheduled_day, return_minute_of_day, place_ids_json, "
+                                    "estimated_minor, notes, created_at, updated_at) "
+                                    "VALUES (:id, :pid, :tid, :sid, :aid, :dtk, :leg, "
+                                    ":cc, 'US', 1, 150, '[]'::jsonb, 2000, '', :now, :now)"
+                                ),
+                                {
+                                    "id": uuid4(),
+                                    "pid": plan_id,
+                                    "tid": trip_id,
+                                    "sid": scope_id,
+                                    "aid": acct_id,
+                                    "dtk": dt_k,
+                                    "leg": leg_ny_key,
+                                    "cc": cc,
+                                    "now": now,
+                                },
+                            )
+                        await conn.execute(
+                            text(
+                                "UPDATE public.trips "
+                                "SET start_at_utc = '2026-03-08T05:00:00Z', "
+                                "    end_at_utc = '2026-03-11T03:59:59Z' "
+                                "WHERE id = :tid"
+                            ),
+                            {"tid": trip_id},
+                        )
+                        await conn.execute(
+                            text(
+                                "UPDATE public.trip_plans "
+                                "SET materialized_events_json = '[]'::jsonb "
+                                "WHERE id = :pid"
+                            ),
+                            {"pid": plan_id},
+                        )
+                finally:
+                    await mig_engine.dispose()
+
+                gap_unres_id = uuid4()
+                r_gap_u = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f7-gap-unres",
+                    command_type="booking.upsert",
+                    entity_id=gap_unres_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "booking_key": "pg-gap-unres",
+                        "title": "Gap Unresolved",
+                        "is_hard_booking": True,
+                        "target_kind": "DAY_TRIP",
+                        "target_id": "nyc-spring-nv",
+                        "scheduled_day": 1,
+                        "time_basis": "FIXED_INSTANT",
+                        "start_utc": "2026-03-08T06:15:00Z",
+                        "end_utc": "2026-03-08T06:45:00Z",
+                        "iana_timezone": "America/New_York",
+                    },
+                )
+                assert r_gap_u.status_code == 422
+                assert set(r_gap_u.json()["blocking_reasons"]) >= {
+                    "UNRESOLVED_DST_TIME",
+                    "NONEXISTENT_LOCAL_TIME",
+                }
+                assert r_gap_u.json()["required_decisions"] == ["day_trip:nyc-spring-nv"]
+
+                rev_g = (await client.get(f"/api/v1/trips/{trip_id}/plan", headers=hdr)).json()[
+                    "plan_revision"
+                ]
+                gap_res = {
+                    "day_trip:nyc-spring-nv": {"nonexistent_policy": "NEXT_VALID"},
+                    "day_trip:nyc-spring-sf": {"nonexistent_policy": "SHIFT_FORWARD"},
+                }
+                mp_gap = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                        json={"trip_start_date": "2026-03-08", "resolutions": gap_res},
+                        headers=hdr,
+                    )
+                ).json()
+                assert mp_gap["can_apply_directly"] is True
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-f7-mat-gap",
+                        command_type="plan.dates.materialize",
+                        entity_id=plan_id,
+                        base_version=rev_g,
+                        now=now,
+                        protocol_version=3,
+                        payload={
+                            "trip_start_date": "2026-03-08",
+                            "rule_set_version": mp_gap["rule_set_version"],
+                            "preview_input_hash": mp_gap["preview_input_hash"],
+                            "preview_token": mp_gap["preview_token"],
+                            "resolutions": gap_res,
+                        },
+                    )
+                ).status_code == 200
+                nv_over_id = uuid4()
+                r_nv_over = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f7-nv-over",
+                    command_type="booking.upsert",
+                    entity_id=nv_over_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "booking_key": "pg-gap-nv-over",
+                        "title": "Past Next Valid 07:00Z",
+                        "is_hard_booking": True,
+                        "target_kind": "DAY_TRIP",
+                        "target_id": "nyc-spring-nv",
+                        "scheduled_day": 1,
+                        "time_basis": "FIXED_INSTANT",
+                        "start_utc": "2026-03-08T06:45:00Z",
+                        "end_utc": "2026-03-08T07:15:00Z",
+                        "iana_timezone": "America/New_York",
+                    },
+                )
+                assert r_nv_over.status_code == 422
+                assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_nv_over.json()["blocking_reasons"]
+
+                sf_ok_id = uuid4()
+                r_sf_ok = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f7-sf-ok",
+                    command_type="booking.upsert",
+                    entity_id=sf_ok_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "booking_key": "pg-gap-sf-ok",
+                        "title": "Fits Shift Forward 07:30Z",
+                        "is_hard_booking": True,
+                        "target_kind": "DAY_TRIP",
+                        "target_id": "nyc-spring-sf",
+                        "scheduled_day": 1,
+                        "time_basis": "FIXED_INSTANT",
+                        "start_utc": "2026-03-08T07:00:00Z",
+                        "end_utc": "2026-03-08T07:30:00Z",
+                        "iana_timezone": "America/New_York",
+                    },
+                )
+                assert r_sf_ok.status_code == 201, r_sf_ok.text
+
+                # SQL proof: zero rows for rejected writes, exact rows for accepted writes.
+                mig_engine = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine.connect() as conn:
+                        rej_count = await conn.scalar(
+                            text(
+                                "SELECT count(*) FROM public.bookings "
+                                "WHERE id IN (:a, :b, :c, :d, :e)"
+                            ),
+                            {
+                                "a": unres_bk_id,
+                                "b": repro_bk_id,
+                                "c": later_over_id,
+                                "d": gap_unres_id,
+                                "e": nv_over_id,
+                            },
+                        )
+                        assert rej_count == 0
+                        row_sf = (
+                            await conn.execute(
+                                text(
+                                    "SELECT status, start_utc, end_utc "
+                                    "FROM public.bookings WHERE id = :id"
+                                ),
+                                {"id": sf_ok_id},
+                            )
+                        ).one()
+                        assert row_sf == (
+                            "ACTIVE",
+                            datetime(2026, 3, 8, 7, 0, 0, tzinfo=UTC),
+                            datetime(2026, 3, 8, 7, 30, 0, tzinfo=UTC),
+                        )
+                finally:
+                    await mig_engine.dispose()
+    finally:
+        await _cleanup_b2_and_all(migrator_db_url)
