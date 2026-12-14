@@ -1,8 +1,8 @@
 # `R1.2-B2` Server Execution Persistence, Authoritative API, and Sync `v3` Evidence
 
-- **Prepared:** `2026-12-14` (`Asia/Bangkok`, `+07:00`); **Updated after independent review (`F1`–`F4`) and re-review (`F3`/`F5`):** `2026-12-14` (`Asia/Bangkok`, `+07:00`)
+- **Prepared:** `2026-12-14` (`Asia/Bangkok`, `+07:00`); **Updated after independent review (`F1`–`F4`), first re-review (`F3`/`F5`), and second re-review (`F6`):** `2026-12-14` (`Asia/Bangkok`, `+07:00`)
 - **Batch Scope:** `R1.2-B2` — Migration `0009` (`20261214_0009_r1_2_solo_execution_tables`), normalized single-authority execution persistence (`bookings`, `schedule_items`, `trip_lodgings`, `checklist_items`, `budget_booking_commitments`), deterministic `v2` plan projections & mixed `v2`/`v3` coordination, 17 authoritative B2 sync commands, 6 read GETs, 3 non-mutating preview POSTs, Sync Protocol `v3` (negotiation, `410` silent-skip guard, locked 20-key RFC 8785 JCS checksums, `safe_xmin` pagination, lost-ACK replay across intervening writes & compaction fallback), regenerated OpenAPI & TypeScript contracts, and real PostgreSQL 17 integration suites.
-- **Review Status:** **READY FOR INDEPENDENT RE-REVIEW at `dba25c6`.** Prior submission `7782700` received `CHANGES REQUESTED` (`F1`–`F4`, local reviewer report `engineering/r1-2-b2-review-2026-12-14.md`). Remediation `4a3650d`/`faf6832` closed `F1`, `F2`, and `F4` and received `CHANGES REQUESTED` on remaining `F3` (execution DayTrip return-window bypass) and new P2 `F5` (Needs Review promotion on title edit), recorded in local reviewer report `engineering/r1-2-b2-rereview-2026-12-14.md`. Both remaining P2 findings (`F3` execution paths and `F5`) are now fixed and regression-tested across unit, API, and real PostgreSQL 17 suites in `dba25c6` (Section 7); all prior `7782700` and `4a3650d`/`faf6832` provenance in Sections 1–6 is preserved intact. B2 is not self-accepted; acceptance authority remains with the independent Architect/Reviewer against [r1-2-b2-acceptance-checklist.md](r1-2-b2-acceptance-checklist.md).
+- **Review Status:** **READY FOR INDEPENDENT RE-REVIEW at `47b527a`.** Prior submissions `7782700` (`F1`–`F4`), `4a3650d`/`faf6832` (`F1`/`F2`/`F4` closed; `F3` execution & `F5` open), and `dba25c6`/`8cfe54b` (`F3`/`F5` closed; new P2 `F6` DST fall-back cutoff false rejection recorded in local reviewer report `engineering/r1-2-b2-rereview-2-2026-12-14.md`) are preserved intact in Sections 1–7. P2 finding `F6` is now fixed and regression-tested across pure helper, HTTP API, and real PostgreSQL 17 suites in `47b527a` (Section 8). B2 is not self-accepted; acceptance authority remains with the independent Architect/Reviewer against [r1-2-b2-acceptance-checklist.md](r1-2-b2-acceptance-checklist.md).
 - **Historical Independent Re-review Update at `faf6832`:** **CHANGES REQUESTED — NOT ACCEPTED.** F1/F2/F4 closed within their original scope; F3 execution return-window bypass remained and new P2 F5 concerned incorrect Needs Review promotion on a title edit (local reviewer report `engineering/r1-2-b2-rereview-2026-12-14.md`). Implementer claims/results in Section 6 remain preserved as submitted evidence, not independent acceptance.
 
 ---
@@ -27,7 +27,9 @@
   8. `4a3650d65d8ef7db61e1c7e2aedfcb096e674ce9` (`2026-12-14 14:32:36 +0700`) — `fix(execution): close R1.2-B2 review findings F1-F4 with API and PG17 regressions`.
   9. `faf6832c3743b83ae23355ffc1407225542afc03` (`2026-12-14 14:37:52 +0700`) — `docs(engineering): update R1.2-B2 evidence after F1-F4 fixes` (prior re-review baseline; `F1`/`F2`/`F4` closed, `CHANGES REQUESTED` on `F3` execution & `F5`).
   10. `dba25c6b165dda1eb067f38e968495d1a79dd719` (`2026-12-14 15:29:36 +0700`) — `fix(execution): close R1.2-B2 re-review findings F3 and F5 with API and PG17 regressions`.
-  11. Updated evidence commit — `docs(engineering): update R1.2-B2 evidence after F3 and F5 fixes` (tracks only `engineering/r1-2-b2-evidence.md`).
+  11. `8cfe54b9103a6e9fd15d164d37cf711fe92feb8d` (`2026-12-14 15:35:05 +0700`) — `docs(engineering): update R1.2-B2 evidence after F3 and F5 fixes` (second re-review baseline; `F3`/`F5` closed, `CHANGES REQUESTED` on `F6`).
+  12. `47b527a88246b194542ed36380217e281f61d5ed` (`2026-12-14 16:11:07 +0700`) — `fix(execution): resolve DayTrip return cutoff in UTC across DST fall-back (F6)`.
+  13. Updated evidence commit — `docs(engineering): update R1.2-B2 evidence after F6 fix` (tracks only `engineering/r1-2-b2-evidence.md`).
 - **Pre-existing Local Work Preserved Untouched & Unstaged:**
   - User-owned `.vscode/` remained untracked and excluded from all commits.
   - All `engineering/ux/` files, prior B1 acceptance files (`engineering/r1-2-b1-*`), and `engineering/r1-2-execute-solo-implementation-plan.md` were preserved untouched.
@@ -184,6 +186,8 @@ Executed on fresh ephemeral `ubuntu-latest` runners (and fresh PostGIS `17-3.5` 
 
 ## 7. Independent Re-review Remediation Addendum (`F3` Execution & `F5` Closure at `dba25c6`)
 
+**Independent reviewer disposition at `8cfe54b` (2026-12-14): CHANGES REQUESTED — B2 NOT ACCEPTED.** The original F3/F5 cases close, but the shared DayTrip time helper introduces P2 F6: a valid fixed-instant booking across a DST fall-back is rejected as exceeding an unambiguous return cutoff. See local reviewer report `engineering/r1-2-b2-rereview-2-2026-12-14.md` for real HTTP/PG controls and fresh reviewer results. The implementation evidence below does not constitute acceptance; B3 remains gated.
+
 ### 7.1. Finding-to-Implementation & Regression Coverage Map
 
 | Finding | Root Cause Closed | Production Changes (`dba25c6`) | Regression Proof (Unit / API / Real PG17) |
@@ -225,3 +229,48 @@ Executed on fresh ephemeral `ubuntu-latest` runners (and fresh PostGIS `17-3.5` 
 - **Dev DB `travel_partner` Preservation:** Pre-run `DEV_DB_BEFORE=20261009_0001|2` (`alembic_version | public BASE TABLE count`) == Post-run `DEV_DB_AFTER=20261009_0001|2` (100% untouched).
 - **Local Services Stopped:** `docker compose stop postgres` and `docker desktop stop` completed cleanly in `finally`; post-run check confirmed `wsl -l -v` `docker-desktop: Stopped` and `PORT_5432=FREE`.
 - **Reviewer & User Local Work Preserved Unstaged:** `engineering/r1-2-b2-review-2026-12-14.md` (untracked), `engineering/r1-2-b2-rereview-2026-12-14.md` (untracked), `engineering/r1-2-b2-acceptance-checklist.md` (unstaged), `engineering/r1-2-execute-solo-implementation-plan.md` (unstaged), and `.vscode/settings.json` (untracked) remain untouched and excluded from all implementer commits.
+
+---
+
+## 8. Second Independent Re-review Remediation Addendum (`F6` DST Fall-Back Cutoff Closure at `47b527a`)
+
+### 8.1. Finding-to-Implementation & Regression Coverage Map
+
+| Finding | Root Cause Closed | Production Changes (`47b527a`) | Regression Proof (Unit / API / Real PG17) |
+| --- | --- | --- | --- |
+| **F6 (P2, DST fall-back return cutoff)** | `compute_local_window_seconds` fabricated `start_sec + elapsed_sec` when a positive-duration interval ended at an earlier local wall-clock time across a DST fall-back fold (e.g., `2026-11-01` `America/New_York` `05:45Z–06:15Z` = `01:45-04:00 -> 01:15-05:00` turned into `02:15`, falsely exceeding `02:00-05:00` / `07:00Z`). | Removed the fabricated `start_sec + elapsed_sec` substitution from `compute_local_window_seconds` in [execution_adapter.py](../backend/src/travel_partner/modules/itinerary/application/execution_adapter.py) (strictly reporting actual local wall-clock seconds relative to `reference_date`). Added `resolve_day_trip_cutoff_utc` and `evaluate_day_trip_return_window` using `probe_local_time` from the settled temporal model (`temporal.py`) so dated/instant intervals (`FIXED_INSTANT`, `FIXED_LOCAL`) compare exact UTC endpoints (`start_utc > cutoff_utc or end_utc > cutoff_utc`) against the authoritative DayTrip cutoff UTC instant on `reference_date` in `leg_timezone`, while dateless `RELATIVE_DAY` intervals compare exact local seconds without fabricating UTC. Wired both `find_day_trip_return_window_violations` (preview & execution Apply) and `_validate_day_trip_return_window` in [r1_2_b2_handlers.py](../backend/src/travel_partner/modules/sync/application/r1_2_b2_handlers.py) to `evaluate_day_trip_return_window`. Zero B1 hash/rule-version or TIME/Foundation contract changes. | Unit/API: `test_b2_rereview_f6_dst_fallback_day_trip_return_window` in [test_r1_2_b2_handlers_and_privacy.py](../backend/tests/unit/test_r1_2_b2_handlers_and_privacy.py) (pure controls for ordinary, cross-fold valid `05:45Z–06:15Z` with honest `(6300, 4500)` local seconds, exact `02:00` cutoff `06:30Z–07:00Z`, 1-second overflow `07:00:01Z`, genuine overflow `06:45Z–07:15Z`, spring-forward gap `2026-03-08`, and midnight rollover; HTTP `booking.upsert` controls matching exact reviewer table; plus shared Ripple Shift preview & locked-Apply across `2026-11-01` fall-back comparing `LATER` blocked vs `EARLIER` allowed). Real PG17: `test_b2_rereview_f6_dst_fallback_day_trip_return_window_postgres_db` in [test_r1_2_b2_commands_sync_v3_and_concurrency_db.py](../backend/tests/integration/test_r1_2_b2_commands_sync_v3_and_concurrency_db.py) (real `America/New_York` `2026-11-01` DayTrip `return=02:00`: ordinary `201`, cross-fold `05:45Z–06:15Z` `201` verified in `public.bookings`, exact cutoff `06:30Z–07:00Z` `201`, 5-second overflow & `06:45Z–07:15Z` overflow `422` with zero DB rows, and Ripple Shift `LATER` `422` vs `EARLIER` `200` storing `fold=0, offset=-14400`). |
+
+### 8.2. Post-Fix Verification Results (`47b527a`)
+
+| Check | Working Directory | Environment / Scope | Actual Result |
+| --- | --- | --- | --- |
+| Ruff Format (`ruff format --check src tests scripts migrations`) | `backend/` | Local Windows (post-final-edit) | **PASS** — `265 files already formatted` |
+| Ruff Lint (`ruff check src tests scripts migrations`) | `backend/` | Local Windows (post-final-edit) | **PASS** — `All checks passed!` |
+| Mypy Linux Target (`mypy --platform linux src tests scripts`) | `backend/` | Static Linux-target check on Windows (post-final-edit) | **PASS** — `Success: no issues found in 255 source files` |
+| Mypy Windows Target (`mypy --platform win32 src tests scripts`) | `backend/` | Local Windows (post-final-edit) | **PASS** — `Success: no issues found in 255 source files` |
+| OpenAPI Drift (`python scripts/export_openapi.py --check`) | `backend/` | Local Windows offline | **PASS** — `OpenAPI contract is up to date` |
+| Fast Backend Suite (`pytest tests -m "not integration" -q`) | `backend/` | Local Windows | **PASS** — **`372 passed, 67 deselected, 1 warning in 58.31s`** |
+| Real PostgreSQL 17 Integration Suite (`pytest tests/integration -q`) | `backend/` | Local Docker `postgis/postgis:17-3.5-alpine` (`PostgreSQL 17.11`), reused volume, isolated `travel_partner_test` | **PASS** — **`67 passed, 15 warnings in 229.62s (0:03:49)`** |
+| Live Alembic Upgrade + Drift (`alembic upgrade head && alembic check`) | `backend/` | Local Docker PG 17.11 (`tp_migrator`, `travel_partner_test`) | **PASS** — `No new upgrade operations detected.` |
+| Mobile TypeScript (`node node_modules/typescript/bin/tsc --noEmit`) | `apps/mobile/` | Local Windows standalone | **PASS** — `0` errors |
+| Mobile Generated API Types (`node scripts/generate-api-types.mjs --check`) | `apps/mobile/` | Local Windows standalone | **PASS** — `Generated TypeScript OpenAPI types are up to date` |
+| Mobile Full Jest Suite (`node node_modules/jest/bin/jest.js --watchAll=false --runInBand`) | `apps/mobile/` | Local Windows standalone | **PASS** — **`19 passed, 19 total` suites; `175 passed, 175 total` tests (`63.117s`)**; `0` flakes on first run *(mobile source & contracts unchanged; prior Android Hermes export `4,683,552` bytes reused, no new export claimed)* |
+| Repository Hygiene (`python backend/scripts/check_repo_hygiene.py`) | repo root | Local Windows | **PASS** — `Repository hygiene guard passed.` |
+| Git Whitespace Check (`git diff --check`) | repo root | Local Windows | **PASS** — exit `0` |
+
+### 8.3. Remote Native-Linux GitHub Actions CI Provenance (`47b527a`)
+
+Executed on fresh ephemeral `ubuntu-latest` runners (and fresh PostGIS `17-3.5` service container for `backend-db-integration`) against commit **`47b527a88246b194542ed36380217e281f61d5ed`**:
+
+| Workflow | Run ID | Head SHA | Status / Conclusion | Jobs & Conclusions | URL |
+| --- | --- | --- | --- | --- | --- |
+| **Backend CI Harness** | `49251493494` | `47b527a` | `completed` / **`success`** | `backend-checks` (`151522424025`): **`success`**; `backend-db-integration` (`151522423651`): **`success`**; `backend-container-and-security` (`151522423898`): **`success`** | https://github.com/trquoctoann/TravelPartner/actions/runs/49251493494 |
+| **Repository Hygiene Guard** | `49251493395` | `47b527a` | `completed` / **`success`** | `forbid-local-paths` (`151522423330`): **`success`** | https://github.com/trquoctoann/TravelPartner/actions/runs/49251493395 |
+
+*(Note: `Mobile Foundation CI` is path-filtered to `apps/mobile/**` and `contracts/**` and therefore did not trigger on backend-only `47b527a`; local standalone mobile `tsc`, `generate-api-types --check`, and `19/19` Jest / `175/175` tests passed after `47b527a`.)*
+
+### 8.4. Post-Fix Database Preservation, Cleanup, and Unstaged Reviewer/User Files
+
+- **Dev DB `travel_partner` Preservation:** Pre-run `DEV_DB_BEFORE=20261009_0001|2` (`alembic_version | public BASE TABLE count`) == Post-run `DEV_DB_AFTER=20261009_0001|2` (100% untouched).
+- **Local Services Stopped:** `docker compose stop postgres` and `docker desktop stop` completed cleanly in `finally`; post-run check confirmed `wsl -l -v` `docker-desktop: Stopped` and `PORT_5432=FREE`.
+- **Reviewer & User Local Work Preserved Unstaged:** `engineering/r1-2-b2-review-2026-12-14.md` (untracked), `engineering/r1-2-b2-rereview-2026-12-14.md` (untracked), `engineering/r1-2-b2-rereview-2-2026-12-14.md` (untracked), `engineering/r1-2-b2-acceptance-checklist.md` (unstaged), `engineering/r1-2-execute-solo-implementation-plan.md` (unstaged), and `.vscode/settings.json` (untracked) remain untouched and excluded from all implementer commits.
