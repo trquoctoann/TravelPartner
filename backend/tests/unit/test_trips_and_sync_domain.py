@@ -138,12 +138,13 @@ def test_trip_list_cursor_and_sync_cursor_edge_bounds() -> None:
 def test_protocol_version_and_jcs_snapshot_checksum_parity() -> None:
     ensure_supported_protocol_version(1)
     ensure_supported_protocol_version(2)
+    ensure_supported_protocol_version(3)
 
-    for unsupported in (0, 3, 99, True):
+    for unsupported in (0, 4, 99, True):
         with pytest.raises(AppError) as exc:
             ensure_supported_protocol_version(unsupported)
         assert exc.value.code == ErrorCode.SYNC_PROTOCOL_UNSUPPORTED
-        assert exc.value.extensions == {"supported_versions": [1, 2]}
+        assert exc.value.extensions == {"supported_versions": [1, 2, 3]}
 
     now = datetime(2026, 12, 4, 12, 0, tzinfo=UTC)
     trip_id = uuid4()
@@ -363,7 +364,7 @@ async def test_sync_v2_cursors_protocol_gating_checksum_and_r1_1_policies() -> N
             with pytest.raises(AppError) as exc_cmd:
                 ensure_command_protocol_version(cmd, 1)
             assert exc_cmd.value.code == ErrorCode.SYNC_PROTOCOL_UNSUPPORTED
-            assert exc_cmd.value.extensions == {"supported_versions": [2]}
+            assert exc_cmd.value.extensions == {"supported_versions": [2, 3]}
 
     # 3. v2 snapshot checksum JCS key-order invariance and entity sensitivity.
     scopes = [{"scope_id": "trip:1", "scope_version": 1, "key_epoch": 1}]

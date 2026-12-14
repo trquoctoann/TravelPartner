@@ -1025,7 +1025,7 @@ async def test_trips_and_sync_full_two_account_matrix_conflicts_idempotency_and_
                 )
                 assert r_426_cmd.status_code == 426
                 assert r_426_cmd.json()["code"] == "SYNC_PROTOCOL_UNSUPPORTED"
-                assert r_426_cmd.json()["supported_versions"] == [1, 2]
+                assert r_426_cmd.json()["supported_versions"] == [1, 2, 3]
 
                 for path_426 in (
                     "/api/v1/sync/changes?protocol_version=99",
@@ -1036,7 +1036,7 @@ async def test_trips_and_sync_full_two_account_matrix_conflicts_idempotency_and_
                         headers={"Authorization": f"Bearer {alpha_tok}"},
                     )
                     assert r_426.status_code == 426
-                    assert r_426.json()["supported_versions"] == [1, 2]
+                    assert r_426.json()["supported_versions"] == [1, 2, 3]
 
                 # 3. Narrowed trips:read token denied 403 on write command, allowed on GET /trips.
                 r_ro_write = await client.post(

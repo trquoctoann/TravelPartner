@@ -249,7 +249,7 @@ async def test_r1_1_read_endpoints_fail_closed_and_enforce_scopes_and_isolation(
             )
             assert r_v1_r11.status_code == 426
             assert r_v1_r11.json()["code"] == "SYNC_PROTOCOL_UNSUPPORTED"
-            assert r_v1_r11.json()["supported_versions"] == [2]
+            assert r_v1_r11.json()["supported_versions"] == [2, 3]
 
             # 3. Narrowed trips:read token allowed on reads, denied 403 on R1.1 writes.
             r_ro_list = await client.get(

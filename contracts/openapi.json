@@ -273,7 +273,11 @@
               "trip_plan",
               "trip_budget",
               "place",
-              "wishlist_item"
+              "wishlist_item",
+              "booking",
+              "schedule_item",
+              "trip_lodging",
+              "checklist_item"
             ],
             "title": "Entity Type",
             "type": "string"
@@ -1536,7 +1540,24 @@
               "place.create_manual",
               "wishlist.upsert",
               "wishlist.remove",
-              "wishlist.override_hours"
+              "wishlist.override_hours",
+              "schedule.item.create",
+              "schedule.item.update",
+              "schedule.item.delete",
+              "schedule.item.set_status",
+              "schedule.item.pin_toggle",
+              "schedule.ripple_shift.apply",
+              "schedule.disruption.apply",
+              "schedule.transport.switch",
+              "booking.upsert",
+              "booking.cancel",
+              "needs_review.resolve",
+              "lodging.upsert",
+              "lodging.delete",
+              "checklist.item.create",
+              "checklist.item.update",
+              "checklist.item.set_status",
+              "checklist.item.delete"
             ],
             "title": "Command Type",
             "type": "string"
@@ -1566,7 +1587,7 @@
             "description": "Strict command-specific payload validated per command_type (extra fields forbidden)."
           },
           "sync_protocol_version": {
-            "description": "Client sync protocol version (1 for R1.0 trips, 2 for R1.1+).",
+            "description": "Client sync protocol version (1 for R1.0, 2 for R1.1, 3 for R1.2+).",
             "minimum": 0.0,
             "title": "Sync Protocol Version",
             "type": "integer"
@@ -3495,7 +3516,11 @@
               "trip_plan",
               "trip_budget",
               "place",
-              "wishlist_item"
+              "wishlist_item",
+              "booking",
+              "schedule_item",
+              "trip_lodging",
+              "checklist_item"
             ],
             "title": "Entity Type",
             "type": "string"
@@ -3792,7 +3817,11 @@
                   "trip_plan",
                   "trip_budget",
                   "place",
-                  "wishlist_item"
+                  "wishlist_item",
+                  "booking",
+                  "schedule_item",
+                  "trip_lodging",
+                  "checklist_item"
                 ],
                 "type": "string"
               },
@@ -3853,6 +3882,37 @@
             "title": "Authorized Scopes",
             "type": "array"
           },
+          "booking_tombstones": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TripTombstoneResponse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Minimal Booking tombstones (populated when protocol_version >= 3).",
+            "title": "Booking Tombstones"
+          },
+          "bookings": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Active/cancelled normalized Bookings ordered by id (protocol_version >= 3).",
+            "title": "Bookings"
+          },
           "candidate_route_tombstones": {
             "anyOf": [
               {
@@ -3883,6 +3943,37 @@
             ],
             "description": "Active CandidateRoutes ordered by id (populated when protocol_version >= 2).",
             "title": "Candidate Routes"
+          },
+          "checklist_item_tombstones": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TripTombstoneResponse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Minimal ChecklistItem tombstones (populated when protocol_version >= 3).",
+            "title": "Checklist Item Tombstones"
+          },
+          "checklist_items": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Active manual ChecklistItems ordered by id (protocol_version >= 3).",
+            "title": "Checklist Items"
           },
           "checksum_sha256": {
             "description": "Lowercase hex RFC 8785 JCS SHA-256 digest of snapshot contents.",
@@ -3925,13 +4016,44 @@
             "title": "Places"
           },
           "protocol_version": {
-            "description": "Active sync protocol version (1 or 2).",
+            "description": "Active sync protocol version (1, 2, or 3).",
             "minimum": 1.0,
             "title": "Protocol Version",
             "type": "integer"
           },
+          "schedule_item_tombstones": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TripTombstoneResponse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Minimal ScheduleItem tombstones (populated when protocol_version >= 3).",
+            "title": "Schedule Item Tombstones"
+          },
+          "schedule_items": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Active normalized ScheduleItems ordered by id (protocol_version >= 3).",
+            "title": "Schedule Items"
+          },
           "snapshot_cursor": {
-            "description": "Safe anchor cursor ('<xid>:<seq>' for v1, 'v2:<xid>:<seq>' for v2).",
+            "description": "Safe anchor cursor ('<xid>:<seq>' for v1, 'v2:<xid>:<seq>' for v2, 'v3:<xid>:<seq>' for v3).",
             "title": "Snapshot Cursor",
             "type": "string"
           },
@@ -3958,6 +4080,37 @@
             ],
             "description": "Active TripBudgetStates ordered by id (populated when protocol_version >= 2).",
             "title": "Trip Budgets"
+          },
+          "trip_lodging_tombstones": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/TripTombstoneResponse"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Minimal TripLodging tombstones (populated when protocol_version >= 3).",
+            "title": "Trip Lodging Tombstones"
+          },
+          "trip_lodgings": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Active normalized TripLodgings ordered by id (protocol_version >= 3).",
+            "title": "Trip Lodgings"
           },
           "trip_plans": {
             "anyOf": [
@@ -6498,17 +6651,17 @@
     },
     "/api/v1/sync/changes": {
       "get": {
-        "description": "Executes inside REPEATABLE READ READ ONLY using pg_snapshot_xmin so reversed concurrent commits are never skipped. Returns 410 SYNC_CURSOR_EXPIRED with attached entitlement_events when cursor falls behind retention or when a non-zero bare v1 cursor is passed on protocol_version=2.",
+        "description": "Executes inside REPEATABLE READ READ ONLY using pg_snapshot_xmin so reversed concurrent commits are never skipped. Returns 410 SYNC_CURSOR_EXPIRED with attached entitlement_events when cursor falls behind retention or when a non-zero lower-version cursor (bare v1 on v2/v3 or v2: on v3) is passed.",
         "operationId": "pullSyncChanges",
         "parameters": [
           {
-            "description": "Composite '<commit_xid>:<change_seq>' (v1) or 'v2:<xid>:<seq>' (v2).",
+            "description": "Composite '<commit_xid>:<change_seq>' (v1), 'v2:<xid>:<seq>' (v2), or 'v3:<xid>:<seq>' (v3).",
             "in": "query",
             "name": "cursor",
             "required": false,
             "schema": {
               "default": "0:0",
-              "description": "Composite '<commit_xid>:<change_seq>' (v1) or 'v2:<xid>:<seq>' (v2).",
+              "description": "Composite '<commit_xid>:<change_seq>' (v1), 'v2:<xid>:<seq>' (v2), or 'v3:<xid>:<seq>' (v3).",
               "title": "Cursor",
               "type": "string"
             }
@@ -6540,13 +6693,13 @@
             }
           },
           {
-            "description": "Client sync protocol version (1 or 2).",
+            "description": "Client sync protocol version (1, 2, or 3).",
             "in": "query",
             "name": "protocol_version",
             "required": false,
             "schema": {
               "default": 1,
-              "description": "Client sync protocol version (1 or 2).",
+              "description": "Client sync protocol version (1, 2, or 3).",
               "minimum": 0,
               "title": "Protocol Version",
               "type": "integer"
@@ -6592,7 +6745,7 @@
                 }
               }
             },
-            "description": "Requested cursor expired or bare v1 cursor used on v2; snapshot required."
+            "description": "Requested cursor expired or lower-version cursor used on v2/v3; snapshot required."
           },
           "422": {
             "content": {
@@ -6630,7 +6783,7 @@
             "BearerAuth": []
           }
         ],
-        "summary": "Pull commit-safe incremental sync changes and entitlement events (v1 & v2)",
+        "summary": "Pull commit-safe incremental sync changes and entitlement events (v1, v2, and v3)",
         "tags": [
           "Sync"
         ]
@@ -6638,7 +6791,7 @@
     },
     "/api/v1/sync/commands": {
       "post": {
-        "description": "Single authoritative write path for Solo Trip, CandidateRoute, Finalization, and Budget commands. Enforces signed session checks, active ownership, 180-day UNIQUE(actor_id, operation_id) idempotency, 120-day offline age cutoff, optimistic base_version concurrency, and atomic multi-entity commits.",
+        "description": "Single authoritative write path for Solo Trip (v1), CandidateRoute/Plan/Budget/Places (v2), and Execution Schedule/Booking/Lodging/Checklist (v3) commands. Enforces signed session checks, active ownership, 180-day UNIQUE(actor_id, operation_id) idempotency, 120-day offline age cutoff, optimistic base_version concurrency, and atomic multi-entity commits.",
         "operationId": "executeSyncCommand",
         "requestBody": {
           "content": {
@@ -6669,7 +6822,7 @@
                 }
               }
             },
-            "description": "New Trip or CandidateRoute created atomically with sync log."
+            "description": "New synced entity (Trip, CandidateRoute, Place, WishlistItem, ScheduleItem, Booking, TripLodging, or ChecklistItem) created atomically with sync log."
           },
           "401": {
             "content": {
@@ -6747,7 +6900,7 @@
             "BearerAuth": []
           }
         ],
-        "summary": "Execute or replay an idempotent sync command (v1 & v2)",
+        "summary": "Execute or replay an idempotent sync command (v1, v2, and v3)",
         "tags": [
           "Sync"
         ]
@@ -6755,17 +6908,17 @@
     },
     "/api/v1/sync/snapshot": {
       "get": {
-        "description": "Executes inside REPEATABLE READ READ ONLY anchored strictly below pg_snapshot_xmin, returning authorized scopes, active Trips (and R1.1 CandidateRoutes, TripPlans, TripBudgetStates when protocol_version=2), minimal tombstones, and a canonical RFC 8785 JCS SHA-256 checksum.",
+        "description": "Executes inside REPEATABLE READ READ ONLY anchored strictly below pg_snapshot_xmin, returning authorized scopes, active Trips (plus R1.1 collections when protocol_version>=2 and R1.2-B2 bookings, schedule_items, trip_lodgings, and checklist_items when protocol_version=3), minimal tombstones, and a canonical RFC 8785 JCS SHA-256 checksum.",
         "operationId": "getSyncSnapshot",
         "parameters": [
           {
-            "description": "Client sync protocol version (1 or 2).",
+            "description": "Client sync protocol version (1, 2, or 3).",
             "in": "query",
             "name": "protocol_version",
             "required": false,
             "schema": {
               "default": 1,
-              "description": "Client sync protocol version (1 or 2).",
+              "description": "Client sync protocol version (1, 2, or 3).",
               "minimum": 0,
               "title": "Protocol Version",
               "type": "integer"
@@ -6839,7 +6992,7 @@
             "BearerAuth": []
           }
         ],
-        "summary": "Fetch consistent full resync snapshot with JCS SHA-256 checksum (v1 & v2)",
+        "summary": "Fetch consistent full resync snapshot with JCS SHA-256 checksum (v1, v2, and v3)",
         "tags": [
           "Sync"
         ]

@@ -44,6 +44,23 @@ SyncCommandTypeLiteral = Literal[
     "wishlist.upsert",
     "wishlist.remove",
     "wishlist.override_hours",
+    "schedule.item.create",
+    "schedule.item.update",
+    "schedule.item.delete",
+    "schedule.item.set_status",
+    "schedule.item.pin_toggle",
+    "schedule.ripple_shift.apply",
+    "schedule.disruption.apply",
+    "schedule.transport.switch",
+    "booking.upsert",
+    "booking.cancel",
+    "needs_review.resolve",
+    "lodging.upsert",
+    "lodging.delete",
+    "checklist.item.create",
+    "checklist.item.update",
+    "checklist.item.set_status",
+    "checklist.item.delete",
 ]
 
 SyncEntityTypeLiteral = Literal[
@@ -53,6 +70,10 @@ SyncEntityTypeLiteral = Literal[
     "trip_budget",
     "place",
     "wishlist_item",
+    "booking",
+    "schedule_item",
+    "trip_lodging",
+    "checklist_item",
 ]
 
 
@@ -135,7 +156,7 @@ class ExecuteSyncCommandRequest(BaseModel):
     )
     sync_protocol_version: StrictInt = Field(
         ge=0,
-        description="Client sync protocol version (1 for R1.0 trips, 2 for R1.1+).",
+        description="Client sync protocol version (1 for R1.0, 2 for R1.1, 3 for R1.2+).",
     )
     command_type: SyncCommandTypeLiteral = Field(
         description="Authoritative Solo Trip, CandidateRoute, Finalization, or Budget command type."
@@ -352,9 +373,12 @@ class TripTombstoneResponse(BaseModel):
 class SyncSnapshotResponse(BaseModel):
     """Consistent REPEATABLE READ full snapshot with RFC 8785 JCS SHA-256 integrity checksum."""
 
-    protocol_version: int = Field(ge=1, description="Active sync protocol version (1 or 2).")
+    protocol_version: int = Field(ge=1, description="Active sync protocol version (1, 2, or 3).")
     snapshot_cursor: str = Field(
-        description="Safe anchor cursor ('<xid>:<seq>' for v1, 'v2:<xid>:<seq>' for v2)."
+        description=(
+            "Safe anchor cursor ('<xid>:<seq>' for v1, 'v2:<xid>:<seq>' for v2, "
+            "'v3:<xid>:<seq>' for v3)."
+        )
     )
     latest_control_cursor: str = Field(
         description="Safe control_cursor anchor for control catch-up."
@@ -395,6 +419,38 @@ class SyncSnapshotResponse(BaseModel):
     wishlist_item_tombstones: list[TripTombstoneResponse] | None = Field(
         default=None,
         description="Minimal TripWishlistItem tombstones (populated when protocol_version >= 2).",
+    )
+    bookings: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Active/cancelled normalized Bookings ordered by id (protocol_version >= 3).",
+    )
+    booking_tombstones: list[TripTombstoneResponse] | None = Field(
+        default=None,
+        description="Minimal Booking tombstones (populated when protocol_version >= 3).",
+    )
+    schedule_items: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Active normalized ScheduleItems ordered by id (protocol_version >= 3).",
+    )
+    schedule_item_tombstones: list[TripTombstoneResponse] | None = Field(
+        default=None,
+        description="Minimal ScheduleItem tombstones (populated when protocol_version >= 3).",
+    )
+    trip_lodgings: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Active normalized TripLodgings ordered by id (protocol_version >= 3).",
+    )
+    trip_lodging_tombstones: list[TripTombstoneResponse] | None = Field(
+        default=None,
+        description="Minimal TripLodging tombstones (populated when protocol_version >= 3).",
+    )
+    checklist_items: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Active manual ChecklistItems ordered by id (protocol_version >= 3).",
+    )
+    checklist_item_tombstones: list[TripTombstoneResponse] | None = Field(
+        default=None,
+        description="Minimal ChecklistItem tombstones (populated when protocol_version >= 3).",
     )
     checksum_sha256: str = Field(
         description="Lowercase hex RFC 8785 JCS SHA-256 digest of snapshot contents."

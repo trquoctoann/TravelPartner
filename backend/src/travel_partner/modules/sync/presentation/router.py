@@ -97,7 +97,7 @@ def _coerce_trip_payload(raw_payload: dict[str, Any]) -> SyncTripPayloadInput:
 
 
 def create_sync_router() -> APIRouter:
-    """Create R1.0 (v1) + R1.1 (v2) local-first sync protocol routes."""
+    """Create R1.0 (v1), R1.1 (v2), and R1.2-B2 (v3) local-first sync protocol routes."""
     router = APIRouter(
         prefix="/api/v1/sync",
         tags=["Sync"],
@@ -107,18 +107,22 @@ def create_sync_router() -> APIRouter:
     @router.post(
         "/commands",
         operation_id="executeSyncCommand",
-        summary="Execute or replay an idempotent sync command (v1 & v2)",
+        summary="Execute or replay an idempotent sync command (v1, v2, and v3)",
         description=(
-            "Single authoritative write path for Solo Trip, CandidateRoute, Finalization, "
-            "and Budget commands. Enforces signed session checks, active ownership, "
-            "180-day UNIQUE(actor_id, operation_id) idempotency, 120-day offline age cutoff, "
-            "optimistic base_version concurrency, and atomic multi-entity commits."
+            "Single authoritative write path for Solo Trip (v1), CandidateRoute/Plan/Budget/Places "
+            "(v2), and Execution Schedule/Booking/Lodging/Checklist (v3) commands. Enforces signed "
+            "session checks, active ownership, 180-day UNIQUE(actor_id, operation_id) idempotency, "
+            "120-day offline age cutoff, optimistic base_version concurrency, and atomic "
+            "multi-entity commits."
         ),
         response_model=SyncCommandResponse,
         status_code=status.HTTP_200_OK,
         responses={
             201: {
-                "description": "New Trip or CandidateRoute created atomically with sync log.",
+                "description": (
+                    "New synced entity (Trip, CandidateRoute, Place, WishlistItem, ScheduleItem, "
+                    "Booking, TripLodging, or ChecklistItem) created atomically with sync log."
+                ),
                 "model": SyncCommandResponse,
             },
             401: _problem_response("Unauthenticated or revoked session."),
@@ -171,19 +175,19 @@ def create_sync_router() -> APIRouter:
     @router.get(
         "/changes",
         operation_id="pullSyncChanges",
-        summary="Pull commit-safe incremental sync changes and entitlement events (v1 & v2)",
+        summary="Pull commit-safe incremental sync changes and entitlement events (v1, v2, and v3)",
         description=(
             "Executes inside REPEATABLE READ READ ONLY using pg_snapshot_xmin so reversed "
             "concurrent commits are never skipped. Returns 410 SYNC_CURSOR_EXPIRED with "
             "attached entitlement_events when cursor falls behind retention or when a non-zero "
-            "bare v1 cursor is passed on protocol_version=2."
+            "lower-version cursor (bare v1 on v2/v3 or v2: on v3) is passed."
         ),
         response_model=SyncChangesResponse,
         responses={
             401: _problem_response("Unauthenticated or revoked session."),
             403: _problem_response("Unbootstrapped account/session, inactive account, or scope."),
             410: _problem_response(
-                "Requested cursor expired or bare v1 cursor used on v2; snapshot required."
+                "Requested cursor expired or lower-version cursor used on v2/v3; snapshot required."
             ),
             422: _problem_response("Invalid cursor, control_cursor, or limit query parameter."),
             426: _problem_response("Unsupported protocol_version."),
@@ -197,7 +201,10 @@ def create_sync_router() -> APIRouter:
         service: Annotated[SyncService, Depends(_get_sync_service)],
         cursor: str = Query(
             default="0:0",
-            description="Composite '<commit_xid>:<change_seq>' (v1) or 'v2:<xid>:<seq>' (v2).",
+            description=(
+                "Composite '<commit_xid>:<change_seq>' (v1), 'v2:<xid>:<seq>' (v2), "
+                "or 'v3:<xid>:<seq>' (v3)."
+            ),
         ),
         control_cursor: str = Query(
             default="0:0",
@@ -212,7 +219,7 @@ def create_sync_router() -> APIRouter:
         protocol_version: int = Query(
             default=1,
             ge=0,
-            description="Client sync protocol version (1 or 2).",
+            description="Client sync protocol version (1, 2, or 3).",
         ),
     ) -> SyncChangesResponse:
         page = await service.pull_sync_changes(
@@ -240,11 +247,12 @@ def create_sync_router() -> APIRouter:
     @router.get(
         "/snapshot",
         operation_id="getSyncSnapshot",
-        summary="Fetch consistent full resync snapshot with JCS SHA-256 checksum (v1 & v2)",
+        summary="Fetch consistent full resync snapshot with JCS SHA-256 checksum (v1, v2, and v3)",
         description=(
             "Executes inside REPEATABLE READ READ ONLY anchored strictly below pg_snapshot_xmin, "
-            "returning authorized scopes, active Trips (and R1.1 CandidateRoutes, TripPlans, "
-            "TripBudgetStates when protocol_version=2), minimal tombstones, and a canonical "
+            "returning authorized scopes, active Trips (plus R1.1 collections when "
+            "protocol_version>=2 and R1.2-B2 bookings, schedule_items, trip_lodgings, and "
+            "checklist_items when protocol_version=3), minimal tombstones, and a canonical "
             "RFC 8785 JCS SHA-256 checksum."
         ),
         response_model=SyncSnapshotResponse,
@@ -264,7 +272,7 @@ def create_sync_router() -> APIRouter:
         protocol_version: int = Query(
             default=1,
             ge=0,
-            description="Client sync protocol version (1 or 2).",
+            description="Client sync protocol version (1, 2, or 3).",
         ),
     ) -> SyncSnapshotResponse:
         snap = await service.get_sync_snapshot(principal, protocol_version=protocol_version)
@@ -307,6 +315,58 @@ def create_sync_router() -> APIRouter:
                 for w in snap.wishlist_item_tombstones
                 if w.deleted_at is not None
             ]
+        booking_tombstones: list[TripTombstoneResponse] | None = None
+        if snap.booking_tombstones is not None:
+            booking_tombstones = [
+                TripTombstoneResponse(
+                    id=bk.id,
+                    scope_id=bk.scope_id,
+                    version=bk.version,
+                    deleted_at=bk.deleted_at,
+                    updated_at=bk.updated_at,
+                )
+                for bk in snap.booking_tombstones
+                if bk.deleted_at is not None
+            ]
+        schedule_item_tombstones: list[TripTombstoneResponse] | None = None
+        if snap.schedule_item_tombstones is not None:
+            schedule_item_tombstones = [
+                TripTombstoneResponse(
+                    id=si.id,
+                    scope_id=si.scope_id,
+                    version=si.version,
+                    deleted_at=si.deleted_at,
+                    updated_at=si.updated_at,
+                )
+                for si in snap.schedule_item_tombstones
+                if si.deleted_at is not None
+            ]
+        lodging_tombstones: list[TripTombstoneResponse] | None = None
+        if snap.trip_lodging_tombstones is not None:
+            lodging_tombstones = [
+                TripTombstoneResponse(
+                    id=lg.id,
+                    scope_id=lg.scope_id,
+                    version=lg.version,
+                    deleted_at=lg.deleted_at,
+                    updated_at=lg.updated_at,
+                )
+                for lg in snap.trip_lodging_tombstones
+                if lg.deleted_at is not None
+            ]
+        checklist_tombstones: list[TripTombstoneResponse] | None = None
+        if snap.checklist_item_tombstones is not None:
+            checklist_tombstones = [
+                TripTombstoneResponse(
+                    id=cl.id,
+                    scope_id=cl.scope_id,
+                    version=cl.version,
+                    deleted_at=cl.deleted_at,
+                    updated_at=cl.updated_at,
+                )
+                for cl in snap.checklist_item_tombstones
+                if cl.deleted_at is not None
+            ]
         return SyncSnapshotResponse(
             protocol_version=snap.protocol_version,
             snapshot_cursor=snap.snapshot_cursor,
@@ -337,6 +397,28 @@ def create_sync_router() -> APIRouter:
                 else None
             ),
             wishlist_item_tombstones=wishlist_tombstones,
+            bookings=(
+                [bk.to_sync_dto() for bk in snap.bookings] if snap.bookings is not None else None
+            ),
+            booking_tombstones=booking_tombstones,
+            schedule_items=(
+                [si.to_sync_dto() for si in snap.schedule_items]
+                if snap.schedule_items is not None
+                else None
+            ),
+            schedule_item_tombstones=schedule_item_tombstones,
+            trip_lodgings=(
+                [lg.to_sync_dto() for lg in snap.trip_lodgings]
+                if snap.trip_lodgings is not None
+                else None
+            ),
+            trip_lodging_tombstones=lodging_tombstones,
+            checklist_items=(
+                [cl.to_sync_dto() for cl in snap.checklist_items]
+                if snap.checklist_items is not None
+                else None
+            ),
+            checklist_item_tombstones=checklist_tombstones,
             checksum_sha256=snap.checksum_sha256,
             generated_at=snap.generated_at,
         )

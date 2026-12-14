@@ -9,9 +9,15 @@ from uuid import UUID
 
 from travel_partner.core.canonical_json import canonicalize_jcs, compute_sha256_hex
 from travel_partner.core.errors import AppError, ErrorCode
+from travel_partner.modules.execution.domain.entities import StoredChecklistItem
 from travel_partner.modules.exploration.domain.records import StoredCandidateRoute
 from travel_partner.modules.finance.domain.records import StoredTripBudgetState
-from travel_partner.modules.itinerary.domain.records import StoredTripPlan
+from travel_partner.modules.itinerary.domain.records import (
+    StoredBooking,
+    StoredScheduleItem,
+    StoredTripLodging,
+    StoredTripPlan,
+)
 from travel_partner.modules.places.domain.entities import (
     StoredPlace,
     StoredTripWishlistItem,
@@ -22,7 +28,7 @@ from travel_partner.modules.trips.domain.entities import (
     format_utc_iso,
 )
 
-SUPPORTED_SYNC_PROTOCOL_VERSIONS: frozenset[int] = frozenset({1, 2})
+SUPPORTED_SYNC_PROTOCOL_VERSIONS: frozenset[int] = frozenset({1, 2, 3})
 MAX_OFFLINE_COMMAND_AGE_DAYS = 120
 IDEMPOTENCY_RETENTION_DAYS = 180
 IDEMPOTENCY_RESPONSE_RETENTION_DAYS = 180
@@ -31,6 +37,7 @@ MAX_SYNC_CHANGES_LIMIT = 200
 
 _CURSOR_RE = re.compile(r"^(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})$")
 _V2_CURSOR_RE = re.compile(r"^v2:(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})$")
+_V3_CURSOR_RE = re.compile(r"^v3:(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})$")
 _MAX_XID8 = (2**64) - 1
 _MAX_INT64 = (2**63) - 1
 
@@ -132,7 +139,9 @@ class SyncCursor:
         return f"{self.xid}:{self.seq}"
 
     def format_for_protocol(self, protocol_version: int) -> str:
-        if protocol_version >= 2:
+        if protocol_version >= 3:
+            return f"v3:{self.xid}:{self.seq}"
+        if protocol_version == 2:
             return f"v2:{self.xid}:{self.seq}"
         return self.format()
 
@@ -161,32 +170,73 @@ class SyncCursor:
         protocol_version: int,
         field_name: str = "cursor",
     ) -> tuple[SyncCursor, bool]:
-        """Parse a domain cursor for v1 or v2, returning `(cursor, is_nonzero_bare_v1_on_v2)`.
+        """Parse a domain cursor for v1/v2/v3, returning `(cursor, is_foreign_upgrade_cursor)`.
 
-        - `protocol_version == 1`: accepts strictly `<xid>:<seq>`.
-        - `protocol_version == 2`: accepts `v2:<xid>:<seq>` or initial `0:0`; detects non-zero
-          bare `<xid>:<seq>` so callers fail closed with `410 SYNC_CURSOR_EXPIRED` instead of
-          silently skipping R1.1 entities committed below an upgraded v1 cursor.
+        - `protocol_version == 1`: accepts strictly `<xid>:<seq>` (rejects `v2:`/`v3:` with 422).
+        - `protocol_version == 2`: accepts `v2:<xid>:<seq>` or initial `0:0`; rejects `v3:` with
+          422; flags non-zero bare `<xid>:<seq>` so callers fail closed with 410 resync.
+        - `protocol_version == 3`: accepts `v3:<xid>:<seq>` or initial `0:0` / `v2:0:0`; flags
+          any non-zero bare `<xid>:<seq>` or non-zero `v2:<xid>:<seq>` so callers fail closed with
+          410 SYNC_CURSOR_EXPIRED instead of silently skipping R1.2 entities.
         """
         cleaned = raw.strip()
         if protocol_version == 1:
             return cls.parse(cleaned, field_name=field_name), False
 
-        v2_match = _V2_CURSOR_RE.fullmatch(cleaned)
-        if v2_match is not None:
+        if protocol_version == 2:
+            v2_match = _V2_CURSOR_RE.fullmatch(cleaned)
+            if v2_match is not None:
+                return (
+                    cls._from_groups(v2_match.group(1), v2_match.group(2), field_name=field_name),
+                    False,
+                )
+
+            bare_match = _CURSOR_RE.fullmatch(cleaned)
+            if bare_match is not None:
+                parsed = cls._from_groups(
+                    bare_match.group(1), bare_match.group(2), field_name=field_name
+                )
+                if parsed == ZERO_CURSOR:
+                    return ZERO_CURSOR, False
+                return parsed, True
+
+            raise AppError(
+                code=ErrorCode.VALIDATION_ERROR,
+                detail="Request validation failed.",
+                validation_issues=(
+                    {
+                        "field": f"query.{field_name}",
+                        "code": "string_pattern_mismatch",
+                        "message": "Cursor must match canonical 'v2:<xid>:<seq>' format.",
+                    },
+                ),
+            )
+
+        # protocol_version >= 3
+        v3_match = _V3_CURSOR_RE.fullmatch(cleaned)
+        if v3_match is not None:
             return (
-                cls._from_groups(v2_match.group(1), v2_match.group(2), field_name=field_name),
+                cls._from_groups(v3_match.group(1), v3_match.group(2), field_name=field_name),
                 False,
             )
 
-        bare_match = _CURSOR_RE.fullmatch(cleaned)
-        if bare_match is not None:
-            parsed = cls._from_groups(
-                bare_match.group(1), bare_match.group(2), field_name=field_name
+        v2_upgrade_match = _V2_CURSOR_RE.fullmatch(cleaned)
+        if v2_upgrade_match is not None:
+            parsed_v2 = cls._from_groups(
+                v2_upgrade_match.group(1), v2_upgrade_match.group(2), field_name=field_name
             )
-            if parsed == ZERO_CURSOR:
+            if parsed_v2 == ZERO_CURSOR:
                 return ZERO_CURSOR, False
-            return parsed, True
+            return parsed_v2, True
+
+        bare_upgrade_match = _CURSOR_RE.fullmatch(cleaned)
+        if bare_upgrade_match is not None:
+            parsed_bare = cls._from_groups(
+                bare_upgrade_match.group(1), bare_upgrade_match.group(2), field_name=field_name
+            )
+            if parsed_bare == ZERO_CURSOR:
+                return ZERO_CURSOR, False
+            return parsed_bare, True
 
         raise AppError(
             code=ErrorCode.VALIDATION_ERROR,
@@ -195,7 +245,7 @@ class SyncCursor:
                 {
                     "field": f"query.{field_name}",
                     "code": "string_pattern_mismatch",
-                    "message": "Cursor must match canonical 'v2:<xid>:<seq>' format.",
+                    "message": "Cursor must match canonical 'v3:<xid>:<seq>' format.",
                 },
             ),
         )
@@ -419,6 +469,14 @@ class SyncSnapshotResult:
     places: list[StoredPlace] | None = None
     wishlist_items: list[StoredTripWishlistItem] | None = None
     wishlist_item_tombstones: list[StoredTripWishlistItem] | None = None
+    bookings: list[StoredBooking] | None = None
+    booking_tombstones: list[StoredBooking] | None = None
+    schedule_items: list[StoredScheduleItem] | None = None
+    schedule_item_tombstones: list[StoredScheduleItem] | None = None
+    trip_lodgings: list[StoredTripLodging] | None = None
+    trip_lodging_tombstones: list[StoredTripLodging] | None = None
+    checklist_items: list[StoredChecklistItem] | None = None
+    checklist_item_tombstones: list[StoredChecklistItem] | None = None
 
 
 def compute_snapshot_checksum(
@@ -471,6 +529,56 @@ def compute_snapshot_checksum_v2(
                 wishlist_item_tombstones if wishlist_item_tombstones is not None else []
             ),
             "wishlist_items": wishlist_items if wishlist_items is not None else [],
+        }
+    )
+    return compute_sha256_hex(canonical)
+
+
+def compute_snapshot_checksum_v3(
+    *,
+    snapshot_cursor: str,
+    authorized_scopes: list[dict[str, Any]],
+    items: list[dict[str, Any]],
+    tombstones: list[dict[str, Any]],
+    candidate_routes: list[dict[str, Any]],
+    candidate_route_tombstones: list[dict[str, Any]],
+    trip_plans: list[dict[str, Any]],
+    trip_budgets: list[dict[str, Any]],
+    places: list[dict[str, Any]],
+    wishlist_items: list[dict[str, Any]],
+    wishlist_item_tombstones: list[dict[str, Any]],
+    bookings: list[dict[str, Any]],
+    booking_tombstones: list[dict[str, Any]],
+    schedule_items: list[dict[str, Any]],
+    schedule_item_tombstones: list[dict[str, Any]],
+    trip_lodgings: list[dict[str, Any]],
+    trip_lodging_tombstones: list[dict[str, Any]],
+    checklist_items: list[dict[str, Any]],
+    checklist_item_tombstones: list[dict[str, Any]],
+) -> str:
+    """Compute canonical 20-key RFC 8785 (JCS) SHA-256 digest of a v3 consistent snapshot."""
+    canonical = canonicalize_jcs(
+        {
+            "authorized_scopes": authorized_scopes,
+            "booking_tombstones": booking_tombstones,
+            "bookings": bookings,
+            "candidate_route_tombstones": candidate_route_tombstones,
+            "candidate_routes": candidate_routes,
+            "checklist_item_tombstones": checklist_item_tombstones,
+            "checklist_items": checklist_items,
+            "items": items,
+            "places": places,
+            "protocol_version": 3,
+            "schedule_item_tombstones": schedule_item_tombstones,
+            "schedule_items": schedule_items,
+            "snapshot_cursor": snapshot_cursor,
+            "tombstones": tombstones,
+            "trip_budgets": trip_budgets,
+            "trip_lodging_tombstones": trip_lodging_tombstones,
+            "trip_lodgings": trip_lodgings,
+            "trip_plans": trip_plans,
+            "wishlist_item_tombstones": wishlist_item_tombstones,
+            "wishlist_items": wishlist_items,
         }
     )
     return compute_sha256_hex(canonical)

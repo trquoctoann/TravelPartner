@@ -234,8 +234,8 @@ export type paths = {
             cookie?: never;
         };
         /**
-         * Pull commit-safe incremental sync changes and entitlement events (v1 & v2)
-         * @description Executes inside REPEATABLE READ READ ONLY using pg_snapshot_xmin so reversed concurrent commits are never skipped. Returns 410 SYNC_CURSOR_EXPIRED with attached entitlement_events when cursor falls behind retention or when a non-zero bare v1 cursor is passed on protocol_version=2.
+         * Pull commit-safe incremental sync changes and entitlement events (v1, v2, and v3)
+         * @description Executes inside REPEATABLE READ READ ONLY using pg_snapshot_xmin so reversed concurrent commits are never skipped. Returns 410 SYNC_CURSOR_EXPIRED with attached entitlement_events when cursor falls behind retention or when a non-zero lower-version cursor (bare v1 on v2/v3 or v2: on v3) is passed.
          */
         get: operations["pullSyncChanges"];
         put?: never;
@@ -256,8 +256,8 @@ export type paths = {
         get?: never;
         put?: never;
         /**
-         * Execute or replay an idempotent sync command (v1 & v2)
-         * @description Single authoritative write path for Solo Trip, CandidateRoute, Finalization, and Budget commands. Enforces signed session checks, active ownership, 180-day UNIQUE(actor_id, operation_id) idempotency, 120-day offline age cutoff, optimistic base_version concurrency, and atomic multi-entity commits.
+         * Execute or replay an idempotent sync command (v1, v2, and v3)
+         * @description Single authoritative write path for Solo Trip (v1), CandidateRoute/Plan/Budget/Places (v2), and Execution Schedule/Booking/Lodging/Checklist (v3) commands. Enforces signed session checks, active ownership, 180-day UNIQUE(actor_id, operation_id) idempotency, 120-day offline age cutoff, optimistic base_version concurrency, and atomic multi-entity commits.
          */
         post: operations["executeSyncCommand"];
         delete?: never;
@@ -274,8 +274,8 @@ export type paths = {
             cookie?: never;
         };
         /**
-         * Fetch consistent full resync snapshot with JCS SHA-256 checksum (v1 & v2)
-         * @description Executes inside REPEATABLE READ READ ONLY anchored strictly below pg_snapshot_xmin, returning authorized scopes, active Trips (and R1.1 CandidateRoutes, TripPlans, TripBudgetStates when protocol_version=2), minimal tombstones, and a canonical RFC 8785 JCS SHA-256 checksum.
+         * Fetch consistent full resync snapshot with JCS SHA-256 checksum (v1, v2, and v3)
+         * @description Executes inside REPEATABLE READ READ ONLY anchored strictly below pg_snapshot_xmin, returning authorized scopes, active Trips (plus R1.1 collections when protocol_version>=2 and R1.2-B2 bookings, schedule_items, trip_lodgings, and checklist_items when protocol_version=3), minimal tombstones, and a canonical RFC 8785 JCS SHA-256 checksum.
          */
         get: operations["getSyncSnapshot"];
         put?: never;
@@ -885,7 +885,7 @@ export type components = {
              * @description Mutated domain entity type.
              * @enum {string}
              */
-            entity_type: "trip" | "candidate_route" | "trip_plan" | "trip_budget" | "place" | "wishlist_item";
+            entity_type: "trip" | "candidate_route" | "trip_plan" | "trip_budget" | "place" | "wishlist_item" | "booking" | "schedule_item" | "trip_lodging" | "checklist_item";
             /**
              * Scope Id
              * @description Canonical scope identifier ('trip:<uuid>').
@@ -1495,7 +1495,7 @@ export type components = {
              * @description Authoritative Solo Trip, CandidateRoute, Finalization, or Budget command type.
              * @enum {string}
              */
-            command_type: "trip.create" | "trip.update" | "trip.delete" | "route.create" | "route.update_meta" | "route.set_anchor" | "route.stop.update_details" | "route.transit.upsert" | "route.day_trip.upsert" | "route.cost_line.upsert" | "route.cost_line.remove" | "route.structure.apply" | "route.delete" | "trip.finalize_route" | "trip.start_known_route" | "trip.return_to_exploring" | "plan.structure.apply" | "plan.dates.materialize" | "plan.transit.select_option" | "plan.boundary_transit.set" | "budget.confirm_initial_baseline" | "budget.estimate.upsert" | "place.create_manual" | "wishlist.upsert" | "wishlist.remove" | "wishlist.override_hours";
+            command_type: "trip.create" | "trip.update" | "trip.delete" | "route.create" | "route.update_meta" | "route.set_anchor" | "route.stop.update_details" | "route.transit.upsert" | "route.day_trip.upsert" | "route.cost_line.upsert" | "route.cost_line.remove" | "route.structure.apply" | "route.delete" | "trip.finalize_route" | "trip.start_known_route" | "trip.return_to_exploring" | "plan.structure.apply" | "plan.dates.materialize" | "plan.transit.select_option" | "plan.boundary_transit.set" | "budget.confirm_initial_baseline" | "budget.estimate.upsert" | "place.create_manual" | "wishlist.upsert" | "wishlist.remove" | "wishlist.override_hours" | "schedule.item.create" | "schedule.item.update" | "schedule.item.delete" | "schedule.item.set_status" | "schedule.item.pin_toggle" | "schedule.ripple_shift.apply" | "schedule.disruption.apply" | "schedule.transport.switch" | "booking.upsert" | "booking.cancel" | "needs_review.resolve" | "lodging.upsert" | "lodging.delete" | "checklist.item.create" | "checklist.item.update" | "checklist.item.set_status" | "checklist.item.delete";
             /**
              * Device Id
              * @description Non-security client installation identifier recorded for audit metadata.
@@ -1516,7 +1516,7 @@ export type components = {
             payload?: components["schemas"]["SyncCommandPayload"];
             /**
              * Sync Protocol Version
-             * @description Client sync protocol version (1 for R1.0 trips, 2 for R1.1+).
+             * @description Client sync protocol version (1 for R1.0, 2 for R1.1, 3 for R1.2+).
              */
             sync_protocol_version: number;
         };
@@ -2519,7 +2519,7 @@ export type components = {
              * @description Changed domain entity type.
              * @enum {string}
              */
-            entity_type: "trip" | "candidate_route" | "trip_plan" | "trip_budget" | "place" | "wishlist_item";
+            entity_type: "trip" | "candidate_route" | "trip_plan" | "trip_budget" | "place" | "wishlist_item" | "booking" | "schedule_item" | "trip_lodging" | "checklist_item";
             /**
              * Entity Version
              * @description Committed entity version.
@@ -2680,7 +2680,7 @@ export type components = {
              * Entity Type
              * @description Primary mutated domain entity type (always populated by server).
              */
-            entity_type?: ("trip" | "candidate_route" | "trip_plan" | "trip_budget" | "place" | "wishlist_item") | null;
+            entity_type?: ("trip" | "candidate_route" | "trip_plan" | "trip_budget" | "place" | "wishlist_item" | "booking" | "schedule_item" | "trip_lodging" | "checklist_item") | null;
             /**
              * Operation Id
              * @description Confirmed operation identifier.
@@ -2715,6 +2715,18 @@ export type components = {
              */
             authorized_scopes: components["schemas"]["AuthorizedScopeResponse"][];
             /**
+             * Booking Tombstones
+             * @description Minimal Booking tombstones (populated when protocol_version >= 3).
+             */
+            booking_tombstones?: components["schemas"]["TripTombstoneResponse"][] | null;
+            /**
+             * Bookings
+             * @description Active/cancelled normalized Bookings ordered by id (protocol_version >= 3).
+             */
+            bookings?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
              * Candidate Route Tombstones
              * @description Minimal CandidateRoute tombstones (populated when protocol_version >= 2).
              */
@@ -2724,6 +2736,18 @@ export type components = {
              * @description Active CandidateRoutes ordered by id (populated when protocol_version >= 2).
              */
             candidate_routes?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Checklist Item Tombstones
+             * @description Minimal ChecklistItem tombstones (populated when protocol_version >= 3).
+             */
+            checklist_item_tombstones?: components["schemas"]["TripTombstoneResponse"][] | null;
+            /**
+             * Checklist Items
+             * @description Active manual ChecklistItems ordered by id (protocol_version >= 3).
+             */
+            checklist_items?: {
                 [key: string]: unknown;
             }[] | null;
             /**
@@ -2756,12 +2780,24 @@ export type components = {
             }[] | null;
             /**
              * Protocol Version
-             * @description Active sync protocol version (1 or 2).
+             * @description Active sync protocol version (1, 2, or 3).
              */
             protocol_version: number;
             /**
+             * Schedule Item Tombstones
+             * @description Minimal ScheduleItem tombstones (populated when protocol_version >= 3).
+             */
+            schedule_item_tombstones?: components["schemas"]["TripTombstoneResponse"][] | null;
+            /**
+             * Schedule Items
+             * @description Active normalized ScheduleItems ordered by id (protocol_version >= 3).
+             */
+            schedule_items?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
              * Snapshot Cursor
-             * @description Safe anchor cursor ('<xid>:<seq>' for v1, 'v2:<xid>:<seq>' for v2).
+             * @description Safe anchor cursor ('<xid>:<seq>' for v1, 'v2:<xid>:<seq>' for v2, 'v3:<xid>:<seq>' for v3).
              */
             snapshot_cursor: string;
             /**
@@ -2774,6 +2810,18 @@ export type components = {
              * @description Active TripBudgetStates ordered by id (populated when protocol_version >= 2).
              */
             trip_budgets?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Trip Lodging Tombstones
+             * @description Minimal TripLodging tombstones (populated when protocol_version >= 3).
+             */
+            trip_lodging_tombstones?: components["schemas"]["TripTombstoneResponse"][] | null;
+            /**
+             * Trip Lodgings
+             * @description Active normalized TripLodgings ordered by id (protocol_version >= 3).
+             */
+            trip_lodgings?: {
                 [key: string]: unknown;
             }[] | null;
             /**
@@ -4270,11 +4318,11 @@ export interface operations {
             query?: {
                 /** @description Composite '<commit_xid>:<control_seq>' entitlement control cursor. */
                 control_cursor?: string;
-                /** @description Composite '<commit_xid>:<change_seq>' (v1) or 'v2:<xid>:<seq>' (v2). */
+                /** @description Composite '<commit_xid>:<change_seq>' (v1), 'v2:<xid>:<seq>' (v2), or 'v3:<xid>:<seq>' (v3). */
                 cursor?: string;
                 /** @description Maximum number of domain changes to return (1..200). */
                 limit?: number;
-                /** @description Client sync protocol version (1 or 2). */
+                /** @description Client sync protocol version (1, 2, or 3). */
                 protocol_version?: number;
             };
             header?: never;
@@ -4310,7 +4358,7 @@ export interface operations {
                     "application/problem+json": components["schemas"]["ProblemDetails"];
                 };
             };
-            /** @description Requested cursor expired or bare v1 cursor used on v2; snapshot required. */
+            /** @description Requested cursor expired or lower-version cursor used on v2/v3; snapshot required. */
             410: {
                 headers: {
                     [name: string]: unknown;
@@ -4370,7 +4418,7 @@ export interface operations {
                     "application/json": components["schemas"]["SyncCommandResponse"];
                 };
             };
-            /** @description New Trip or CandidateRoute created atomically with sync log. */
+            /** @description New synced entity (Trip, CandidateRoute, Place, WishlistItem, ScheduleItem, Booking, TripLodging, or ChecklistItem) created atomically with sync log. */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -4447,7 +4495,7 @@ export interface operations {
     getSyncSnapshot: {
         parameters: {
             query?: {
-                /** @description Client sync protocol version (1 or 2). */
+                /** @description Client sync protocol version (1, 2, or 3). */
                 protocol_version?: number;
             };
             header?: never;

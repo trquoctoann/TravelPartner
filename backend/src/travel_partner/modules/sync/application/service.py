@@ -43,6 +43,13 @@ from travel_partner.modules.sync.application.r1_1_handlers import (
     execute_r1_1_sync_command,
     validate_and_canonicalize_r1_1_command,
 )
+from travel_partner.modules.sync.application.r1_2_b2_codec import (
+    validate_and_canonicalize_b2_command,
+)
+from travel_partner.modules.sync.application.r1_2_b2_handlers import (
+    execute_r1_2_b2_sync_command,
+    resolve_b2_command_trip_id,
+)
 from travel_partner.modules.sync.domain.entities import (
     DEFAULT_SYNC_CHANGES_LIMIT,
     IDEMPOTENCY_RESPONSE_RETENTION_DAYS,
@@ -50,6 +57,7 @@ from travel_partner.modules.sync.domain.entities import (
     MAX_OFFLINE_COMMAND_AGE_DAYS,
     MAX_SYNC_CHANGES_LIMIT,
     V1_SYNC_COMMAND_TYPES,
+    V3_SYNC_COMMAND_TYPES,
     ZERO_CURSOR,
     AffectedEntityAck,
     AuthorizedScopeState,
@@ -61,6 +69,7 @@ from travel_partner.modules.sync.domain.entities import (
     SyncSnapshotResult,
     compute_snapshot_checksum,
     compute_snapshot_checksum_v2,
+    compute_snapshot_checksum_v3,
     ensure_command_protocol_version,
     ensure_supported_protocol_version,
 )
@@ -144,6 +153,18 @@ _V2_SYNC_ENTITY_TYPES: tuple[str, ...] = (
     "place",
     "wishlist_item",
 )
+_V3_SYNC_ENTITY_TYPES: tuple[str, ...] = (
+    "trip",
+    "candidate_route",
+    "trip_plan",
+    "trip_budget",
+    "place",
+    "wishlist_item",
+    "booking",
+    "schedule_item",
+    "trip_lodging",
+    "checklist_item",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,10 +237,23 @@ class SyncService:
         client_created_at_utc = command.client_created_at.astimezone(UTC)
 
         is_v1_trip_cmd = command.command_type in V1_SYNC_COMMAND_TYPES
+        is_v3_b2_cmd = command.command_type in V3_SYNC_COMMAND_TYPES
         if is_v1_trip_cmd:
             validated_payload, canonical_payload = self._validate_and_canonicalize_command(command)
             r1_1_canonical: dict[str, Any] | None = None
             rule_set_version = CURRENCY_REGISTRY_VERSION
+        elif is_v3_b2_cmd:
+            validated_payload = SyncTripPayloadInput()
+            r1_1_canonical = validate_and_canonicalize_b2_command(
+                command_type=command.command_type,
+                entity_id=command.entity_id,
+                base_version=command.base_version,
+                raw_payload=command.raw_payload if command.raw_payload is not None else {},
+            )
+            canonical_payload = r1_1_canonical
+            rule_set_version = str(
+                r1_1_canonical.get("rule_set_version", EXECUTION_RULE_SET_VERSION)
+            )
         else:
             validated_payload = SyncTripPayloadInput()
             r1_1_canonical = validate_and_canonicalize_r1_1_command(
@@ -384,7 +418,27 @@ class SyncService:
                 )
 
             if r1_1_canonical is None:
-                raise RuntimeError("Missing canonical payload for R1.1 sync command.")
+                raise RuntimeError("Missing canonical payload for sync command.")
+            if is_v3_b2_cmd:
+                return await execute_r1_2_b2_sync_command(
+                    domain_uow=domain_uow,
+                    command_type=command.command_type,
+                    auth_principal=auth.principal,
+                    account_id=auth.account.id,
+                    entity_id=command.entity_id,
+                    target_trip_id=target_trip_id,
+                    base_version=command.base_version,
+                    canonical=r1_1_canonical,
+                    operation_id=operation_id,
+                    now=now,
+                    request_id=request_id,
+                    correlation_id=correlation_id,
+                    ctx=r1_1_ctx,
+                    preview_token_signer=self._preview_signer,
+                    booking_ref_protector=self._booking_ref_protector,
+                    execution_rule_set_version=self._execution_rule_set_version,
+                    tz_provider=self._tz_provider,
+                )
             return await execute_r1_1_sync_command(
                 domain_uow=domain_uow,
                 auth_principal=auth.principal,
@@ -538,6 +592,15 @@ class SyncService:
         command: ExecuteSyncCommandInput,
         r1_1_canonical: dict[str, Any] | None,
     ) -> UUID:
+        if command.command_type in V3_SYNC_COMMAND_TYPES:
+            if r1_1_canonical is None:
+                raise RuntimeError("Missing canonical payload for R1.2-B2 sync command.")
+            return await resolve_b2_command_trip_id(
+                pre_uow,
+                command_type=command.command_type,
+                entity_id=command.entity_id,
+                canonical=r1_1_canonical,
+            )
         if command.command_type in {
             SyncCommandType.TRIP_CREATE,
             SyncCommandType.TRIP_UPDATE,
@@ -660,6 +723,22 @@ class SyncService:
             wl = await read_uow.places.get_wishlist_item_by_id(wishlist_item_id=entity_id)
             if wl is not None:
                 return wl.to_tombstone_dto() if wl.deleted_at is not None else wl.to_sync_dto()
+        if entity_type == "booking":
+            bk = await read_uow.itinerary.get_booking_by_id(booking_id=entity_id)
+            if bk is not None:
+                return bk.to_tombstone_dto() if bk.deleted_at is not None else bk.to_sync_dto()
+        if entity_type == "schedule_item":
+            si = await read_uow.itinerary.get_schedule_item_by_id(item_id=entity_id)
+            if si is not None:
+                return si.to_tombstone_dto() if si.deleted_at is not None else si.to_sync_dto()
+        if entity_type == "trip_lodging":
+            lg = await read_uow.itinerary.get_lodging_by_id(lodging_id=entity_id)
+            if lg is not None:
+                return lg.to_tombstone_dto() if lg.deleted_at is not None else lg.to_sync_dto()
+        if entity_type == "checklist_item":
+            cl = await read_uow.execution.get_checklist_item_by_id(item_id=entity_id)
+            if cl is not None:
+                return cl.to_tombstone_dto() if cl.deleted_at is not None else cl.to_sync_dto()
         return {}
 
     async def pull_sync_changes(
@@ -678,13 +757,17 @@ class SyncService:
                 "value_error",
                 "Limit must be between 1 and 200.",
             )
-        req_cursor, is_bare_v1_on_v2 = SyncCursor.parse_for_protocol(
+        req_cursor, is_foreign_upgrade_cursor = SyncCursor.parse_for_protocol(
             cursor,
             protocol_version=protocol_version,
             field_name="cursor",
         )
         req_control_cursor = SyncCursor.parse(control_cursor, field_name="control_cursor")
-        entity_types = _V1_SYNC_ENTITY_TYPES if protocol_version == 1 else _V2_SYNC_ENTITY_TYPES
+        entity_types = (
+            _V1_SYNC_ENTITY_TYPES
+            if protocol_version == 1
+            else (_V2_SYNC_ENTITY_TYPES if protocol_version == 2 else _V3_SYNC_ENTITY_TYPES)
+        )
 
         async with self._uow_factory.open_repeatable_read_for_principal(principal) as uow:
             auth = await resolve_authenticated_account_session(uow, principal)
@@ -709,16 +792,18 @@ class SyncService:
             )
 
             min_retained_cursor = await uow.sync.get_min_retained_cursor()
-            if is_bare_v1_on_v2 or req_cursor < min_retained_cursor:
-                detail = (
-                    "Bare v1 cursor cannot be reused on sync protocol v2; "
-                    "process entitlement_events and fetch a consistent v2 snapshot."
-                    if is_bare_v1_on_v2
-                    else (
+            if is_foreign_upgrade_cursor or req_cursor < min_retained_cursor:
+                if is_foreign_upgrade_cursor:
+                    detail = (
+                        "Lower-version cursor cannot be reused on sync protocol "
+                        f"v{protocol_version}; process entitlement_events and fetch a consistent "
+                        f"v{protocol_version} snapshot."
+                    )
+                else:
+                    detail = (
                         "Requested sync cursor is older than server change retention; "
                         "process entitlement_events and fetch a consistent snapshot."
                     )
-                )
                 raise AppError(
                     code=ErrorCode.SYNC_CURSOR_EXPIRED,
                     detail=detail,
@@ -763,7 +848,11 @@ class SyncService:
         protocol_version: int = 1,
     ) -> SyncSnapshotResult:
         ensure_supported_protocol_version(protocol_version)
-        entity_types = _V1_SYNC_ENTITY_TYPES if protocol_version == 1 else _V2_SYNC_ENTITY_TYPES
+        entity_types = (
+            _V1_SYNC_ENTITY_TYPES
+            if protocol_version == 1
+            else (_V2_SYNC_ENTITY_TYPES if protocol_version == 2 else _V3_SYNC_ENTITY_TYPES)
+        )
 
         async with self._uow_factory.open_repeatable_read_for_principal(principal) as uow:
             auth = await resolve_authenticated_account_session(uow, principal)
@@ -829,6 +918,31 @@ class SyncService:
                 active_wishlist = None
                 wishlist_tombstones = None
 
+            if protocol_version >= 3:
+                all_bookings = await uow.itinerary.list_visible_bookings()
+                active_bookings = [bk for bk in all_bookings if bk.deleted_at is None]
+                booking_tombstones = [bk for bk in all_bookings if bk.deleted_at is not None]
+                all_schedule_items = await uow.itinerary.list_visible_schedule_items()
+                active_schedule_items = [si for si in all_schedule_items if si.deleted_at is None]
+                schedule_item_tombstones = [
+                    si for si in all_schedule_items if si.deleted_at is not None
+                ]
+                all_lodgings = await uow.itinerary.list_visible_lodgings()
+                active_lodgings = [lg for lg in all_lodgings if lg.deleted_at is None]
+                lodging_tombstones = [lg for lg in all_lodgings if lg.deleted_at is not None]
+                all_checklist = await uow.execution.list_visible_checklist_items()
+                active_checklist = [cl for cl in all_checklist if cl.deleted_at is None]
+                checklist_tombstones = [cl for cl in all_checklist if cl.deleted_at is not None]
+            else:
+                active_bookings = None
+                booking_tombstones = None
+                active_schedule_items = None
+                schedule_item_tombstones = None
+                active_lodgings = None
+                lodging_tombstones = None
+                active_checklist = None
+                checklist_tombstones = None
+
         if protocol_version == 1:
             checksum = compute_snapshot_checksum(
                 snapshot_cursor=snapshot_cursor,
@@ -836,7 +950,7 @@ class SyncService:
                 items=[trip.to_sync_dto() for trip in items],
                 tombstones=[trip.to_tombstone_dto() for trip in tombstones],
             )
-        else:
+        elif protocol_version == 2:
             if (
                 active_routes is None
                 or route_tombstones is None
@@ -860,6 +974,46 @@ class SyncService:
                 wishlist_items=[w.to_sync_dto() for w in active_wishlist],
                 wishlist_item_tombstones=[w.to_tombstone_dto() for w in wishlist_tombstones],
             )
+        else:
+            if (
+                active_routes is None
+                or route_tombstones is None
+                or trip_plans is None
+                or trip_budgets is None
+                or active_places is None
+                or active_wishlist is None
+                or wishlist_tombstones is None
+                or active_bookings is None
+                or booking_tombstones is None
+                or active_schedule_items is None
+                or schedule_item_tombstones is None
+                or active_lodgings is None
+                or lodging_tombstones is None
+                or active_checklist is None
+                or checklist_tombstones is None
+            ):
+                raise RuntimeError("Missing v3 entity collections for snapshot checksum.")
+            checksum = compute_snapshot_checksum_v3(
+                snapshot_cursor=snapshot_cursor,
+                authorized_scopes=[scope.to_wire_dict() for scope in authorized_scopes],
+                items=[trip.to_sync_dto() for trip in items],
+                tombstones=[trip.to_tombstone_dto() for trip in tombstones],
+                candidate_routes=[r.to_sync_dto() for r in active_routes],
+                candidate_route_tombstones=[r.to_tombstone_dto() for r in route_tombstones],
+                trip_plans=[p.to_sync_dto() for p in trip_plans],
+                trip_budgets=[b.to_sync_dto() for b in trip_budgets],
+                places=[p.to_sync_dto() for p in active_places],
+                wishlist_items=[w.to_sync_dto() for w in active_wishlist],
+                wishlist_item_tombstones=[w.to_tombstone_dto() for w in wishlist_tombstones],
+                bookings=[bk.to_sync_dto() for bk in active_bookings],
+                booking_tombstones=[bk.to_tombstone_dto() for bk in booking_tombstones],
+                schedule_items=[si.to_sync_dto() for si in active_schedule_items],
+                schedule_item_tombstones=[si.to_tombstone_dto() for si in schedule_item_tombstones],
+                trip_lodgings=[lg.to_sync_dto() for lg in active_lodgings],
+                trip_lodging_tombstones=[lg.to_tombstone_dto() for lg in lodging_tombstones],
+                checklist_items=[cl.to_sync_dto() for cl in active_checklist],
+                checklist_item_tombstones=[cl.to_tombstone_dto() for cl in checklist_tombstones],
+            )
 
         return SyncSnapshotResult(
             protocol_version=protocol_version,
@@ -877,6 +1031,14 @@ class SyncService:
             places=active_places,
             wishlist_items=active_wishlist,
             wishlist_item_tombstones=wishlist_tombstones,
+            bookings=active_bookings,
+            booking_tombstones=booking_tombstones,
+            schedule_items=active_schedule_items,
+            schedule_item_tombstones=schedule_item_tombstones,
+            trip_lodgings=active_lodgings,
+            trip_lodging_tombstones=lodging_tombstones,
+            checklist_items=active_checklist,
+            checklist_item_tombstones=checklist_tombstones,
         )
 
     def _validate_and_canonicalize_command(
