@@ -103,6 +103,10 @@ from travel_partner.modules.sync.application.r1_1_b4_handlers import (
     execute_r1_1_b4_sync_command,
     validate_and_canonicalize_b4_command,
 )
+from travel_partner.modules.sync.application.r1_2_b3_hooks import (
+    cancel_plan_tzdb_outbox,
+    reconcile_trip_lifecycle_outbox,
+)
 from travel_partner.modules.sync.domain.entities import (
     AffectedEntityAck,
     SyncChangeType,
@@ -3505,7 +3509,7 @@ async def execute_r1_1_sync_command(
             updated_at=now,
         )
         saved_trip = await domain_uow.sync.update_trip(updated_trip)
-        trip_dto = saved_trip.to_sync_dto()
+        trip_dto = saved_trip.to_sync_dto(protocol_version=sync_protocol_version)
         trip_ch = await domain_uow.sync.append_sync_change(
             scope_id=trip.scope_id,
             entity_type="trip",
@@ -3513,8 +3517,17 @@ async def execute_r1_1_sync_command(
             change_type=SyncChangeType.UPSERT.value,
             entity_version=saved_trip.version,
             origin_operation_id=operation_id,
-            payload_json=trip_dto,
+            payload_json=saved_trip.to_v3_sync_dto(),
             occurred_at=now,
+        )
+        await reconcile_trip_lifecycle_outbox(
+            domain_uow,
+            trip=saved_trip,
+            now=now,
+            previous_status=trip.status,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            operation_id=operation_id,
         )
         affected = [
             AffectedEntityAck(
@@ -3859,7 +3872,7 @@ async def execute_r1_1_sync_command(
         )
         saved_budget = await domain_uow.finance.create_budget_state(new_budget)
 
-        trip_dto = saved_trip.to_sync_dto()
+        trip_dto = saved_trip.to_sync_dto(protocol_version=sync_protocol_version)
         plan_dto = saved_plan.to_sync_dto()
         budget_dto = saved_budget.to_sync_dto()
         trip_ch = await domain_uow.sync.append_sync_change(
@@ -3869,8 +3882,17 @@ async def execute_r1_1_sync_command(
             change_type=SyncChangeType.UPSERT.value,
             entity_version=saved_trip.version,
             origin_operation_id=operation_id,
-            payload_json=trip_dto,
+            payload_json=saved_trip.to_v3_sync_dto(),
             occurred_at=now,
+        )
+        await reconcile_trip_lifecycle_outbox(
+            domain_uow,
+            trip=saved_trip,
+            now=now,
+            previous_status=trip.status,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            operation_id=operation_id,
         )
         plan_ch = await domain_uow.sync.append_sync_change(
             scope_id=trip.scope_id,
@@ -4127,7 +4149,7 @@ async def execute_r1_1_sync_command(
             updated_at=now,
         )
         saved_trip = await domain_uow.sync.update_trip(updated_trip)
-        trip_dto = saved_trip.to_sync_dto()
+        trip_dto = saved_trip.to_sync_dto(protocol_version=sync_protocol_version)
         route_dto = saved_route.to_sync_dto()
         trip_ch = await domain_uow.sync.append_sync_change(
             scope_id=trip.scope_id,
@@ -4136,9 +4158,19 @@ async def execute_r1_1_sync_command(
             change_type=SyncChangeType.UPSERT.value,
             entity_version=saved_trip.version,
             origin_operation_id=operation_id,
-            payload_json=trip_dto,
+            payload_json=saved_trip.to_v3_sync_dto(),
             occurred_at=now,
         )
+        await reconcile_trip_lifecycle_outbox(
+            domain_uow,
+            trip=saved_trip,
+            now=now,
+            previous_status=trip.status,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            operation_id=operation_id,
+        )
+        await cancel_plan_tzdb_outbox(domain_uow, plan_id=existing_plan.id)
         route_ch = await domain_uow.sync.append_sync_change(
             scope_id=trip.scope_id,
             entity_type="candidate_route",

@@ -58,6 +58,7 @@ from travel_partner.modules.trips.domain.entities import (
     MembershipStatus,
     Trip,
     TripMembership,
+    canonicalize_alert_settings,
 )
 from travel_partner.modules.trips.infrastructure.models import (
     TripMembershipModel,
@@ -163,6 +164,9 @@ class SqlAlchemySyncDomainRepository:
                 scope_id=trip.scope_id,
                 mode=trip.mode.value,
                 status=trip.status.value,
+                previous_status=(
+                    trip.previous_status.value if trip.previous_status is not None else None
+                ),
                 title=trip.title,
                 destination_summary=trip.destination_summary,
                 notes=trip.notes,
@@ -173,6 +177,7 @@ class SqlAlchemySyncDomainRepository:
                 end_timezone=trip.end_timezone,
                 start_at_utc=trip.start_at_utc,
                 end_at_utc=trip.end_at_utc,
+                alert_settings_json=canonicalize_alert_settings(trip.alert_settings),
                 version=trip.version,
                 deleted_at=trip.deleted_at,
                 created_at=trip.created_at,
@@ -212,6 +217,9 @@ class SqlAlchemySyncDomainRepository:
             .where(TripModel.id == trip.id)
             .values(
                 status=trip.status.value,
+                previous_status=(
+                    trip.previous_status.value if trip.previous_status is not None else None
+                ),
                 title=trip.title,
                 destination_summary=trip.destination_summary,
                 notes=trip.notes,
@@ -221,6 +229,7 @@ class SqlAlchemySyncDomainRepository:
                 end_timezone=trip.end_timezone,
                 start_at_utc=trip.start_at_utc,
                 end_at_utc=trip.end_at_utc,
+                alert_settings_json=canonicalize_alert_settings(trip.alert_settings),
                 version=trip.version,
                 deleted_at=trip.deleted_at,
                 updated_at=trip.updated_at,

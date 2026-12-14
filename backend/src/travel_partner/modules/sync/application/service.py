@@ -50,7 +50,20 @@ from travel_partner.modules.sync.application.r1_2_b2_handlers import (
     execute_r1_2_b2_sync_command,
     resolve_b2_command_trip_id,
 )
+from travel_partner.modules.sync.application.r1_2_b3_codec import (
+    parse_boundaries_preview_request,
+    validate_and_canonicalize_b3_command,
+)
+from travel_partner.modules.sync.application.r1_2_b3_handlers import (
+    build_trip_boundaries_preview,
+    build_trip_cancel_preview,
+    execute_r1_2_b3_sync_command,
+)
+from travel_partner.modules.sync.application.r1_2_b3_hooks import (
+    reconcile_trip_lifecycle_outbox,
+)
 from travel_partner.modules.sync.domain.entities import (
+    B3_SYNC_COMMAND_TYPES,
     DEFAULT_SYNC_CHANGES_LIMIT,
     IDEMPOTENCY_RESPONSE_RETENTION_DAYS,
     IDEMPOTENCY_RETENTION_DAYS,
@@ -74,6 +87,7 @@ from travel_partner.modules.sync.domain.entities import (
     ensure_supported_protocol_version,
 )
 from travel_partner.modules.trips.domain.entities import (
+    LIFECYCLE_RULE_SET_VERSION,
     MembershipRole,
     MembershipStatus,
     Trip,
@@ -81,6 +95,7 @@ from travel_partner.modules.trips.domain.entities import (
     TripMode,
     TripStatus,
     format_utc_iso,
+    project_trip_sync_payload,
     trip_scope_id,
 )
 from travel_partner.modules.trips.domain.validators import (
@@ -237,11 +252,24 @@ class SyncService:
         client_created_at_utc = command.client_created_at.astimezone(UTC)
 
         is_v1_trip_cmd = command.command_type in V1_SYNC_COMMAND_TYPES
-        is_v3_b2_cmd = command.command_type in V3_SYNC_COMMAND_TYPES
+        is_v3_b3_cmd = command.command_type in B3_SYNC_COMMAND_TYPES
+        is_v3_b2_cmd = command.command_type in V3_SYNC_COMMAND_TYPES and not is_v3_b3_cmd
         if is_v1_trip_cmd:
             validated_payload, canonical_payload = self._validate_and_canonicalize_command(command)
             r1_1_canonical: dict[str, Any] | None = None
             rule_set_version = CURRENCY_REGISTRY_VERSION
+        elif is_v3_b3_cmd:
+            validated_payload = SyncTripPayloadInput()
+            r1_1_canonical = validate_and_canonicalize_b3_command(
+                command_type=command.command_type,
+                entity_id=command.entity_id,
+                base_version=command.base_version,
+                raw_payload=command.raw_payload if command.raw_payload is not None else {},
+            )
+            canonical_payload = r1_1_canonical
+            rule_set_version = str(
+                r1_1_canonical.get("rule_set_version", LIFECYCLE_RULE_SET_VERSION)
+            )
         elif is_v3_b2_cmd:
             validated_payload = SyncTripPayloadInput()
             r1_1_canonical = validate_and_canonicalize_b2_command(
@@ -419,6 +447,24 @@ class SyncService:
 
             if r1_1_canonical is None:
                 raise RuntimeError("Missing canonical payload for sync command.")
+            if is_v3_b3_cmd:
+                return await execute_r1_2_b3_sync_command(
+                    domain_uow=domain_uow,
+                    command_type=command.command_type,
+                    auth_principal=auth.principal,
+                    account_id=auth.account.id,
+                    entity_id=command.entity_id,
+                    base_version=command.base_version,
+                    canonical=r1_1_canonical,
+                    operation_id=operation_id,
+                    device_id=device_id,
+                    now=now,
+                    request_id=request_id,
+                    correlation_id=correlation_id,
+                    ctx=r1_1_ctx,
+                    preview_token_signer=self._preview_signer,
+                    tz_provider=self._tz_provider,
+                )
             if is_v3_b2_cmd:
                 return await execute_r1_2_b2_sync_command(
                     domain_uow=domain_uow,
@@ -482,7 +528,7 @@ class SyncService:
             trip_snapshot = (
                 server_trip.to_tombstone_dto()
                 if server_trip.deleted_at is not None
-                else server_trip.to_sync_dto()
+                else server_trip.to_sync_dto(protocol_version=command.sync_protocol_version)
             )
             affected_entities = (
                 AffectedEntityAck(
@@ -529,6 +575,7 @@ class SyncService:
                             entity_id=ent_id,
                             change_seq=ch_seq,
                             fallback_trip=server_trip,
+                            protocol_version=command.sync_protocol_version,
                         )
                         hydrated.append(
                             AffectedEntityAck(
@@ -546,7 +593,7 @@ class SyncService:
                     trip_snap = (
                         server_trip.to_tombstone_dto()
                         if server_trip.deleted_at is not None
-                        else server_trip.to_sync_dto()
+                        else server_trip.to_sync_dto(protocol_version=command.sync_protocol_version)
                     )
                     affected_entities = (
                         AffectedEntityAck(
@@ -592,6 +639,8 @@ class SyncService:
         command: ExecuteSyncCommandInput,
         r1_1_canonical: dict[str, Any] | None,
     ) -> UUID:
+        if command.command_type in B3_SYNC_COMMAND_TYPES:
+            return command.entity_id
         if command.command_type in V3_SYNC_COMMAND_TYPES:
             if r1_1_canonical is None:
                 raise RuntimeError("Missing canonical payload for R1.2-B2 sync command.")
@@ -685,15 +734,19 @@ class SyncService:
         entity_id: UUID,
         change_seq: int,
         fallback_trip: Trip,
+        protocol_version: int = 1,
     ) -> dict[str, Any]:
         change = await read_uow.sync.get_sync_change_by_seq(change_seq=change_seq)
         if change is not None:
-            return dict(change.payload_json)
+            raw = dict(change.payload_json)
+            if entity_type == "trip" and change.change_type == SyncChangeType.UPSERT:
+                return project_trip_sync_payload(raw, protocol_version=protocol_version)
+            return raw
         if entity_type == "trip":
             return (
                 fallback_trip.to_tombstone_dto()
                 if fallback_trip.deleted_at is not None
-                else fallback_trip.to_sync_dto()
+                else fallback_trip.to_sync_dto(protocol_version=protocol_version)
             )
         if entity_type == "candidate_route":
             route = await read_uow.exploration.get_route_by_id(route_id=entity_id)
@@ -740,6 +793,101 @@ class SyncService:
             if cl is not None:
                 return cl.to_tombstone_dto() if cl.deleted_at is not None else cl.to_sync_dto()
         return {}
+
+    async def preview_trip_cancel(
+        self,
+        principal: Principal,
+        *,
+        trip_id: UUID,
+    ) -> dict[str, Any]:
+        """Execute a strictly read-only Phase-1 trip cancellation impact preview."""
+        async with self._uow_factory.open_repeatable_read_for_principal(principal) as uow:
+            auth = await resolve_authenticated_account_session(uow, principal)
+            await require_authorized(
+                self._authorizer,
+                AuthorizationRequest(
+                    principal=auth.principal,
+                    action="trip.cancel.preview",
+                    resource_type="trip",
+                    resource_id=str(trip_id),
+                    owner_account_id=str(auth.account.id),
+                ),
+            )
+            membership = await uow.sync.get_membership(
+                scope_id=trip_scope_id(trip_id),
+                account_id=auth.account.id,
+            )
+            trip = await uow.sync.get_trip_by_id(trip_id=trip_id)
+            if (
+                trip is None
+                or trip.deleted_at is not None
+                or trip.owner_account_id != auth.account.id
+                or membership is None
+                or membership.status != MembershipStatus.ACTIVE
+            ):
+                raise AppError(
+                    code=ErrorCode.NOT_FOUND,
+                    detail="The requested trip was not found.",
+                )
+            impact, token, expires_at = await build_trip_cancel_preview(
+                uow,
+                account_id=auth.account.id,
+                trip=trip,
+                now=self._clock.now(),
+                preview_token_signer=self._preview_signer,
+            )
+            return impact.to_serialized_dict(preview_token=token, expires_at_utc=expires_at)
+
+    async def preview_trip_boundaries(
+        self,
+        principal: Principal,
+        *,
+        trip_id: UUID,
+        raw_proposal: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Execute a strictly read-only Phase-1 trip boundary impact preview."""
+        parsed_bounds, provided_fields = parse_boundaries_preview_request(
+            raw_proposal, field="body"
+        )
+        async with self._uow_factory.open_repeatable_read_for_principal(principal) as uow:
+            auth = await resolve_authenticated_account_session(uow, principal)
+            await require_authorized(
+                self._authorizer,
+                AuthorizationRequest(
+                    principal=auth.principal,
+                    action="trip.boundaries.preview",
+                    resource_type="trip",
+                    resource_id=str(trip_id),
+                    owner_account_id=str(auth.account.id),
+                ),
+            )
+            membership = await uow.sync.get_membership(
+                scope_id=trip_scope_id(trip_id),
+                account_id=auth.account.id,
+            )
+            trip = await uow.sync.get_trip_by_id(trip_id=trip_id)
+            if (
+                trip is None
+                or trip.deleted_at is not None
+                or trip.owner_account_id != auth.account.id
+                or membership is None
+                or membership.status != MembershipStatus.ACTIVE
+            ):
+                raise AppError(
+                    code=ErrorCode.NOT_FOUND,
+                    detail="The requested trip was not found.",
+                )
+            impact, token, expires_at = await build_trip_boundaries_preview(
+                uow,
+                account_id=auth.account.id,
+                trip=trip,
+                parsed_bounds=parsed_bounds,
+                provided_fields=provided_fields,
+                now=self._clock.now(),
+                preview_token_signer=self._preview_signer,
+                tz_provider=self._tz_provider,
+            )
+            return impact.to_serialized_dict(preview_token=token, expires_at_utc=expires_at)
 
     async def pull_sync_changes(
         self,
@@ -996,7 +1144,7 @@ class SyncService:
             checksum = compute_snapshot_checksum_v3(
                 snapshot_cursor=snapshot_cursor,
                 authorized_scopes=[scope.to_wire_dict() for scope in authorized_scopes],
-                items=[trip.to_sync_dto() for trip in items],
+                items=[trip.to_v3_sync_dto() for trip in items],
                 tombstones=[trip.to_tombstone_dto() for trip in tombstones],
                 candidate_routes=[r.to_sync_dto() for r in active_routes],
                 candidate_route_tombstones=[r.to_tombstone_dto() for r in route_tombstones],
@@ -1340,8 +1488,16 @@ class SyncService:
             change_type=SyncChangeType.UPSERT.value,
             entity_version=created_trip.version,
             origin_operation_id=operation_id,
-            payload_json=created_trip.to_sync_dto(),
+            payload_json=created_trip.to_v3_sync_dto(),
             occurred_at=now,
+        )
+        await reconcile_trip_lifecycle_outbox(
+            domain_uow,
+            trip=created_trip,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            operation_id=operation_id,
         )
         await domain_uow.record_audit(
             principal=auth_principal,
@@ -1490,8 +1646,17 @@ class SyncService:
             change_type=SyncChangeType.UPSERT.value,
             entity_version=updated_trip.version,
             origin_operation_id=operation_id,
-            payload_json=updated_trip.to_sync_dto(),
+            payload_json=updated_trip.to_v3_sync_dto(),
             occurred_at=now,
+        )
+        await reconcile_trip_lifecycle_outbox(
+            domain_uow,
+            trip=updated_trip,
+            now=now,
+            previous_status=existing.status,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            operation_id=operation_id,
         )
         await domain_uow.record_audit(
             principal=auth_principal,
@@ -1647,6 +1812,15 @@ class SyncService:
             origin_operation_id=operation_id,
             payload_json=tombstoned_trip.to_tombstone_dto(),
             occurred_at=now,
+        )
+        await reconcile_trip_lifecycle_outbox(
+            domain_uow,
+            trip=tombstoned_trip,
+            now=now,
+            previous_status=existing.status,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            operation_id=operation_id,
         )
         await domain_uow.record_audit(
             principal=auth_principal,

@@ -256,6 +256,7 @@ def create_sync_router() -> APIRouter:
             "RFC 8785 JCS SHA-256 checksum."
         ),
         response_model=SyncSnapshotResponse,
+        response_model_exclude_unset=True,
         responses={
             401: _problem_response("Unauthenticated or revoked session."),
             403: _problem_response("Unbootstrapped account/session, inactive account, or scope."),
@@ -374,7 +375,10 @@ def create_sync_router() -> APIRouter:
             authorized_scopes=[
                 AuthorizedScopeResponse.from_domain(scope) for scope in snap.authorized_scopes
             ],
-            items=[TripResponse.from_domain(trip) for trip in snap.items],
+            items=[
+                TripResponse.from_domain(trip, include_v3_fields=(snap.protocol_version >= 3))
+                for trip in snap.items
+            ],
             tombstones=tombstones,
             candidate_routes=(
                 [r.to_sync_dto() for r in snap.candidate_routes]

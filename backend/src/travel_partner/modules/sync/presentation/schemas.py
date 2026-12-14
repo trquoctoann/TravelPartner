@@ -14,7 +14,10 @@ from travel_partner.modules.sync.domain.entities import (
     SyncChangeType,
     SyncCommandAck,
 )
-from travel_partner.modules.trips.domain.entities import MembershipStatus
+from travel_partner.modules.trips.domain.entities import (
+    MembershipStatus,
+    project_trip_sync_payload,
+)
 from travel_partner.modules.trips.presentation.schemas import TripResponse
 
 SyncCommandTypeLiteral = Literal[
@@ -61,6 +64,13 @@ SyncCommandTypeLiteral = Literal[
     "checklist.item.update",
     "checklist.item.set_status",
     "checklist.item.delete",
+    "trip.activate",
+    "trip.complete",
+    "trip.cancel",
+    "trip.archive",
+    "trip.restore",
+    "trip.update_boundaries",
+    "trip.settings.update",
 ]
 
 SyncEntityTypeLiteral = Literal[
@@ -314,6 +324,9 @@ class SyncChangeResponse(BaseModel):
         change_literal: Literal["UPSERT", "TOMBSTONE"] = (
             "TOMBSTONE" if change.change_type == SyncChangeType.TOMBSTONE else "UPSERT"
         )
+        raw_payload = dict(change.payload_json)
+        if change.entity_type == "trip" and change.change_type == SyncChangeType.UPSERT:
+            raw_payload = project_trip_sync_payload(raw_payload, protocol_version=protocol_version)
         return cls(
             change_seq=change.change_seq,
             cursor=change.cursor_for_protocol(protocol_version),
@@ -323,7 +336,7 @@ class SyncChangeResponse(BaseModel):
             change_type=change_literal,
             entity_version=change.entity_version,
             origin_operation_id=change.origin_operation_id,
-            payload=dict(change.payload_json),
+            payload=raw_payload,
             occurred_at=change.occurred_at,
         )
 

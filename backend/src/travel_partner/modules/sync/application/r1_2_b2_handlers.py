@@ -145,6 +145,7 @@ from travel_partner.modules.sync.application.r1_2_b2_codec import (
     checklist_due_milestone_utc,
     resolve_temporal_fields,
 )
+from travel_partner.modules.sync.application.r1_2_b3_hooks import cancel_plan_tzdb_outbox
 from travel_partner.modules.sync.domain.entities import (
     AffectedEntityAck,
     SyncChangeType,
@@ -254,6 +255,8 @@ async def _emit_change(
         payload_json=payload_dto,
         occurred_at=now,
     )
+    if entity_type == "trip_plan":
+        await cancel_plan_tzdb_outbox(domain_uow, plan_id=entity_id)
     return AffectedEntityAck(
         entity_type=entity_type,
         entity_id=entity_id,

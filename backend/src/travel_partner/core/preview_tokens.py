@@ -29,6 +29,8 @@ PreviewTokenKind = Literal[
     "ripple_shift",
     "disruption_recovery",
     "transport_switch",
+    "trip_cancel",
+    "trip_boundaries",
 ]
 
 _ENVELOPE_VERSION = "tpv1"
@@ -40,6 +42,8 @@ _VALID_KINDS: frozenset[str] = frozenset(
         "ripple_shift",
         "disruption_recovery",
         "transport_switch",
+        "trip_cancel",
+        "trip_boundaries",
     }
 )
 DEFAULT_PREVIEW_TTL_SECONDS = 900
@@ -175,6 +179,8 @@ class PreviewTokenSigner:
             "ripple_shift": "ripple_shift",
             "disruption_recovery": "disruption_recovery",
             "transport_switch": "transport_switch",
+            "trip_cancel": "trip_cancel",
+            "trip_boundaries": "trip_boundaries",
         }
         kind = kind_map[kind_raw]
         return PreviewTokenClaims(

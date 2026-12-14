@@ -21,6 +21,7 @@ from travel_partner.modules.trips.domain.entities import (
     TripMembership,
     TripMode,
     TripStatus,
+    canonicalize_alert_settings,
 )
 from travel_partner.modules.trips.infrastructure.models import (
     TripMembershipModel,
@@ -36,6 +37,9 @@ def to_trip_entity(model: TripModel) -> Trip:
         scope_id=model.scope_id,
         mode=TripMode(model.mode),
         status=TripStatus(model.status),
+        previous_status=(
+            TripStatus(model.previous_status) if model.previous_status is not None else None
+        ),
         title=model.title,
         destination_summary=model.destination_summary,
         notes=model.notes,
@@ -46,6 +50,9 @@ def to_trip_entity(model: TripModel) -> Trip:
         end_timezone=model.end_timezone,
         start_at_utc=model.start_at_utc,
         end_at_utc=model.end_at_utc,
+        alert_settings=canonicalize_alert_settings(
+            model.alert_settings_json if isinstance(model.alert_settings_json, Mapping) else None
+        ),
         version=int(model.version),
         deleted_at=model.deleted_at,
         created_at=model.created_at,

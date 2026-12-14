@@ -44,8 +44,6 @@ from travel_partner.modules.itinerary.domain.execution_transforms import (
     TransportSwitchRequest,
 )
 from travel_partner.modules.itinerary.domain.execution_types import (
-    DEFAULT_CONTINUOUS_DENSITY_HOURS,
-    DEFAULT_LONG_TRAVEL_MINUTES,
     MAX_RIPPLE_DELTA_MINUTES,
     VALID_AMBIGUOUS_POLICIES,
     VALID_AVAILABILITY_STATUSES,
@@ -102,6 +100,7 @@ from travel_partner.modules.places.domain.entities import (
     StoredTripWishlistItem,
 )
 from travel_partner.modules.trips.domain.entities import Trip
+from travel_partner.modules.trips.domain.lifecycle import build_warning_settings_from_trip
 
 _WEEKDAY_NAMES: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _WEEKLY_RANGE_RE = re.compile(r"^\s*([0-2][0-9]):([0-5][0-9])\s*-\s*([0-2][0-9]):([0-5][0-9])\s*$")
@@ -2329,12 +2328,7 @@ def build_authoritative_execution_context(
     )
 
     eff_warning_settings = (
-        warning_settings
-        if warning_settings is not None
-        else TripWarningSettings(
-            long_travel_minutes=DEFAULT_LONG_TRAVEL_MINUTES,
-            continuous_density_hours=DEFAULT_CONTINUOUS_DENSITY_HOURS,
-        )
+        warning_settings if warning_settings is not None else build_warning_settings_from_trip(trip)
     )
 
     return ExecutionScheduleContext(

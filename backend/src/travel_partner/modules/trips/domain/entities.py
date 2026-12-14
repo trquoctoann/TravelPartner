@@ -2,13 +2,98 @@ from __future__ import annotations
 
 import base64
 import json
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
 from travel_partner.core.errors import AppError, ErrorCode
+
+LIFECYCLE_RULE_SET_VERSION = "lifecycle-rules/v1"
+TRASH_RECOVERY_WINDOW_DAYS = 30
+EARLY_ACTIVATION_WINDOW_HOURS = 24
+
+DEFAULT_ALERT_SETTINGS: dict[str, Any] = {
+    "backtracking_enabled": True,
+    "continuous_density_enabled": True,
+    "continuous_density_hours": 6,
+    "long_travel_enabled": True,
+    "long_travel_minutes": 90,
+    "missing_meal_enabled": True,
+    "peak_overlap_enabled": True,
+}
+
+TRIP_V1_SYNC_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "scope_id",
+        "mode",
+        "status",
+        "title",
+        "destination_summary",
+        "notes",
+        "base_currency",
+        "currency_registry_version",
+        "expected_travelers",
+        "start_timezone",
+        "end_timezone",
+        "start_at_utc",
+        "end_at_utc",
+        "version",
+        "deleted_at",
+        "created_at",
+        "updated_at",
+    }
+)
+
+
+def default_alert_settings_dict() -> dict[str, Any]:
+    """Return a fresh copy of the canonical 7-key TripWarningSettings dict."""
+    return dict(DEFAULT_ALERT_SETTINGS)
+
+
+def canonicalize_alert_settings(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Fill missing keys with canonical defaults without coercing invalid types silently."""
+    base = default_alert_settings_dict()
+    if not raw:
+        return base
+    for key in (
+        "backtracking_enabled",
+        "continuous_density_enabled",
+        "long_travel_enabled",
+        "missing_meal_enabled",
+        "peak_overlap_enabled",
+    ):
+        val = raw.get(key)
+        if isinstance(val, bool):
+            base[key] = val
+    lt = raw.get("long_travel_minutes")
+    if not isinstance(lt, bool) and isinstance(lt, int) and 15 <= lt <= 300:
+        base["long_travel_minutes"] = lt
+    cd = raw.get("continuous_density_hours")
+    if not isinstance(cd, bool) and isinstance(cd, int) and 2 <= cd <= 12:
+        base["continuous_density_hours"] = cd
+    return base
+
+
+def project_trip_sync_payload(
+    payload: Mapping[str, Any],
+    *,
+    protocol_version: int,
+) -> dict[str, Any]:
+    """Project a stored Trip UPSERT payload to exact v1/v2 (18-key) or v3 (20-key) wire shape."""
+    if protocol_version >= 3:
+        projected = dict(payload)
+        if "previous_status" not in projected:
+            projected["previous_status"] = None
+        raw_settings = projected.get("alert_settings")
+        projected["alert_settings"] = canonicalize_alert_settings(
+            raw_settings if isinstance(raw_settings, Mapping) else None
+        )
+        return projected
+    return {k: v for k, v in payload.items() if k in TRIP_V1_SYNC_KEYS}
 
 
 class TripMode(StrEnum):
@@ -74,10 +159,12 @@ class Trip:
     deleted_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    previous_status: TripStatus | None = None
+    alert_settings: dict[str, Any] = field(default_factory=default_alert_settings_dict)
 
-    def to_sync_dto(self) -> dict[str, Any]:
-        """Serialize canonical non-sensitive Trip representation for sync payloads & snapshots."""
-        return {
+    def to_sync_dto(self, *, protocol_version: int = 1) -> dict[str, Any]:
+        """Serialize canonical non-sensitive Trip DTO (18 keys for v1/v2; 20 keys for v3)."""
+        dto: dict[str, Any] = {
             "id": str(self.id),
             "scope_id": self.scope_id,
             "mode": self.mode.value,
@@ -103,6 +190,16 @@ class Trip:
             "created_at": format_utc_iso(self.created_at),
             "updated_at": format_utc_iso(self.updated_at),
         }
+        if protocol_version >= 3:
+            dto["previous_status"] = (
+                self.previous_status.value if self.previous_status is not None else None
+            )
+            dto["alert_settings"] = canonicalize_alert_settings(self.alert_settings)
+        return dto
+
+    def to_v3_sync_dto(self) -> dict[str, Any]:
+        """Serialize canonical 20-key Sync v3 Trip representation."""
+        return self.to_sync_dto(protocol_version=3)
 
     def to_tombstone_dto(self) -> dict[str, Any]:
         """Serialize minimal non-sensitive deletion marker preserving tombstone version."""

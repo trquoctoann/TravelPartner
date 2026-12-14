@@ -88,6 +88,13 @@ class SyncCommandType(StrEnum):
     CHECKLIST_ITEM_UPDATE = "checklist.item.update"
     CHECKLIST_ITEM_SET_STATUS = "checklist.item.set_status"
     CHECKLIST_ITEM_DELETE = "checklist.item.delete"
+    TRIP_ACTIVATE = "trip.activate"
+    TRIP_COMPLETE = "trip.complete"
+    TRIP_CANCEL = "trip.cancel"
+    TRIP_ARCHIVE = "trip.archive"
+    TRIP_RESTORE = "trip.restore"
+    TRIP_UPDATE_BOUNDARIES = "trip.update_boundaries"
+    TRIP_SETTINGS_UPDATE = "trip.settings.update"
 
 
 V1_SYNC_COMMAND_TYPES: frozenset[SyncCommandType] = frozenset(
@@ -98,26 +105,41 @@ V1_SYNC_COMMAND_TYPES: frozenset[SyncCommandType] = frozenset(
     }
 )
 
-V3_SYNC_COMMAND_TYPES: frozenset[SyncCommandType] = frozenset(
+B3_SYNC_COMMAND_TYPES: frozenset[SyncCommandType] = frozenset(
     {
-        SyncCommandType.SCHEDULE_ITEM_CREATE,
-        SyncCommandType.SCHEDULE_ITEM_UPDATE,
-        SyncCommandType.SCHEDULE_ITEM_DELETE,
-        SyncCommandType.SCHEDULE_ITEM_SET_STATUS,
-        SyncCommandType.SCHEDULE_ITEM_PIN_TOGGLE,
-        SyncCommandType.SCHEDULE_RIPPLE_SHIFT_APPLY,
-        SyncCommandType.SCHEDULE_DISRUPTION_APPLY,
-        SyncCommandType.SCHEDULE_TRANSPORT_SWITCH,
-        SyncCommandType.BOOKING_UPSERT,
-        SyncCommandType.BOOKING_CANCEL,
-        SyncCommandType.NEEDS_REVIEW_RESOLVE,
-        SyncCommandType.LODGING_UPSERT,
-        SyncCommandType.LODGING_DELETE,
-        SyncCommandType.CHECKLIST_ITEM_CREATE,
-        SyncCommandType.CHECKLIST_ITEM_UPDATE,
-        SyncCommandType.CHECKLIST_ITEM_SET_STATUS,
-        SyncCommandType.CHECKLIST_ITEM_DELETE,
+        SyncCommandType.TRIP_ACTIVATE,
+        SyncCommandType.TRIP_COMPLETE,
+        SyncCommandType.TRIP_CANCEL,
+        SyncCommandType.TRIP_ARCHIVE,
+        SyncCommandType.TRIP_RESTORE,
+        SyncCommandType.TRIP_UPDATE_BOUNDARIES,
+        SyncCommandType.TRIP_SETTINGS_UPDATE,
     }
+)
+
+V3_SYNC_COMMAND_TYPES: frozenset[SyncCommandType] = (
+    frozenset(
+        {
+            SyncCommandType.SCHEDULE_ITEM_CREATE,
+            SyncCommandType.SCHEDULE_ITEM_UPDATE,
+            SyncCommandType.SCHEDULE_ITEM_DELETE,
+            SyncCommandType.SCHEDULE_ITEM_SET_STATUS,
+            SyncCommandType.SCHEDULE_ITEM_PIN_TOGGLE,
+            SyncCommandType.SCHEDULE_RIPPLE_SHIFT_APPLY,
+            SyncCommandType.SCHEDULE_DISRUPTION_APPLY,
+            SyncCommandType.SCHEDULE_TRANSPORT_SWITCH,
+            SyncCommandType.BOOKING_UPSERT,
+            SyncCommandType.BOOKING_CANCEL,
+            SyncCommandType.NEEDS_REVIEW_RESOLVE,
+            SyncCommandType.LODGING_UPSERT,
+            SyncCommandType.LODGING_DELETE,
+            SyncCommandType.CHECKLIST_ITEM_CREATE,
+            SyncCommandType.CHECKLIST_ITEM_UPDATE,
+            SyncCommandType.CHECKLIST_ITEM_SET_STATUS,
+            SyncCommandType.CHECKLIST_ITEM_DELETE,
+        }
+    )
+    | B3_SYNC_COMMAND_TYPES
 )
 
 

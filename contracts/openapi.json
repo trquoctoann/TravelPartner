@@ -518,6 +518,100 @@
         "title": "BootstrapAccountResponse",
         "type": "object"
       },
+      "CancelHardBookingSummaryResponse": {
+        "description": "Redacted non-PII HardBooking summary included in trip cancellation preview.",
+        "properties": {
+          "booking_id": {
+            "title": "Booking Id",
+            "type": "string"
+          },
+          "booking_key": {
+            "title": "Booking Key",
+            "type": "string"
+          },
+          "converted_trip_minor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Converted Trip Minor"
+          },
+          "end_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Utc"
+          },
+          "free_cancellation_deadline_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Free Cancellation Deadline Utc"
+          },
+          "free_cancellation_expired": {
+            "title": "Free Cancellation Expired",
+            "type": "boolean"
+          },
+          "start_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Utc"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "target_kind": {
+            "title": "Target Kind",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "trip_currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trip Currency"
+          }
+        },
+        "required": [
+          "booking_id",
+          "booking_key",
+          "title",
+          "target_kind",
+          "status",
+          "free_cancellation_expired"
+        ],
+        "title": "CancelHardBookingSummaryResponse",
+        "type": "object"
+      },
       "CandidateRouteComparisonEntryResponse": {
         "properties": {
           "breakdown": {
@@ -1557,7 +1651,14 @@
               "checklist.item.create",
               "checklist.item.update",
               "checklist.item.set_status",
-              "checklist.item.delete"
+              "checklist.item.delete",
+              "trip.activate",
+              "trip.complete",
+              "trip.cancel",
+              "trip.archive",
+              "trip.restore",
+              "trip.update_boundaries",
+              "trip.settings.update"
             ],
             "title": "Command Type",
             "type": "string"
@@ -4586,6 +4687,266 @@
         "title": "TripBookingsResponse",
         "type": "object"
       },
+      "TripBoundariesPreviewRequest": {
+        "additionalProperties": false,
+        "description": "Strict boundary update proposal for POST /api/v1/trips/{trip_id}/boundaries/preview.",
+        "properties": {
+          "end_at_utc": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Proposed timezone-aware UTC end boundary instant.",
+            "title": "End At Utc"
+          },
+          "end_timezone": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Proposed canonical IANA end timezone.",
+            "title": "End Timezone"
+          },
+          "start_at_utc": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Proposed timezone-aware UTC start boundary instant.",
+            "title": "Start At Utc"
+          },
+          "start_timezone": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Proposed canonical IANA start timezone.",
+            "title": "Start Timezone"
+          }
+        },
+        "title": "TripBoundariesPreviewRequest",
+        "type": "object"
+      },
+      "TripBoundariesPreviewResponse": {
+        "description": "Non-mutating authoritative boundary impact and HardBooking protection preview.",
+        "properties": {
+          "affected_materialized_event_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Affected Materialized Event Ids",
+            "type": "array"
+          },
+          "blocking_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocking Reasons",
+            "type": "array"
+          },
+          "can_apply": {
+            "title": "Can Apply",
+            "type": "boolean"
+          },
+          "current_boundaries": {
+            "$ref": "#/components/schemas/TripBoundarySnapshotResponse"
+          },
+          "current_status": {
+            "enum": [
+              "EXPLORING",
+              "PLANNING",
+              "ACTIVE",
+              "COMPLETED",
+              "CANCELLED",
+              "ARCHIVED"
+            ],
+            "title": "Current Status",
+            "type": "string"
+          },
+          "expires_at_utc": {
+            "format": "date-time",
+            "title": "Expires At Utc",
+            "type": "string"
+          },
+          "lifecycle_effect": {
+            "enum": [
+              "NONE",
+              "SCHEDULE_ACTIVE",
+              "SCHEDULE_COMPLETED",
+              "IMMEDIATE_CATCHUP_ACTIVE",
+              "IMMEDIATE_CATCHUP_COMPLETED"
+            ],
+            "title": "Lifecycle Effect",
+            "type": "string"
+          },
+          "out_of_range_hard_booking_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Out Of Range Hard Booking Ids",
+            "type": "array"
+          },
+          "out_of_range_schedule_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Out Of Range Schedule Item Ids",
+            "type": "array"
+          },
+          "plan_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Id"
+          },
+          "plan_revision": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Revision"
+          },
+          "preview_input_hash": {
+            "title": "Preview Input Hash",
+            "type": "string"
+          },
+          "preview_token": {
+            "title": "Preview Token",
+            "type": "string"
+          },
+          "proposed_boundaries": {
+            "$ref": "#/components/schemas/TripBoundarySnapshotResponse"
+          },
+          "protected_hard_booking_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Protected Hard Booking Ids",
+            "type": "array"
+          },
+          "requires_hard_booking_confirmation": {
+            "title": "Requires Hard Booking Confirmation",
+            "type": "boolean"
+          },
+          "rule_set_version": {
+            "title": "Rule Set Version",
+            "type": "string"
+          },
+          "trip_id": {
+            "format": "uuid",
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "trip_version": {
+            "minimum": 1.0,
+            "title": "Trip Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "trip_id",
+          "trip_version",
+          "current_status",
+          "rule_set_version",
+          "current_boundaries",
+          "proposed_boundaries",
+          "can_apply",
+          "blocking_reasons",
+          "protected_hard_booking_ids",
+          "out_of_range_hard_booking_ids",
+          "out_of_range_schedule_item_ids",
+          "affected_materialized_event_ids",
+          "requires_hard_booking_confirmation",
+          "lifecycle_effect",
+          "preview_input_hash",
+          "preview_token",
+          "expires_at_utc"
+        ],
+        "title": "TripBoundariesPreviewResponse",
+        "type": "object"
+      },
+      "TripBoundarySnapshotResponse": {
+        "properties": {
+          "end_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End At Utc"
+          },
+          "end_timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Timezone"
+          },
+          "start_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start At Utc"
+          },
+          "start_timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Timezone"
+          }
+        },
+        "title": "TripBoundarySnapshotResponse",
+        "type": "object"
+      },
       "TripBudgetResponse": {
         "description": "Three-View Trip Budget report preserving strict Baseline / Forecast / Actual separation.",
         "properties": {
@@ -4649,6 +5010,136 @@
           "updated_at"
         ],
         "title": "TripBudgetResponse",
+        "type": "object"
+      },
+      "TripCancelPreviewRequest": {
+        "additionalProperties": false,
+        "description": "Strict empty body for POST /api/v1/trips/{trip_id}/cancel/preview.",
+        "properties": {},
+        "title": "TripCancelPreviewRequest",
+        "type": "object"
+      },
+      "TripCancelPreviewResponse": {
+        "description": "Non-mutating authoritative cancellation impact preview with signed preview token.",
+        "properties": {
+          "active_booking_count": {
+            "minimum": 0.0,
+            "title": "Active Booking Count",
+            "type": "integer"
+          },
+          "active_hard_booking_count": {
+            "minimum": 0.0,
+            "title": "Active Hard Booking Count",
+            "type": "integer"
+          },
+          "active_hard_booking_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Active Hard Booking Ids",
+            "type": "array"
+          },
+          "active_hard_bookings": {
+            "items": {
+              "$ref": "#/components/schemas/CancelHardBookingSummaryResponse"
+            },
+            "title": "Active Hard Bookings",
+            "type": "array"
+          },
+          "active_schedule_item_count": {
+            "minimum": 0.0,
+            "title": "Active Schedule Item Count",
+            "type": "integer"
+          },
+          "can_apply": {
+            "title": "Can Apply",
+            "type": "boolean"
+          },
+          "confirmed_bookings_total_minor": {
+            "title": "Confirmed Bookings Total Minor",
+            "type": "string"
+          },
+          "current_status": {
+            "enum": [
+              "EXPLORING",
+              "PLANNING",
+              "ACTIVE",
+              "COMPLETED",
+              "CANCELLED",
+              "ARCHIVED"
+            ],
+            "title": "Current Status",
+            "type": "string"
+          },
+          "expires_at_utc": {
+            "format": "date-time",
+            "title": "Expires At Utc",
+            "type": "string"
+          },
+          "pending_checklist_count": {
+            "minimum": 0.0,
+            "title": "Pending Checklist Count",
+            "type": "integer"
+          },
+          "preview_input_hash": {
+            "title": "Preview Input Hash",
+            "type": "string"
+          },
+          "preview_token": {
+            "title": "Preview Token",
+            "type": "string"
+          },
+          "requires_hard_booking_acknowledgement": {
+            "title": "Requires Hard Booking Acknowledgement",
+            "type": "boolean"
+          },
+          "rule_set_version": {
+            "title": "Rule Set Version",
+            "type": "string"
+          },
+          "trip_currency": {
+            "title": "Trip Currency",
+            "type": "string"
+          },
+          "trip_id": {
+            "format": "uuid",
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "trip_version": {
+            "minimum": 1.0,
+            "title": "Trip Version",
+            "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "trip_id",
+          "trip_version",
+          "current_status",
+          "rule_set_version",
+          "active_booking_count",
+          "active_hard_booking_count",
+          "active_hard_booking_ids",
+          "active_hard_bookings",
+          "active_schedule_item_count",
+          "pending_checklist_count",
+          "confirmed_bookings_total_minor",
+          "trip_currency",
+          "requires_hard_booking_acknowledgement",
+          "warnings",
+          "can_apply",
+          "preview_input_hash",
+          "preview_token",
+          "expires_at_utc"
+        ],
+        "title": "TripCancelPreviewResponse",
         "type": "object"
       },
       "TripChecklistResponse": {
@@ -5035,8 +5526,19 @@
         "type": "object"
       },
       "TripResponse": {
-        "description": "Canonical Solo Trip DTO returned by read paths and sync commands.",
+        "description": "Canonical Solo Trip DTO returned by read paths, sync commands, and snapshots.",
         "properties": {
+          "alert_settings": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TripWarningSettingsResponse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Canonical 7-key B1 TripWarningSettings (populated on v3 and Trip reads)."
+          },
           "base_currency": {
             "description": "ISO-4217 currency code from iso4217-subset/v1.",
             "title": "Base Currency",
@@ -5119,6 +5621,22 @@
             "description": "Unicode trip notes.",
             "title": "Notes",
             "type": "string"
+          },
+          "previous_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "COMPLETED",
+                  "CANCELLED"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Terminal status prior to ARCHIVED ('COMPLETED' or 'CANCELLED'; omitted on v1/v2).",
+            "title": "Previous Status"
           },
           "scope_id": {
             "description": "Immutable scope identifier formatted as 'trip:<uuid>'.",
@@ -5379,6 +5897,54 @@
           "updated_at"
         ],
         "title": "TripTombstoneResponse",
+        "type": "object"
+      },
+      "TripWarningSettingsResponse": {
+        "description": "Canonical 7-key TripWarningSettings DTO matching B1 execution rules.",
+        "properties": {
+          "backtracking_enabled": {
+            "title": "Backtracking Enabled",
+            "type": "boolean"
+          },
+          "continuous_density_enabled": {
+            "title": "Continuous Density Enabled",
+            "type": "boolean"
+          },
+          "continuous_density_hours": {
+            "maximum": 12.0,
+            "minimum": 2.0,
+            "title": "Continuous Density Hours",
+            "type": "integer"
+          },
+          "long_travel_enabled": {
+            "title": "Long Travel Enabled",
+            "type": "boolean"
+          },
+          "long_travel_minutes": {
+            "maximum": 300.0,
+            "minimum": 15.0,
+            "title": "Long Travel Minutes",
+            "type": "integer"
+          },
+          "missing_meal_enabled": {
+            "title": "Missing Meal Enabled",
+            "type": "boolean"
+          },
+          "peak_overlap_enabled": {
+            "title": "Peak Overlap Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "long_travel_minutes",
+          "continuous_density_hours",
+          "peak_overlap_enabled",
+          "long_travel_enabled",
+          "backtracking_enabled",
+          "continuous_density_enabled",
+          "missing_meal_enabled"
+        ],
+        "title": "TripWarningSettingsResponse",
         "type": "object"
       },
       "TripWishlistItemResponse": {
@@ -7277,6 +7843,105 @@
         ]
       }
     },
+    "/api/v1/trips/{trip_id}/boundaries/preview": {
+      "post": {
+        "description": "Executes in a REPEATABLE READ READ ONLY transaction, evaluating ACTIVE start immutability, exact UTC HardBooking shortening protections (including parked Needs Review bookings and settled early-arrival/final-lodging windows), and signed preview credentials without mutating trip state.",
+        "operationId": "previewTripBoundaries",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TripBoundariesPreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripBoundariesPreviewResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, inactive account, or scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip does not exist, was deleted, or is not owned by caller."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid boundary proposal or non-editable trip status."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preview non-mutating boundary update impact for a Solo Trip (R1.2-B3)",
+        "tags": [
+          "Trips"
+        ]
+      }
+    },
     "/api/v1/trips/{trip_id}/budget": {
       "get": {
         "description": "Returns InitialTargetBaseline (UNSET|SET), CurrentForecast (forecast_revision + BudgetEstimateItems + revision history), and ActualSpending (strictly 0 in R1.1).",
@@ -7363,6 +8028,112 @@
         "summary": "Read Three-View Trip Budget report for an owned Trip",
         "tags": [
           "Budget"
+        ]
+      }
+    },
+    "/api/v1/trips/{trip_id}/cancel/preview": {
+      "post": {
+        "description": "Executes in a REPEATABLE READ READ ONLY transaction, summarizing active bookings, redacted HardBookings, free-cancellation deadlines, confirmed commitments, and signed preview credentials without mutating trip state.",
+        "operationId": "previewTripCancel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TripCancelPreviewRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripCancelPreviewResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session, inactive account, or scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip does not exist, was deleted, or is not owned by caller."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip status is not cancellable or request payload is invalid."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication is not configured or a required dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preview non-mutating cancellation impact for a Solo Trip (R1.2-B3)",
+        "tags": [
+          "Trips"
         ]
       }
     },

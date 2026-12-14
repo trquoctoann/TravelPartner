@@ -346,6 +346,26 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/trips/{trip_id}/boundaries/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview non-mutating boundary update impact for a Solo Trip (R1.2-B3)
+         * @description Executes in a REPEATABLE READ READ ONLY transaction, evaluating ACTIVE start immutability, exact UTC HardBooking shortening protections (including parked Needs Review bookings and settled early-arrival/final-lodging windows), and signed preview credentials without mutating trip state.
+         */
+        post: operations["previewTripBoundaries"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/trips/{trip_id}/budget": {
         parameters: {
             query?: never;
@@ -360,6 +380,26 @@ export type paths = {
         get: operations["getTripBudget"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/cancel/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview non-mutating cancellation impact for a Solo Trip (R1.2-B3)
+         * @description Executes in a REPEATABLE READ READ ONLY transaction, summarizing active bookings, redacted HardBookings, free-cancellation deadlines, confirmed commitments, and signed preview credentials without mutating trip state.
+         */
+        post: operations["previewTripCancel"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1027,6 +1067,34 @@ export type components = {
              */
             version: number;
         };
+        /**
+         * CancelHardBookingSummaryResponse
+         * @description Redacted non-PII HardBooking summary included in trip cancellation preview.
+         */
+        CancelHardBookingSummaryResponse: {
+            /** Booking Id */
+            booking_id: string;
+            /** Booking Key */
+            booking_key: string;
+            /** Converted Trip Minor */
+            converted_trip_minor?: string | null;
+            /** End Utc */
+            end_utc?: string | null;
+            /** Free Cancellation Deadline Utc */
+            free_cancellation_deadline_utc?: string | null;
+            /** Free Cancellation Expired */
+            free_cancellation_expired: boolean;
+            /** Start Utc */
+            start_utc?: string | null;
+            /** Status */
+            status: string;
+            /** Target Kind */
+            target_kind: string;
+            /** Title */
+            title: string;
+            /** Trip Currency */
+            trip_currency?: string | null;
+        };
         /** CandidateRouteComparisonEntryResponse */
         CandidateRouteComparisonEntryResponse: {
             breakdown: components["schemas"]["RouteCostBreakdownResponse"];
@@ -1495,7 +1563,7 @@ export type components = {
              * @description Authoritative Solo Trip, CandidateRoute, Finalization, or Budget command type.
              * @enum {string}
              */
-            command_type: "trip.create" | "trip.update" | "trip.delete" | "route.create" | "route.update_meta" | "route.set_anchor" | "route.stop.update_details" | "route.transit.upsert" | "route.day_trip.upsert" | "route.cost_line.upsert" | "route.cost_line.remove" | "route.structure.apply" | "route.delete" | "trip.finalize_route" | "trip.start_known_route" | "trip.return_to_exploring" | "plan.structure.apply" | "plan.dates.materialize" | "plan.transit.select_option" | "plan.boundary_transit.set" | "budget.confirm_initial_baseline" | "budget.estimate.upsert" | "place.create_manual" | "wishlist.upsert" | "wishlist.remove" | "wishlist.override_hours" | "schedule.item.create" | "schedule.item.update" | "schedule.item.delete" | "schedule.item.set_status" | "schedule.item.pin_toggle" | "schedule.ripple_shift.apply" | "schedule.disruption.apply" | "schedule.transport.switch" | "booking.upsert" | "booking.cancel" | "needs_review.resolve" | "lodging.upsert" | "lodging.delete" | "checklist.item.create" | "checklist.item.update" | "checklist.item.set_status" | "checklist.item.delete";
+            command_type: "trip.create" | "trip.update" | "trip.delete" | "route.create" | "route.update_meta" | "route.set_anchor" | "route.stop.update_details" | "route.transit.upsert" | "route.day_trip.upsert" | "route.cost_line.upsert" | "route.cost_line.remove" | "route.structure.apply" | "route.delete" | "trip.finalize_route" | "trip.start_known_route" | "trip.return_to_exploring" | "plan.structure.apply" | "plan.dates.materialize" | "plan.transit.select_option" | "plan.boundary_transit.set" | "budget.confirm_initial_baseline" | "budget.estimate.upsert" | "place.create_manual" | "wishlist.upsert" | "wishlist.remove" | "wishlist.override_hours" | "schedule.item.create" | "schedule.item.update" | "schedule.item.delete" | "schedule.item.set_status" | "schedule.item.pin_toggle" | "schedule.ripple_shift.apply" | "schedule.disruption.apply" | "schedule.transport.switch" | "booking.upsert" | "booking.cancel" | "needs_review.resolve" | "lodging.upsert" | "lodging.delete" | "checklist.item.create" | "checklist.item.update" | "checklist.item.set_status" | "checklist.item.delete" | "trip.activate" | "trip.complete" | "trip.cancel" | "trip.archive" | "trip.restore" | "trip.update_boundaries" | "trip.settings.update";
             /**
              * Device Id
              * @description Non-security client installation identifier recorded for audit metadata.
@@ -3005,6 +3073,97 @@ export type components = {
             trip_id: string;
         };
         /**
+         * TripBoundariesPreviewRequest
+         * @description Strict boundary update proposal for POST /api/v1/trips/{trip_id}/boundaries/preview.
+         */
+        TripBoundariesPreviewRequest: {
+            /**
+             * End At Utc
+             * @description Proposed timezone-aware UTC end boundary instant.
+             */
+            end_at_utc?: string | null;
+            /**
+             * End Timezone
+             * @description Proposed canonical IANA end timezone.
+             */
+            end_timezone?: string | null;
+            /**
+             * Start At Utc
+             * @description Proposed timezone-aware UTC start boundary instant.
+             */
+            start_at_utc?: string | null;
+            /**
+             * Start Timezone
+             * @description Proposed canonical IANA start timezone.
+             */
+            start_timezone?: string | null;
+        };
+        /**
+         * TripBoundariesPreviewResponse
+         * @description Non-mutating authoritative boundary impact and HardBooking protection preview.
+         */
+        TripBoundariesPreviewResponse: {
+            /** Affected Materialized Event Ids */
+            affected_materialized_event_ids: string[];
+            /** Blocking Reasons */
+            blocking_reasons: string[];
+            /** Can Apply */
+            can_apply: boolean;
+            current_boundaries: components["schemas"]["TripBoundarySnapshotResponse"];
+            /**
+             * Current Status
+             * @enum {string}
+             */
+            current_status: "EXPLORING" | "PLANNING" | "ACTIVE" | "COMPLETED" | "CANCELLED" | "ARCHIVED";
+            /**
+             * Expires At Utc
+             * Format: date-time
+             */
+            expires_at_utc: string;
+            /**
+             * Lifecycle Effect
+             * @enum {string}
+             */
+            lifecycle_effect: "NONE" | "SCHEDULE_ACTIVE" | "SCHEDULE_COMPLETED" | "IMMEDIATE_CATCHUP_ACTIVE" | "IMMEDIATE_CATCHUP_COMPLETED";
+            /** Out Of Range Hard Booking Ids */
+            out_of_range_hard_booking_ids: string[];
+            /** Out Of Range Schedule Item Ids */
+            out_of_range_schedule_item_ids: string[];
+            /** Plan Id */
+            plan_id?: string | null;
+            /** Plan Revision */
+            plan_revision?: number | null;
+            /** Preview Input Hash */
+            preview_input_hash: string;
+            /** Preview Token */
+            preview_token: string;
+            proposed_boundaries: components["schemas"]["TripBoundarySnapshotResponse"];
+            /** Protected Hard Booking Ids */
+            protected_hard_booking_ids: string[];
+            /** Requires Hard Booking Confirmation */
+            requires_hard_booking_confirmation: boolean;
+            /** Rule Set Version */
+            rule_set_version: string;
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
+            /** Trip Version */
+            trip_version: number;
+        };
+        /** TripBoundarySnapshotResponse */
+        TripBoundarySnapshotResponse: {
+            /** End At Utc */
+            end_at_utc?: string | null;
+            /** End Timezone */
+            end_timezone?: string | null;
+            /** Start At Utc */
+            start_at_utc?: string | null;
+            /** Start Timezone */
+            start_timezone?: string | null;
+        };
+        /**
          * TripBudgetResponse
          * @description Three-View Trip Budget report preserving strict Baseline / Forecast / Actual separation.
          */
@@ -3040,6 +3199,62 @@ export type components = {
             updated_at: string;
             /** Version */
             version: number;
+        };
+        /**
+         * TripCancelPreviewRequest
+         * @description Strict empty body for POST /api/v1/trips/{trip_id}/cancel/preview.
+         */
+        TripCancelPreviewRequest: Record<string, never>;
+        /**
+         * TripCancelPreviewResponse
+         * @description Non-mutating authoritative cancellation impact preview with signed preview token.
+         */
+        TripCancelPreviewResponse: {
+            /** Active Booking Count */
+            active_booking_count: number;
+            /** Active Hard Booking Count */
+            active_hard_booking_count: number;
+            /** Active Hard Booking Ids */
+            active_hard_booking_ids: string[];
+            /** Active Hard Bookings */
+            active_hard_bookings: components["schemas"]["CancelHardBookingSummaryResponse"][];
+            /** Active Schedule Item Count */
+            active_schedule_item_count: number;
+            /** Can Apply */
+            can_apply: boolean;
+            /** Confirmed Bookings Total Minor */
+            confirmed_bookings_total_minor: string;
+            /**
+             * Current Status
+             * @enum {string}
+             */
+            current_status: "EXPLORING" | "PLANNING" | "ACTIVE" | "COMPLETED" | "CANCELLED" | "ARCHIVED";
+            /**
+             * Expires At Utc
+             * Format: date-time
+             */
+            expires_at_utc: string;
+            /** Pending Checklist Count */
+            pending_checklist_count: number;
+            /** Preview Input Hash */
+            preview_input_hash: string;
+            /** Preview Token */
+            preview_token: string;
+            /** Requires Hard Booking Acknowledgement */
+            requires_hard_booking_acknowledgement: boolean;
+            /** Rule Set Version */
+            rule_set_version: string;
+            /** Trip Currency */
+            trip_currency: string;
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
+            /** Trip Version */
+            trip_version: number;
+            /** Warnings */
+            warnings: string[];
         };
         /**
          * TripChecklistResponse
@@ -3235,9 +3450,11 @@ export type components = {
         };
         /**
          * TripResponse
-         * @description Canonical Solo Trip DTO returned by read paths and sync commands.
+         * @description Canonical Solo Trip DTO returned by read paths, sync commands, and snapshots.
          */
         TripResponse: {
+            /** @description Canonical 7-key B1 TripWarningSettings (populated on v3 and Trip reads). */
+            alert_settings?: components["schemas"]["TripWarningSettingsResponse"] | null;
             /**
              * Base Currency
              * @description ISO-4217 currency code from iso4217-subset/v1.
@@ -3296,6 +3513,11 @@ export type components = {
              * @description Unicode trip notes.
              */
             notes: string;
+            /**
+             * Previous Status
+             * @description Terminal status prior to ARCHIVED ('COMPLETED' or 'CANCELLED'; omitted on v1/v2).
+             */
+            previous_status?: ("COMPLETED" | "CANCELLED") | null;
             /**
              * Scope Id
              * @description Immutable scope identifier formatted as 'trip:<uuid>'.
@@ -3437,6 +3659,26 @@ export type components = {
              * @description Tombstone entity version.
              */
             version: number;
+        };
+        /**
+         * TripWarningSettingsResponse
+         * @description Canonical 7-key TripWarningSettings DTO matching B1 execution rules.
+         */
+        TripWarningSettingsResponse: {
+            /** Backtracking Enabled */
+            backtracking_enabled: boolean;
+            /** Continuous Density Enabled */
+            continuous_density_enabled: boolean;
+            /** Continuous Density Hours */
+            continuous_density_hours: number;
+            /** Long Travel Enabled */
+            long_travel_enabled: boolean;
+            /** Long Travel Minutes */
+            long_travel_minutes: number;
+            /** Missing Meal Enabled */
+            missing_meal_enabled: boolean;
+            /** Peak Overlap Enabled */
+            peak_overlap_enabled: boolean;
         };
         /**
          * TripWishlistItemResponse
@@ -4755,6 +4997,77 @@ export interface operations {
             };
         };
     };
+    previewTripBoundaries: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TripBoundariesPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripBoundariesPreviewResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session, inactive account, or scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip does not exist, was deleted, or is not owned by caller. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid boundary proposal or non-editable trip status. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication is not configured or a required dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
     getTripBudget: {
         parameters: {
             query?: never;
@@ -4812,6 +5125,77 @@ export interface operations {
                 };
             };
             /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    previewTripCancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TripCancelPreviewRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripCancelPreviewResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session, inactive account, or scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip does not exist, was deleted, or is not owned by caller. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip status is not cancellable or request payload is invalid. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication is not configured or a required dependency is unavailable. */
             503: {
                 headers: {
                     [name: string]: unknown;

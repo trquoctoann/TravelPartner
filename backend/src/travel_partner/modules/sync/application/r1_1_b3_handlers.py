@@ -110,6 +110,10 @@ from travel_partner.modules.itinerary.domain.temporal import (
 )
 from travel_partner.modules.places.domain.entities import WishlistPriority
 from travel_partner.modules.sync.application.ports import SyncIdempotentOutput, SyncUnitOfWork
+from travel_partner.modules.sync.application.r1_2_b3_hooks import (
+    cancel_plan_tzdb_outbox,
+    reconcile_trip_lifecycle_outbox,
+)
 from travel_partner.modules.sync.domain.entities import (
     AffectedEntityAck,
     SyncChangeType,
@@ -2003,6 +2007,7 @@ async def execute_r1_1_b3_sync_command(
             stored_plan, retired_at=now
         )
         saved_plan = plan_diff.plan
+        await cancel_plan_tzdb_outbox(domain_uow, plan_id=saved_plan.id)
         plan_dto = saved_plan.to_sync_dto()
         plan_ch = await domain_uow.sync.append_sync_change(
             scope_id=trip.scope_id,
@@ -2102,7 +2107,7 @@ async def execute_r1_1_b3_sync_command(
                     updated_at=now,
                 )
             )
-            trip_dto = effective_trip.to_sync_dto()
+            trip_dto = effective_trip.to_sync_dto(protocol_version=sync_protocol_version)
             trip_ch = await domain_uow.sync.append_sync_change(
                 scope_id=trip.scope_id,
                 entity_type="trip",
@@ -2110,8 +2115,17 @@ async def execute_r1_1_b3_sync_command(
                 change_type=SyncChangeType.UPSERT.value,
                 entity_version=effective_trip.version,
                 origin_operation_id=operation_id,
-                payload_json=trip_dto,
+                payload_json=effective_trip.to_v3_sync_dto(),
                 occurred_at=now,
+            )
+            await reconcile_trip_lifecycle_outbox(
+                domain_uow,
+                trip=effective_trip,
+                now=now,
+                previous_status=trip.status,
+                request_id=request_id,
+                correlation_id=correlation_id,
+                operation_id=operation_id,
             )
             affected.append(
                 AffectedEntityAck(
@@ -2289,6 +2303,32 @@ async def execute_r1_1_b3_sync_command(
                     "impact_preview": fresh_serialized,
                 },
             )
+
+        if trip.status == TripStatus.ACTIVE:
+            ordered_existing_legs = sorted(existing_plan.legs, key=lambda leg: leg.position)
+            proposed_start_tz = (
+                existing_plan.start_boundary.timezone
+                if existing_plan.start_boundary is not None
+                else ordered_existing_legs[0].timezone
+            )
+            proposed_start_utc = resolve_local_time(
+                start_date,
+                time(0, 0, 0),
+                proposed_start_tz,
+                ambiguous_policy="EARLIER",
+                nonexistent_policy="NEXT_VALID",
+                tz_provider=tz_provider,
+            ).utc_instant.astimezone(UTC)
+            if (
+                trip.start_at_utc is not None
+                and proposed_start_utc != trip.start_at_utc.astimezone(UTC)
+            ) or (trip.start_timezone is not None and proposed_start_tz != trip.start_timezone):
+                raise _val_err(
+                    "body.payload.trip_start_date",
+                    "value_error",
+                    "Cannot change the start date or start timezone of an ACTIVE trip.",
+                    blocking_reasons=["ACTIVE_TRIP_START_IMMUTABLE"],
+                )
 
         try:
             materialized_events = apply_materialize_trip_dates(
@@ -2553,7 +2593,8 @@ async def execute_r1_1_b3_sync_command(
         )
 
         plan_dto = saved_plan.to_sync_dto()
-        trip_dto = saved_trip.to_sync_dto()
+        trip_dto = saved_trip.to_sync_dto(protocol_version=sync_protocol_version)
+        await cancel_plan_tzdb_outbox(domain_uow, plan_id=saved_plan.id)
         plan_ch = await domain_uow.sync.append_sync_change(
             scope_id=trip.scope_id,
             entity_type="trip_plan",
@@ -2571,8 +2612,17 @@ async def execute_r1_1_b3_sync_command(
             change_type=SyncChangeType.UPSERT.value,
             entity_version=saved_trip.version,
             origin_operation_id=operation_id,
-            payload_json=trip_dto,
+            payload_json=saved_trip.to_v3_sync_dto(),
             occurred_at=now,
+        )
+        await reconcile_trip_lifecycle_outbox(
+            domain_uow,
+            trip=saved_trip,
+            now=now,
+            previous_status=trip.status,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            operation_id=operation_id,
         )
         affected = [
             AffectedEntityAck(
