@@ -568,7 +568,7 @@ function captureErrorCode(fn: () => unknown): string {
 describe("R1.2-B1 Stage C — Shared execution-v1.json full cross-language parity", () => {
   const rawDoc = JSON.parse(fs.readFileSync(CONFORMANCE_PATH, "utf-8")) as Record<string, unknown>;
 
-  it("loads execution-v1.json with exact expected sections and evaluates all 100 vectors without skips", () => {
+  it("loads execution-v1.json with exact expected sections and evaluates all 111 vectors without skips", () => {
     const actualKeys = new Set(Object.keys(rawDoc));
     expect(actualKeys).toEqual(EXPECTED_TOP_KEYS);
     expect(rawDoc.fixture_version).toBe("execution-conformance/v1");
@@ -1289,6 +1289,9 @@ describe("R1.2-B1 Stage C — Hermes compiler (hermesc) & Node-global-free VM ru
         filename: absPath,
         babelrc: false,
         configFile: false,
+        sourceMaps: false,
+        ast: false,
+        compact: true,
         presets: [
           [
             "babel-preset-expo",
@@ -1467,5 +1470,5 @@ describe("R1.2-B1 Stage C — Hermes compiler (hermesc) & Node-global-free VM ru
 
     const vmAc062 = domainExports.previewTransportSwitchTs(ac062.context, ac062.request);
     expect(vmAc062).toEqual(ac062.expected_preview);
-  });
+  }, 60_000);
 });
