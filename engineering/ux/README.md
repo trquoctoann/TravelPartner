@@ -1,11 +1,17 @@
 # TravelPartner UX Programme
 
-## Current decision — 2026-12-11
+## Current decision — 2026-12-14
 
 **DUX-01 is ACCEPTED — COMPLETE.** The owner selected **Monochrome Journeys revision 3**, before Warm Journeys and the small-control experiment. The original interface and accepted core flow are frozen. Only the preview's external caption now records acceptance. See the [final acceptance](dux-01-acceptance.md).
 
 | Package / artifact | Current disposition |
 | --- | --- |
+| [DUX-03 detailed specification](dux-03-screen-specs.md) | Detailed package complete; ready for owner walkthrough. Original design retained; no production UI integration |
+| [DUX-03 review tasks](dux-03-walkthrough.md) | 12 synthetic task cases; new owner walkthrough and DUX-04/05 gates pending |
+| [DUX-03 state/release matrix](dux-03-state-and-release-matrix.md) | Remaining R1 screen/input/exception contracts; R2/R3 concepts; clickable vs specified depth explicit |
+| [DUX-03 machine screen matrix](dux-03-screen-matrix.json) | All 77 registered renderers mapped; no claim of 77 validated native screens |
+| [DUX-03 evidence](dux-03-evidence.md) | 1,188 source/JSDOM assertions; original DUX-01/02 checks pass; pixels/native/users not newly checked |
+| [DUX-03 detailed sample](prototypes/dux-03-review.fragment.html) | Synthetic clickable design, isolated from application sources; current and R1.3 cases separated |
 | [DUX-01 final acceptance](dux-01-acceptance.md) | Complete: IA, core flows and representative R1 wireframes; owner-only acceptance |
 | [DUX-02 acceptance](dux-02-acceptance.md) | COMPLETE: bounded component foundations, Architect acceptance under the approved design brief |
 | [DUX-02 foundations](dux-02-foundations.md) | Contrast, system-font and state contracts; production mapping deltas retained |
@@ -30,7 +36,9 @@ The accepted CSS, journey script and canonical fragment retain their original by
 
 The sample uses synthetic data and simulated normal/offline/conflict/lock states, with no API/storage/security/sync integration. Generated imagery is illustrative. Its 38 renderers represent the core planning slice plus supporting content sketches; they do not constitute every completed R1 native workflow.
 
-**DUX-02 is ACCEPTED — COMPLETE** for contrast roles, system-font direction, component states and bounded source/host/physical Android feasibility. The approved layout and palette remain frozen. DUX-03 detailed task/exception coverage, DUX-04 representative usability/full native accessibility and DUX-05 bounded implementation handoff retain their own gates. No Design-ready or application implementation is claimed.
+**DUX-02 is ACCEPTED — COMPLETE** for contrast roles, system-font direction, component states and bounded source/host/physical Android feasibility. The approved layout and palette remain frozen. **DUX-03 detailed package is complete and ready for owner walkthrough**, with its synthetic evidence limits explicit. DUX-04 representative usability/full native accessibility and DUX-05 bounded implementation handoff retain their own gates. No Design-ready or application implementation is claimed.
+
+Build the separate detailed sample with `backend/.venv/Scripts/python.exe engineering/ux/prototypes/build-dux03.py`; check it with `node engineering/ux/prototypes/verify-dux03.cjs`. Its default is the selected concept with system-font/component adaptations, not a new visual variant. See the evidence file for reproducible checks and the exact C/S boundary. The independent B1 review requested three P2 fixes; this design work does not accept or fix that batch.
 
 Owner-requested cleanup removes the rejected Warm/small-control specifications, experimental styles/checker, superseded TP logo and generated logo exploration. The accepted design sources, canonical Wayfold assets, restoration provenance and reproducible DUX-02 proofs remain. Only final review mirrors and the two original restoration snapshots are retained in the conversation's visualization directory.
 

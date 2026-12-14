@@ -1,0 +1,20 @@
+/* DUX-02 adaptations on the frozen DUX-01 geometry and palette. */
+#tp-dux03 .phone { font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; }
+#tp-dux03 .phone .field input, #tp-dux03 .phone .field select,
+#tp-dux03 .phone .filter, #tp-dux03 .phone .day, #tp-dux03 .phone .choice { border-color:var(--quiet); }
+#tp-dux03 .phone .note { color:var(--ink); }
+#tp-dux03 .phone .note.error { color:var(--error); background:var(--paper); border-left:3px solid var(--error); border-radius:0; }
+#tp-dux03 .phone button[aria-busy=true] { opacity:1; }
+#tp-dux03 .phone .primary:active:not(:disabled) { background:var(--ink); color:var(--paper); }
+#tp-dux03 .phone .secondary:active:not(:disabled), #tp-dux03 .phone .action-row:active:not(:disabled) { background:var(--line); }
+#tp-dux03 .phone .field input, #tp-dux03 .phone .field select { font-size:max(16px,1em); }
+#tp-dux03 .phone fieldset { min-width:0; margin:0; padding:14px 0; border:0; border-block-start:1px solid var(--line); }
+#tp-dux03 .phone legend { max-width:100%; font-weight:500; }
+#tp-dux03 .phone .line-item { gap:12px; }
+#tp-dux03 .phone .line-item > * { min-width:0; overflow-wrap:anywhere; }
+#tp-dux03 .phone .file-preview { padding:24px 16px; border:1px solid var(--quiet); border-radius:14px; background:var(--paper); }
+#tp-dux03 .phone .trip-card .trip-card-title { color:var(--ink); }
+@media(max-width:360px) {
+  #tp-dux03 .phone .line-item { flex-direction:column; gap:5px; }
+  #tp-dux03 .phone .line-item strong { text-align:left; }
+}
