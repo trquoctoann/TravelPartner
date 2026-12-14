@@ -33,15 +33,15 @@ def test_migration_0009_chains_from_0008_and_matches_schema_manifest() -> None:
     alembic_cfg = AlembicConfig(str(BACKEND_ROOT / "alembic.ini"))
     script_dir = ScriptDirectory.from_config(alembic_cfg)
     heads = script_dir.get_heads()
-    assert heads == ["20261214_0009"]
+    assert heads == ["20261214_0010"]
 
     rev = script_dir.get_revision("20261214_0009")
     assert rev is not None
     assert rev.down_revision == "20261209_0008"
 
     manifest = load_schema_manifest()
-    assert manifest.minimum_revision == "20261214_0009"
-    assert "20261214_0009" in manifest.compatible_revisions
+    assert manifest.minimum_revision == "20261214_0010"
+    assert "20261214_0010" in manifest.compatible_revisions
 
 
 def test_orm_metadata_contains_all_b2_tables_and_additive_columns() -> None:

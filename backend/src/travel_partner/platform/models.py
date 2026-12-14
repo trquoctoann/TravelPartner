@@ -321,3 +321,31 @@ class JobScheduleModel(Base):
         nullable=False,
         server_default=sa.text("now()"),
     )
+
+
+class TzdbAuditCheckpointModel(Base):
+    """Append-only operational deduplication checkpoint for non-destructive tzdb audits."""
+
+    __tablename__ = "tzdb_audit_checkpoints"
+    __table_args__ = (
+        CheckConstraint("plan_revision >= 1", name="plan_revision_positive"),
+        CheckConstraint("btrim(audited_tzdb_version) <> ''", name="tzdb_non_blank"),
+        CheckConstraint("finding_count >= 0", name="finding_count_non_negative"),
+        CheckConstraint(
+            "outcome IN ('NO_FINDINGS', 'FINDINGS_RECORDED')",
+            name="outcome_valid",
+        ),
+        Index("ix_tzdb_audit_checkpoints_audited_at", "audited_at"),
+    )
+
+    plan_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    plan_revision: Mapped[int] = mapped_column(Integer, primary_key=True)
+    audited_tzdb_version: Mapped[str] = mapped_column(String(64), primary_key=True)
+    trip_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    finding_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    audited_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=sa.text("now()"),
+    )

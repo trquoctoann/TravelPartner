@@ -97,6 +97,7 @@ class TripLifecycleTransitionResult:
     new_status: str | None
     new_version: int | None
     change_seq: int | None
+    next_end_at_utc: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,6 +223,7 @@ async def apply_trip_lifecycle_transition(
         new_status=str(row[2]) if row[2] is not None else None,
         new_version=int(row[3]) if row[3] is not None else None,
         change_seq=int(row[4]) if row[4] is not None else None,
+        next_end_at_utc=row[5] if len(row) > 5 and isinstance(row[5], datetime) else None,
     )
 
 
