@@ -1408,22 +1408,27 @@ async def test_b0_job07_os01_os03_scheduler_outage_compaction_tzdb_retention_and
     backdated_entity_id = uuid4()
 
     try:
-        # --- 1. B0-OS-03: Default B0 runtime has empty registry & disabled schedules (0 churn) ---
-        default_settings = load_worker_settings(
+        # --- 1. B0-OS-03 / B3-SCHED-01: Default B3 runtime registers all 5 production handlers
+        #        and enables the 4 canonical schedules with 0 UNKNOWN_HANDLER DLQ churn, while
+        #        explicit config pause (worker_enabled_schedules=()) keeps all 4 schedules paused.
+        from travel_partner.bootstrap.worker_handlers import PRODUCTION_WORKER_JOB_TYPES
+
+        paused_settings = load_worker_settings(
             env_file=None,
             database_enabled=True,
             database_url=worker_db_url,
             worker_batch_size=10,
+            worker_enabled_schedules=(),
             metrics_enabled=False,
         )
         default_metrics = WorkerMetrics()
         default_runtime = create_worker_runtime(
-            default_settings,
+            paused_settings,
             clock=clock,
             metrics=default_metrics,
         )
         async with default_runtime.lifespan() as resources:
-            assert resources.registry.registered_types() == frozenset()
+            assert resources.registry.registered_types() == PRODUCTION_WORKER_JOB_TYPES
             dispatched, outcomes = await default_runtime.run_cycle()
             assert dispatched == 0
             assert outcomes == []
@@ -1434,7 +1439,7 @@ async def test_b0_job07_os01_os03_scheduler_outage_compaction_tzdb_retention_and
                 )._value.get()
                 == day6.timestamp()
             )
-            # Confirm zero UNKNOWN_HANDLER DLQ jobs created by default disabled schedules.
+            # Confirm zero enabled schedules and zero UNKNOWN_HANDLER DLQ churn under paused config.
             async with SqlAlchemyUnitOfWork(
                 worker_sf, actor_context=DbActorContext.system("b0_os03_verify")
             ) as uow:
@@ -1444,6 +1449,13 @@ async def test_b0_job07_os01_os03_scheduler_outage_compaction_tzdb_retention_and
                     )
                 )
                 assert sched_enabled == 0
+                unknown_dlq = await uow.session.scalar(
+                    select(func.count(JobRecordModel.id)).where(
+                        JobRecordModel.status == "DEAD_LETTER",
+                        JobRecordModel.last_error_code == "UNKNOWN_HANDLER",
+                    )
+                )
+                assert unknown_dlq == 0
 
         # --- 2. Seed Day-0..Day-6 outage fixtures, tzdb plans, compaction & retention fixtures ---
         async with mig_engine.begin() as conn:

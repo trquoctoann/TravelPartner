@@ -26,7 +26,7 @@ from travel_partner.core.clock import Clock
 from travel_partner.core.errors import AppError, ErrorCode
 from travel_partner.core.ports import AuditEventInput
 from travel_partner.platform.audit import AuditWriter, build_audit_event_for_principal
-from travel_partner.platform.models import JobRecordModel
+from travel_partner.platform.models import JobRecordModel, JobScheduleModel
 from travel_partner.platform.uow import DbActorContext, SqlAlchemyUnitOfWork
 
 WORKER_OPERATOR_ISSUER = "urn:travel-partner:worker-operator"
@@ -36,6 +36,20 @@ WORKER_OPERATOR_ACTIONS: frozenset[str] = frozenset(
         "worker.job.list",
         "worker.job.replay",
         "worker.job.discard",
+    }
+)
+WORKER_SCHEDULE_OPERATOR_ACTIONS: frozenset[str] = frozenset(
+    {"worker.schedule.list", "worker.schedule.manage"}
+)
+_ALL_WORKER_OPERATOR_ACTIONS: frozenset[str] = (
+    WORKER_OPERATOR_ACTIONS | WORKER_SCHEDULE_OPERATOR_ACTIONS
+)
+_CANONICAL_SCHEDULE_KEYS: frozenset[str] = frozenset(
+    {
+        "trip.lifecycle.catchup_sweep",
+        "sync.changes.compact",
+        "temporal.tzdb_upgrade_audit",
+        "retention.purge_expired_operational_records",
     }
 )
 
@@ -80,11 +94,11 @@ def _validate_operator_id(operator_id: str) -> str:
 def build_trusted_operator_principal(
     operator_id: str,
     *,
-    actions: Collection[str] = WORKER_OPERATOR_ACTIONS,
+    actions: Collection[str] = _ALL_WORKER_OPERATOR_ACTIONS,
 ) -> Principal:
     """Build a dedicated non-customer operator Principal for WorkerOperatorPolicyAuthorizer."""
     clean_id = _validate_operator_id(operator_id)
-    normalized_actions = frozenset(act for act in actions if act in WORKER_OPERATOR_ACTIONS)
+    normalized_actions = frozenset(act for act in actions if act in _ALL_WORKER_OPERATOR_ACTIONS)
     return Principal(
         issuer=WORKER_OPERATOR_ISSUER,
         subject=clean_id,
@@ -142,10 +156,17 @@ class WorkerOperatorPolicyAuthorizer(DenyByDefaultAuthorizer):
                 allowed=False,
                 reason="No worker operators are configured in the operator allowlist.",
             )
-        if request.resource_type != "job" or request.action not in WORKER_OPERATOR_ACTIONS:
+        valid_job_action = (
+            request.resource_type == "job" and request.action in WORKER_OPERATOR_ACTIONS
+        )
+        valid_schedule_action = (
+            request.resource_type == "schedule"
+            and request.action in WORKER_SCHEDULE_OPERATOR_ACTIONS
+        )
+        if not (valid_job_action or valid_schedule_action):
             return AuthorizationDecision(
                 allowed=False,
-                reason="Action is outside the worker operator DLQ policy boundary.",
+                reason="Action is outside the worker operator policy boundary.",
             )
         principal = request.principal
         if (
@@ -480,3 +501,172 @@ async def discard_dead_letter_job(
         )
         await uow.commit()
         return job
+
+
+@dataclass(frozen=True, slots=True)
+class JobScheduleSummary:
+    """Sanitized recurring job schedule metadata safe for operator CLI inspection."""
+
+    schedule_key: str
+    job_type: str
+    interval_seconds: int
+    enabled: bool
+    next_run_at: datetime
+    last_run_at: datetime | None
+    lease_active: bool
+    updated_at: datetime
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        return {
+            "schedule_key": self.schedule_key,
+            "job_type": self.job_type,
+            "interval_seconds": self.interval_seconds,
+            "enabled": self.enabled,
+            "next_run_at": self.next_run_at.isoformat(),
+            "last_run_at": self.last_run_at.isoformat() if self.last_run_at is not None else None,
+            "lease_active": self.lease_active,
+            "updated_at": self.updated_at.isoformat(),
+        }
+
+
+async def list_job_schedules(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    principal: Principal,
+    authorizer: Authorizer,
+    clock: Clock,
+) -> tuple[JobScheduleSummary, ...]:
+    """Authorize and list canonical recurring worker schedules without raw payloads."""
+    await require_authorized(
+        authorizer,
+        AuthorizationRequest(
+            principal=principal,
+            action="worker.schedule.list",
+            resource_type="schedule",
+            resource_id="*",
+        ),
+    )
+    now = clock.now()
+    async with SqlAlchemyUnitOfWork(
+        session_factory,
+        actor_context=DbActorContext.system("worker_schedule_cli"),
+    ) as uow:
+        rows = (
+            await uow.session.scalars(
+                select(JobScheduleModel).order_by(JobScheduleModel.schedule_key.asc())
+            )
+        ).all()
+        return tuple(
+            JobScheduleSummary(
+                schedule_key=row.schedule_key,
+                job_type=row.job_type,
+                interval_seconds=row.interval_seconds,
+                enabled=row.enabled,
+                next_run_at=row.next_run_at,
+                last_run_at=row.last_run_at,
+                lease_active=(row.lease_expires_at is not None and row.lease_expires_at > now),
+                updated_at=row.updated_at,
+            )
+            for row in rows
+        )
+
+
+async def set_job_schedule_enabled(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    schedule_key: str,
+    enabled: bool,
+    principal: Principal,
+    authorizer: Authorizer,
+    audit_writer: AuditWriter,
+    clock: Clock,
+    reason: str,
+    request_id: str | None = None,
+    correlation_id: str | None = None,
+) -> JobScheduleSummary:
+    """Atomically enable or pause a canonical recurring schedule with an immutable audit event.
+
+    Preserves `next_run_at`, `last_run_at`, and any active lease state cleanly.
+    """
+    clean_key = schedule_key.strip()
+    if clean_key not in _CANONICAL_SCHEDULE_KEYS:
+        raise ValueError(f"Unknown canonical worker schedule key: {schedule_key!r}.")
+    clean_reason = _validate_operator_reason(reason)
+    await require_authorized(
+        authorizer,
+        AuthorizationRequest(
+            principal=principal,
+            action="worker.schedule.manage",
+            resource_type="schedule",
+            resource_id=clean_key,
+        ),
+    )
+
+    now = clock.now()
+    async with SqlAlchemyUnitOfWork(
+        session_factory,
+        actor_context=DbActorContext.system("worker_schedule_cli"),
+    ) as uow:
+        row = (
+            await uow.session.scalars(
+                select(JobScheduleModel)
+                .where(JobScheduleModel.schedule_key == clean_key)
+                .with_for_update()
+            )
+        ).one_or_none()
+        if row is None:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND,
+                detail="The requested worker schedule was not found.",
+            )
+        previous_enabled = row.enabled
+        row.enabled = bool(enabled)
+        row.updated_at = now
+
+        action = "worker.schedule.enabled" if enabled else "worker.schedule.paused"
+        metadata: dict[str, Any] = {
+            "reason": clean_reason,
+            "schedule_key": clean_key,
+            "job_type": row.job_type,
+            "previous_status": "ENABLED" if previous_enabled else "PAUSED",
+            "new_status": "ENABLED" if enabled else "PAUSED",
+            "outcome": "enabled" if enabled else "paused",
+            "source": "worker_schedule_cli",
+        }
+        if (
+            principal.issuer == WORKER_OPERATOR_ISSUER
+            and principal.token_role == WORKER_OPERATOR_ROLE
+            and principal.internal_account_id is None
+        ):
+            audit_event = AuditEventInput(
+                actor_id=derive_system_actor_key(f"operator:{principal.subject}"),
+                actor_type=ActorType.SYSTEM,
+                action=action,
+                target_type="job_schedule",
+                target_id=clean_key,
+                request_id=request_id,
+                correlation_id=correlation_id,
+                metadata=metadata,
+            )
+        else:
+            audit_event = build_audit_event_for_principal(
+                principal,
+                action=action,
+                target_type="job_schedule",
+                target_id=clean_key,
+                request_id=request_id,
+                correlation_id=correlation_id,
+                metadata=metadata,
+            )
+        await audit_writer.record(uow.session, audit_event)
+        await uow.commit()
+        return JobScheduleSummary(
+            schedule_key=row.schedule_key,
+            job_type=row.job_type,
+            interval_seconds=row.interval_seconds,
+            enabled=row.enabled,
+            next_run_at=row.next_run_at,
+            last_run_at=row.last_run_at,
+            lease_active=(row.lease_expires_at is not None and row.lease_expires_at > now),
+            updated_at=row.updated_at,
+        )

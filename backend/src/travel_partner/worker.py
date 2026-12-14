@@ -26,8 +26,10 @@ from travel_partner.platform.worker_operator import (
     WorkerOperatorPolicyAuthorizer,
     discard_dead_letter_job,
     list_dead_letter_jobs,
+    list_job_schedules,
     replay_dead_letter_job,
     resolve_cli_operator_principal,
+    set_job_schedule_enabled,
 )
 
 
@@ -119,6 +121,36 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional operator ID assertion; must match TP_WORKER_OPERATOR_IDENTITY.",
     )
+
+    sched_parser = subparsers.add_parser(
+        "schedules",
+        help="Authorized, audited recurring schedule inspection and pause/enable controls.",
+    )
+    sched_sub = sched_parser.add_subparsers(dest="schedule_command", required=True)
+
+    sched_list = sched_sub.add_parser("list", help="List canonical recurring worker schedules.")
+    sched_list.add_argument(
+        "--operator-id",
+        default=None,
+        help="Optional operator ID assertion; must match TP_WORKER_OPERATOR_IDENTITY.",
+    )
+
+    for action_name, help_text in (
+        ("enable", "Enable a canonical recurring worker schedule with an audit event."),
+        ("pause", "Pause a canonical recurring worker schedule cleanly with an audit event."),
+    ):
+        sc = sched_sub.add_parser(action_name, help=help_text)
+        sc.add_argument("schedule_key", help="Canonical schedule_key to update.")
+        sc.add_argument(
+            "--reason",
+            required=True,
+            help="Mandatory sanitized operator reason recorded in audit_events.",
+        )
+        sc.add_argument(
+            "--operator-id",
+            default=None,
+            help="Optional operator ID assertion; must match TP_WORKER_OPERATOR_IDENTITY.",
+        )
     return parser
 
 
@@ -150,7 +182,7 @@ async def run_worker_cli_async(
         await _serve_worker(settings=settings)
         return 0
 
-    if parsed.command != "dlq":
+    if parsed.command not in {"dlq", "schedules"}:
         _write_json_line(err, {"code": "VALIDATION_ERROR", "detail": "Unsupported subcommand."})
         return 2
 
@@ -200,6 +232,51 @@ async def run_worker_cli_async(
         )
         session_factory = create_session_factory(db_engine)
         audit_writer = AuditWriter(resolved_clock)
+
+        if parsed.command == "schedules":
+            if parsed.schedule_command == "list":
+                schedules = await list_job_schedules(
+                    session_factory,
+                    principal=principal,
+                    authorizer=authorizer,
+                    clock=resolved_clock,
+                )
+                _write_json_line(
+                    out,
+                    {
+                        "action": "worker.schedule.list",
+                        "count": len(schedules),
+                        "schedules": [item.to_safe_dict() for item in schedules],
+                    },
+                )
+                return 0
+            if parsed.schedule_command in {"enable", "pause"}:
+                updated = await set_job_schedule_enabled(
+                    session_factory,
+                    schedule_key=str(parsed.schedule_key),
+                    enabled=(parsed.schedule_command == "enable"),
+                    principal=principal,
+                    authorizer=authorizer,
+                    audit_writer=audit_writer,
+                    clock=resolved_clock,
+                    reason=str(parsed.reason),
+                )
+                _write_json_line(
+                    out,
+                    {
+                        "action": (
+                            "worker.schedule.enabled"
+                            if updated.enabled
+                            else "worker.schedule.paused"
+                        ),
+                        **updated.to_safe_dict(),
+                    },
+                )
+                return 0
+            _write_json_line(
+                err, {"code": "VALIDATION_ERROR", "detail": "Unsupported schedules command."}
+            )
+            return 2
 
         if parsed.dlq_command == "list":
             items = await list_dead_letter_jobs(

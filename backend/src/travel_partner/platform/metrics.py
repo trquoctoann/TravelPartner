@@ -414,6 +414,12 @@ class WorkerMetrics:
             labelnames=("event_type",),
             registry=self._registry,
         )
+        self.outbox_deferred_held_messages = Gauge(
+            "outbox_deferred_held_messages",
+            "Standing count of durable PENDING outbox intents held for deferred R1.3 delivery.",
+            labelnames=("event_type",),
+            registry=self._registry,
+        )
         self.job_pending = Gauge(
             "job_pending",
             "Count of due PENDING executable jobs (excluding future-scheduled jobs).",
@@ -570,10 +576,12 @@ class WorkerMetrics:
         rows: Iterable[tuple[str, int, datetime | None]],
         *,
         now: datetime,
+        deferred_rows: Iterable[tuple[str, int]] | None = None,
     ) -> None:
         """Apply a successful outbox DB snapshot; never call this when polling failed."""
         counts: dict[str, int] = {}
         max_ages: dict[str, float] = {}
+        deferred_counts: dict[str, int] = {}
         for event_type, raw_count, oldest_at in rows:
             label = self.normalize_event_type(event_type)
             counts[label] = counts.get(label, 0) + max(0, int(raw_count))
@@ -584,13 +592,23 @@ class WorkerMetrics:
             )
             max_ages[label] = max(max_ages.get(label, 0.0), age)
 
+        if deferred_rows is not None:
+            for event_type, raw_count in deferred_rows:
+                label = self.normalize_event_type(event_type)
+                deferred_counts[label] = deferred_counts.get(label, 0) + max(0, int(raw_count))
+
         # Ensure previously seen labels drop back to 0 only after a successful clean poll.
         self._seen_event_types.update(counts.keys())
+        self._seen_event_types.update(deferred_counts.keys())
         for label in self._seen_event_types:
             self.outbox_pending_messages.labels(event_type=label).set(counts.get(label, 0))
             self.outbox_oldest_undispatched_age_seconds.labels(event_type=label).set(
                 max_ages.get(label, 0.0)
             )
+            if deferred_rows is not None:
+                self.outbox_deferred_held_messages.labels(event_type=label).set(
+                    deferred_counts.get(label, 0)
+                )
 
     def update_job_snapshot(
         self,

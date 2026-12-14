@@ -12,7 +12,9 @@ from uuid import uuid4
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from travel_partner.bootstrap.config import WorkerSettings, load_worker_settings
+from travel_partner.bootstrap.worker_handlers import register_production_worker_handlers
 from travel_partner.core.clock import Clock, SystemUtcClock
+from travel_partner.modules.itinerary.domain.temporal import DEFAULT_TZ_PROVIDER, TzProvider
 from travel_partner.platform.database import create_async_db_engine, create_session_factory
 from travel_partner.platform.metrics import WorkerMetrics, WorkerMetricsServer
 from travel_partner.platform.observability import (
@@ -21,12 +23,14 @@ from travel_partner.platform.observability import (
     log_event,
 )
 from travel_partner.platform.outbox import (
+    DEFERRED_OUTBOX_EVENT_TYPES,
     JobHandlerRegistry,
     JobRunner,
     OutboxDispatcher,
     PeriodicJobScheduler,
     collect_trip_lifecycle_snapshot,
     collect_worker_standing_snapshots,
+    sync_worker_schedules,
 )
 from travel_partner.platform.worker_db import validate_worker_database_role
 
@@ -71,10 +75,25 @@ class WorkerRuntime:
         heartbeat_interval_seconds: float | None = None,
         heartbeat_timeout_seconds: float | None = None,
         scheduler_lease_seconds: int | float = 30,
+        tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+        register_default_handlers: bool | None = None,
+        sync_schedules_on_startup: bool | None = None,
     ) -> None:
         self._settings = settings
         self._clock = clock if clock is not None else SystemUtcClock()
+        self._custom_registry_supplied = registry is not None
         self._registry = registry if registry is not None else JobHandlerRegistry()
+        self._tz_provider = tz_provider
+        self._register_default_handlers = (
+            register_default_handlers
+            if register_default_handlers is not None
+            else (not self._custom_registry_supplied)
+        )
+        self._sync_schedules_on_startup = (
+            sync_schedules_on_startup
+            if sync_schedules_on_startup is not None
+            else (not self._custom_registry_supplied)
+        )
         self._metrics = metrics if metrics is not None else WorkerMetrics()
         self._metrics_server_port_override = metrics_server_port_override
         self._worker_id = worker_id if worker_id is not None else default_worker_id()
@@ -132,6 +151,31 @@ class WorkerRuntime:
             await db_engine.dispose()
             raise
         session_factory = create_session_factory(db_engine)
+        # Register production handlers BEFORE enabling/syncing recurring schedules so zero jobs
+        # can ever be dispatched before their real handler is registered.
+        active_registry = self._registry
+        if self._register_default_handlers:
+            if not self._custom_registry_supplied:
+                active_registry = JobHandlerRegistry()
+            register_production_worker_handlers(
+                active_registry,
+                session_factory=session_factory,
+                clock=self._clock,
+                settings=self._settings,
+                tz_provider=self._tz_provider,
+            )
+
+        if self._sync_schedules_on_startup:
+            try:
+                await sync_worker_schedules(
+                    session_factory,
+                    enabled_schedules=self._settings.worker_enabled_schedules,
+                    clock=self._clock,
+                )
+            except BaseException:
+                await db_engine.dispose()
+                raise
+
         scheduler = PeriodicJobScheduler(
             session_factory,
             clock=self._clock,
@@ -147,11 +191,12 @@ class WorkerRuntime:
             worker_id=self._worker_id,
             batch_size=self._settings.worker_batch_size,
             default_max_attempts=self._settings.worker_max_attempts,
+            deferred_event_types=DEFERRED_OUTBOX_EVENT_TYPES,
             metrics=self._metrics,
         )
         runner = JobRunner(
             session_factory,
-            registry=self._registry,
+            registry=active_registry,
             clock=self._clock,
             worker_id=self._worker_id,
             batch_size=self._settings.worker_batch_size,
@@ -192,7 +237,7 @@ class WorkerRuntime:
             settings=self._settings,
             clock=self._clock,
             worker_id=self._worker_id,
-            registry=self._registry,
+            registry=active_registry,
             metrics=self._metrics,
             db_engine=db_engine,
             session_factory=session_factory,
@@ -378,6 +423,9 @@ def create_worker_runtime(
     heartbeat_interval_seconds: float | None = None,
     heartbeat_timeout_seconds: float | None = None,
     scheduler_lease_seconds: int | float = 30,
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+    register_default_handlers: bool | None = None,
+    sync_schedules_on_startup: bool | None = None,
 ) -> WorkerRuntime:
     """Build WorkerRuntime without opening database connections or running I/O on construction."""
     resolved = settings if settings is not None else load_worker_settings()
@@ -393,4 +441,7 @@ def create_worker_runtime(
         heartbeat_interval_seconds=heartbeat_interval_seconds,
         heartbeat_timeout_seconds=heartbeat_timeout_seconds,
         scheduler_lease_seconds=scheduler_lease_seconds,
+        tz_provider=tz_provider,
+        register_default_handlers=register_default_handlers,
+        sync_schedules_on_startup=sync_schedules_on_startup,
     )

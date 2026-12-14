@@ -707,6 +707,14 @@ class _EnvIsolatedAppSettings(AppSettings):
         return (init_settings,)
 
 
+_CANONICAL_WORKER_SCHEDULES: tuple[str, ...] = (
+    "trip.lifecycle.catchup_sweep",
+    "sync.changes.compact",
+    "temporal.tzdb_upgrade_audit",
+    "retention.purge_expired_operational_records",
+)
+
+
 class WorkerSettings(_RuntimeSharedSettings):
     """Typed configuration contract for the background worker process."""
 
@@ -721,6 +729,16 @@ class WorkerSettings(_RuntimeSharedSettings):
     worker_metrics_port: int | None = Field(default=None, ge=1, le=65535)
     worker_operator_allowlist: Annotated[tuple[str, ...], NoDecode] = ()
     worker_operator_identity: str | None = Field(default=None, max_length=64)
+    worker_enabled_schedules: Annotated[tuple[str, ...], NoDecode] = _CANONICAL_WORKER_SCHEDULES
+    worker_sync_retention_days: int = Field(default=30, ge=1, le=3650)
+    worker_queue_retention_days: int = Field(default=30, ge=1, le=3650)
+    worker_catchup_page_limit: int = Field(default=100, ge=1, le=500)
+    worker_catchup_max_pages: int = Field(default=10, ge=1, le=100)
+    worker_tzdb_page_limit: int = Field(default=50, ge=1, le=200)
+    worker_tzdb_max_pages: int = Field(default=10, ge=1, le=100)
+    worker_purge_batch_limit: int = Field(default=500, ge=1, le=1000)
+    worker_purge_max_batches: int = Field(default=20, ge=1, le=100)
+    worker_tzdb_version_override: str | None = Field(default=None, max_length=64)
 
     @field_validator("worker_db_role", mode="before")
     @classmethod
@@ -735,6 +753,26 @@ class WorkerSettings(_RuntimeSharedSettings):
         if value is None or (isinstance(value, str) and not value.strip()):
             return ()
         return _parse_string_sequence(value)
+
+    @field_validator("worker_enabled_schedules", mode="before")
+    @classmethod
+    def _parse_worker_enabled_schedules(cls, value: Any) -> tuple[str, ...]:
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped or stripped.lower() == "none":
+                return ()
+            return _parse_string_sequence(stripped)
+        return _parse_string_sequence(value)
+
+    @field_validator("worker_tzdb_version_override", mode="before")
+    @classmethod
+    def _blank_tzdb_override_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned or None
+        return value
 
     @field_validator("worker_operator_identity", mode="before")
     @classmethod
@@ -799,6 +837,14 @@ class WorkerSettings(_RuntimeSharedSettings):
             raise ValueError(
                 "TP_WORKER_OPERATOR_IDENTITY must match '^[a-z0-9][a-z0-9._:-]{1,63}$'."
             )
+        unknown_schedules = sorted(
+            set(self.worker_enabled_schedules) - set(_CANONICAL_WORKER_SCHEDULES)
+        )
+        if unknown_schedules:
+            raise ValueError(
+                "TP_WORKER_ENABLED_SCHEDULES contains unknown schedule key(s): "
+                f"{', '.join(unknown_schedules)}."
+            )
         return self
 
     def redacted_summary(self) -> dict[str, Any]:
@@ -815,6 +861,9 @@ class WorkerSettings(_RuntimeSharedSettings):
             "worker_db_role": self.worker_db_role,
             "worker_operator_allowlist_count": len(self.worker_operator_allowlist),
             "worker_operator_identity_configured": self.worker_operator_identity is not None,
+            "worker_enabled_schedules": list(self.worker_enabled_schedules),
+            "worker_sync_retention_days": self.worker_sync_retention_days,
+            "worker_queue_retention_days": self.worker_queue_retention_days,
             "worker_poll_seconds": self.worker_poll_seconds,
             "worker_batch_size": self.worker_batch_size,
             "worker_lease_seconds": self.worker_lease_seconds,

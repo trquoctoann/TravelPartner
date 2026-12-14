@@ -6,7 +6,7 @@ import logging
 import re
 import secrets
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -58,6 +58,26 @@ from travel_partner.platform.worker_operator import (
 _MAX_ERROR_CODE_LENGTH = 64
 _MAX_ERROR_SUMMARY_LENGTH = 256
 _MAX_JITTER_FRACTION = 0.25
+
+CANONICAL_WORKER_SCHEDULES: tuple[str, ...] = (
+    "trip.lifecycle.catchup_sweep",
+    "sync.changes.compact",
+    "temporal.tzdb_upgrade_audit",
+    "retention.purge_expired_operational_records",
+)
+
+# Declared R1.3 reminder and tzdb-review outbox event families held durably without
+# fake delivery consumers or UNKNOWN_HANDLER DLQ churn until R1.3 delivery lands.
+DEFERRED_OUTBOX_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "reminder.booking.changed",
+        "reminder.booking.cancelled",
+        "reminder.checklist.scheduled",
+        "reminder.checklist.cancelled",
+        "reminder.trip.lifecycle.cancelled",
+        "temporal.tzdb_upgrade.review_required",
+    }
+)
 _SENSITIVE_SUMMARY_RE = re.compile(
     r"(?i)(?:bearer\s+\S+|postgresql(?:\+psycopg)?://\S+|x-amz-signature=|x-amz-credential=|"
     r"[?&](?:token|sig|signature|password)=|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.)"
@@ -290,40 +310,151 @@ class OutboxWriter:
             cancelled_job_count=len(cancelled_job_ids),
         )
 
+    async def cancel_pending_for_trip(
+        self,
+        session: AsyncSession,
+        *,
+        trip_id: UUID,
+    ) -> AggregateCancellationResult:
+        """Atomically cancel all PENDING outbox/job rows scoped strictly to one `trip_id`.
+
+        Safe under `tp_worker` least-privilege permissions (operates solely on operational
+        `outbox_messages` and `job_records` using explicit aggregate_id or payload_json->>'trip_id'
+        matching; never reads private domain tables or affects unrelated trips).
+        """
+        trip_id_str = str(trip_id)
+        now = self._clock.now()
+        outbox_scope = or_(
+            and_(
+                OutboxMessageModel.aggregate_type == "trip",
+                OutboxMessageModel.aggregate_id == trip_id_str,
+            ),
+            OutboxMessageModel.payload_json["trip_id"].astext == trip_id_str,
+        )
+        outbox_stmt = (
+            update(OutboxMessageModel)
+            .where(
+                OutboxMessageModel.status == "PENDING",
+                outbox_scope,
+            )
+            .values(status="CANCELLED", cancelled_at=now)
+            .returning(OutboxMessageModel.id)
+        )
+        cancelled_outbox_ids = (await session.execute(outbox_stmt)).scalars().all()
+
+        matching_outbox_ids = select(OutboxMessageModel.id).where(outbox_scope)
+        job_stmt = (
+            update(JobRecordModel)
+            .where(
+                JobRecordModel.status == "PENDING",
+                or_(
+                    JobRecordModel.source_outbox_id.in_(matching_outbox_ids),
+                    JobRecordModel.payload_json["trip_id"].astext == trip_id_str,
+                ),
+            )
+            .values(status="CANCELLED", cancelled_at=now, updated_at=now)
+            .returning(JobRecordModel.id)
+        )
+        cancelled_job_ids = (await session.execute(job_stmt)).scalars().all()
+        await session.flush()
+        return AggregateCancellationResult(
+            cancelled_outbox_count=len(cancelled_outbox_ids),
+            cancelled_job_count=len(cancelled_job_ids),
+        )
+
+
+async def sync_worker_schedules(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    enabled_schedules: Collection[str],
+    clock: Clock,
+) -> dict[str, bool]:
+    """Idempotently align `job_schedules.enabled` for canonical schedules without resetting leases.
+
+    Preserves `next_run_at`, `last_run_at`, `lease_token`, and `lease_expires_at` across restarts.
+    """
+    enabled_set = frozenset(enabled_schedules)
+    unknown = sorted(enabled_set - set(CANONICAL_WORKER_SCHEDULES))
+    if unknown:
+        raise ValueError(f"Unknown canonical worker schedule key(s): {', '.join(unknown)}.")
+
+    now = clock.now()
+    result: dict[str, bool] = {}
+    async with SqlAlchemyUnitOfWork(
+        session_factory,
+        actor_context=DbActorContext.system("worker_bootstrap"),
+    ) as uow:
+        rows = (
+            await uow.session.scalars(
+                select(JobScheduleModel)
+                .where(JobScheduleModel.schedule_key.in_(CANONICAL_WORKER_SCHEDULES))
+                .order_by(JobScheduleModel.schedule_key.asc())
+                .with_for_update()
+            )
+        ).all()
+        for row in rows:
+            target_enabled = row.schedule_key in enabled_set
+            if row.enabled != target_enabled:
+                row.enabled = target_enabled
+                row.updated_at = now
+            result[row.schedule_key] = row.enabled
+        await uow.commit()
+    return result
+
 
 async def collect_outbox_queue_snapshot(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     clock: Clock,
     metrics: WorkerMetrics,
+    deferred_event_types: Collection[str] = DEFERRED_OUTBOX_EVENT_TYPES,
 ) -> None:
-    """Query bounded due PENDING outbox gauges; leaves gauges stale on DB failure."""
+    """Query bounded due PENDING executable and deferred-held outbox gauges."""
     now = clock.now()
+    deferred_set = frozenset(deferred_event_types)
     try:
         async with SqlAlchemyUnitOfWork(
             session_factory,
             actor_context=DbActorContext.system("worker_metrics"),
         ) as uow:
+            exec_stmt = select(
+                OutboxMessageModel.event_type,
+                func.count(OutboxMessageModel.id),
+                func.min(OutboxMessageModel.available_at),
+            ).where(
+                OutboxMessageModel.status == "PENDING",
+                OutboxMessageModel.available_at <= now,
+            )
+            if deferred_set:
+                exec_stmt = exec_stmt.where(OutboxMessageModel.event_type.notin_(deferred_set))
             raw_rows = (
-                await uow.session.execute(
-                    select(
-                        OutboxMessageModel.event_type,
-                        func.count(OutboxMessageModel.id),
-                        func.min(OutboxMessageModel.available_at),
-                    )
-                    .where(
-                        OutboxMessageModel.status == "PENDING",
-                        OutboxMessageModel.available_at <= now,
-                    )
-                    .group_by(OutboxMessageModel.event_type)
-                )
+                await uow.session.execute(exec_stmt.group_by(OutboxMessageModel.event_type))
             ).all()
+
+            deferred_raw_rows: list[Any] = []
+            if deferred_set:
+                deferred_raw_rows = list(
+                    (
+                        await uow.session.execute(
+                            select(
+                                OutboxMessageModel.event_type,
+                                func.count(OutboxMessageModel.id),
+                            )
+                            .where(
+                                OutboxMessageModel.status == "PENDING",
+                                OutboxMessageModel.event_type.in_(deferred_set),
+                            )
+                            .group_by(OutboxMessageModel.event_type)
+                        )
+                    ).all()
+                )
     except SQLAlchemyTimeoutError:
         metrics.record_db_pool_timeout()
         raise
 
     snapshot_rows = [(str(row[0]), int(row[1]), row[2]) for row in raw_rows]
-    metrics.update_outbox_snapshot(snapshot_rows, now=now)
+    deferred_snapshot = [(str(row[0]), int(row[1])) for row in deferred_raw_rows]
+    metrics.update_outbox_snapshot(snapshot_rows, now=now, deferred_rows=deferred_snapshot)
     metrics.record_stage_successful_poll(stage="dispatcher", timestamp=now)
 
 
@@ -453,6 +584,7 @@ class OutboxDispatcher:
         batch_size: int = 10,
         default_max_attempts: int = 8,
         event_to_job_type: Callable[[str], str] | None = None,
+        deferred_event_types: Collection[str] = DEFERRED_OUTBOX_EVENT_TYPES,
         metrics: WorkerMetrics | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -468,6 +600,7 @@ class OutboxDispatcher:
         self._event_to_job_type = (
             event_to_job_type if event_to_job_type is not None else lambda event_type: event_type
         )
+        self._deferred_event_types: frozenset[str] = frozenset(deferred_event_types)
         self._metrics = metrics
         self._logger = (
             logger if logger is not None else logging.getLogger("travel_partner.worker.dispatcher")
@@ -494,6 +627,10 @@ class OutboxDispatcher:
                 actor_context=self._actor_context,
             ) as uow:
                 stmt = select(OutboxMessageModel).where(OutboxMessageModel.status == "PENDING")
+                if self._deferred_event_types:
+                    stmt = stmt.where(
+                        OutboxMessageModel.event_type.notin_(self._deferred_event_types)
+                    )
                 if not dispatch_future:
                     stmt = stmt.where(OutboxMessageModel.available_at <= now)
                 messages = (
@@ -560,6 +697,7 @@ class OutboxDispatcher:
                 self._session_factory,
                 clock=self._clock,
                 metrics=self._metrics,
+                deferred_event_types=self._deferred_event_types,
             )
         if dispatched_count > 0:
             log_event(
