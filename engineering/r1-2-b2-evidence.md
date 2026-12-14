@@ -234,6 +234,8 @@ Executed on fresh ephemeral `ubuntu-latest` runners (and fresh PostGIS `17-3.5` 
 
 ## 8. Second Independent Re-review Remediation Addendum (`F6` DST Fall-Back Cutoff Closure at `47b527a`)
 
+**Independent reviewer disposition at `e44a0d4` (2026-12-14): CHANGES REQUESTED — B2 NOT ACCEPTED.** Original F6 closes. New P2 F7 ignores an EARLIER DayTrip cutoff confirmed through the production date-materialization flow and persists a booking finishing after that cutoff. See the third independent re-review (`engineering/r1-2-b2-rereview-3-2026-12-14.md`) for the real API/PG receipt, unresolved fold/gap controls and fresh reviewer checks. The implementation evidence below does not constitute acceptance; B3 remains gated.
+
 ### 8.1. Finding-to-Implementation & Regression Coverage Map
 
 | Finding | Root Cause Closed | Production Changes (`47b527a`) | Regression Proof (Unit / API / Real PG17) |
@@ -274,3 +276,48 @@ Executed on fresh ephemeral `ubuntu-latest` runners (and fresh PostGIS `17-3.5` 
 - **Dev DB `travel_partner` Preservation:** Pre-run `DEV_DB_BEFORE=20261009_0001|2` (`alembic_version | public BASE TABLE count`) == Post-run `DEV_DB_AFTER=20261009_0001|2` (100% untouched).
 - **Local Services Stopped:** `docker compose stop postgres` and `docker desktop stop` completed cleanly in `finally`; post-run check confirmed `wsl -l -v` `docker-desktop: Stopped` and `PORT_5432=FREE`.
 - **Reviewer & User Local Work Preserved Unstaged:** `engineering/r1-2-b2-review-2026-12-14.md` (untracked), `engineering/r1-2-b2-rereview-2026-12-14.md` (untracked), `engineering/r1-2-b2-rereview-2-2026-12-14.md` (untracked), `engineering/r1-2-b2-acceptance-checklist.md` (unstaged), `engineering/r1-2-execute-solo-implementation-plan.md` (unstaged), and `.vscode/settings.json` (untracked) remain untouched and excluded from all implementer commits.
+
+---
+
+## 9. Third Independent Re-review Remediation Addendum (`F7` Confirmed & Unresolved DST Cutoff Closure at `d8306cc`)
+
+### 9.1. Finding-to-Implementation & Regression Coverage Map
+
+| Finding | Root Cause Closed | Production Changes (`d8306cc`) | Regression Proof (Unit / API / Real PG17) |
+| --- | --- | --- | --- |
+| **F7 (P2, confirmed vs unresolved DST DayTrip cutoffs)** | `resolve_day_trip_cutoff_utc` unconditionally chose `probe.candidates[-1]` (`LATER`) for `AMBIGUOUS_LOCAL_TIME` cutoffs and `probe.next_valid_after_gap` (`NEXT_VALID`) for `NONEXISTENT_LOCAL_TIME` cutoffs, ignoring confirmed `plan.materialized_events` resolutions (`EARLIER`/`LATER`, `NEXT_VALID`/`SHIFT_FORWARD`, `FIXED_LOCAL` vs `FIXED_INSTANT`) and silently guessing when no confirmed choice existed (violating ADR-005 §3.2 default `REJECT` policy). On `2026-11-01` `America/New_York`, a DayTrip `nyc-night` return at `01:30` explicitly materialized as `EARLIER` (`05:30:00Z`, `fold=0`, `offset=-14400`) still allowed a `FIXED_INSTANT` booking `05:40Z–05:50Z` ending 20 minutes after the confirmed return cutoff. | Replaced `resolve_day_trip_cutoff_utc` in [execution_adapter.py](../backend/src/travel_partner/modules/itinerary/application/execution_adapter.py) with `_collect_day_trip_cutoff_specs`, `_resolve_single_cutoff_source_utc`, and `resolve_day_trip_cutoffs_utc` evaluating both `day_trip:{day_trip_key}` (`FIXED_LOCAL`) and every same-day outgoing `transit:{transit_key}` (`FIXED_INSTANT`) against validated, non-stale `plan.materialized_events` records (verifying `time_basis`, `day_index`, `local_date`, `local_time`, `iana_timezone`, `tzdb_version`, `offset_at_confirmation_seconds`, `fold`, `disambiguation`/`nonexistent_policy`, and `utc_instant`, while preserving confirmed `FIXED_INSTANT` UTC instants across TZDB drift) and picking the strictest UTC instant (`min(cutoff_utc)`). When any applicable cutoff falls in a DST fold or gap without a valid confirmed resolution, fails closed (`DayTripCutoffUnresolved`). Extended `evaluate_day_trip_return_window`, `find_day_trip_return_window_violations`, and `apply_day_trip_return_window_to_preview` to surface `UNRESOLVED_DST_TIME`, `unresolved_dst_item_ids`, and safe `ExecutionDiagnostic` entries (`can_apply=False`) across all three preview endpoints in [service.py](../backend/src/travel_partner/modules/itinerary/application/service.py). Updated `_validate_day_trip_return_window` and `_handle_execution_preview_apply` in [r1_2_b2_handlers.py](../backend/src/travel_partner/modules/sync/application/r1_2_b2_handlers.py) to reject unresolved cutoffs with `422 VALIDATION_ERROR` (`UNRESOLVED_DST_TIME` + `AMBIGUOUS_LOCAL_TIME`/`NONEXISTENT_LOCAL_TIME` + `required_decisions`) and zero partial writes, and enforce the confirmed UTC cutoff on every ordinary write and execution Apply. Zero B1 hash/rule-version or TIME/Foundation/OpenAPI/mobile changes. | Unit/API: `test_b2_rereview_f7_confirmed_and_unresolved_dst_day_trip_cutoffs` in [test_r1_2_b2_handlers_and_privacy.py](../backend/tests/unit/test_r1_2_b2_handlers_and_privacy.py) (pure controls for unresolved fold/gap, stored raw-gap `NEXT_VALID` `07:00Z` vs `SHIFT_FORWARD` `07:30Z`, stale materialization rejection across edited time/date/tzdb/offset, and stricter `FIXED_INSTANT` outgoing transit across TZDB drift; full HTTP API via real `dates/materialize/preview` + `plan.dates.materialize` proving unresolved fold rejection on `booking.upsert`, `schedule.item.create`, and Ripple Shift preview/Apply; exact reviewer F7 repro `nyc-night` `EARLIER` `05:30Z` rejecting `05:40Z–05:50Z` with `422` & zero writes, accepting `04:45Z–05:30Z`, and blocking Ripple Shift `05:15Z–05:45Z`; explicitly confirmed `LATER` `06:30Z` accepting `05:40Z–05:50Z`, cross-fold `05:45Z–06:15Z`, and Ripple Shift `05:15Z–05:45Z` while rejecting `06:40Z–06:50Z`; plus spring-forward gap `2026-03-08` unresolved `422`, `NEXT_VALID` `07:00Z`, and `SHIFT_FORWARD` `07:30Z`). All prior F6 controls retained and passing (`unresolved == ()`). Real PG17: `test_b2_rereview_f7_confirmed_and_unresolved_dst_cutoffs_postgres_db` in [test_r1_2_b2_commands_sync_v3_and_concurrency_db.py](../backend/tests/integration/test_r1_2_b2_commands_sync_v3_and_concurrency_db.py) (real `America/New_York` `2026-11-01` & `2026-03-08` HTTP + PostgreSQL 17 proof across unresolved fold/gap, confirmed `EARLIER` exact repro `05:40Z–05:50Z` `422`, confirmed `LATER` `201`/`422`, shared Ripple Shift preview+Apply, and `NEXT_VALID`/`SHIFT_FORWARD` gap resolutions with direct SQL proof of zero rows on all 5 rejected booking IDs and exact persisted timestamps/folds/offsets). |
+
+### 9.2. Post-Fix Verification Results (`d8306cc`)
+
+| Check | Working Directory | Environment / Scope | Actual Result |
+| --- | --- | --- | --- |
+| Ruff Format (`ruff format --check src tests scripts migrations`) | `backend/` | Local Windows (post-final-edit) | **PASS** — `265 files already formatted` |
+| Ruff Lint (`ruff check src tests scripts migrations`) | `backend/` | Local Windows (post-final-edit) | **PASS** — `All checks passed!` |
+| Mypy Linux Target (`mypy --platform linux src tests scripts`) | `backend/` | Static Linux-target check on Windows (post-final-edit) | **PASS** — `Success: no issues found in 255 source files` |
+| Mypy Windows Target (`mypy --platform win32 src tests scripts`) | `backend/` | Local Windows (post-final-edit) | **PASS** — `Success: no issues found in 255 source files` |
+| OpenAPI Drift (`python scripts/export_openapi.py --check`) | `backend/` | Local Windows offline | **PASS** — `OpenAPI contract is up to date` |
+| Fast Backend Suite (`pytest tests -m "not integration" -q`) | `backend/` | Local Windows | **PASS** — **`373 passed, 68 deselected, 1 warning in 55.01s`** |
+| Real PostgreSQL 17 Integration Suite (`pytest tests/integration -q`) | `backend/` | Local Docker `postgis/postgis:17-3.5-alpine` (`PostgreSQL 17.11`), reused volume, isolated `travel_partner_test` | **PASS** — **`68 passed, 15 warnings in 202.49s (0:03:22)`** |
+| Live Alembic Upgrade + Drift (`alembic upgrade head && alembic check`) | `backend/` | Local Docker PG 17.11 (`tp_migrator`, `travel_partner_test`) | **PASS** — `No new upgrade operations detected.` |
+| Mobile TypeScript (`node node_modules/typescript/bin/tsc --noEmit`) | `apps/mobile/` | Local Windows standalone | **PASS** — `0` errors |
+| Mobile Generated API Types (`node scripts/generate-api-types.mjs --check`) | `apps/mobile/` | Local Windows standalone | **PASS** — `Generated TypeScript OpenAPI types are up to date` |
+| Mobile Full Jest Suite (`node node_modules/jest/bin/jest.js --watchAll=false --runInBand`) | `apps/mobile/` | Local Windows standalone | **PASS** — **`19 passed, 19 total` suites; `175 passed, 175 total` tests (`59.771s`)**; `0` flakes on first run *(mobile source & contracts unchanged; prior Android Hermes export `4,683,552` bytes reused, no new export claimed)* |
+| Repository Hygiene (`python backend/scripts/check_repo_hygiene.py`) | repo root | Local Windows | **PASS** — `Repository hygiene guard passed.` |
+| Git Whitespace Check (`git diff --check`) | repo root | Local Windows | **PASS** — exit `0` |
+
+### 9.3. Remote Native-Linux GitHub Actions CI Provenance (`d8306cc`)
+
+Executed on fresh ephemeral `ubuntu-latest` runners (and fresh PostGIS `17-3.5` service container for `backend-db-integration`) against commit **`d8306cc0b3a7089705fe4c6632ebb7dc5f0f106b`**:
+
+| Workflow | Run ID | Head SHA | Status / Conclusion | Jobs & Conclusions | URL |
+| --- | --- | --- | --- | --- | --- |
+| **Backend CI Harness** | `49260294339` | `d8306cc` | `completed` / **`success`** | `backend-checks` (`151552283722`): **`success`**; `backend-db-integration` (`151552283428`): **`success`**; `backend-container-and-security` (`151552282974`): **`success`** | https://github.com/trquoctoann/TravelPartner/actions/runs/49260294339 |
+| **Repository Hygiene Guard** | `49260294365` | `d8306cc` | `completed` / **`success`** | `forbid-local-paths` (`151552282253`): **`success`** | https://github.com/trquoctoann/TravelPartner/actions/runs/49260294365 |
+
+*(Note: `Mobile Foundation CI` is path-filtered to `apps/mobile/**` and `contracts/**` and therefore did not trigger on backend-only `d8306cc`; local standalone mobile `tsc`, `generate-api-types --check`, and `19/19` Jest / `175/175` tests passed after `d8306cc`.)*
+
+### 9.4. Post-Fix Database Preservation, Cleanup, and Unstaged Reviewer/User Files
+
+- **Dev DB `travel_partner` Preservation:** Pre-run `DEV_DB_BEFORE=travel_partner|4|16029363` (`database | information_schema.tables public count | pg_database_size`) == Post-run `DEV_DB_AFTER=travel_partner|4|16029363` (100% untouched).
+- **Local Services Stopped:** `docker compose stop postgres` and `docker desktop stop` completed cleanly in `finally`; post-run check confirmed `wsl -l -v` `docker-desktop: Stopped` and `PORT_5432=FREE`.
+- **Reviewer & User Local Work Preserved Unstaged:** `engineering/r1-2-b2-review-2026-12-14.md` (untracked), `engineering/r1-2-b2-rereview-2026-12-14.md` (untracked), `engineering/r1-2-b2-rereview-2-2026-12-14.md` (untracked), `engineering/r1-2-b2-rereview-3-2026-12-14.md` (untracked), `engineering/r1-2-b2-acceptance-checklist.md` (unstaged), `engineering/r1-2-execute-solo-implementation-plan.md` (unstaged), and `.vscode/settings.json` (untracked) remain untouched and excluded from all implementer commits.
