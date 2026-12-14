@@ -2690,6 +2690,23 @@ async def _handle_booking_upsert(
     country_code = leg_by_key[leg_key].country_code if leg_key in leg_by_key else None
     linked_est_key: str | None = canonical.get("linked_estimate_key")
 
+    # Fail closed if a priced booking targets an inter-leg transit already included in main ticket.
+    if target_kind == "TRANSIT" and src_minor is not None and src_minor > 0:
+        target_transit = next(
+            (t for t in plan.inter_leg_transits if t.transit_key == canonical["target_id"]),
+            None,
+        )
+        if target_transit is not None and target_transit.included_in_main_ticket:
+            raise b2_val_err(
+                "body.payload.target_id",
+                "value_error",
+                (
+                    f"Transit '{target_transit.transit_key}' is marked included_in_main_ticket "
+                    "and cannot carry a separate priced booking."
+                ),
+                blocking_reasons=["BOOKING_LINKED_TO_INCLUDED_TRANSIT"],
+            )
+
     # Pre-validate finance commitment BEFORE any DB write (fail-closed on included_in_main_ticket).
     updated_domain_budget = None
     if budget is not None and converted_money_obj is not None:

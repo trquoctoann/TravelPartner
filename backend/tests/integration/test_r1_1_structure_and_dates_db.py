@@ -6,11 +6,12 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from tests.integration.test_r1_1_explore_plan_budget_db import _cleanup_all_tables, _post_cmd
 from tests.integration.test_trips_and_sync_db import (
@@ -23,10 +24,70 @@ from tests.integration.test_trips_and_sync_db import (
 from travel_partner.bootstrap.app import create_app
 from travel_partner.bootstrap.config import AuthAlgorithm, load_app_settings
 from travel_partner.core.preview_tokens import PreviewTokenSigner
+from travel_partner.modules.itinerary.domain.records import deterministic_schedule_item_uuid
 from travel_partner.modules.sync.domain.entities import compute_snapshot_checksum_v2
 from travel_partner.platform.database import create_async_db_engine
 
 pytestmark = pytest.mark.integration
+
+
+async def _seed_normalized_schedule_items(
+    conn: AsyncConnection,
+    *,
+    plan_id: UUID,
+    schedule_items: list[dict[str, Any]],
+) -> None:
+    """Seed authoritative public.schedule_items rows plus derived trip_plans.schedule_items_json."""
+    row = (
+        await conn.execute(
+            text(
+                "UPDATE public.trip_plans "
+                "SET schedule_items_json = CAST(:sched AS jsonb) "
+                "WHERE id = :plan_id "
+                "RETURNING trip_id, scope_id, owner_account_id"
+            ),
+            {"sched": json.dumps(schedule_items), "plan_id": plan_id},
+        )
+    ).one()
+    trip_id, scope_id, owner_account_id = row
+    await conn.execute(
+        text("DELETE FROM public.schedule_items WHERE plan_id = :pid"),
+        {"pid": plan_id},
+    )
+    for it in schedule_items:
+        it_key = str(it["item_id"])
+        sm = int(it["start_minute"])
+        em = int(it["end_minute"])
+        await conn.execute(
+            text(
+                "INSERT INTO public.schedule_items "
+                "(id, trip_id, plan_id, scope_id, owner_account_id, item_key, title, kind, "
+                "fixity, execution_status, plan_status, leg_key, day_trip_key, day_index, "
+                "time_basis, start_minute, end_minute, duration_minutes, participants_json, "
+                "version, created_at, updated_at) "
+                "VALUES (:id, :tid, :pid, :sid, :aid, :ikey, :title, 'SINGLE_PLACE', :fixity, "
+                "'PLANNED', :pstatus, :lkey, :dtkey, :day_idx, 'RELATIVE_DAY', :sm, :em, :dur, "
+                "CAST(:parts AS jsonb), 1, NOW(), NOW())"
+            ),
+            {
+                "id": deterministic_schedule_item_uuid(plan_id, it_key),
+                "tid": trip_id,
+                "pid": plan_id,
+                "sid": scope_id,
+                "aid": owner_account_id,
+                "ikey": it_key,
+                "title": str(it["title"]),
+                "fixity": str(it.get("fixity", "FLEXIBLE")),
+                "pstatus": str(it.get("status", "SCHEDULED")),
+                "lkey": it.get("leg_id"),
+                "dtkey": it.get("day_trip_id"),
+                "day_idx": it.get("day_index"),
+                "sm": sm,
+                "em": em,
+                "dur": max(1, em - sm),
+                "parts": json.dumps(it.get("participants", [])),
+            },
+        )
 
 
 async def test_r1_1_b3_concurrent_structure_apply_race_returns_single_200_and_409_repreview(
@@ -1165,13 +1226,8 @@ async def test_r1_1_b3_postgres_fixed_hb_duration_refresh_and_manual_transit_ove
                 )
                 try:
                     async with mig_engine.begin() as conn:
-                        await conn.execute(
-                            text(
-                                "UPDATE public.trip_plans "
-                                "SET schedule_items_json = CAST(:sched AS jsonb) "
-                                "WHERE id = :plan_id"
-                            ),
-                            {"sched": json.dumps(seeded_schedule), "plan_id": plan_id},
+                        await _seed_normalized_schedule_items(
+                            conn, plan_id=plan_id, schedule_items=seeded_schedule
                         )
                 finally:
                     await mig_engine.dispose()
@@ -1522,13 +1578,8 @@ async def test_r1_1_b3_postgres_fixed_hb_duration_refresh_and_manual_transit_ove
                 )
                 try:
                     async with mig_engine2.begin() as conn:
-                        await conn.execute(
-                            text(
-                                "UPDATE public.trip_plans "
-                                "SET schedule_items_json = CAST(:sched AS jsonb) "
-                                "WHERE id = :plan_id"
-                            ),
-                            {"sched": json.dumps(win_sched), "plan_id": plan_win_id},
+                        await _seed_normalized_schedule_items(
+                            conn, plan_id=plan_win_id, schedule_items=win_sched
                         )
                 finally:
                     await mig_engine2.dispose()
@@ -1740,13 +1791,8 @@ async def test_r1_1_b3_postgres_fixed_hb_duration_refresh_and_manual_transit_ove
                             ),
                             {"plan_id": plan_dt_id, "dt_key": pg_dt_qns5},
                         )
-                        await conn.execute(
-                            text(
-                                "UPDATE public.trip_plans "
-                                "SET schedule_items_json = CAST(:sched AS jsonb) "
-                                "WHERE id = :plan_id"
-                            ),
-                            {"sched": json.dumps(dt_sched), "plan_id": plan_dt_id},
+                        await _seed_normalized_schedule_items(
+                            conn, plan_id=plan_dt_id, schedule_items=dt_sched
                         )
                 finally:
                     await mig_engine3.dispose()
@@ -2060,13 +2106,8 @@ async def test_postgres_remove_leg_and_day_trip_standalone_hard_booking_review_a
                 )
                 try:
                     async with mig_engine.begin() as conn:
-                        await conn.execute(
-                            text(
-                                "UPDATE public.trip_plans "
-                                "SET schedule_items_json = CAST(:sched AS jsonb) "
-                                "WHERE id = :plan_id"
-                            ),
-                            {"sched": json.dumps(sched_items), "plan_id": plan_id},
+                        await _seed_normalized_schedule_items(
+                            conn, plan_id=plan_id, schedule_items=sched_items
                         )
                 finally:
                     await mig_engine.dispose()

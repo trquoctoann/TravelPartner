@@ -28,13 +28,34 @@ export type SyncEntityType =
   | "trip_budget"
   | "place"
   | "wishlist_item";
-export type AffectedEntityAckResponseDto = components["schemas"]["AffectedEntityAckResponse"];
+export type AffectedEntityAckResponseDto = Omit<
+  components["schemas"]["AffectedEntityAckResponse"],
+  "entity_type"
+> & {
+  entity_type: SyncEntityType;
+};
 export type ExecuteSyncCommandRequestDto = components["schemas"]["ExecuteSyncCommandRequest"];
 export type SyncCommandPayloadDto = components["schemas"]["SyncCommandPayload"];
 export type SyncTripCommandPayloadDto = components["schemas"]["SyncTripCommandPayload"];
-export type SyncCommandResponseDto = components["schemas"]["SyncCommandResponse"];
-export type SyncChangeResponseDto = components["schemas"]["SyncChangeResponse"];
-export type SyncChangesResponseDto = components["schemas"]["SyncChangesResponse"];
+export type SyncCommandResponseDto = Omit<
+  components["schemas"]["SyncCommandResponse"],
+  "entity_type" | "affected_entities"
+> & {
+  entity_type?: SyncEntityType | null;
+  affected_entities?: AffectedEntityAckResponseDto[];
+};
+export type SyncChangeResponseDto = Omit<
+  components["schemas"]["SyncChangeResponse"],
+  "entity_type"
+> & {
+  entity_type: SyncEntityType;
+};
+export type SyncChangesResponseDto = Omit<
+  components["schemas"]["SyncChangesResponse"],
+  "changes"
+> & {
+  changes: SyncChangeResponseDto[];
+};
 export type SyncSnapshotResponseDto = components["schemas"]["SyncSnapshotResponse"];
 export type CandidateRouteImpactPreviewResponseDto =
   components["schemas"]["CandidateRouteImpactPreviewResponse"];

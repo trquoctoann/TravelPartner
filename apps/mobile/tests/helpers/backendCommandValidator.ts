@@ -1404,9 +1404,19 @@ class _StubItinerary:
         self.plan = plan
     async def get_plan_by_id(self, *, plan_id):
         return self.plan if self.plan.id == plan_id else None
+    async def get_plan_by_id_for_update(self, *, plan_id):
+        return self.plan if self.plan.id == plan_id else None
     async def upsert_plan_snapshot(self, candidate_plan, *, retired_at):
         self.plan = candidate_plan
         return candidate_plan
+    async def upsert_plan_snapshot_with_diff(self, candidate_plan, *, retired_at):
+        from travel_partner.modules.itinerary.domain.records import PlanSnapshotDiff
+        self.plan = candidate_plan
+        return PlanSnapshotDiff(
+            plan=candidate_plan,
+            changed_bookings=(),
+            changed_schedule_items=(),
+        )
 
 class _StubFinance:
     async def get_budget_state_by_trip_id(self, *, trip_id):

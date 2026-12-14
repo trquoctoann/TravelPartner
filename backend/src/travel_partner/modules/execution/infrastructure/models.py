@@ -10,7 +10,6 @@ from sqlalchemy import (
     CheckConstraint,
     Date,
     DateTime,
-    ForeignKey,
     ForeignKeyConstraint,
     Index,
     Integer,
@@ -31,6 +30,23 @@ class ChecklistItemModel(Base):
             ["trip_id", "scope_id", "owner_account_id"],
             ["trips.id", "trips.scope_id", "trips.owner_account_id"],
             name="fk_checklist_items_trip_owner",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["linked_place_id", "owner_account_id"],
+            ["places.id", "places.owner_account_id"],
+            name="fk_checklist_items_place_owner",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["linked_booking_id", "trip_id", "scope_id", "owner_account_id"],
+            [
+                "bookings.id",
+                "bookings.trip_id",
+                "bookings.scope_id",
+                "bookings.owner_account_id",
+            ],
+            name="fk_checklist_items_booking_trip_owner",
             ondelete="RESTRICT",
         ),
         CheckConstraint("btrim(title) <> ''", name="title_non_blank"),
@@ -72,16 +88,8 @@ class ChecklistItemModel(Base):
         nullable=False,
         server_default=sa.text("''"),
     )
-    linked_place_id: Mapped[UUID | None] = mapped_column(
-        Uuid(as_uuid=True),
-        ForeignKey("places.id", ondelete="RESTRICT"),
-        nullable=True,
-    )
-    linked_booking_id: Mapped[UUID | None] = mapped_column(
-        Uuid(as_uuid=True),
-        ForeignKey("bookings.id", ondelete="RESTRICT"),
-        nullable=True,
-    )
+    linked_place_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    linked_booking_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     version: Mapped[int] = mapped_column(
         Integer,
         nullable=False,

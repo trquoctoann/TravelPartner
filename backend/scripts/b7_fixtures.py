@@ -112,6 +112,11 @@ FORBIDDEN_PG_ENV_OVERRIDES: tuple[str, ...] = (
 
 # Child tables linked to public.trips by trip_id in strict FK-safe deletion order.
 _TRIP_SCOPED_CHILD_TABLES: tuple[str, ...] = (
+    "budget_booking_commitments",
+    "checklist_items",
+    "trip_lodgings",
+    "schedule_items",
+    "bookings",
     "trip_wishlist_items",
     "budget_estimate_items",
     "forecast_revision_snapshots",
@@ -674,32 +679,120 @@ async def _patch_plan_hard_bookings_and_items(
     bookings: list[dict[str, Any]],
     schedule_items: list[dict[str, Any]],
 ) -> None:
-    """Narrowly seed bookings_json and schedule_items_json where R1.1 has no creation command.
+    """Narrowly seed normalized bookings/schedule_items and derived JSON projections.
 
     Caller MUST follow with a supported `plan.dates.materialize` command so the production
     service validates every seeded record and writes canonical `sync_changes` + snapshot DTOs.
     """
+    from travel_partner.modules.itinerary.domain.records import (
+        deterministic_booking_uuid,
+        deterministic_schedule_item_uuid,
+    )
+
+    plan_uuid = UUID(plan_id)
+    acct_uuid = UUID(account_id)
     async with engine.begin() as conn:
-        result = await conn.execute(
-            text(
-                "UPDATE public.trip_plans "
-                "SET bookings_json = CAST(:bookings AS jsonb), "
-                "    schedule_items_json = CAST(:schedule_items AS jsonb) "
-                "WHERE id = :plan_id "
-                "  AND owner_account_id = :account_id"
-            ),
-            {
-                "bookings": json.dumps(bookings),
-                "schedule_items": json.dumps(schedule_items),
-                "plan_id": UUID(plan_id),
-                "account_id": UUID(account_id),
-            },
-        )
-        if result.rowcount != 1:
+        meta = (
+            await conn.execute(
+                text(
+                    "UPDATE public.trip_plans "
+                    "SET bookings_json = CAST(:bookings AS jsonb), "
+                    "    schedule_items_json = CAST(:schedule_items AS jsonb) "
+                    "WHERE id = :plan_id "
+                    "  AND owner_account_id = :account_id "
+                    "RETURNING trip_id, scope_id"
+                ),
+                {
+                    "bookings": json.dumps(bookings),
+                    "schedule_items": json.dumps(schedule_items),
+                    "plan_id": plan_uuid,
+                    "account_id": acct_uuid,
+                },
+            )
+        ).all()
+        if len(meta) != 1:
             raise RuntimeError(
                 f"Expected to patch exactly 1 trip_plans row for plan_id={plan_id}, "
-                f"updated {result.rowcount}."
+                f"updated {len(meta)}."
             )
+        trip_uuid, scope_id = meta[0]
+        has_bookings_tbl = await conn.scalar(text("SELECT to_regclass('public.bookings')"))
+        if has_bookings_tbl is not None:
+            await conn.execute(
+                text("DELETE FROM public.schedule_items WHERE plan_id = :pid"),
+                {"pid": plan_uuid},
+            )
+            await conn.execute(
+                text("DELETE FROM public.bookings WHERE plan_id = :pid"),
+                {"pid": plan_uuid},
+            )
+            bk_uuid_by_key: dict[str, UUID] = {}
+            for bk in bookings:
+                bk_key = str(bk["booking_id"])
+                bk_uuid = deterministic_booking_uuid(plan_uuid, bk_key)
+                bk_uuid_by_key[bk_key] = bk_uuid
+                await conn.execute(
+                    text(
+                        "INSERT INTO public.bookings "
+                        "(id, trip_id, plan_id, scope_id, owner_account_id, booking_key, title, "
+                        "is_hard_booking, target_kind, target_id, status, time_basis, version, "
+                        "created_at, updated_at) "
+                        "VALUES (:id, :tid, :pid, :sid, :aid, :bkey, :title, :hard, :tkind, "
+                        ":tid_ref, :status, 'RELATIVE_DAY', 1, NOW(), NOW())"
+                    ),
+                    {
+                        "id": bk_uuid,
+                        "tid": trip_uuid,
+                        "pid": plan_uuid,
+                        "sid": scope_id,
+                        "aid": acct_uuid,
+                        "bkey": bk_key,
+                        "title": str(bk["title"]),
+                        "hard": bool(bk.get("is_hard_booking", True)),
+                        "tkind": str(bk["target_kind"]),
+                        "tid_ref": str(bk["target_id"]),
+                        "status": str(bk.get("status", "ACTIVE")),
+                    },
+                )
+            for it in schedule_items:
+                it_key = str(it["item_id"])
+                it_uuid = deterministic_schedule_item_uuid(plan_uuid, it_key)
+                sm = int(it["start_minute"])
+                em = int(it["end_minute"])
+                dur = max(1, em - sm)
+                ref_bk_key = it.get("booking_id")
+                ref_bk_uuid = bk_uuid_by_key.get(str(ref_bk_key)) if ref_bk_key else None
+                await conn.execute(
+                    text(
+                        "INSERT INTO public.schedule_items "
+                        "(id, trip_id, plan_id, scope_id, owner_account_id, item_key, title, "
+                        "kind, fixity, execution_status, plan_status, leg_key, day_trip_key, "
+                        "day_index, time_basis, start_minute, end_minute, duration_minutes, "
+                        "booking_id, participants_json, version, created_at, updated_at) "
+                        "VALUES (:id, :tid, :pid, :sid, :aid, :ikey, :title, 'SINGLE_PLACE', "
+                        ":fixity, 'PLANNED', :pstatus, :lkey, :dtkey, :day_idx, 'RELATIVE_DAY', "
+                        ":sm, :em, :dur, :bk_id, CAST(:parts AS jsonb), 1, NOW(), NOW())"
+                    ),
+                    {
+                        "id": it_uuid,
+                        "tid": trip_uuid,
+                        "pid": plan_uuid,
+                        "sid": scope_id,
+                        "aid": acct_uuid,
+                        "ikey": it_key,
+                        "title": str(it["title"]),
+                        "fixity": str(it.get("fixity", "FLEXIBLE")),
+                        "pstatus": str(it.get("status", "SCHEDULED")),
+                        "lkey": it.get("leg_id"),
+                        "dtkey": it.get("day_trip_id"),
+                        "day_idx": it.get("day_index"),
+                        "sm": sm,
+                        "em": em,
+                        "dur": dur,
+                        "bk_id": ref_bk_uuid,
+                        "parts": json.dumps(it.get("participants", [])),
+                    },
+                )
 
 
 async def _materialize_plan(
