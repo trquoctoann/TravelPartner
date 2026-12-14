@@ -20,6 +20,7 @@ from jwt.algorithms import ECAlgorithm
 
 # Reuse the faithful in-memory accounts and R1.1 repositories.
 from tests.api._in_memory_r1_1 import (
+    InMemoryExecutionRepo,
     InMemoryExplorationRepo,
     InMemoryFinanceRepo,
     InMemoryItineraryRepo,
@@ -46,7 +47,11 @@ from travel_partner.core.auth import (
 )
 from travel_partner.core.clock import FixedClock
 from travel_partner.core.errors import AppError, ErrorCode
-from travel_partner.core.ports import IdempotencyExecutionResult, IdempotencyFingerprint
+from travel_partner.core.ports import (
+    IdempotencyExecutionResult,
+    IdempotencyFingerprint,
+    OutboxMessageInput,
+)
 from travel_partner.modules.accounts.application.service import AccountsService
 from travel_partner.modules.accounts.domain.entities import Account, AccountSession
 from travel_partner.modules.accounts.domain.policies import R1PolicyAuthorizer
@@ -442,9 +447,15 @@ class _InMemorySyncUoW:
         self._staged_budgets: dict[UUID, Any] = {}
         self._staged_history: dict[UUID, list[Any]] = {}
         self._staged_estimates: dict[UUID, list[Any]] = {}
+        self._staged_commitments: dict[UUID, list[Any]] = {}
+        self._staged_bookings: dict[UUID, Any] = {}
+        self._staged_schedule_items: dict[UUID, Any] = {}
+        self._staged_lodgings: dict[UUID, Any] = {}
+        self._staged_checklist: dict[UUID, Any] = {}
         self._staged_places: dict[UUID, Any] = {}
         self._staged_wishlist: dict[UUID, Any] = {}
         self._staged_map_cache: dict[str, tuple[dict[str, Any], datetime]] = {}
+        self._staged_outbox: list[dict[str, Any]] = []
         self._committed = False
         self._accounts_repo: _InMemoryAccountRepo | None = None
         self._sessions_repo: _InMemorySessionRepo | None = None
@@ -453,6 +464,7 @@ class _InMemorySyncUoW:
         self._itinerary_repo: InMemoryItineraryRepo | None = None
         self._finance_repo: InMemoryFinanceRepo | None = None
         self._places_repo: InMemoryPlacesRepo | None = None
+        self._execution_repo: InMemoryExecutionRepo | None = None
         self._cache_repo: InMemoryMapProviderCacheRepo | None = None
 
     @property
@@ -496,6 +508,11 @@ class _InMemorySyncUoW:
         return self._places_repo
 
     @property
+    def execution(self) -> InMemoryExecutionRepo:
+        assert self._execution_repo is not None
+        return self._execution_repo
+
+    @property
     def cache(self) -> InMemoryMapProviderCacheRepo:
         assert self._cache_repo is not None
         return self._cache_repo
@@ -503,6 +520,41 @@ class _InMemorySyncUoW:
     async def elevate_to_account(self, principal: Principal) -> None:
         assert principal.internal_account_id is not None
         self._account_id = UUID(principal.internal_account_id)
+
+    async def enqueue_outbox(self, message: OutboxMessageInput) -> None:
+        if any(m["dedup_key"] == message.dedup_key for m in self._staged_outbox):
+            return
+        self._staged_outbox.append(
+            {
+                "event_type": message.event_type,
+                "dedup_key": message.dedup_key,
+                "aggregate_type": message.aggregate_type,
+                "aggregate_id": message.aggregate_id,
+                "payload": dict(message.payload),
+                "status": "PENDING",
+                "available_at": message.available_at,
+                "operation_id": message.operation_id,
+            }
+        )
+
+    async def cancel_pending_outbox(
+        self,
+        *,
+        aggregate_type: str,
+        aggregate_id: str,
+        dedup_prefix: str | None = None,
+    ) -> int:
+        count = 0
+        for row in self._staged_outbox:
+            if (
+                row["aggregate_type"] == aggregate_type
+                and row["aggregate_id"] == aggregate_id
+                and row["status"] == "PENDING"
+                and (dedup_prefix is None or str(row["dedup_key"]).startswith(dedup_prefix))
+            ):
+                row["status"] = "CANCELLED"
+                count += 1
+        return count
 
     async def record_audit(
         self,
@@ -546,9 +598,17 @@ class _InMemorySyncUoW:
         self._store.r1_1.budgets = dict(self._staged_budgets)
         self._store.r1_1.forecast_history = {k: list(v) for k, v in self._staged_history.items()}
         self._store.r1_1.estimates = {k: list(v) for k, v in self._staged_estimates.items()}
+        self._store.r1_1.booking_commitments = {
+            k: list(v) for k, v in self._staged_commitments.items()
+        }
+        self._store.r1_1.bookings = dict(self._staged_bookings)
+        self._store.r1_1.schedule_items = dict(self._staged_schedule_items)
+        self._store.r1_1.trip_lodgings = dict(self._staged_lodgings)
+        self._store.r1_1.checklist_items = dict(self._staged_checklist)
         self._store.r1_1.places = dict(self._staged_places)
         self._store.r1_1.wishlist_items = dict(self._staged_wishlist)
         self._store.r1_1.map_cache = dict(self._staged_map_cache)
+        self._store.r1_1.outbox_messages = [dict(m) for m in self._staged_outbox]
         self._store.accounts_store.audit_events.extend(self._staged_audits)
         self._staged_audits.clear()
         self._committed = True
@@ -571,9 +631,17 @@ class _InMemorySyncUoW:
         self._staged_budgets = dict(self._store.r1_1.budgets)
         self._staged_history = {k: list(v) for k, v in self._store.r1_1.forecast_history.items()}
         self._staged_estimates = {k: list(v) for k, v in self._store.r1_1.estimates.items()}
+        self._staged_commitments = {
+            k: list(v) for k, v in self._store.r1_1.booking_commitments.items()
+        }
+        self._staged_bookings = dict(self._store.r1_1.bookings)
+        self._staged_schedule_items = dict(self._store.r1_1.schedule_items)
+        self._staged_lodgings = dict(self._store.r1_1.trip_lodgings)
+        self._staged_checklist = dict(self._store.r1_1.checklist_items)
         self._staged_places = dict(self._store.r1_1.places)
         self._staged_wishlist = dict(self._store.r1_1.wishlist_items)
         self._staged_map_cache = dict(self._store.r1_1.map_cache)
+        self._staged_outbox = [dict(m) for m in self._store.r1_1.outbox_messages]
         self._staged_audits = []
         self._committed = False
         self._accounts_repo = _InMemoryAccountRepo(
@@ -603,6 +671,10 @@ class _InMemorySyncUoW:
             plans=self._staged_plans,
             memberships=self._staged_memberships,
             account_id_getter=lambda: self._account_id,
+            bookings=self._staged_bookings,
+            schedule_items=self._staged_schedule_items,
+            trip_lodgings=self._staged_lodgings,
+            places=self._staged_places,
         )
         self._finance_repo = InMemoryFinanceRepo(
             fx_snapshots=self._staged_fx,
@@ -611,10 +683,16 @@ class _InMemorySyncUoW:
             estimates=self._staged_estimates,
             memberships=self._staged_memberships,
             account_id_getter=lambda: self._account_id,
+            booking_commitments=self._staged_commitments,
         )
         self._places_repo = InMemoryPlacesRepo(
             places=self._staged_places,
             wishlist_items=self._staged_wishlist,
+            memberships=self._staged_memberships,
+            account_id_getter=lambda: self._account_id,
+        )
+        self._execution_repo = InMemoryExecutionRepo(
+            checklist_items=self._staged_checklist,
             memberships=self._staged_memberships,
             account_id_getter=lambda: self._account_id,
         )

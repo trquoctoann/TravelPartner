@@ -22,6 +22,9 @@ from travel_partner.modules.finance.domain.budget import (
     CostLevel,
     UnitBasis,
 )
+from travel_partner.modules.finance.domain.budget import (
+    BookingStatus as FinanceBookingStatus,
+)
 from travel_partner.modules.finance.domain.money import (
     FxSourceType,
     RoundingMode,
@@ -29,12 +32,14 @@ from travel_partner.modules.finance.domain.money import (
     parse_unsigned_decimal,
 )
 from travel_partner.modules.finance.domain.records import (
+    StoredBudgetBookingCommitment,
     StoredBudgetEstimateItem,
     StoredForecastRevisionSnapshot,
     StoredFxRateSnapshot,
     StoredTripBudgetState,
 )
 from travel_partner.modules.finance.infrastructure.models import (
+    BudgetBookingCommitmentModel,
     BudgetEstimateItemModel,
     ForecastRevisionSnapshotModel,
     FxRateSnapshotModel,
@@ -126,6 +131,34 @@ def _to_budget_estimate_entity(
     )
 
 
+def _to_booking_commitment_entity(
+    model: BudgetBookingCommitmentModel,
+    fx_snapshot: StoredFxRateSnapshot,
+) -> StoredBudgetBookingCommitment:
+    return StoredBudgetBookingCommitment(
+        id=model.id,
+        budget_state_id=model.budget_state_id,
+        booking_id=model.booking_id,
+        trip_id=model.trip_id,
+        scope_id=model.scope_id,
+        owner_account_id=model.owner_account_id,
+        booking_key=model.booking_key,
+        status=cast(FinanceBookingStatus, model.status),
+        source_amount_minor=int(model.source_amount_minor),
+        source_currency=model.source_currency,
+        converted_trip_minor=int(model.converted_trip_minor),
+        trip_currency=model.trip_currency,
+        currency_registry_version=model.currency_registry_version,
+        fx_snapshot_id=model.fx_snapshot_id,
+        fx_snapshot=fx_snapshot,
+        linked_estimate_key=model.linked_estimate_key,
+        leg_key=model.leg_key,
+        country_code=model.country_code,
+        created_at=model.created_at,
+        updated_at=model.updated_at,
+    )
+
+
 class SqlAlchemyFinanceRepository:
     """SQLAlchemy repository for R1.1 Finance tables inside an active RLS-bound UoW."""
 
@@ -212,8 +245,20 @@ class SqlAlchemyFinanceRepository:
                 .order_by(BudgetEstimateItemModel.estimate_key.asc())
             )
         ).all()
+        commitment_rows = (
+            await self._session.scalars(
+                select(BudgetBookingCommitmentModel)
+                .where(
+                    BudgetBookingCommitmentModel.budget_state_id.in_(budget_ids),
+                    BudgetBookingCommitmentModel.deleted_at.is_(None),
+                )
+                .order_by(BudgetBookingCommitmentModel.booking_key.asc())
+            )
+        ).all()
 
-        fx_ids = {row.fx_snapshot_id for row in estimate_rows}
+        fx_ids = {row.fx_snapshot_id for row in estimate_rows} | {
+            row.fx_snapshot_id for row in commitment_rows
+        }
         fx_by_id: dict[UUID, StoredFxRateSnapshot] = {}
         if fx_ids:
             fx_rows = (
@@ -232,6 +277,11 @@ class SqlAlchemyFinanceRepository:
         for est in estimate_rows:
             estimates_by_budget.setdefault(est.budget_state_id, []).append(
                 _to_budget_estimate_entity(est, fx_by_id[est.fx_snapshot_id])
+            )
+        commitments_by_budget: dict[UUID, list[StoredBudgetBookingCommitment]] = {}
+        for cm in commitment_rows:
+            commitments_by_budget.setdefault(cm.budget_state_id, []).append(
+                _to_booking_commitment_entity(cm, fx_by_id[cm.fx_snapshot_id])
             )
 
         result: list[StoredTripBudgetState] = []
@@ -264,6 +314,7 @@ class SqlAlchemyFinanceRepository:
                     updated_at=m.updated_at,
                     estimates=tuple(estimates_by_budget.get(m.id, ())),
                     forecast_history=tuple(history_by_budget.get(m.id, ())),
+                    booking_commitments=tuple(commitments_by_budget.get(m.id, ())),
                 )
             )
         return result
@@ -282,6 +333,20 @@ class SqlAlchemyFinanceRepository:
         row = (
             await self._session.scalars(
                 select(TripBudgetStateModel).where(TripBudgetStateModel.trip_id == trip_id)
+            )
+        ).one_or_none()
+        if row is None:
+            return None
+        return (await self._hydrate_budgets([row]))[0]
+
+    async def get_budget_state_by_trip_id_for_update(
+        self, *, trip_id: UUID
+    ) -> StoredTripBudgetState | None:
+        row = (
+            await self._session.scalars(
+                select(TripBudgetStateModel)
+                .where(TripBudgetStateModel.trip_id == trip_id)
+                .with_for_update()
             )
         ).one_or_none()
         if row is None:
@@ -479,6 +544,71 @@ class SqlAlchemyFinanceRepository:
         for item in items:
             created.append(await self.upsert_budget_estimate(item))
         return created
+
+    async def upsert_booking_commitment(
+        self,
+        commitment: StoredBudgetBookingCommitment,
+    ) -> StoredBudgetBookingCommitment:
+        existing = (
+            await self._session.scalars(
+                select(BudgetBookingCommitmentModel).where(
+                    BudgetBookingCommitmentModel.budget_state_id == commitment.budget_state_id,
+                    BudgetBookingCommitmentModel.booking_id == commitment.booking_id,
+                    BudgetBookingCommitmentModel.deleted_at.is_(None),
+                )
+            )
+        ).one_or_none()
+        if existing is not None:
+            stmt = (
+                update(BudgetBookingCommitmentModel)
+                .where(BudgetBookingCommitmentModel.id == existing.id)
+                .values(
+                    booking_key=commitment.booking_key,
+                    status=commitment.status,
+                    source_amount_minor=commitment.source_amount_minor,
+                    source_currency=commitment.source_currency,
+                    converted_trip_minor=commitment.converted_trip_minor,
+                    trip_currency=commitment.trip_currency,
+                    currency_registry_version=commitment.currency_registry_version,
+                    fx_snapshot_id=commitment.fx_snapshot_id,
+                    linked_estimate_key=commitment.linked_estimate_key,
+                    leg_key=commitment.leg_key,
+                    country_code=commitment.country_code,
+                    updated_at=commitment.updated_at,
+                )
+                .returning(BudgetBookingCommitmentModel)
+            )
+            row = (await self._session.scalars(stmt)).one()
+        else:
+            ins = (
+                pg_insert(BudgetBookingCommitmentModel)
+                .values(
+                    id=commitment.id,
+                    budget_state_id=commitment.budget_state_id,
+                    booking_id=commitment.booking_id,
+                    trip_id=commitment.trip_id,
+                    scope_id=commitment.scope_id,
+                    owner_account_id=commitment.owner_account_id,
+                    booking_key=commitment.booking_key,
+                    status=commitment.status,
+                    source_amount_minor=commitment.source_amount_minor,
+                    source_currency=commitment.source_currency,
+                    converted_trip_minor=commitment.converted_trip_minor,
+                    trip_currency=commitment.trip_currency,
+                    currency_registry_version=commitment.currency_registry_version,
+                    fx_snapshot_id=commitment.fx_snapshot_id,
+                    linked_estimate_key=commitment.linked_estimate_key,
+                    leg_key=commitment.leg_key,
+                    country_code=commitment.country_code,
+                    deleted_at=None,
+                    created_at=commitment.created_at,
+                    updated_at=commitment.updated_at,
+                )
+                .returning(BudgetBookingCommitmentModel)
+            )
+            row = (await self._session.scalars(ins)).one()
+        await self._session.flush()
+        return _to_booking_commitment_entity(row, commitment.fx_snapshot)
 
 
 class SqlAlchemyFinanceReadUnitOfWork:

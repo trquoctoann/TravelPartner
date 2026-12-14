@@ -8,11 +8,16 @@ from typing import Any, Protocol, Self
 from uuid import UUID
 
 from travel_partner.core.auth import AuthorizationRequest, Authorizer, Principal
-from travel_partner.core.ports import IdempotencyExecutionResult, IdempotencyFingerprint
+from travel_partner.core.ports import (
+    IdempotencyExecutionResult,
+    IdempotencyFingerprint,
+    OutboxMessageInput,
+)
 from travel_partner.modules.accounts.application.ports import (
     AccountRepository,
     AccountSessionRepository,
 )
+from travel_partner.modules.execution.application.ports import ExecutionRepository
 from travel_partner.modules.exploration.application.ports import ExplorationRepository
 from travel_partner.modules.finance.application.ports import FinanceRepository
 from travel_partner.modules.itinerary.application.ports import ItineraryRepository
@@ -141,7 +146,20 @@ class SyncUnitOfWork(Protocol):
     @property
     def places(self) -> PlacesRepository: ...
 
+    @property
+    def execution(self) -> ExecutionRepository: ...
+
     async def elevate_to_account(self, principal: Principal) -> None: ...
+
+    async def enqueue_outbox(self, message: OutboxMessageInput) -> None: ...
+
+    async def cancel_pending_outbox(
+        self,
+        *,
+        aggregate_type: str,
+        aggregate_id: str,
+        dedup_prefix: str | None = None,
+    ) -> int: ...
 
     async def record_audit(
         self,

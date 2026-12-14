@@ -12,6 +12,7 @@ from travel_partner.modules.accounts.application.ports import (
     AccountSessionRepository,
 )
 from travel_partner.modules.finance.domain.records import (
+    StoredBudgetBookingCommitment,
     StoredBudgetEstimateItem,
     StoredForecastRevisionSnapshot,
     StoredFxRateSnapshot,
@@ -39,6 +40,10 @@ class FinanceRepository(Protocol):
         self, *, trip_id: UUID
     ) -> StoredTripBudgetState | None: ...
 
+    async def get_budget_state_by_trip_id_for_update(
+        self, *, trip_id: UUID
+    ) -> StoredTripBudgetState | None: ...
+
     async def list_visible_budget_states(self) -> list[StoredTripBudgetState]: ...
 
     async def create_budget_state(self, budget: StoredTripBudgetState) -> StoredTripBudgetState: ...
@@ -60,6 +65,11 @@ class FinanceRepository(Protocol):
         items: Sequence[StoredBudgetEstimateItem],
         retired_at: datetime,
     ) -> list[StoredBudgetEstimateItem]: ...
+
+    async def upsert_booking_commitment(
+        self,
+        commitment: StoredBudgetBookingCommitment,
+    ) -> StoredBudgetBookingCommitment: ...
 
 
 class FinanceReadUnitOfWork(Protocol):

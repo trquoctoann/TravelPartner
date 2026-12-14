@@ -393,6 +393,7 @@ class SyncService:
                 route_rule_set_version=self._route_rule_set_version,
                 time_rule_set_version=self._time_rule_set_version,
                 tz_provider=self._tz_provider,
+                sync_protocol_version=command.sync_protocol_version,
             )
 
         execution = await self._idempotency.execute(

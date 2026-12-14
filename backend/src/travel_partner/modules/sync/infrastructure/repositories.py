@@ -13,10 +13,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from travel_partner.core.auth import AuthorizationRequest, Authorizer, Principal
 from travel_partner.core.clock import Clock
-from travel_partner.core.ports import IdempotencyExecutionResult, IdempotencyFingerprint
+from travel_partner.core.ports import (
+    IdempotencyExecutionResult,
+    IdempotencyFingerprint,
+    OutboxMessageInput,
+)
 from travel_partner.modules.accounts.infrastructure.repositories import (
     SqlAlchemyAccountRepository,
     SqlAlchemyAccountSessionRepository,
+)
+from travel_partner.modules.execution.infrastructure.repositories import (
+    SqlAlchemyExecutionRepository,
 )
 from travel_partner.modules.exploration.infrastructure.repositories import (
     SqlAlchemyExplorationRepository,
@@ -62,6 +69,7 @@ from travel_partner.modules.trips.infrastructure.repositories import (
 )
 from travel_partner.platform.audit import AuditWriter, build_audit_event_for_principal
 from travel_partner.platform.idempotency import CommandExecutionOutput, IdempotencyService
+from travel_partner.platform.outbox import OutboxWriter
 from travel_partner.platform.uow import DbActorContext, SqlAlchemyUnitOfWork
 
 
@@ -404,9 +412,16 @@ class SqlAlchemySyncDomainRepository:
 class _BorrowedSyncUnitOfWork:
     """Adapter exposing SyncUnitOfWork over an IdempotencyService-managed domain UoW."""
 
-    def __init__(self, *, uow: SqlAlchemyUnitOfWork, audit_writer: AuditWriter) -> None:
+    def __init__(
+        self,
+        *,
+        uow: SqlAlchemyUnitOfWork,
+        audit_writer: AuditWriter,
+        outbox_writer: OutboxWriter,
+    ) -> None:
         self._uow = uow
         self._audit_writer = audit_writer
+        self._outbox_writer = outbox_writer
         self._accounts = SqlAlchemyAccountRepository(uow.session)
         self._sessions = SqlAlchemyAccountSessionRepository(uow.session)
         self._sync = SqlAlchemySyncDomainRepository(uow.session)
@@ -414,6 +429,7 @@ class _BorrowedSyncUnitOfWork:
         self._itinerary = SqlAlchemyItineraryRepository(uow.session)
         self._finance = SqlAlchemyFinanceRepository(uow.session)
         self._places = SqlAlchemyPlacesRepository(uow.session)
+        self._execution = SqlAlchemyExecutionRepository(uow.session)
 
     @property
     def accounts(self) -> SqlAlchemyAccountRepository:
@@ -443,8 +459,30 @@ class _BorrowedSyncUnitOfWork:
     def places(self) -> SqlAlchemyPlacesRepository:
         return self._places
 
+    @property
+    def execution(self) -> SqlAlchemyExecutionRepository:
+        return self._execution
+
     async def elevate_to_account(self, principal: Principal) -> None:
         await self._uow.bind_actor_context(DbActorContext.from_principal(principal))
+
+    async def enqueue_outbox(self, message: OutboxMessageInput) -> None:
+        await self._outbox_writer.enqueue(self._uow.session, message)
+
+    async def cancel_pending_outbox(
+        self,
+        *,
+        aggregate_type: str,
+        aggregate_id: str,
+        dedup_prefix: str | None = None,
+    ) -> int:
+        res = await self._outbox_writer.cancel_pending_for_aggregate(
+            self._uow.session,
+            aggregate_type=aggregate_type,
+            aggregate_id=aggregate_id,
+            dedup_prefix=dedup_prefix,
+        )
+        return res.cancelled_outbox_count + res.cancelled_job_count
 
     async def record_audit(
         self,
@@ -501,6 +539,7 @@ class SqlAlchemySyncUnitOfWork:
         session_factory: async_sessionmaker[AsyncSession],
         principal: Principal,
         audit_writer: AuditWriter,
+        outbox_writer: OutboxWriter,
         repeatable_read_only: bool = False,
     ) -> None:
         self._repeatable_read_only = repeatable_read_only
@@ -510,6 +549,7 @@ class SqlAlchemySyncUnitOfWork:
             actor_context=None if repeatable_read_only else self._initial_actor_context,
         )
         self._audit_writer = audit_writer
+        self._outbox_writer = outbox_writer
         self._accounts: SqlAlchemyAccountRepository | None = None
         self._sessions: SqlAlchemyAccountSessionRepository | None = None
         self._sync: SqlAlchemySyncDomainRepository | None = None
@@ -517,6 +557,7 @@ class SqlAlchemySyncUnitOfWork:
         self._itinerary: SqlAlchemyItineraryRepository | None = None
         self._finance: SqlAlchemyFinanceRepository | None = None
         self._places: SqlAlchemyPlacesRepository | None = None
+        self._execution: SqlAlchemyExecutionRepository | None = None
 
     @property
     def accounts(self) -> SqlAlchemyAccountRepository:
@@ -560,8 +601,36 @@ class SqlAlchemySyncUnitOfWork:
             raise RuntimeError("SqlAlchemySyncUnitOfWork is not active.")
         return self._places
 
+    @property
+    def execution(self) -> SqlAlchemyExecutionRepository:
+        if self._execution is None:
+            raise RuntimeError("SqlAlchemySyncUnitOfWork is not active.")
+        return self._execution
+
     async def elevate_to_account(self, principal: Principal) -> None:
         await self._uow.bind_actor_context(DbActorContext.from_principal(principal))
+
+    async def enqueue_outbox(self, message: OutboxMessageInput) -> None:
+        if self._repeatable_read_only:
+            raise RuntimeError("Cannot enqueue outbox messages inside a READ ONLY transaction.")
+        await self._outbox_writer.enqueue(self._uow.session, message)
+
+    async def cancel_pending_outbox(
+        self,
+        *,
+        aggregate_type: str,
+        aggregate_id: str,
+        dedup_prefix: str | None = None,
+    ) -> int:
+        if self._repeatable_read_only:
+            raise RuntimeError("Cannot cancel outbox messages inside a READ ONLY transaction.")
+        res = await self._outbox_writer.cancel_pending_for_aggregate(
+            self._uow.session,
+            aggregate_type=aggregate_type,
+            aggregate_id=aggregate_id,
+            dedup_prefix=dedup_prefix,
+        )
+        return res.cancelled_outbox_count + res.cancelled_job_count
 
     async def record_audit(
         self,
@@ -615,6 +684,7 @@ class SqlAlchemySyncUnitOfWork:
             self._itinerary = SqlAlchemyItineraryRepository(self._uow.session)
             self._finance = SqlAlchemyFinanceRepository(self._uow.session)
             self._places = SqlAlchemyPlacesRepository(self._uow.session)
+            self._execution = SqlAlchemyExecutionRepository(self._uow.session)
         except BaseException:
             await self._uow.__aexit__(None, None, None)
             raise
@@ -636,6 +706,7 @@ class SqlAlchemySyncUnitOfWork:
             self._itinerary = None
             self._finance = None
             self._places = None
+            self._execution = None
 
 
 class SqlAlchemySyncUnitOfWorkFactory:
@@ -649,12 +720,14 @@ class SqlAlchemySyncUnitOfWorkFactory:
     ) -> None:
         self._session_factory = session_factory
         self._audit_writer = AuditWriter(clock)
+        self._outbox_writer = OutboxWriter(clock)
 
     def open_for_principal(self, principal: Principal) -> SqlAlchemySyncUnitOfWork:
         return SqlAlchemySyncUnitOfWork(
             session_factory=self._session_factory,
             principal=principal,
             audit_writer=self._audit_writer,
+            outbox_writer=self._outbox_writer,
             repeatable_read_only=False,
         )
 
@@ -663,6 +736,7 @@ class SqlAlchemySyncUnitOfWorkFactory:
             session_factory=self._session_factory,
             principal=principal,
             audit_writer=self._audit_writer,
+            outbox_writer=self._outbox_writer,
             repeatable_read_only=True,
         )
 
@@ -678,6 +752,7 @@ class SqlAlchemySyncIdempotencyCoordinator:
     ) -> None:
         self._service = IdempotencyService(session_factory=session_factory, clock=clock)
         self._audit_writer = AuditWriter(clock)
+        self._outbox_writer = OutboxWriter(clock)
 
     async def execute(
         self,
@@ -695,7 +770,11 @@ class SqlAlchemySyncIdempotencyCoordinator:
         actor_ctx = DbActorContext.from_principal(principal)
 
         async def _wrapped(domain_uow: SqlAlchemyUnitOfWork) -> CommandExecutionOutput:
-            adapted = _BorrowedSyncUnitOfWork(uow=domain_uow, audit_writer=self._audit_writer)
+            adapted = _BorrowedSyncUnitOfWork(
+                uow=domain_uow,
+                audit_writer=self._audit_writer,
+                outbox_writer=self._outbox_writer,
+            )
             out = await handler(adapted)
             return CommandExecutionOutput(
                 response_payload=out.response_payload,

@@ -94,6 +94,7 @@ from travel_partner.modules.itinerary.domain.temporal import (
 from travel_partner.modules.sync.application.ports import SyncIdempotentOutput, SyncUnitOfWork
 from travel_partner.modules.sync.application.r1_1_b3_handlers import (
     B3_SYNC_COMMAND_TYPES,
+    emit_plan_diff_sync_changes,
     execute_r1_1_b3_sync_command,
     validate_and_canonicalize_b3_command,
 )
@@ -2323,6 +2324,7 @@ async def execute_r1_1_sync_command(
     route_rule_set_version: str = ROUTE_RULE_SET_VERSION,
     time_rule_set_version: str = TIME_RULE_SET_VERSION,
     tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+    sync_protocol_version: int = 2,
 ) -> SyncIdempotentOutput:
     """Execute one R1.1-B2/B3 command inside an active transaction holding `trips FOR UPDATE`."""
     trip = await domain_uow.sync.get_trip_for_update(trip_id=trip_id)
@@ -2356,6 +2358,7 @@ async def execute_r1_1_sync_command(
             route_rule_set_version=route_rule_set_version,
             time_rule_set_version=time_rule_set_version,
             tz_provider=tz_provider,
+            sync_protocol_version=sync_protocol_version,
         )
 
     if command_type in B4_SYNC_COMMAND_TYPES:
@@ -3295,7 +3298,7 @@ async def execute_r1_1_sync_command(
     if command_type == SyncCommandType.TRIP_FINALIZE_ROUTE:
         route_id = UUID(str(canonical_payload["candidate_route_id"]))
         target_route = await domain_uow.exploration.get_route_by_id(route_id=route_id)
-        existing_plan = await domain_uow.itinerary.get_plan_by_trip_id(trip_id=trip.id)
+        existing_plan = await domain_uow.itinerary.get_plan_by_trip_id_for_update(trip_id=trip.id)
         existing_budget = await domain_uow.finance.get_budget_state_by_trip_id(trip_id=trip.id)
         if (
             target_route is None
@@ -3535,9 +3538,10 @@ async def execute_r1_1_sync_command(
                 now=now,
                 existing_plan=existing_plan,
             )
-            saved_plan = await domain_uow.itinerary.upsert_plan_snapshot(
+            fin_plan_diff = await domain_uow.itinerary.upsert_plan_snapshot_with_diff(
                 stored_plan, retired_at=now
             )
+            saved_plan = fin_plan_diff.plan
             plan_dto = saved_plan.to_sync_dto()
             plan_ch = await domain_uow.sync.append_sync_change(
                 scope_id=trip.scope_id,
@@ -3559,6 +3563,15 @@ async def execute_r1_1_sync_command(
                     deleted_at=None,
                     snapshot=plan_dto,
                 )
+            )
+            await emit_plan_diff_sync_changes(
+                domain_uow,
+                trip=saved_trip,
+                diff=fin_plan_diff,
+                operation_id=operation_id,
+                now=now,
+                sync_protocol_version=sync_protocol_version,
+                affected=affected,
             )
 
         if budget_changed:
@@ -3700,7 +3713,7 @@ async def execute_r1_1_sync_command(
     if command_type == SyncCommandType.TRIP_START_KNOWN_ROUTE:
         route_id = UUID(str(canonical_payload["candidate_route_id"]))
         known_route = await domain_uow.exploration.get_route_by_id(route_id=route_id)
-        existing_plan = await domain_uow.itinerary.get_plan_by_trip_id(trip_id=trip.id)
+        existing_plan = await domain_uow.itinerary.get_plan_by_trip_id_for_update(trip_id=trip.id)
         existing_budget = await domain_uow.finance.get_budget_state_by_trip_id(trip_id=trip.id)
         if (
             known_route is None
@@ -3793,7 +3806,10 @@ async def execute_r1_1_sync_command(
             created_at=now,
             now=now,
         )
-        saved_plan = await domain_uow.itinerary.upsert_plan_snapshot(stored_plan, retired_at=now)
+        known_plan_diff = await domain_uow.itinerary.upsert_plan_snapshot_with_diff(
+            stored_plan, retired_at=now
+        )
+        saved_plan = known_plan_diff.plan
 
         estimate_items = await _build_estimate_items_for_route(
             domain_uow,
@@ -3888,6 +3904,44 @@ async def execute_r1_1_sync_command(
             operation_id=operation_id,
             metadata={"device_id": device_id, "candidate_route_id": str(route.id)},
         )
+        known_affected = [
+            AffectedEntityAck(
+                entity_type="trip",
+                entity_id=saved_trip.id,
+                scope_id=trip.scope_id,
+                committed_version=saved_trip.version,
+                change_seq=trip_ch.change_seq,
+                deleted_at=None,
+                snapshot=trip_dto,
+            ),
+            AffectedEntityAck(
+                entity_type="trip_plan",
+                entity_id=saved_plan.id,
+                scope_id=trip.scope_id,
+                committed_version=saved_plan.plan_revision,
+                change_seq=plan_ch.change_seq,
+                deleted_at=None,
+                snapshot=plan_dto,
+            ),
+            AffectedEntityAck(
+                entity_type="trip_budget",
+                entity_id=saved_budget.id,
+                scope_id=trip.scope_id,
+                committed_version=saved_budget.version,
+                change_seq=budget_ch.change_seq,
+                deleted_at=None,
+                snapshot=budget_dto,
+            ),
+        ]
+        await emit_plan_diff_sync_changes(
+            domain_uow,
+            trip=saved_trip,
+            diff=known_plan_diff,
+            operation_id=operation_id,
+            now=now,
+            sync_protocol_version=sync_protocol_version,
+            affected=known_affected,
+        )
         return _build_idempotent_output(
             operation_id=operation_id,
             primary_entity_type="trip",
@@ -3895,35 +3949,7 @@ async def execute_r1_1_sync_command(
             trip=saved_trip,
             primary_version=saved_trip.version,
             primary_deleted_at=None,
-            affected=[
-                AffectedEntityAck(
-                    entity_type="trip",
-                    entity_id=saved_trip.id,
-                    scope_id=trip.scope_id,
-                    committed_version=saved_trip.version,
-                    change_seq=trip_ch.change_seq,
-                    deleted_at=None,
-                    snapshot=trip_dto,
-                ),
-                AffectedEntityAck(
-                    entity_type="trip_plan",
-                    entity_id=saved_plan.id,
-                    scope_id=trip.scope_id,
-                    committed_version=saved_plan.plan_revision,
-                    change_seq=plan_ch.change_seq,
-                    deleted_at=None,
-                    snapshot=plan_dto,
-                ),
-                AffectedEntityAck(
-                    entity_type="trip_budget",
-                    entity_id=saved_budget.id,
-                    scope_id=trip.scope_id,
-                    committed_version=saved_budget.version,
-                    change_seq=budget_ch.change_seq,
-                    deleted_at=None,
-                    snapshot=budget_dto,
-                ),
-            ],
+            affected=known_affected,
             now=now,
             status_code=200,
             ctx=ctx,

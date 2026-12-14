@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, time
 from typing import Any, Literal
 from uuid import UUID, uuid5
 
@@ -41,8 +42,27 @@ NeedsReviewResolutionStatus = Literal["OPEN", "RESOLVED"]
 MaterializedTimeBasis = Literal["FIXED_INSTANT", "FIXED_LOCAL", "CALENDAR_DATE_ONLY"]
 MaterializedAmbiguousPolicy = Literal["REJECT", "EARLIER", "LATER"]
 MaterializedNonexistentPolicy = Literal["REJECT", "NEXT_VALID", "SHIFT_FORWARD"]
+NormalizedBookingStatus = Literal["ACTIVE", "NEEDS_REVIEW", "CANCELLED"]
+NormalizedTimeBasis = Literal["FIXED_INSTANT", "FIXED_LOCAL", "RELATIVE_DAY"]
+ScheduleItemKind = Literal["SINGLE_PLACE", "FREE_REST", "COMPOSITE_TOUR"]
+ScheduleExecutionStatus = Literal["PLANNED", "DONE", "SKIPPED"]
 
 EXECUTION_BACKFILL_UUID_NAMESPACE = UUID("6b8b4567-327b-5c9e-a731-1f8e2c9a4b01")
+
+
+def _format_time_canonical(value: time) -> str:
+    return value.strftime("%H:%M:%S")
+
+
+def _format_coord_canonical(value: float | None) -> str | None:
+    if value is None:
+        return None
+    if not math.isfinite(value):
+        raise ValueError("Coordinate must be finite.")
+    formatted = f"{value:.7f}".rstrip("0").rstrip(".")
+    if formatted in {"", "-0"}:
+        return "0"
+    return formatted
 
 
 def deterministic_booking_uuid(plan_id: UUID, booking_key: str) -> UUID:
@@ -275,6 +295,7 @@ class StoredTripLeg:
     started: bool
     estimated_minor: int | None
     source_stop_key: str | None
+    transport_settings_json: dict[str, Any] | None = None
 
     def to_domain(self) -> TripLeg:
         return TripLeg(
@@ -595,3 +616,358 @@ class StoredTripPlan:
             "created_at": format_utc_iso(self.created_at),
             "updated_at": format_utc_iso(self.updated_at),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class StoredBooking:
+    """Authoritative normalized Booking record (single source of truth for v2 & v3)."""
+
+    id: UUID
+    plan_id: UUID
+    trip_id: UUID
+    scope_id: str
+    owner_account_id: UUID
+    booking_key: str
+    sort_order: int
+    title: str
+    is_hard_booking: bool
+    target_kind: BookingTargetKind
+    target_id: str
+    scheduled_day: int | None
+    status: NormalizedBookingStatus
+    time_basis: NormalizedTimeBasis
+    start_utc: datetime | None
+    end_utc: datetime | None
+    local_date: date | None
+    local_time: time | None
+    iana_timezone: str | None
+    offset_seconds: int | None
+    fold: Literal[0, 1] | None
+    ambiguous_policy: MaterializedAmbiguousPolicy | None
+    nonexistent_policy: MaterializedNonexistentPolicy | None
+    tzdb_version: str | None
+    duration_minutes: int | None
+    check_in_buffer_minutes: int
+    provider_name: str
+    confirmation_ref_redacted: str | None
+    confirmation_ref_encrypted_or_redacted: str | None
+    source_amount_minor: int | None
+    source_currency: str | None
+    converted_trip_minor: int | None
+    trip_currency: str | None
+    fx_snapshot_id: UUID | None
+    linked_estimate_key: str | None
+    free_cancellation_deadline_utc: datetime | None
+    place_id: UUID | None
+    notes: str
+    version: int
+    deleted_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+    def to_booking_record(self) -> BookingRecord:
+        v2_status: BookingStatus = "NEEDS_REVIEW" if self.status == "NEEDS_REVIEW" else "ACTIVE"
+        return BookingRecord(
+            booking_id=self.booking_key,
+            title=self.title,
+            is_hard_booking=self.is_hard_booking,
+            target_kind=self.target_kind,
+            target_id=self.target_id,
+            scheduled_day=self.scheduled_day,
+            status=v2_status,
+        )
+
+    def to_sync_dto(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "plan_id": str(self.plan_id),
+            "trip_id": str(self.trip_id),
+            "scope_id": self.scope_id,
+            "booking_key": self.booking_key,
+            "title": self.title,
+            "is_hard_booking": self.is_hard_booking,
+            "target_kind": self.target_kind,
+            "target_id": self.target_id,
+            "scheduled_day": self.scheduled_day,
+            "status": self.status,
+            "time_basis": self.time_basis,
+            "start_utc": format_utc_iso(self.start_utc) if self.start_utc is not None else None,
+            "end_utc": format_utc_iso(self.end_utc) if self.end_utc is not None else None,
+            "local_date": self.local_date.isoformat() if self.local_date is not None else None,
+            "local_time": (
+                _format_time_canonical(self.local_time) if self.local_time is not None else None
+            ),
+            "iana_timezone": self.iana_timezone,
+            "offset_seconds": self.offset_seconds,
+            "fold": self.fold,
+            "ambiguous_policy": self.ambiguous_policy,
+            "nonexistent_policy": self.nonexistent_policy,
+            "tzdb_version": self.tzdb_version,
+            "duration_minutes": self.duration_minutes,
+            "check_in_buffer_minutes": self.check_in_buffer_minutes,
+            "provider_name": self.provider_name,
+            "confirmation_ref_redacted": self.confirmation_ref_redacted,
+            "source_amount_minor": (
+                str(self.source_amount_minor) if self.source_amount_minor is not None else None
+            ),
+            "source_currency": self.source_currency,
+            "converted_trip_minor": (
+                str(self.converted_trip_minor) if self.converted_trip_minor is not None else None
+            ),
+            "trip_currency": self.trip_currency,
+            "fx_snapshot_id": (
+                str(self.fx_snapshot_id) if self.fx_snapshot_id is not None else None
+            ),
+            "linked_estimate_key": self.linked_estimate_key,
+            "free_cancellation_deadline_utc": (
+                format_utc_iso(self.free_cancellation_deadline_utc)
+                if self.free_cancellation_deadline_utc is not None
+                else None
+            ),
+            "place_id": str(self.place_id) if self.place_id is not None else None,
+            "notes": self.notes,
+            "version": self.version,
+            "deleted_at": (
+                format_utc_iso(self.deleted_at) if self.deleted_at is not None else None
+            ),
+            "created_at": format_utc_iso(self.created_at),
+            "updated_at": format_utc_iso(self.updated_at),
+        }
+
+    def to_tombstone_dto(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "scope_id": self.scope_id,
+            "version": self.version,
+            "deleted_at": (
+                format_utc_iso(self.deleted_at) if self.deleted_at is not None else None
+            ),
+            "updated_at": format_utc_iso(self.updated_at),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StoredScheduleItem:
+    """Authoritative normalized ScheduleItem record (single source of truth for v2 & v3)."""
+
+    id: UUID
+    plan_id: UUID
+    trip_id: UUID
+    scope_id: str
+    owner_account_id: UUID
+    item_key: str
+    sort_order: int
+    leg_key: str | None
+    day_trip_key: str | None
+    title: str
+    kind: ScheduleItemKind
+    fixity: ScheduleFixity
+    plan_status: ScheduleItemStatus
+    execution_status: ScheduleExecutionStatus
+    day_index: int | None
+    start_minute: int
+    end_minute: int
+    time_basis: NormalizedTimeBasis
+    start_utc: datetime | None
+    end_utc: datetime | None
+    local_date: date | None
+    local_time: time | None
+    iana_timezone: str | None
+    offset_seconds: int | None
+    fold: Literal[0, 1] | None
+    ambiguous_policy: MaterializedAmbiguousPolicy | None
+    nonexistent_policy: MaterializedNonexistentPolicy | None
+    tzdb_version: str | None
+    duration_minutes: int
+    booking_id: UUID | None
+    booking_key: str | None
+    place_id: UUID | None
+    legacy_place_key: str | None
+    child_place_ids: tuple[str, ...]
+    participants: tuple[str, ...]
+    meals_included: tuple[str, ...]
+    is_meal: bool
+    is_must_go: bool
+    indoor_suitable: bool | None
+    dismissed_warnings: tuple[str, ...]
+    segment_transport: dict[str, Any] | None
+    notes: str
+    version: int
+    deleted_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+    @property
+    def effective_place_ref(self) -> str | None:
+        if self.place_id is not None:
+            return str(self.place_id)
+        return self.legacy_place_key
+
+    def to_schedule_item_record(self, booking_key: str | None = None) -> ScheduleItemRecord:
+        resolved_bk = booking_key if booking_key is not None else self.booking_key
+        return ScheduleItemRecord(
+            item_id=self.item_key,
+            leg_id=self.leg_key,
+            day_trip_id=self.day_trip_key,
+            title=self.title,
+            day_index=self.day_index,
+            start_minute=self.start_minute,
+            end_minute=self.end_minute,
+            fixity=self.fixity,
+            booking_id=resolved_bk,
+            place_id=self.effective_place_ref,
+            participants=self.participants,
+            status=self.plan_status,
+        )
+
+    def to_sync_dto(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "plan_id": str(self.plan_id),
+            "trip_id": str(self.trip_id),
+            "scope_id": self.scope_id,
+            "item_key": self.item_key,
+            "leg_key": self.leg_key,
+            "day_trip_key": self.day_trip_key,
+            "title": self.title,
+            "kind": self.kind,
+            "fixity": self.fixity,
+            "plan_status": self.plan_status,
+            "execution_status": self.execution_status,
+            "day_index": self.day_index,
+            "start_minute": self.start_minute,
+            "end_minute": self.end_minute,
+            "time_basis": self.time_basis,
+            "start_utc": format_utc_iso(self.start_utc) if self.start_utc is not None else None,
+            "end_utc": format_utc_iso(self.end_utc) if self.end_utc is not None else None,
+            "local_date": self.local_date.isoformat() if self.local_date is not None else None,
+            "local_time": (
+                _format_time_canonical(self.local_time) if self.local_time is not None else None
+            ),
+            "iana_timezone": self.iana_timezone,
+            "offset_seconds": self.offset_seconds,
+            "fold": self.fold,
+            "ambiguous_policy": self.ambiguous_policy,
+            "nonexistent_policy": self.nonexistent_policy,
+            "tzdb_version": self.tzdb_version,
+            "duration_minutes": self.duration_minutes,
+            "booking_id": str(self.booking_id) if self.booking_id is not None else None,
+            "booking_key": self.booking_key,
+            "place_id": str(self.place_id) if self.place_id is not None else None,
+            "legacy_place_key": self.legacy_place_key,
+            "child_place_ids": list(self.child_place_ids),
+            "participants": list(self.participants),
+            "meals_included": list(self.meals_included),
+            "is_meal": self.is_meal,
+            "is_must_go": self.is_must_go,
+            "indoor_suitable": self.indoor_suitable,
+            "dismissed_warnings": list(self.dismissed_warnings),
+            "segment_transport": (
+                dict(self.segment_transport) if self.segment_transport is not None else None
+            ),
+            "notes": self.notes,
+            "version": self.version,
+            "deleted_at": (
+                format_utc_iso(self.deleted_at) if self.deleted_at is not None else None
+            ),
+            "created_at": format_utc_iso(self.created_at),
+            "updated_at": format_utc_iso(self.updated_at),
+        }
+
+    def to_tombstone_dto(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "scope_id": self.scope_id,
+            "version": self.version,
+            "deleted_at": (
+                format_utc_iso(self.deleted_at) if self.deleted_at is not None else None
+            ),
+            "updated_at": format_utc_iso(self.updated_at),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StoredTripLodging:
+    """Persisted trip-scoped lodging stay anchored to a TripLeg."""
+
+    id: UUID
+    plan_id: UUID
+    trip_id: UUID
+    scope_id: str
+    owner_account_id: UUID
+    leg_key: str
+    name: str
+    address: str
+    latitude: float | None
+    longitude: float | None
+    check_in_local_date: date
+    check_in_local_time: time | None
+    check_out_local_date: date
+    check_out_local_time: time | None
+    iana_timezone: str
+    occupants: int
+    estimated_minor: int | None
+    booking_id: UUID | None
+    notes: str
+    version: int
+    deleted_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+
+    def to_sync_dto(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "plan_id": str(self.plan_id),
+            "trip_id": str(self.trip_id),
+            "scope_id": self.scope_id,
+            "leg_key": self.leg_key,
+            "name": self.name,
+            "address": self.address,
+            "latitude": _format_coord_canonical(self.latitude),
+            "longitude": _format_coord_canonical(self.longitude),
+            "check_in_local_date": self.check_in_local_date.isoformat(),
+            "check_in_local_time": (
+                _format_time_canonical(self.check_in_local_time)
+                if self.check_in_local_time is not None
+                else None
+            ),
+            "check_out_local_date": self.check_out_local_date.isoformat(),
+            "check_out_local_time": (
+                _format_time_canonical(self.check_out_local_time)
+                if self.check_out_local_time is not None
+                else None
+            ),
+            "iana_timezone": self.iana_timezone,
+            "occupants": self.occupants,
+            "estimated_minor": (
+                str(self.estimated_minor) if self.estimated_minor is not None else None
+            ),
+            "booking_id": str(self.booking_id) if self.booking_id is not None else None,
+            "notes": self.notes,
+            "version": self.version,
+            "deleted_at": (
+                format_utc_iso(self.deleted_at) if self.deleted_at is not None else None
+            ),
+            "created_at": format_utc_iso(self.created_at),
+            "updated_at": format_utc_iso(self.updated_at),
+        }
+
+    def to_tombstone_dto(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "scope_id": self.scope_id,
+            "version": self.version,
+            "deleted_at": (
+                format_utc_iso(self.deleted_at) if self.deleted_at is not None else None
+            ),
+            "updated_at": format_utc_iso(self.updated_at),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PlanSnapshotDiff:
+    """Result of syncing a v2 TripPlan snapshot into authoritative normalized tables."""
+
+    plan: StoredTripPlan
+    changed_bookings: tuple[StoredBooking, ...]
+    changed_schedule_items: tuple[StoredScheduleItem, ...]

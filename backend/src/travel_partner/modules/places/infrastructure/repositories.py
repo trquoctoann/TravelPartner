@@ -69,6 +69,18 @@ def _to_place_entity(row: PlaceModel) -> StoredPlace:
         deleted_at=row.deleted_at,
         created_at=row.created_at,
         updated_at=row.updated_at,
+        requires_advance_booking=bool(row.requires_advance_booking),
+        advance_booking_lead_days=(
+            int(row.advance_booking_lead_days)
+            if row.advance_booking_lead_days is not None
+            else None
+        ),
+        suggested_duration_minutes=(
+            int(row.suggested_duration_minutes)
+            if row.suggested_duration_minutes is not None
+            else None
+        ),
+        peak_hours=dict(row.peak_hours_json) if row.peak_hours_json is not None else None,
     )
 
 
@@ -236,6 +248,10 @@ class SqlAlchemyPlacesRepository:
                 opening_hours_json=(
                     dict(place.opening_hours) if place.opening_hours is not None else None
                 ),
+                requires_advance_booking=place.requires_advance_booking,
+                advance_booking_lead_days=place.advance_booking_lead_days,
+                suggested_duration_minutes=place.suggested_duration_minutes,
+                peak_hours_json=(dict(place.peak_hours) if place.peak_hours is not None else None),
                 observed_at_utc=place.observed_at_utc,
                 expires_at_utc=place.expires_at_utc,
                 notes=place.notes,

@@ -81,6 +81,7 @@ from travel_partner.modules.itinerary.domain.entities import (
     build_boundary_transits,
 )
 from travel_partner.modules.itinerary.domain.records import (
+    PlanSnapshotDiff,
     StoredDayTripDestination,
     StoredInterLegTransit,
     StoredMaterializedEvent,
@@ -107,6 +108,7 @@ from travel_partner.modules.itinerary.domain.temporal import (
     preview_materialize_trip_dates,
     resolve_local_time,
 )
+from travel_partner.modules.places.domain.entities import WishlistPriority
 from travel_partner.modules.sync.application.ports import SyncIdempotentOutput, SyncUnitOfWork
 from travel_partner.modules.sync.domain.entities import (
     AffectedEntityAck,
@@ -1402,6 +1404,120 @@ async def _reconcile_budget_after_plan_structure_change(
     )
 
 
+async def emit_plan_diff_sync_changes(
+    domain_uow: SyncUnitOfWork,
+    *,
+    trip: Trip,
+    diff: PlanSnapshotDiff,
+    operation_id: str,
+    now: datetime,
+    sync_protocol_version: int,
+    affected: list[AffectedEntityAck],
+) -> None:
+    """Emit booking & schedule_item sync_changes from a v2 TripPlan diff under the same xid."""
+    for bk in diff.changed_bookings:
+        is_deleted = bk.deleted_at is not None
+        change_type = SyncChangeType.TOMBSTONE.value if is_deleted else SyncChangeType.UPSERT.value
+        dto = bk.to_tombstone_dto() if is_deleted else bk.to_sync_dto()
+        ch = await domain_uow.sync.append_sync_change(
+            scope_id=trip.scope_id,
+            entity_type="booking",
+            entity_id=bk.id,
+            change_type=change_type,
+            entity_version=bk.version,
+            origin_operation_id=operation_id,
+            payload_json=dto,
+            occurred_at=now,
+        )
+        if sync_protocol_version >= 3:
+            affected.append(
+                AffectedEntityAck(
+                    entity_type="booking",
+                    entity_id=bk.id,
+                    scope_id=trip.scope_id,
+                    committed_version=bk.version,
+                    change_seq=ch.change_seq,
+                    deleted_at=bk.deleted_at,
+                    snapshot=dto,
+                )
+            )
+    for it in diff.changed_schedule_items:
+        is_deleted = it.deleted_at is not None
+        change_type = SyncChangeType.TOMBSTONE.value if is_deleted else SyncChangeType.UPSERT.value
+        dto = it.to_tombstone_dto() if is_deleted else it.to_sync_dto()
+        ch = await domain_uow.sync.append_sync_change(
+            scope_id=trip.scope_id,
+            entity_type="schedule_item",
+            entity_id=it.id,
+            change_type=change_type,
+            entity_version=it.version,
+            origin_operation_id=operation_id,
+            payload_json=dto,
+            occurred_at=now,
+        )
+        if sync_protocol_version >= 3:
+            affected.append(
+                AffectedEntityAck(
+                    entity_type="schedule_item",
+                    entity_id=it.id,
+                    scope_id=trip.scope_id,
+                    committed_version=it.version,
+                    change_seq=ch.change_seq,
+                    deleted_at=it.deleted_at,
+                    snapshot=dto,
+                )
+            )
+        if (is_deleted or it.plan_status == "UNSCHEDULED") and it.place_id is not None:
+            wl = await domain_uow.places.get_active_wishlist_item_for_trip_place(
+                trip_id=trip.id,
+                place_id=it.place_id,
+            )
+            if wl is not None:
+                assignments = wl.leg_assignments_dict()
+                needs_update = False
+                if it.leg_key is not None and assignments.get(it.leg_key) == "SCHEDULED":
+                    assignments[it.leg_key] = "UNSCHEDULED"
+                    needs_update = True
+                elif it.leg_key is None:
+                    for key_leg, val_status in list(assignments.items()):
+                        if val_status == "SCHEDULED":
+                            assignments[key_leg] = "UNSCHEDULED"
+                            needs_update = True
+                if needs_update:
+                    next_priority: WishlistPriority = "BACKUP"
+                    updated_wl = replace(
+                        wl,
+                        priority=next_priority,
+                        leg_assignments=tuple(sorted(assignments.items())),
+                        version=wl.version + 1,
+                        updated_at=now,
+                    )
+                    saved_wl = await domain_uow.places.update_wishlist_item(updated_wl)
+                    wl_dto = saved_wl.to_sync_dto()
+                    wl_ch = await domain_uow.sync.append_sync_change(
+                        scope_id=trip.scope_id,
+                        entity_type="wishlist_item",
+                        entity_id=saved_wl.id,
+                        change_type=SyncChangeType.UPSERT.value,
+                        entity_version=saved_wl.version,
+                        origin_operation_id=operation_id,
+                        payload_json=wl_dto,
+                        occurred_at=now,
+                    )
+                    if sync_protocol_version >= 3:
+                        affected.append(
+                            AffectedEntityAck(
+                                entity_type="wishlist_item",
+                                entity_id=saved_wl.id,
+                                scope_id=trip.scope_id,
+                                committed_version=saved_wl.version,
+                                change_seq=wl_ch.change_seq,
+                                deleted_at=None,
+                                snapshot=wl_dto,
+                            )
+                        )
+
+
 async def execute_r1_1_b3_sync_command(
     *,
     domain_uow: SyncUnitOfWork,
@@ -1421,6 +1537,7 @@ async def execute_r1_1_b3_sync_command(
     route_rule_set_version: str = ROUTE_RULE_SET_VERSION,
     time_rule_set_version: str = TIME_RULE_SET_VERSION,
     tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+    sync_protocol_version: int = 2,
 ) -> SyncIdempotentOutput:
     """Execute one R1.1-B3 command inside the trip-locked atomic SyncUnitOfWork."""
     from travel_partner.modules.exploration.domain.records import (
@@ -1670,7 +1787,7 @@ async def execute_r1_1_b3_sync_command(
             "TripPlan commands require the trip to be in PLANNING or ACTIVE state.",
             blocking_reasons=["TRIP_NOT_IN_PLANNING_OR_ACTIVE_STATE"],
         )
-    existing_plan = await domain_uow.itinerary.get_plan_by_id(plan_id=entity_id)
+    existing_plan = await domain_uow.itinerary.get_plan_by_id_for_update(plan_id=entity_id)
     if existing_plan is None or existing_plan.trip_id != trip.id:
         raise AppError(code=ErrorCode.NOT_FOUND, detail="Trip plan was not found.")
     existing_budget = await domain_uow.finance.get_budget_state_by_trip_id(trip_id=trip.id)
@@ -1853,7 +1970,10 @@ async def execute_r1_1_b3_sync_command(
             rule_set_version=route_rule_set_version,
             now=now,
         )
-        saved_plan = await domain_uow.itinerary.upsert_plan_snapshot(stored_plan, retired_at=now)
+        plan_diff = await domain_uow.itinerary.upsert_plan_snapshot_with_diff(
+            stored_plan, retired_at=now
+        )
+        saved_plan = plan_diff.plan
         plan_dto = saved_plan.to_sync_dto()
         plan_ch = await domain_uow.sync.append_sync_change(
             scope_id=trip.scope_id,
@@ -1876,6 +1996,15 @@ async def execute_r1_1_b3_sync_command(
                 snapshot=plan_dto,
             )
         ]
+        await emit_plan_diff_sync_changes(
+            domain_uow,
+            trip=trip,
+            diff=plan_diff,
+            operation_id=operation_id,
+            now=now,
+            sync_protocol_version=sync_protocol_version,
+            affected=affected,
+        )
 
         if existing_budget is not None and fresh_plan_preview.budget_forecast_revision_needed:
             saved_budget = await _reconcile_budget_after_plan_structure_change(
@@ -2343,9 +2472,10 @@ async def execute_r1_1_b3_sync_command(
             updated_at=now,
         )
         assert_plan_invariants(updated_stored_plan.to_domain(trip_state=trip_state))
-        saved_plan = await domain_uow.itinerary.upsert_plan_snapshot(
+        mat_plan_diff = await domain_uow.itinerary.upsert_plan_snapshot_with_diff(
             updated_stored_plan, retired_at=now
         )
+        saved_plan = mat_plan_diff.plan
 
         ordered_legs = sorted(saved_plan.legs, key=lambda leg: leg.position)
         mat_start_tz = (
@@ -2435,6 +2565,15 @@ async def execute_r1_1_b3_sync_command(
                 snapshot=trip_dto,
             ),
         ]
+        await emit_plan_diff_sync_changes(
+            domain_uow,
+            trip=saved_trip,
+            diff=mat_plan_diff,
+            operation_id=operation_id,
+            now=now,
+            sync_protocol_version=sync_protocol_version,
+            affected=affected,
+        )
 
         if existing_budget is not None:
             report = existing_budget.to_three_view_report()
@@ -2762,7 +2901,10 @@ async def execute_r1_1_b3_sync_command(
                 blocking_reasons=[exc.code],
             ) from exc
 
-        saved_plan = await domain_uow.itinerary.upsert_plan_snapshot(candidate_plan, retired_at=now)
+        tr_plan_diff = await domain_uow.itinerary.upsert_plan_snapshot_with_diff(
+            candidate_plan, retired_at=now
+        )
+        saved_plan = tr_plan_diff.plan
         plan_dto = saved_plan.to_sync_dto()
         plan_ch = await domain_uow.sync.append_sync_change(
             scope_id=trip.scope_id,
@@ -2785,6 +2927,15 @@ async def execute_r1_1_b3_sync_command(
                 snapshot=plan_dto,
             )
         ]
+        await emit_plan_diff_sync_changes(
+            domain_uow,
+            trip=trip,
+            diff=tr_plan_diff,
+            operation_id=operation_id,
+            now=now,
+            sync_protocol_version=sync_protocol_version,
+            affected=affected,
+        )
 
         if existing_budget is not None:
             prior_tr_items = [
@@ -3164,7 +3315,10 @@ async def execute_r1_1_b3_sync_command(
             blocking_reasons=[exc.code],
         ) from exc
 
-    saved_plan = await domain_uow.itinerary.upsert_plan_snapshot(candidate_plan, retired_at=now)
+    bt_plan_diff = await domain_uow.itinerary.upsert_plan_snapshot_with_diff(
+        candidate_plan, retired_at=now
+    )
+    saved_plan = bt_plan_diff.plan
     plan_dto = saved_plan.to_sync_dto()
     plan_ch = await domain_uow.sync.append_sync_change(
         scope_id=trip.scope_id,
@@ -3187,6 +3341,15 @@ async def execute_r1_1_b3_sync_command(
             snapshot=plan_dto,
         )
     ]
+    await emit_plan_diff_sync_changes(
+        domain_uow,
+        trip=trip,
+        diff=bt_plan_diff,
+        operation_id=operation_id,
+        now=now,
+        sync_protocol_version=sync_protocol_version,
+        affected=affected,
+    )
 
     if existing_budget is not None:
         resulting_bt = next(

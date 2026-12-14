@@ -393,6 +393,10 @@ class StoredPlace:
     deleted_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    requires_advance_booking: bool = False
+    advance_booking_lead_days: int | None = None
+    suggested_duration_minutes: int | None = None
+    peak_hours: dict[str, Any] | None = None
 
     @property
     def point(self) -> GeoPoint | None:

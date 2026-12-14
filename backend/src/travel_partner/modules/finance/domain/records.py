@@ -9,6 +9,7 @@ from uuid import UUID
 
 from travel_partner.modules.finance.domain.budget import (
     BaselineStatus,
+    BudgetBookingCommitment,
     BudgetEstimateItem,
     CostCategory,
     CostLevel,
@@ -17,6 +18,9 @@ from travel_partner.modules.finance.domain.budget import (
     TripBudgetState,
     UnitBasis,
     evaluate_three_view_budget,
+)
+from travel_partner.modules.finance.domain.budget import (
+    BookingStatus as FinanceBookingStatus,
 )
 from travel_partner.modules.finance.domain.money import (
     ConvertedMoney,
@@ -204,6 +208,74 @@ class StoredBudgetEstimateItem:
 
 
 @dataclass(frozen=True, slots=True)
+class StoredBudgetBookingCommitment:
+    """Persisted CurrentForecast booking commitment replacing linked estimate (AC-07.7)."""
+
+    id: UUID
+    budget_state_id: UUID
+    booking_id: UUID
+    trip_id: UUID
+    scope_id: str
+    owner_account_id: UUID
+    booking_key: str
+    status: FinanceBookingStatus
+    source_amount_minor: int
+    source_currency: str
+    converted_trip_minor: int
+    trip_currency: str
+    currency_registry_version: str
+    fx_snapshot_id: UUID
+    fx_snapshot: StoredFxRateSnapshot
+    linked_estimate_key: str | None
+    leg_key: str | None
+    country_code: str | None
+    created_at: datetime
+    updated_at: datetime
+
+    def to_domain(self) -> BudgetBookingCommitment:
+        source_money = Money(
+            amount_minor=self.source_amount_minor,
+            currency=self.source_currency,
+            currency_registry_version=self.currency_registry_version,
+        )
+        converted_money = Money(
+            amount_minor=self.converted_trip_minor,
+            currency=self.trip_currency,
+            currency_registry_version=self.currency_registry_version,
+        )
+        return BudgetBookingCommitment(
+            booking_id=self.booking_key,
+            amount=ConvertedMoney(
+                original=source_money,
+                converted=converted_money,
+                fx_snapshot=self.fx_snapshot.to_domain(),
+                was_rounded=False,
+            ),
+            status=self.status,
+            linked_estimate_id=self.linked_estimate_key,
+            leg_id=self.leg_key,
+            country_code=self.country_code,
+        )
+
+    def to_sync_dto(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "booking_id": str(self.booking_id),
+            "booking_key": self.booking_key,
+            "status": self.status,
+            "source_amount_minor": str(self.source_amount_minor),
+            "source_currency": self.source_currency,
+            "converted_trip_minor": str(self.converted_trip_minor),
+            "trip_currency": self.trip_currency,
+            "currency_registry_version": self.currency_registry_version,
+            "fx_snapshot_id": str(self.fx_snapshot_id),
+            "linked_estimate_key": self.linked_estimate_key,
+            "leg_key": self.leg_key,
+            "country_code": self.country_code,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class StoredTripBudgetState:
     """Persisted Three-View TripBudgetState aggregate root."""
 
@@ -223,6 +295,7 @@ class StoredTripBudgetState:
     updated_at: datetime
     estimates: tuple[StoredBudgetEstimateItem, ...] = ()
     forecast_history: tuple[StoredForecastRevisionSnapshot, ...] = ()
+    booking_commitments: tuple[StoredBudgetBookingCommitment, ...] = ()
 
     def to_domain(self) -> TripBudgetState:
         return TripBudgetState(
@@ -245,7 +318,10 @@ class StoredTripBudgetState:
             estimates=tuple(
                 item.to_domain() for item in sorted(self.estimates, key=lambda e: e.estimate_key)
             ),
-            bookings=(),
+            bookings=tuple(
+                bk.to_domain()
+                for bk in sorted(self.booking_commitments, key=lambda b: b.booking_key)
+            ),
             expenses=(),
         )
 
