@@ -40,6 +40,7 @@ _SECRET_FIELD_NAMES: frozenset[str] = frozenset(
         "supabase_storage_key",
         "geoapify_api_key",
         "ors_api_key",
+        "booking_ref_encryption_key",
     }
 )
 _PG_ROLE_IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
@@ -477,6 +478,7 @@ class AppSettings(_RuntimeSharedSettings):
     routing_provider: RoutingProvider = RoutingProvider.NONE
     geoapify_api_key: SecretStr | None = None
     ors_api_key: SecretStr | None = None
+    booking_ref_encryption_key: SecretStr | None = None
     map_provider_timeout_seconds: float = Field(default=4.0, gt=0, le=30.0)
     map_provider_daily_quota_limit: int = Field(default=3000, ge=1)
     map_provider_rate_limit_max_requests: int = Field(default=30, ge=1)
@@ -510,11 +512,21 @@ class AppSettings(_RuntimeSharedSettings):
             return cleaned or None
         return value
 
-    @field_validator("geoapify_api_key", "ors_api_key", mode="before")
+    @field_validator("geoapify_api_key", "ors_api_key", "booking_ref_encryption_key", mode="before")
     @classmethod
     def _blank_map_secret_to_none(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator("booking_ref_encryption_key", mode="after")
+    @classmethod
+    def _validate_booking_ref_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        from travel_partner.platform.crypto import parse_booking_ref_key_bytes
+
+        parse_booking_ref_key_bytes(value.get_secret_value())
         return value
 
     @field_validator("map_nominatim_user_agent", mode="before")
@@ -675,6 +687,7 @@ class AppSettings(_RuntimeSharedSettings):
             "routing_provider": self.routing_provider.value,
             "geoapify_api_key_configured": self.geoapify_api_key is not None,
             "ors_api_key_configured": self.ors_api_key is not None,
+            "booking_ref_encryption_key_configured": self.booking_ref_encryption_key is not None,
         }
 
 

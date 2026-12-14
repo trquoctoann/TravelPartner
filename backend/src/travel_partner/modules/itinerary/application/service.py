@@ -22,7 +22,20 @@ from travel_partner.modules.exploration.domain.entities import (
     TripState,
     UnsupportedCommandError,
 )
-from travel_partner.modules.itinerary.application.ports import ItineraryReadUnitOfWorkFactory
+from travel_partner.modules.itinerary.application.execution_adapter import (
+    build_authoritative_execution_context,
+    map_execution_domain_error,
+    parse_disruption_recovery_request,
+    parse_manual_opening_overrides,
+    parse_manual_place_availabilities,
+    parse_manual_travel_estimates,
+    parse_ripple_shift_request,
+    parse_transport_switch_request,
+)
+from travel_partner.modules.itinerary.application.ports import (
+    ItineraryReadUnitOfWork,
+    ItineraryReadUnitOfWorkFactory,
+)
 from travel_partner.modules.itinerary.application.structure_codec import (
     compute_plan_materialization_input_hash,
     evaluate_preserved_hard_booking_placements,
@@ -34,7 +47,29 @@ from travel_partner.modules.itinerary.application.structure_codec import (
     serialize_materialization_preview,
     serialize_plan_preview,
 )
-from travel_partner.modules.itinerary.domain.records import StoredTripPlan
+from travel_partner.modules.itinerary.domain.execution_conflicts import (
+    ScheduleConflictEvaluation,
+    evaluate_schedule_conflicts,
+)
+from travel_partner.modules.itinerary.domain.execution_transforms import (
+    DisruptionRecoveryPreview,
+    RippleShiftPreview,
+    TransportSwitchPreview,
+    preview_disruption_recovery,
+    preview_ripple_shift,
+    preview_transport_switch,
+)
+from travel_partner.modules.itinerary.domain.execution_types import (
+    EXECUTION_RULE_SET_VERSION,
+    ExecutionDomainError,
+    SourceRevisions,
+)
+from travel_partner.modules.itinerary.domain.records import (
+    StoredBooking,
+    StoredScheduleItem,
+    StoredTripLodging,
+    StoredTripPlan,
+)
 from travel_partner.modules.itinerary.domain.structure import (
     StructureImpactPreview,
     preview_structure_change,
@@ -47,13 +82,55 @@ from travel_partner.modules.itinerary.domain.temporal import (
     TzProvider,
     preview_materialize_trip_dates,
 )
-from travel_partner.modules.trips.domain.entities import MembershipStatus, Trip, TripStatus
+from travel_partner.modules.trips.domain.entities import (
+    MembershipStatus,
+    Trip,
+    TripStatus,
+    format_utc_iso,
+)
 
 
 @dataclass(frozen=True, slots=True)
 class TripPlanReadResult:
     trip: Trip
     plan: StoredTripPlan
+
+
+@dataclass(frozen=True, slots=True)
+class TripScheduleReadResult:
+    trip: Trip
+    plan: StoredTripPlan
+    items: tuple[StoredScheduleItem, ...]
+    source_revisions: SourceRevisions
+
+
+@dataclass(frozen=True, slots=True)
+class TripBookingsReadResult:
+    trip: Trip
+    plan: StoredTripPlan
+    bookings: tuple[StoredBooking, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TripLodgingsReadResult:
+    trip: Trip
+    plan: StoredTripPlan
+    lodgings: tuple[StoredTripLodging, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TripConflictsReadResult:
+    trip: Trip
+    plan: StoredTripPlan
+    source_revisions: SourceRevisions
+    evaluation: ScheduleConflictEvaluation
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionPreviewResult:
+    preview: RippleShiftPreview | DisruptionRecoveryPreview | TransportSwitchPreview
+    signed_preview_token: str
+    serialized: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +149,7 @@ class PlanDateMaterializationPreviewResult:
 
 
 class ItineraryService:
-    """Read-only application service for TripPlan reads, structural previews, and date previews."""
+    """Read-only application service for TripPlan, execution reads, and non-mutating previews."""
 
     def __init__(
         self,
@@ -83,6 +160,7 @@ class ItineraryService:
         preview_token_signer: PreviewTokenSigner | None = None,
         route_rule_set_version: str = ROUTE_RULE_SET_VERSION,
         time_rule_set_version: str = TIME_RULE_SET_VERSION,
+        execution_rule_set_version: str = EXECUTION_RULE_SET_VERSION,
         tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
     ) -> None:
         self._uow_factory = uow_factory
@@ -95,7 +173,72 @@ class ItineraryService:
         )
         self._route_rule_set_version = route_rule_set_version
         self._time_rule_set_version = time_rule_set_version
+        self._execution_rule_set_version = execution_rule_set_version
         self._tz_provider = tz_provider
+
+    async def _load_authorized_trip_and_plan(
+        self,
+        uow: ItineraryReadUnitOfWork,
+        principal: Principal,
+        *,
+        trip_id: UUID,
+        action: str,
+        require_planning_or_active: bool = False,
+        state_error_detail: str = "Operation requires a PLANNING or ACTIVE trip.",
+    ) -> tuple[UUID, Trip, StoredTripPlan]:
+        auth = await resolve_authenticated_account_session(uow, principal)
+        await require_authorized(
+            self._authorizer,
+            AuthorizationRequest(
+                principal=auth.principal,
+                action=action,
+                resource_type="trip",
+                resource_id=str(trip_id),
+                owner_account_id=str(auth.account.id),
+            ),
+        )
+        found = await uow.trips.get_active_by_id(
+            owner_account_id=auth.account.id,
+            trip_id=trip_id,
+        )
+        if found is None:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND,
+                detail="The requested trip was not found.",
+            )
+        trip, membership = found
+        if (
+            trip.deleted_at is not None
+            or trip.owner_account_id != auth.account.id
+            or membership.status != MembershipStatus.ACTIVE
+        ):
+            raise AppError(
+                code=ErrorCode.NOT_FOUND,
+                detail="The requested trip was not found.",
+            )
+        if require_planning_or_active and trip.status not in {
+            TripStatus.PLANNING,
+            TripStatus.ACTIVE,
+        }:
+            raise AppError(
+                code=ErrorCode.VALIDATION_ERROR,
+                detail=state_error_detail,
+                validation_issues=(
+                    {
+                        "field": "path.trip_id",
+                        "code": "value_error",
+                        "message": "Trip must be in PLANNING or ACTIVE state.",
+                    },
+                ),
+                extensions={"blocking_reasons": ["TRIP_NOT_IN_PLANNING_OR_ACTIVE_STATE"]},
+            )
+        plan = await uow.itinerary.get_plan_by_trip_id(trip_id=trip.id)
+        if plan is None:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND,
+                detail="No finalized plan exists for this trip yet.",
+            )
+        return auth.account.id, trip, plan
 
     async def get_trip_plan(
         self,
@@ -394,6 +537,347 @@ class ItineraryService:
         return PlanDateMaterializationPreviewResult(
             preview=mat_preview,
             preview_input_hash=preview_input_hash,
+            signed_preview_token=signed_token,
+            serialized=serialized,
+        )
+
+    async def get_trip_schedule(
+        self,
+        principal: Principal,
+        *,
+        trip_id: UUID,
+    ) -> TripScheduleReadResult:
+        """Read normalized active schedule items and authoritative SourceRevisions."""
+        async with self._uow_factory.open_for_principal(principal) as uow:
+            _, trip, plan = await self._load_authorized_trip_and_plan(
+                uow, principal, trip_id=trip_id, action="schedule.read"
+            )
+            items = await uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
+            bookings = await uow.itinerary.list_bookings_for_plan(plan_id=plan.id)
+            places = await uow.places.list_visible_places()
+            wishlist = await uow.places.list_wishlist_items_for_trip(trip_id=trip.id)
+
+        ctx = build_authoritative_execution_context(
+            trip=trip,
+            plan=plan,
+            bookings=bookings,
+            schedule_items=items,
+            places=places,
+            wishlist_items=wishlist,
+            tz_provider=self._tz_provider,
+        )
+        return TripScheduleReadResult(
+            trip=trip,
+            plan=plan,
+            items=tuple(items),
+            source_revisions=ctx.source_revisions,
+        )
+
+    async def get_trip_bookings(
+        self,
+        principal: Principal,
+        *,
+        trip_id: UUID,
+    ) -> TripBookingsReadResult:
+        """Read normalized bookings (redacted confirmation refs only) and needs_review entries."""
+        async with self._uow_factory.open_for_principal(principal) as uow:
+            _, trip, plan = await self._load_authorized_trip_and_plan(
+                uow, principal, trip_id=trip_id, action="bookings.read"
+            )
+            bookings = await uow.itinerary.list_bookings_for_plan(plan_id=plan.id)
+        return TripBookingsReadResult(
+            trip=trip,
+            plan=plan,
+            bookings=tuple(bookings),
+        )
+
+    async def get_trip_lodgings(
+        self,
+        principal: Principal,
+        *,
+        trip_id: UUID,
+    ) -> TripLodgingsReadResult:
+        """Read normalized active trip lodgings."""
+        async with self._uow_factory.open_for_principal(principal) as uow:
+            _, trip, plan = await self._load_authorized_trip_and_plan(
+                uow, principal, trip_id=trip_id, action="lodgings.read"
+            )
+            lodgings = await uow.itinerary.list_lodgings_for_plan(plan_id=plan.id)
+        return TripLodgingsReadResult(
+            trip=trip,
+            plan=plan,
+            lodgings=tuple(lodgings),
+        )
+
+    async def get_trip_conflicts(
+        self,
+        principal: Principal,
+        *,
+        trip_id: UUID,
+        device_timezone: str = "UTC",
+    ) -> TripConflictsReadResult:
+        """Evaluate live B1 schedule conflicts over current authoritative DB state."""
+        async with self._uow_factory.open_for_principal(principal) as uow:
+            _, trip, plan = await self._load_authorized_trip_and_plan(
+                uow, principal, trip_id=trip_id, action="conflicts.read"
+            )
+            items = await uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
+            bookings = await uow.itinerary.list_bookings_for_plan(plan_id=plan.id)
+            places = await uow.places.list_visible_places()
+            wishlist = await uow.places.list_wishlist_items_for_trip(trip_id=trip.id)
+
+        try:
+            ctx = build_authoritative_execution_context(
+                trip=trip,
+                plan=plan,
+                bookings=bookings,
+                schedule_items=items,
+                places=places,
+                wishlist_items=wishlist,
+                device_timezone=device_timezone,
+                tz_provider=self._tz_provider,
+            )
+            evaluation = evaluate_schedule_conflicts(ctx, tz_provider=self._tz_provider)
+        except ExecutionDomainError as exc:
+            raise map_execution_domain_error(exc, field="query.device_timezone") from exc
+        return TripConflictsReadResult(
+            trip=trip,
+            plan=plan,
+            source_revisions=ctx.source_revisions,
+            evaluation=evaluation,
+        )
+
+    async def preview_ripple_shift(
+        self,
+        principal: Principal,
+        *,
+        trip_id: UUID,
+        raw_request: Any,
+        raw_manual_travel_estimates: Any = None,
+        raw_manual_place_availabilities: Any = None,
+        raw_manual_opening_overrides: Any = None,
+        device_timezone: str = "UTC",
+    ) -> ExecutionPreviewResult:
+        """Pure, non-mutating Phase-1 preview for Ripple Shift."""
+        _, domain_req = parse_ripple_shift_request(raw_request, field="body.request")
+        _, manual_travel = parse_manual_travel_estimates(
+            raw_manual_travel_estimates, field="body.manual_travel_estimates"
+        )
+        _, manual_avail = parse_manual_place_availabilities(
+            raw_manual_place_availabilities, field="body.manual_place_availabilities"
+        )
+        _, manual_overrides = parse_manual_opening_overrides(
+            raw_manual_opening_overrides, field="body.manual_opening_overrides"
+        )
+        async with self._uow_factory.open_for_principal(principal) as uow:
+            account_id, trip, plan = await self._load_authorized_trip_and_plan(
+                uow,
+                principal,
+                trip_id=trip_id,
+                action="schedule.ripple_shift.preview",
+                require_planning_or_active=True,
+                state_error_detail="Ripple Shift preview requires a PLANNING or ACTIVE trip.",
+            )
+            items = await uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
+            bookings = await uow.itinerary.list_bookings_for_plan(plan_id=plan.id)
+            places = await uow.places.list_visible_places()
+            wishlist = await uow.places.list_wishlist_items_for_trip(trip_id=trip.id)
+
+        try:
+            ctx = build_authoritative_execution_context(
+                trip=trip,
+                plan=plan,
+                bookings=bookings,
+                schedule_items=items,
+                places=places,
+                wishlist_items=wishlist,
+                manual_travel_estimates=manual_travel,
+                manual_place_availabilities=manual_avail,
+                manual_opening_overrides=manual_overrides,
+                device_timezone=device_timezone,
+                tz_provider=self._tz_provider,
+            )
+            preview = preview_ripple_shift(ctx, domain_req, tz_provider=self._tz_provider)
+        except ExecutionDomainError as exc:
+            raise map_execution_domain_error(exc, field="body.request") from exc
+
+        now = self._clock.now()
+        expires_at = now + timedelta(seconds=DEFAULT_PREVIEW_TTL_SECONDS)
+        signed_token = self._preview_signer.sign(
+            PreviewTokenClaims(
+                kind="ripple_shift",
+                account_id=str(account_id),
+                trip_id=str(trip.id),
+                entity_id=str(plan.id),
+                base_revision=plan.plan_revision,
+                rule_set_version=self._execution_rule_set_version,
+                preview_input_hash=preview.preview_input_hash,
+                expires_at_utc=expires_at,
+            )
+        )
+        serialized = preview.to_canonical_dict()
+        serialized["rule_set_version"] = self._execution_rule_set_version
+        serialized["preview_token"] = signed_token
+        serialized["expires_at_utc"] = format_utc_iso(expires_at)
+        return ExecutionPreviewResult(
+            preview=preview,
+            signed_preview_token=signed_token,
+            serialized=serialized,
+        )
+
+    async def preview_disruption_recovery(
+        self,
+        principal: Principal,
+        *,
+        trip_id: UUID,
+        raw_request: Any,
+        raw_manual_travel_estimates: Any = None,
+        raw_manual_place_availabilities: Any = None,
+        raw_manual_opening_overrides: Any = None,
+        device_timezone: str = "UTC",
+    ) -> ExecutionPreviewResult:
+        """Pure, non-mutating Phase-1 preview for Disruption Recovery."""
+        _, domain_req = parse_disruption_recovery_request(raw_request, field="body.request")
+        _, manual_travel = parse_manual_travel_estimates(
+            raw_manual_travel_estimates, field="body.manual_travel_estimates"
+        )
+        _, manual_avail = parse_manual_place_availabilities(
+            raw_manual_place_availabilities, field="body.manual_place_availabilities"
+        )
+        _, manual_overrides = parse_manual_opening_overrides(
+            raw_manual_opening_overrides, field="body.manual_opening_overrides"
+        )
+        async with self._uow_factory.open_for_principal(principal) as uow:
+            account_id, trip, plan = await self._load_authorized_trip_and_plan(
+                uow,
+                principal,
+                trip_id=trip_id,
+                action="schedule.disruption.preview",
+                require_planning_or_active=True,
+                state_error_detail="Disruption preview requires a PLANNING or ACTIVE trip.",
+            )
+            items = await uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
+            bookings = await uow.itinerary.list_bookings_for_plan(plan_id=plan.id)
+            places = await uow.places.list_visible_places()
+            wishlist = await uow.places.list_wishlist_items_for_trip(trip_id=trip.id)
+
+        try:
+            ctx = build_authoritative_execution_context(
+                trip=trip,
+                plan=plan,
+                bookings=bookings,
+                schedule_items=items,
+                places=places,
+                wishlist_items=wishlist,
+                manual_travel_estimates=manual_travel,
+                manual_place_availabilities=manual_avail,
+                manual_opening_overrides=manual_overrides,
+                preferred_scope_leg_id=domain_req.scope_leg_id,
+                device_timezone=device_timezone,
+                tz_provider=self._tz_provider,
+            )
+            preview = preview_disruption_recovery(ctx, domain_req, tz_provider=self._tz_provider)
+        except ExecutionDomainError as exc:
+            raise map_execution_domain_error(exc, field="body.request") from exc
+
+        now = self._clock.now()
+        expires_at = now + timedelta(seconds=DEFAULT_PREVIEW_TTL_SECONDS)
+        signed_token = self._preview_signer.sign(
+            PreviewTokenClaims(
+                kind="disruption_recovery",
+                account_id=str(account_id),
+                trip_id=str(trip.id),
+                entity_id=str(plan.id),
+                base_revision=plan.plan_revision,
+                rule_set_version=self._execution_rule_set_version,
+                preview_input_hash=preview.preview_input_hash,
+                expires_at_utc=expires_at,
+            )
+        )
+        serialized = preview.to_canonical_dict()
+        serialized["rule_set_version"] = self._execution_rule_set_version
+        serialized["preview_token"] = signed_token
+        serialized["expires_at_utc"] = format_utc_iso(expires_at)
+        return ExecutionPreviewResult(
+            preview=preview,
+            signed_preview_token=signed_token,
+            serialized=serialized,
+        )
+
+    async def preview_transport_switch(
+        self,
+        principal: Principal,
+        *,
+        trip_id: UUID,
+        raw_request: Any,
+        raw_manual_travel_estimates: Any = None,
+        raw_manual_place_availabilities: Any = None,
+        raw_manual_opening_overrides: Any = None,
+        device_timezone: str = "UTC",
+    ) -> ExecutionPreviewResult:
+        """Pure, non-mutating Phase-1 preview for Live Transport Switch."""
+        _, domain_req = parse_transport_switch_request(raw_request, field="body.request")
+        _, manual_travel = parse_manual_travel_estimates(
+            raw_manual_travel_estimates, field="body.manual_travel_estimates"
+        )
+        _, manual_avail = parse_manual_place_availabilities(
+            raw_manual_place_availabilities, field="body.manual_place_availabilities"
+        )
+        _, manual_overrides = parse_manual_opening_overrides(
+            raw_manual_opening_overrides, field="body.manual_opening_overrides"
+        )
+        async with self._uow_factory.open_for_principal(principal) as uow:
+            account_id, trip, plan = await self._load_authorized_trip_and_plan(
+                uow,
+                principal,
+                trip_id=trip_id,
+                action="schedule.transport.switch.preview",
+                require_planning_or_active=True,
+                state_error_detail="Transport switch preview requires a PLANNING or ACTIVE trip.",
+            )
+            items = await uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
+            bookings = await uow.itinerary.list_bookings_for_plan(plan_id=plan.id)
+            places = await uow.places.list_visible_places()
+            wishlist = await uow.places.list_wishlist_items_for_trip(trip_id=trip.id)
+
+        try:
+            ctx = build_authoritative_execution_context(
+                trip=trip,
+                plan=plan,
+                bookings=bookings,
+                schedule_items=items,
+                places=places,
+                wishlist_items=wishlist,
+                manual_travel_estimates=manual_travel,
+                manual_place_availabilities=manual_avail,
+                manual_opening_overrides=manual_overrides,
+                device_timezone=device_timezone,
+                tz_provider=self._tz_provider,
+            )
+            preview = preview_transport_switch(ctx, domain_req, tz_provider=self._tz_provider)
+        except ExecutionDomainError as exc:
+            raise map_execution_domain_error(exc, field="body.request") from exc
+
+        now = self._clock.now()
+        expires_at = now + timedelta(seconds=DEFAULT_PREVIEW_TTL_SECONDS)
+        signed_token = self._preview_signer.sign(
+            PreviewTokenClaims(
+                kind="transport_switch",
+                account_id=str(account_id),
+                trip_id=str(trip.id),
+                entity_id=str(plan.id),
+                base_revision=plan.plan_revision,
+                rule_set_version=self._execution_rule_set_version,
+                preview_input_hash=preview.preview_input_hash,
+                expires_at_utc=expires_at,
+            )
+        )
+        serialized = preview.to_canonical_dict()
+        serialized["rule_set_version"] = self._execution_rule_set_version
+        serialized["preview_token"] = signed_token
+        serialized["expires_at_utc"] = format_utc_iso(expires_at)
+        return ExecutionPreviewResult(
+            preview=preview,
             signed_preview_token=signed_token,
             serialized=serialized,
         )

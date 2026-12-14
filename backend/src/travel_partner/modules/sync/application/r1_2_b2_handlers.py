@@ -1,0 +1,4352 @@
+"""Authoritative R1.2-B2 Sync v3 command handlers (all 17 execution/booking/lodging/checklist ops).
+
+Pure application-layer orchestration (zero FastAPI, Pydantic, SQLAlchemy, or platform imports).
+Enforces:
+- Single normalized authority (`public.bookings`, `public.schedule_items`) with server-derived
+  `trip_plans.{bookings_json, schedule_items_json}` projections.
+- Consistent lock ordering (`Trip -> TripPlan FOR UPDATE`) for plan-coupled mutations and
+  decoupled row-level locking for manual checklist mutations.
+- Plan-coupled vs execution-only revision rules.
+- Full B1 preview/apply staleness verification (`409 REPREVIEW_REQUIRED` with fresh signed
+  `impact_preview` and `server_bundle`).
+- Finance `BudgetBookingCommitment` anti-double-counting (`AC-07.7`) and cancel fallback.
+- Fail-closed booking confirmation ref protection (`BookingRefProtector`).
+- Transactional generation-aware outbox superseding/scheduling (`ADR-007`).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta
+from typing import Any, Literal, cast
+from uuid import UUID, uuid4
+
+from travel_partner.core.auth import Principal
+from travel_partner.core.errors import AppError, ErrorCode
+from travel_partner.core.outbox_keys import (
+    build_notification_dedup_key,
+    is_future_milestone,
+)
+from travel_partner.core.ports import (
+    BookingRefProtector,
+    OutboxMessageInput,
+    RedactingBookingRefProtector,
+)
+from travel_partner.core.preview_tokens import (
+    DEFAULT_PREVIEW_TTL_SECONDS,
+    PreviewTokenClaims,
+    PreviewTokenKind,
+    PreviewTokenSigner,
+)
+from travel_partner.modules.execution.application.ports import DuplicateChecklistIdentifierError
+from travel_partner.modules.execution.domain.entities import (
+    ChecklistPhase,
+    ChecklistStatus,
+    StoredChecklistItem,
+)
+from travel_partner.modules.exploration.domain.entities import (
+    BookingTargetKind,
+    RouteInvariantError,
+    ScheduleFixity,
+    TripState,
+)
+from travel_partner.modules.finance.domain.budget import (
+    BudgetBookingCommitment,
+    upsert_booking_commitment,
+)
+from travel_partner.modules.finance.domain.money import (
+    CURRENCY_REGISTRY_VERSION,
+    FxRateSnapshot,
+    Money,
+    MoneyDomainError,
+    convert_money,
+)
+from travel_partner.modules.finance.domain.records import (
+    StoredBudgetBookingCommitment,
+    StoredForecastRevisionSnapshot,
+    StoredFxRateSnapshot,
+    StoredTripBudgetState,
+)
+from travel_partner.modules.itinerary.application.execution_adapter import (
+    apply_b1_context_to_stored_items,
+    build_authoritative_execution_context,
+    map_execution_domain_error,
+    parse_disruption_recovery_request,
+    parse_manual_opening_overrides,
+    parse_manual_place_availabilities,
+    parse_manual_travel_estimates,
+    parse_ripple_shift_request,
+    parse_transport_switch_request,
+)
+from travel_partner.modules.itinerary.application.ports import (
+    DuplicateBookingIdentifierError,
+    DuplicateLodgingIdentifierError,
+    DuplicateScheduleItemIdentifierError,
+)
+from travel_partner.modules.itinerary.domain.entities import assert_plan_invariants
+from travel_partner.modules.itinerary.domain.execution_transforms import (
+    DisruptionRecoveryPreview,
+    RippleShiftPreview,
+    TransportSwitchPreview,
+    apply_disruption_recovery,
+    apply_ripple_shift,
+    apply_transport_switch,
+    preview_disruption_recovery,
+    preview_ripple_shift,
+    preview_transport_switch,
+)
+from travel_partner.modules.itinerary.domain.execution_types import (
+    EXECUTION_RULE_SET_VERSION,
+    MAX_SCHEDULE_ITEMS_PER_TRIP,
+    ExecutionDomainError,
+    parse_local_time_strict,
+    parse_utc_instant_strict,
+)
+from travel_partner.modules.itinerary.domain.records import (
+    ScheduleExecutionStatus,
+    ScheduleItemKind,
+    StoredBooking,
+    StoredNeedsReviewEntry,
+    StoredScheduleItem,
+    StoredTripLodging,
+    StoredTripPlan,
+    deterministic_schedule_item_uuid,
+)
+from travel_partner.modules.itinerary.domain.temporal import (
+    DEFAULT_TZ_PROVIDER,
+    TzProvider,
+)
+from travel_partner.modules.places.domain.entities import (
+    LegAssignmentStatus,
+    StoredPlace,
+)
+from travel_partner.modules.sync.application.ports import SyncIdempotentOutput, SyncUnitOfWork
+from travel_partner.modules.sync.application.r1_1_handlers import CommandExecutionContext
+from travel_partner.modules.sync.application.r1_2_b2_codec import (
+    b2_val_err,
+    checklist_due_milestone_utc,
+    resolve_temporal_fields,
+)
+from travel_partner.modules.sync.domain.entities import (
+    AffectedEntityAck,
+    SyncChangeType,
+    SyncCommandType,
+)
+from travel_partner.modules.trips.domain.entities import Trip, TripStatus, format_utc_iso
+
+_HARD_BOOKING_PROTECTED_PATCH_FIELDS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "leg_key",
+        "day_trip_key",
+        "day_index",
+        "time_basis",
+        "start_utc",
+        "end_utc",
+        "local_date",
+        "local_time",
+        "iana_timezone",
+        "ambiguous_policy",
+        "nonexistent_policy",
+        "duration_minutes",
+    }
+)
+_EXECUTION_ONLY_PATCH_FIELDS: frozenset[str] = frozenset({"dismissed_warnings", "notes"})
+
+
+def _plan_revision_id(plan_id: UUID, revision: int) -> str:
+    return f"plan:{plan_id}:rev:{revision}"
+
+
+def _build_b2_server_bundle(
+    *,
+    trip: Trip,
+    plan: StoredTripPlan | None = None,
+    budget: StoredTripBudgetState | None = None,
+    bookings: list[StoredBooking] | None = None,
+    schedule_items: list[StoredScheduleItem] | None = None,
+) -> dict[str, Any]:
+    bundle: dict[str, Any] = {
+        "trip": trip.to_sync_dto(),
+        "trip_plan": plan.to_sync_dto() if plan is not None else None,
+        "trip_budget": budget.to_sync_dto() if budget is not None else None,
+    }
+    if bookings is not None:
+        bundle["bookings"] = [bk.to_sync_dto() for bk in bookings]
+    if schedule_items is not None:
+        bundle["schedule_items"] = [it.to_sync_dto() for it in schedule_items]
+    return bundle
+
+
+def _build_b2_output(
+    *,
+    operation_id: str,
+    primary_entity_type: str,
+    primary_entity_id: UUID,
+    trip: Trip,
+    primary_version: int,
+    primary_deleted_at: datetime | None,
+    affected: list[AffectedEntityAck],
+    now: datetime,
+    status_code: int,
+    ctx: CommandExecutionContext,
+) -> SyncIdempotentOutput:
+    ctx.trip = trip
+    ctx.affected_entities = affected
+    highest_seq = max(item.change_seq for item in affected)
+    return SyncIdempotentOutput(
+        status_code=status_code,
+        response_payload={
+            "operation_id": operation_id,
+            "entity_type": primary_entity_type,
+            "entity_id": str(primary_entity_id),
+            "trip_id": str(trip.id),
+            "scope_id": trip.scope_id,
+            "version": primary_version,
+            "change_seq": highest_seq,
+            "deleted_at": (
+                format_utc_iso(primary_deleted_at) if primary_deleted_at is not None else None
+            ),
+            "applied_at": format_utc_iso(now),
+            "affected_entities": [item.to_idempotency_metadata() for item in affected],
+        },
+    )
+
+
+async def _emit_change(
+    domain_uow: SyncUnitOfWork,
+    *,
+    scope_id: str,
+    entity_type: str,
+    entity_id: UUID,
+    change_type: SyncChangeType,
+    entity_version: int,
+    operation_id: str,
+    payload_dto: dict[str, Any],
+    deleted_at: datetime | None,
+    now: datetime,
+) -> AffectedEntityAck:
+    change = await domain_uow.sync.append_sync_change(
+        scope_id=scope_id,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        change_type=change_type.value,
+        entity_version=entity_version,
+        origin_operation_id=operation_id,
+        payload_json=payload_dto,
+        occurred_at=now,
+    )
+    return AffectedEntityAck(
+        entity_type=entity_type,
+        entity_id=entity_id,
+        scope_id=scope_id,
+        committed_version=entity_version,
+        change_seq=change.change_seq,
+        deleted_at=deleted_at,
+        snapshot=payload_dto,
+    )
+
+
+async def _lock_trip_and_plan(
+    domain_uow: SyncUnitOfWork,
+    *,
+    trip_id: UUID,
+    expected_plan_id: UUID | None = None,
+) -> tuple[Trip, StoredTripPlan]:
+    """Acquire consistent `Trip -> TripPlan FOR UPDATE` locks and verify active PLANNING/ACTIVE."""
+    trip = await domain_uow.sync.get_trip_for_update(trip_id=trip_id)
+    if trip is None:
+        raise AppError(code=ErrorCode.NOT_FOUND, detail="The requested trip was not found.")
+    if trip.deleted_at is not None:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Owning trip has been deleted.",
+            extensions={
+                "conflict_entity_type": "trip",
+                "conflict_entity_id": str(trip.id),
+                "server_version": trip.version,
+                "server_snapshot": trip.to_sync_dto(),
+            },
+        )
+    if trip.status not in {TripStatus.PLANNING, TripStatus.ACTIVE}:
+        raise b2_val_err(
+            "body.entity_id",
+            "value_error",
+            "Execution command requires a trip in PLANNING or ACTIVE state.",
+            blocking_reasons=["TRIP_NOT_IN_PLANNING_OR_ACTIVE_STATE"],
+        )
+    plan = await domain_uow.itinerary.get_plan_by_trip_id_for_update(trip_id=trip.id)
+    if plan is None:
+        raise AppError(
+            code=ErrorCode.NOT_FOUND,
+            detail="No finalized plan exists for this trip yet.",
+        )
+    if expected_plan_id is not None and plan.id != expected_plan_id:
+        raise AppError(
+            code=ErrorCode.NOT_FOUND,
+            detail="The requested trip plan was not found for this trip.",
+        )
+    return trip, plan
+
+
+def _check_expected_plan_revision(
+    *,
+    expected_versions: Mapping[str, int],
+    trip: Trip,
+    plan: StoredTripPlan,
+    budget: StoredTripBudgetState | None = None,
+) -> None:
+    exp_rev = expected_versions.get("plan_revision")
+    if exp_rev is not None and exp_rev != plan.plan_revision:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="TripPlan revision changed; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "trip_plan",
+                "conflict_entity_id": str(plan.id),
+                "server_version": plan.plan_revision,
+                "current_plan_revision": plan.plan_revision,
+                "server_bundle": _build_b2_server_bundle(trip=trip, plan=plan, budget=budget),
+            },
+        )
+
+
+async def _update_wishlist_assignment_if_present(
+    domain_uow: SyncUnitOfWork,
+    *,
+    trip: Trip,
+    place_id: UUID | None,
+    leg_key: str | None,
+    status: LegAssignmentStatus,
+    force_backup_priority: bool,
+    operation_id: str,
+    now: datetime,
+    affected: list[AffectedEntityAck],
+) -> None:
+    """Update TripWishlistItem assignment without ever deleting the shared Place."""
+    if place_id is None or leg_key is None:
+        return
+    wl = await domain_uow.places.get_active_wishlist_item_for_trip_place(
+        trip_id=trip.id,
+        place_id=place_id,
+    )
+    if wl is None:
+        return
+    assignments = dict(wl.leg_assignments)
+    new_priority = "BACKUP" if force_backup_priority else wl.priority
+    if assignments.get(leg_key) == status and wl.priority == new_priority:
+        return
+    assignments[leg_key] = status
+    updated_wl = replace(
+        wl,
+        priority=new_priority,
+        leg_assignments=tuple(sorted(assignments.items())),
+        version=wl.version + 1,
+        updated_at=now,
+    )
+    persisted_wl = await domain_uow.places.update_wishlist_item(updated_wl)
+    affected.append(
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="wishlist_item",
+            entity_id=persisted_wl.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted_wl.version,
+            operation_id=operation_id,
+            payload_dto=persisted_wl.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    )
+
+
+async def _resolve_place_reference(
+    domain_uow: SyncUnitOfWork,
+    *,
+    raw_place_ref: str | None,
+    field: str,
+) -> tuple[UUID | None, str | None]:
+    if raw_place_ref is None:
+        return None, None
+    try:
+        cand_uuid = UUID(raw_place_ref)
+    except ValueError:
+        return None, raw_place_ref
+    place = await domain_uow.places.get_place_by_id(place_id=cand_uuid)
+    if place is None or place.deleted_at is not None:
+        raise b2_val_err(
+            field,
+            "value_error",
+            "Referenced place was not found or is not accessible.",
+            blocking_reasons=["CROSS_SCOPE_REFERENCE"],
+        )
+    return place.id, None
+
+
+def _validate_leg_day_and_day_trip(
+    *,
+    plan: StoredTripPlan,
+    leg_key: str,
+    day_index: int,
+    day_trip_key: str | None,
+    field_prefix: str = "body.payload",
+) -> str:
+    """Validate leg/day/day-trip invariants and return the leg's IANA timezone."""
+    leg_map = {lg.leg_key: lg for lg in plan.legs}
+    leg = leg_map.get(leg_key)
+    if leg is None:
+        raise b2_val_err(
+            f"{field_prefix}.leg_key",
+            "value_error",
+            f"Unknown leg_key '{leg_key}' in TripPlan.",
+            blocking_reasons=["CROSS_SCOPE_REFERENCE"],
+        )
+    if not (leg.start_day <= day_index <= leg.end_day):
+        raise b2_val_err(
+            f"{field_prefix}.day_index",
+            "value_error",
+            (
+                f"day_index={day_index} is outside leg '{leg_key}' "
+                f"range {leg.start_day}..{leg.end_day}."
+            ),
+            blocking_reasons=["CROSS_SCOPE_REFERENCE"],
+        )
+    if day_trip_key is not None:
+        dt_map = {dt.day_trip_key: dt for dt in plan.day_trips}
+        dt = dt_map.get(day_trip_key)
+        if dt is None or dt.base_leg_key != leg_key:
+            raise b2_val_err(
+                f"{field_prefix}.day_trip_key",
+                "value_error",
+                f"day_trip_key '{day_trip_key}' does not belong to leg '{leg_key}'.",
+                blocking_reasons=["CROSS_SCOPE_REFERENCE"],
+            )
+    return leg.timezone
+
+
+def _validate_booking_target(
+    *,
+    plan: StoredTripPlan,
+    target_kind: BookingTargetKind,
+    target_id: str,
+    scheduled_day: int | None,
+    field_prefix: str = "body.payload",
+    error_code: str = "CROSS_SCOPE_REFERENCE",
+) -> tuple[str | None, str | None, str]:
+    """Validate booking target against TripPlan; return `(leg_key, day_trip_key, default_tz)`."""
+    leg_map = {lg.leg_key: lg for lg in plan.legs}
+    dt_map = {dt.day_trip_key: dt for dt in plan.day_trips}
+    tr_map = {tr.transit_key: tr for tr in plan.inter_leg_transits}
+    bt_map = {bt.boundary_key: bt for bt in plan.boundary_transits}
+    default_tz = plan.legs[0].timezone if plan.legs else "UTC"
+
+    if target_kind == "LEG":
+        leg = leg_map.get(target_id)
+        if leg is None:
+            raise b2_val_err(
+                f"{field_prefix}.target_id",
+                "value_error",
+                f"Target leg '{target_id}' does not exist in TripPlan.",
+                blocking_reasons=[error_code],
+            )
+        if scheduled_day is not None and not (leg.start_day <= scheduled_day <= leg.end_day):
+            raise b2_val_err(
+                f"{field_prefix}.scheduled_day",
+                "value_error",
+                (
+                    f"scheduled_day={scheduled_day} outside leg '{target_id}' "
+                    f"({leg.start_day}..{leg.end_day})."
+                ),
+                blocking_reasons=[error_code],
+            )
+        return leg.leg_key, None, leg.timezone
+
+    if target_kind == "DAY_TRIP":
+        dt = dt_map.get(target_id)
+        if dt is None or dt.base_leg_key not in leg_map:
+            raise b2_val_err(
+                f"{field_prefix}.target_id",
+                "value_error",
+                f"Target day_trip '{target_id}' does not exist in TripPlan.",
+                blocking_reasons=[error_code],
+            )
+        base_leg = leg_map[dt.base_leg_key]
+        if scheduled_day is not None and not (
+            base_leg.start_day <= scheduled_day <= base_leg.end_day
+        ):
+            raise b2_val_err(
+                f"{field_prefix}.scheduled_day",
+                "value_error",
+                f"scheduled_day={scheduled_day} outside base leg '{base_leg.leg_key}'.",
+                blocking_reasons=[error_code],
+            )
+        return base_leg.leg_key, dt.day_trip_key, base_leg.timezone
+
+    if target_kind == "TRANSIT":
+        tr = tr_map.get(target_id)
+        if tr is None:
+            raise b2_val_err(
+                f"{field_prefix}.target_id",
+                "value_error",
+                f"Target transit '{target_id}' does not exist in TripPlan.",
+                blocking_reasons=[error_code],
+            )
+        from_leg = leg_map.get(tr.from_leg_key)
+        if scheduled_day is not None and not (1 <= scheduled_day <= plan.total_days):
+            raise b2_val_err(
+                f"{field_prefix}.scheduled_day",
+                "value_error",
+                f"scheduled_day={scheduled_day} outside plan days 1..{plan.total_days}.",
+                blocking_reasons=[error_code],
+            )
+        return (
+            from_leg.leg_key if from_leg is not None else None,
+            None,
+            from_leg.timezone if from_leg is not None else default_tz,
+        )
+
+    # BOUNDARY_TRANSIT
+    bt = bt_map.get(target_id)
+    if bt is None:
+        raise b2_val_err(
+            f"{field_prefix}.target_id",
+            "value_error",
+            f"Target boundary_transit '{target_id}' does not exist in TripPlan.",
+            blocking_reasons=[error_code],
+        )
+    if scheduled_day is not None and not (1 <= scheduled_day <= plan.total_days):
+        raise b2_val_err(
+            f"{field_prefix}.scheduled_day",
+            "value_error",
+            f"scheduled_day={scheduled_day} outside plan days 1..{plan.total_days}.",
+            blocking_reasons=[error_code],
+        )
+    first_leg = sorted(plan.legs, key=lambda x: x.position)[0] if plan.legs else None
+    last_leg = sorted(plan.legs, key=lambda x: x.position)[-1] if plan.legs else None
+    chosen = first_leg if bt.boundary_kind == "START" else last_leg
+    return (
+        chosen.leg_key if chosen is not None else None,
+        None,
+        chosen.timezone if chosen is not None else default_tz,
+    )
+
+
+async def _enqueue_booking_outbox_intents(
+    domain_uow: SyncUnitOfWork,
+    *,
+    account_id: UUID,
+    booking: StoredBooking,
+    now: datetime,
+) -> None:
+    """Supersede pending booking outbox rows and enqueue generation-aware future reminders."""
+    await domain_uow.cancel_pending_outbox(
+        aggregate_type="booking",
+        aggregate_id=str(booking.id),
+    )
+    if booking.status == "CANCELLED":
+        dedup_key = build_notification_dedup_key(
+            channel="local_hook",
+            recipient_account_id=str(account_id),
+            source_entity_type="booking",
+            source_entity_id=str(booking.id),
+            milestone_kind="cancelled",
+            occurrence_utc=now,
+            schedule_generation=booking.version,
+        )
+        await domain_uow.enqueue_outbox(
+            OutboxMessageInput(
+                aggregate_type="booking",
+                aggregate_id=str(booking.id),
+                event_type="reminder.booking.cancelled",
+                dedup_key=dedup_key,
+                payload={
+                    "booking_id": str(booking.id),
+                    "trip_id": str(booking.trip_id),
+                    "milestone_kind": "cancelled",
+                    "occurrence_utc": format_utc_iso(now),
+                    "schedule_generation": booking.version,
+                },
+                available_at=now,
+            )
+        )
+        return
+
+    if booking.status != "ACTIVE":
+        return
+
+    milestones: list[tuple[str, datetime]] = []
+    if booking.free_cancellation_deadline_utc is not None:
+        milestones.append(("free_cancel_deadline", booking.free_cancellation_deadline_utc))
+    if booking.start_utc is not None:
+        milestones.append(("booking_start", booking.start_utc))
+
+    for kind, milestone_dt in milestones:
+        if not is_future_milestone(milestone_dt, now=now):
+            continue
+        dedup_key = build_notification_dedup_key(
+            channel="local_hook",
+            recipient_account_id=str(account_id),
+            source_entity_type="booking",
+            source_entity_id=str(booking.id),
+            milestone_kind=kind,
+            occurrence_utc=milestone_dt,
+            schedule_generation=booking.version,
+        )
+        await domain_uow.enqueue_outbox(
+            OutboxMessageInput(
+                aggregate_type="booking",
+                aggregate_id=str(booking.id),
+                event_type="reminder.booking.changed",
+                dedup_key=dedup_key,
+                payload={
+                    "booking_id": str(booking.id),
+                    "trip_id": str(booking.trip_id),
+                    "milestone_kind": kind,
+                    "occurrence_utc": format_utc_iso(milestone_dt),
+                    "schedule_generation": booking.version,
+                },
+                available_at=now,
+            )
+        )
+
+
+async def _enqueue_checklist_outbox_intents(
+    domain_uow: SyncUnitOfWork,
+    *,
+    account_id: UUID,
+    item: StoredChecklistItem,
+    now: datetime,
+    cancel_existing: bool,
+) -> None:
+    """Supersede pending checklist outbox rows and enqueue generation-aware reminder intents."""
+    if cancel_existing:
+        await domain_uow.cancel_pending_outbox(
+            aggregate_type="checklist_item",
+            aggregate_id=str(item.id),
+        )
+    if item.deleted_at is not None or item.status in {"DONE", "SKIPPED"}:
+        dedup_key = build_notification_dedup_key(
+            channel="local_hook",
+            recipient_account_id=str(account_id),
+            source_entity_type="checklist_item",
+            source_entity_id=str(item.id),
+            milestone_kind="cancelled",
+            occurrence_utc=now,
+            schedule_generation=item.version,
+        )
+        await domain_uow.enqueue_outbox(
+            OutboxMessageInput(
+                aggregate_type="checklist_item",
+                aggregate_id=str(item.id),
+                event_type="reminder.checklist.cancelled",
+                dedup_key=dedup_key,
+                payload={
+                    "checklist_item_id": str(item.id),
+                    "trip_id": str(item.trip_id),
+                    "milestone_kind": "cancelled",
+                    "occurrence_utc": format_utc_iso(now),
+                    "schedule_generation": item.version,
+                },
+                available_at=now,
+            )
+        )
+        return
+
+    if item.due_date is not None:
+        milestone_dt = checklist_due_milestone_utc(item.due_date)
+        if is_future_milestone(milestone_dt, now=now):
+            dedup_key = build_notification_dedup_key(
+                channel="local_hook",
+                recipient_account_id=str(account_id),
+                source_entity_type="checklist_item",
+                source_entity_id=str(item.id),
+                milestone_kind="due_date",
+                occurrence_utc=milestone_dt,
+                schedule_generation=item.version,
+            )
+            await domain_uow.enqueue_outbox(
+                OutboxMessageInput(
+                    aggregate_type="checklist_item",
+                    aggregate_id=str(item.id),
+                    event_type="reminder.checklist.scheduled",
+                    dedup_key=dedup_key,
+                    payload={
+                        "checklist_item_id": str(item.id),
+                        "trip_id": str(item.trip_id),
+                        "milestone_kind": "due_date",
+                        "occurrence_utc": format_utc_iso(milestone_dt),
+                        "schedule_generation": item.version,
+                    },
+                    available_at=now,
+                )
+            )
+
+
+async def _resolve_fx_snapshot_for_booking(
+    domain_uow: SyncUnitOfWork,
+    *,
+    trip: Trip,
+    account_id: UUID,
+    source_currency: str,
+    fx_snapshot_id_str: str | None,
+    inline_fx: dict[str, Any] | None,
+    now: datetime,
+) -> StoredFxRateSnapshot:
+    """Resolve or create an immutable StoredFxRateSnapshot for booking monetary commitment."""
+    if fx_snapshot_id_str is not None:
+        snap = await domain_uow.finance.get_fx_snapshot_by_id(snapshot_id=UUID(fx_snapshot_id_str))
+        if snap is None or snap.trip_id != trip.id:
+            raise b2_val_err(
+                "body.payload.fx_snapshot_id",
+                "value_error",
+                "FX snapshot was not found for this trip.",
+                blocking_reasons=["FX_SNAPSHOT_NOT_FOUND"],
+            )
+        if snap.base_currency != source_currency or snap.quote_currency != trip.base_currency:
+            raise b2_val_err(
+                "body.payload.fx_snapshot_id",
+                "value_error",
+                f"FX snapshot {snap.base_currency}->{snap.quote_currency} does not match "
+                f"{source_currency}->{trip.base_currency}.",
+                blocking_reasons=["CURRENCY_MISMATCH"],
+            )
+        return snap
+
+    if inline_fx is not None:
+        if (
+            inline_fx["base_currency"] != source_currency
+            or inline_fx["quote_currency"] != trip.base_currency
+        ):
+            raise b2_val_err(
+                "body.payload.fx_snapshot",
+                "value_error",
+                f"FX snapshot {inline_fx['base_currency']}->{inline_fx['quote_currency']} does not "
+                f"match {source_currency}->{trip.base_currency}.",
+                blocking_reasons=["CURRENCY_MISMATCH"],
+            )
+        existing_fx = await domain_uow.finance.get_fx_snapshot_by_key(
+            trip_id=trip.id,
+            snapshot_key=inline_fx["snapshot_key"],
+        )
+        if existing_fx is not None:
+            return existing_fx
+        obs_dt, _ = parse_utc_instant_strict(
+            inline_fx["observed_at_utc"], "body.payload.fx_snapshot.observed_at_utc"
+        )
+        try:
+            domain_fx = FxRateSnapshot(
+                snapshot_id=inline_fx["snapshot_key"],
+                base_currency=inline_fx["base_currency"],
+                quote_currency=inline_fx["quote_currency"],
+                rate=inline_fx["rate"],
+                source_type=inline_fx["source_type"],
+                source_ref=inline_fx["source_ref"],
+                observed_at_utc=inline_fx["observed_at_utc"],
+                rounding_mode=inline_fx["rounding_mode"],
+                currency_registry_version=inline_fx["currency_registry_version"],
+            )
+        except MoneyDomainError as exc:
+            raise b2_val_err(
+                "body.payload.fx_snapshot",
+                "value_error",
+                exc.message,
+                blocking_reasons=[exc.code],
+            ) from exc
+        new_snap = StoredFxRateSnapshot(
+            id=uuid4(),
+            snapshot_key=domain_fx.snapshot_id,
+            trip_id=trip.id,
+            scope_id=trip.scope_id,
+            owner_account_id=account_id,
+            base_currency=domain_fx.base_currency,
+            quote_currency=domain_fx.quote_currency,
+            currency_registry_version=domain_fx.currency_registry_version,
+            rate=domain_fx.canonical_rate_str,
+            source_type=domain_fx.source_type,
+            source_ref=domain_fx.source_ref,
+            rounding_mode=domain_fx.rounding_mode,
+            observed_at_utc=obs_dt,
+            created_at=now,
+        )
+        return await domain_uow.finance.create_fx_snapshot(new_snap)
+
+    if source_currency == trip.base_currency:
+        ident_key = f"identity:{source_currency}:{trip.base_currency}"
+        existing_ident = await domain_uow.finance.get_fx_snapshot_by_key(
+            trip_id=trip.id,
+            snapshot_key=ident_key,
+        )
+        if existing_ident is not None:
+            return existing_ident
+        ident_snap = StoredFxRateSnapshot(
+            id=uuid4(),
+            snapshot_key=ident_key,
+            trip_id=trip.id,
+            scope_id=trip.scope_id,
+            owner_account_id=account_id,
+            base_currency=source_currency,
+            quote_currency=trip.base_currency,
+            currency_registry_version=CURRENCY_REGISTRY_VERSION,
+            rate="1",
+            source_type="MANUAL_OVERRIDE",
+            source_ref="same_currency_identity",
+            rounding_mode="ROUND_HALF_EVEN",
+            observed_at_utc=now,
+            created_at=now,
+        )
+        return await domain_uow.finance.create_fx_snapshot(ident_snap)
+
+    raise b2_val_err(
+        "body.payload.fx_snapshot",
+        "missing",
+        f"FX snapshot required to convert {source_currency} -> {trip.base_currency}.",
+        blocking_reasons=["CURRENCY_MISMATCH"],
+    )
+
+
+async def _cancel_booking_budget_commitment_if_present(
+    domain_uow: SyncUnitOfWork,
+    *,
+    trip: Trip,
+    plan: StoredTripPlan,
+    booking: StoredBooking,
+    expected_versions: Mapping[str, int],
+    operation_id: str,
+    now: datetime,
+    affected: list[AffectedEntityAck],
+) -> StoredTripBudgetState | None:
+    """Transition an active BudgetBookingCommitment to CANCELLED and restore estimate fallback."""
+    budget = await domain_uow.finance.get_budget_state_by_trip_id_for_update(trip_id=trip.id)
+    if budget is None:
+        return None
+    exp_bv = expected_versions.get("budget_version")
+    if exp_bv is not None and exp_bv != budget.version:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="TripBudgetState version conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "trip_budget",
+                "conflict_entity_id": str(budget.id),
+                "server_version": budget.version,
+                "server_bundle": _build_b2_server_bundle(trip=trip, plan=plan, budget=budget),
+            },
+        )
+    existing_commit: StoredBudgetBookingCommitment | None = None
+    for c in budget.booking_commitments:
+        if c.booking_id == booking.id or c.booking_key == booking.booking_key:
+            existing_commit = c
+            break
+    if existing_commit is None or existing_commit.status == "CANCELLED":
+        return budget
+
+    cancelled_domain_commit = replace(existing_commit.to_domain(), status="CANCELLED")
+    try:
+        updated_domain_budget = upsert_booking_commitment(
+            budget.to_domain(),
+            booking=cancelled_domain_commit,
+            recorded_at_utc=format_utc_iso(now),
+        )
+    except MoneyDomainError as exc:
+        raise b2_val_err(
+            "body.entity_id", "value_error", exc.message, blocking_reasons=[exc.code]
+        ) from exc
+
+    cancelled_stored_commit = replace(
+        existing_commit,
+        status="CANCELLED",
+        updated_at=now,
+    )
+    await domain_uow.finance.upsert_booking_commitment(cancelled_stored_commit)
+    latest_rev = updated_domain_budget.forecast_history[-1]
+    stored_rev = StoredForecastRevisionSnapshot(
+        id=uuid4(),
+        budget_state_id=budget.id,
+        trip_id=trip.id,
+        scope_id=trip.scope_id,
+        owner_account_id=budget.owner_account_id,
+        revision=latest_rev.revision,
+        recorded_at_utc=now,
+        reason=latest_rev.reason,
+        forecast_total_minor=latest_rev.forecast_total_minor,
+        unbooked_estimates_minor=latest_rev.unbooked_estimates_minor,
+        confirmed_bookings_minor=latest_rev.confirmed_bookings_minor,
+        created_at=now,
+    )
+    await domain_uow.finance.append_forecast_revision(stored_rev)
+    updated_budget = replace(
+        budget,
+        forecast_revision=updated_domain_budget.forecast_revision,
+        version=budget.version + 1,
+        updated_at=now,
+        forecast_history=(*budget.forecast_history, stored_rev),
+        booking_commitments=tuple(
+            cancelled_stored_commit if c.id == existing_commit.id else c
+            for c in budget.booking_commitments
+        ),
+    )
+    persisted_budget = await domain_uow.finance.update_budget_state(updated_budget)
+    affected.append(
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="trip_budget",
+            entity_id=persisted_budget.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted_budget.version,
+            operation_id=operation_id,
+            payload_dto=persisted_budget.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    )
+    return persisted_budget
+
+
+def _verify_preview_token_if_present(
+    signer: PreviewTokenSigner,
+    *,
+    raw_token: str | None,
+    expected_kind: PreviewTokenKind,
+    account_id: str,
+    trip_id: UUID,
+    plan_id: UUID,
+    current_plan_revision: int,
+    expected_rule_set_version: str,
+    expected_hash: str,
+    now: datetime,
+) -> str | None:
+    if raw_token is None:
+        return None
+    claims = signer.verify(raw_token)
+    if claims is None:
+        return "PREVIEW_TOKEN_INVALID"
+    if (
+        claims.kind != expected_kind
+        or claims.account_id != account_id
+        or claims.trip_id != str(trip_id)
+        or claims.entity_id != str(plan_id)
+    ):
+        return "PREVIEW_TOKEN_SCOPE_MISMATCH"
+    if claims.expires_at_utc <= now:
+        return "PREVIEW_TOKEN_EXPIRED"
+    if claims.rule_set_version != expected_rule_set_version:
+        return "RULE_SET_VERSION_MISMATCH"
+    if claims.base_revision != current_plan_revision:
+        return "STALE_PREVIEW_REVISION"
+    if claims.preview_input_hash != expected_hash:
+        return "PREVIEW_HASH_MISMATCH"
+    return None
+
+
+async def resolve_b2_command_trip_id(
+    pre_uow: SyncUnitOfWork,
+    *,
+    command_type: SyncCommandType,
+    entity_id: UUID,
+    canonical: Mapping[str, Any],
+) -> UUID:
+    """Resolve owning Trip UUID for pre-auth scope membership verification."""
+    if command_type in {
+        SyncCommandType.SCHEDULE_ITEM_CREATE,
+        SyncCommandType.BOOKING_UPSERT,
+        SyncCommandType.LODGING_UPSERT,
+        SyncCommandType.CHECKLIST_ITEM_CREATE,
+    }:
+        return UUID(str(canonical["trip_id"]))
+
+    if command_type in {
+        SyncCommandType.SCHEDULE_ITEM_UPDATE,
+        SyncCommandType.SCHEDULE_ITEM_DELETE,
+        SyncCommandType.SCHEDULE_ITEM_SET_STATUS,
+        SyncCommandType.SCHEDULE_ITEM_PIN_TOGGLE,
+    }:
+        item = await pre_uow.itinerary.get_schedule_item_by_id(item_id=entity_id)
+        if item is None:
+            raise AppError(code=ErrorCode.NOT_FOUND, detail="Schedule item was not found.")
+        return item.trip_id
+
+    if command_type in {
+        SyncCommandType.SCHEDULE_RIPPLE_SHIFT_APPLY,
+        SyncCommandType.SCHEDULE_DISRUPTION_APPLY,
+        SyncCommandType.SCHEDULE_TRANSPORT_SWITCH,
+        SyncCommandType.NEEDS_REVIEW_RESOLVE,
+    }:
+        plan = await pre_uow.itinerary.get_plan_by_id(plan_id=entity_id)
+        if plan is None:
+            raise AppError(code=ErrorCode.NOT_FOUND, detail="TripPlan was not found.")
+        return plan.trip_id
+
+    if command_type == SyncCommandType.BOOKING_CANCEL:
+        booking = await pre_uow.itinerary.get_booking_by_id(booking_id=entity_id)
+        if booking is None:
+            raise AppError(code=ErrorCode.NOT_FOUND, detail="Booking was not found.")
+        return booking.trip_id
+
+    if command_type == SyncCommandType.LODGING_DELETE:
+        lodging = await pre_uow.itinerary.get_lodging_by_id(lodging_id=entity_id)
+        if lodging is None:
+            raise AppError(code=ErrorCode.NOT_FOUND, detail="Lodging was not found.")
+        return lodging.trip_id
+
+    if command_type in {
+        SyncCommandType.CHECKLIST_ITEM_UPDATE,
+        SyncCommandType.CHECKLIST_ITEM_SET_STATUS,
+        SyncCommandType.CHECKLIST_ITEM_DELETE,
+    }:
+        cl_item = await pre_uow.execution.get_checklist_item_by_id(item_id=entity_id)
+        if cl_item is None:
+            raise AppError(code=ErrorCode.NOT_FOUND, detail="Checklist item was not found.")
+        return cl_item.trip_id
+
+    raise b2_val_err(
+        "body.command_type", "literal_error", f"Unsupported B2 command: {command_type}"
+    )
+
+
+async def execute_r1_2_b2_sync_command(
+    *,
+    domain_uow: SyncUnitOfWork,
+    command_type: SyncCommandType,
+    auth_principal: Principal,
+    account_id: UUID,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    base_version: int | None,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+    preview_token_signer: PreviewTokenSigner | None = None,
+    booking_ref_protector: BookingRefProtector | None = None,
+    execution_rule_set_version: str = EXECUTION_RULE_SET_VERSION,
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+) -> SyncIdempotentOutput:
+    """Execute any of the 17 authoritative R1.2-B2 Sync v3 commands inside one UoW."""
+    signer = (
+        preview_token_signer if preview_token_signer is not None else PreviewTokenSigner.generate()
+    )
+    ref_protector = (
+        booking_ref_protector
+        if booking_ref_protector is not None
+        else RedactingBookingRefProtector()
+    )
+
+    if command_type == SyncCommandType.SCHEDULE_ITEM_CREATE:
+        return await _handle_schedule_item_create(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            account_id=account_id,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+            tz_provider=tz_provider,
+        )
+    if command_type == SyncCommandType.SCHEDULE_ITEM_UPDATE:
+        return await _handle_schedule_item_update(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version or 0,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+            tz_provider=tz_provider,
+        )
+    if command_type == SyncCommandType.SCHEDULE_ITEM_DELETE:
+        return await _handle_schedule_item_delete(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version or 0,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+        )
+    if command_type == SyncCommandType.SCHEDULE_ITEM_SET_STATUS:
+        return await _handle_schedule_item_set_status(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version or 0,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+        )
+    if command_type == SyncCommandType.SCHEDULE_ITEM_PIN_TOGGLE:
+        return await _handle_schedule_item_pin_toggle(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version or 0,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+        )
+    if command_type in {
+        SyncCommandType.SCHEDULE_RIPPLE_SHIFT_APPLY,
+        SyncCommandType.SCHEDULE_DISRUPTION_APPLY,
+        SyncCommandType.SCHEDULE_TRANSPORT_SWITCH,
+    }:
+        return await _handle_execution_preview_apply(
+            domain_uow=domain_uow,
+            command_type=command_type,
+            auth_principal=auth_principal,
+            account_id=account_id,
+            plan_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version or 0,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+            preview_token_signer=signer,
+            execution_rule_set_version=execution_rule_set_version,
+            tz_provider=tz_provider,
+        )
+    if command_type == SyncCommandType.BOOKING_UPSERT:
+        return await _handle_booking_upsert(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            account_id=account_id,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+            booking_ref_protector=ref_protector,
+            tz_provider=tz_provider,
+        )
+    if command_type == SyncCommandType.BOOKING_CANCEL:
+        return await _handle_booking_cancel(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            account_id=account_id,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version or 0,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+        )
+    if command_type == SyncCommandType.NEEDS_REVIEW_RESOLVE:
+        return await _handle_needs_review_resolve(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            account_id=account_id,
+            plan_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version or 0,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+            tz_provider=tz_provider,
+        )
+    if command_type == SyncCommandType.LODGING_UPSERT:
+        return await _handle_lodging_upsert(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            account_id=account_id,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+        )
+    if command_type == SyncCommandType.LODGING_DELETE:
+        return await _handle_lodging_delete(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version or 0,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+        )
+    if command_type == SyncCommandType.CHECKLIST_ITEM_CREATE:
+        return await _handle_checklist_create(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            account_id=account_id,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+        )
+    if command_type == SyncCommandType.CHECKLIST_ITEM_UPDATE:
+        return await _handle_checklist_update(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            account_id=account_id,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version or 0,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+        )
+    if command_type == SyncCommandType.CHECKLIST_ITEM_SET_STATUS:
+        return await _handle_checklist_set_status(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            account_id=account_id,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version or 0,
+            canonical=canonical,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+        )
+    if command_type == SyncCommandType.CHECKLIST_ITEM_DELETE:
+        return await _handle_checklist_delete(
+            domain_uow=domain_uow,
+            auth_principal=auth_principal,
+            account_id=account_id,
+            entity_id=entity_id,
+            target_trip_id=target_trip_id,
+            base_version=base_version or 0,
+            operation_id=operation_id,
+            now=now,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            ctx=ctx,
+        )
+    raise b2_val_err(
+        "body.command_type", "literal_error", f"Unsupported B2 command: {command_type}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Schedule Item Handlers (5)
+# ---------------------------------------------------------------------------
+
+
+async def _handle_schedule_item_create(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    account_id: UUID,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+    tz_provider: TzProvider,
+) -> SyncIdempotentOutput:
+    expected_plan_id = UUID(canonical["plan_id"]) if canonical.get("plan_id") else None
+    trip, plan = await _lock_trip_and_plan(
+        domain_uow, trip_id=target_trip_id, expected_plan_id=expected_plan_id
+    )
+    _check_expected_plan_revision(
+        expected_versions=canonical.get("expected_versions", {}),
+        trip=trip,
+        plan=plan,
+    )
+
+    active_count = await domain_uow.itinerary.count_active_schedule_items_for_plan(plan_id=plan.id)
+    if active_count >= MAX_SCHEDULE_ITEMS_PER_TRIP:
+        raise b2_val_err(
+            "body.entity_id",
+            "value_error",
+            (
+                f"Trip schedule already has {active_count} active items "
+                f"(limit {MAX_SCHEDULE_ITEMS_PER_TRIP})."
+            ),
+            blocking_reasons=["SCHEDULE_ITEM_LIMIT_EXCEEDED"],
+        )
+
+    leg_tz = _validate_leg_day_and_day_trip(
+        plan=plan,
+        leg_key=canonical["leg_key"],
+        day_index=canonical["day_index"],
+        day_trip_key=canonical.get("day_trip_key"),
+    )
+    temporal = resolve_temporal_fields(
+        time_basis=canonical["time_basis"],
+        start_utc_raw=canonical.get("start_utc"),
+        end_utc_raw=canonical.get("end_utc"),
+        local_date_raw=canonical.get("local_date"),
+        local_time_raw=canonical.get("local_time"),
+        iana_timezone_raw=canonical.get("iana_timezone"),
+        ambiguous_policy_raw=canonical.get("ambiguous_policy"),
+        nonexistent_policy_raw=canonical.get("nonexistent_policy"),
+        duration_minutes_raw=canonical.get("duration_minutes"),
+        default_timezone=leg_tz,
+        tz_provider=tz_provider,
+    )
+    place_uuid, legacy_place_key = await _resolve_place_reference(
+        domain_uow, raw_place_ref=canonical.get("place_id"), field="body.payload.place_id"
+    )
+
+    existing_by_id = await domain_uow.itinerary.get_schedule_item_by_id(item_id=entity_id)
+    if existing_by_id is not None:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Schedule item identifier already exists.",
+            extensions={
+                "conflict_entity_type": "schedule_item",
+                "conflict_entity_id": str(existing_by_id.id),
+                "server_version": existing_by_id.version,
+                "server_snapshot": existing_by_id.to_sync_dto(),
+            },
+        )
+    existing_by_key = await domain_uow.itinerary.get_active_schedule_item_by_key(
+        plan_id=plan.id, item_key=canonical["item_key"]
+    )
+    if existing_by_key is not None:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Active schedule item with this item_key already exists.",
+            extensions={
+                "conflict_entity_type": "schedule_item",
+                "conflict_entity_id": str(existing_by_key.id),
+                "server_version": existing_by_key.version,
+                "server_snapshot": existing_by_key.to_sync_dto(),
+            },
+        )
+
+    new_item = StoredScheduleItem(
+        id=entity_id,
+        plan_id=plan.id,
+        trip_id=trip.id,
+        scope_id=trip.scope_id,
+        owner_account_id=account_id,
+        item_key=canonical["item_key"],
+        sort_order=active_count,
+        leg_key=canonical["leg_key"],
+        day_trip_key=canonical.get("day_trip_key"),
+        title=canonical["title"],
+        kind=cast(ScheduleItemKind, canonical["kind"]),
+        fixity=cast(ScheduleFixity, canonical["fixity"]),
+        plan_status="SCHEDULED",
+        execution_status="PLANNED",
+        day_index=canonical["day_index"],
+        start_minute=temporal.start_minute,
+        end_minute=temporal.end_minute,
+        time_basis=temporal.time_basis,
+        start_utc=temporal.start_utc,
+        end_utc=temporal.end_utc,
+        local_date=temporal.local_date,
+        local_time=temporal.local_time,
+        iana_timezone=temporal.iana_timezone,
+        offset_seconds=temporal.offset_seconds,
+        fold=temporal.fold,
+        ambiguous_policy=temporal.ambiguous_policy,
+        nonexistent_policy=temporal.nonexistent_policy,
+        tzdb_version=temporal.tzdb_version,
+        duration_minutes=temporal.duration_minutes,
+        booking_id=None,
+        booking_key=None,
+        place_id=place_uuid,
+        legacy_place_key=legacy_place_key,
+        child_place_ids=tuple(canonical.get("child_place_ids", ())),
+        participants=("owner",),
+        meals_included=tuple(canonical.get("meals_included", ())),
+        is_meal=canonical["is_meal"],
+        is_must_go=canonical["is_must_go"],
+        indoor_suitable=canonical.get("indoor_suitable"),
+        dismissed_warnings=(),
+        segment_transport=canonical.get("segment_transport"),
+        notes=canonical["notes"],
+        version=1,
+        deleted_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    try:
+        persisted = await domain_uow.itinerary.create_schedule_item(new_item)
+    except DuplicateScheduleItemIdentifierError as exc:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Schedule item identifier or item_key already exists.",
+        ) from exc
+
+    new_rev = plan.plan_revision + 1
+    refreshed_plan = await domain_uow.itinerary.refresh_plan_projections_and_bump_revision(
+        plan_id=plan.id,
+        new_plan_revision=new_rev,
+        new_plan_revision_id=_plan_revision_id(plan.id, new_rev),
+        updated_at=now,
+    )
+
+    affected: list[AffectedEntityAck] = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="schedule_item",
+            entity_id=persisted.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted.version,
+            operation_id=operation_id,
+            payload_dto=persisted.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        ),
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="trip_plan",
+            entity_id=refreshed_plan.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=refreshed_plan.plan_revision,
+            operation_id=operation_id,
+            payload_dto=refreshed_plan.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        ),
+    ]
+    await _update_wishlist_assignment_if_present(
+        domain_uow,
+        trip=trip,
+        place_id=persisted.place_id,
+        leg_key=persisted.leg_key,
+        status="SCHEDULED",
+        force_backup_priority=False,
+        operation_id=operation_id,
+        now=now,
+        affected=affected,
+    )
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.schedule.item.create",
+        target_type="schedule_item",
+        target_id=str(persisted.id),
+        before_version=None,
+        after_version=persisted.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={
+            "entity_type": "schedule_item",
+            "plan_revision": refreshed_plan.plan_revision,
+            "affected_count": len(affected),
+        },
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="schedule_item",
+        primary_entity_id=persisted.id,
+        trip=trip,
+        primary_version=persisted.version,
+        primary_deleted_at=None,
+        affected=affected,
+        now=now,
+        status_code=201,
+        ctx=ctx,
+    )
+
+
+async def _handle_schedule_item_update(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    base_version: int,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+    tz_provider: TzProvider,
+) -> SyncIdempotentOutput:
+    trip, plan = await _lock_trip_and_plan(domain_uow, trip_id=target_trip_id)
+    _check_expected_plan_revision(
+        expected_versions=canonical.get("expected_versions", {}),
+        trip=trip,
+        plan=plan,
+    )
+    existing = await domain_uow.itinerary.get_schedule_item_for_update(item_id=entity_id)
+    if existing is None or existing.trip_id != trip.id or existing.plan_id != plan.id:
+        raise AppError(code=ErrorCode.NOT_FOUND, detail="Schedule item was not found.")
+    if existing.deleted_at is not None or existing.version != base_version:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Schedule item version conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "schedule_item",
+                "conflict_entity_id": str(existing.id),
+                "server_version": existing.version,
+                "server_snapshot": existing.to_sync_dto(),
+                "server_bundle": _build_b2_server_bundle(trip=trip, plan=plan),
+            },
+        )
+
+    patch: Mapping[str, Any] = canonical["patch"]
+    if existing.fixity == "HARD_BOOKING":
+        protected_touched = sorted(k for k in patch if k in _HARD_BOOKING_PROTECTED_PATCH_FIELDS)
+        if protected_touched:
+            raise b2_val_err(
+                f"body.payload.{protected_touched[0]}",
+                "value_error",
+                "HardBooking timing, scope, or kind cannot be altered via schedule.item.update.",
+                blocking_reasons=["HARD_BOOKING_PROTECTED"],
+            )
+
+    new_leg_key = patch.get("leg_key", existing.leg_key)
+    new_day_index = patch.get("day_index", existing.day_index)
+    new_day_trip_key = patch.get("day_trip_key", existing.day_trip_key)
+    leg_tz = existing.iana_timezone or (plan.legs[0].timezone if plan.legs else "UTC")
+    if new_leg_key is not None and new_day_index is not None:
+        leg_tz = _validate_leg_day_and_day_trip(
+            plan=plan,
+            leg_key=new_leg_key,
+            day_index=new_day_index,
+            day_trip_key=new_day_trip_key,
+        )
+
+    temporal_keys = frozenset(
+        {
+            "time_basis",
+            "start_utc",
+            "end_utc",
+            "local_date",
+            "local_time",
+            "iana_timezone",
+            "ambiguous_policy",
+            "nonexistent_policy",
+            "duration_minutes",
+        }
+    )
+    if any(k in patch for k in temporal_keys):
+        tb = patch.get("time_basis", existing.time_basis)
+        s_utc_raw = (
+            patch["start_utc"]
+            if "start_utc" in patch
+            else (
+                format_utc_iso(existing.start_utc)
+                if existing.start_utc is not None and tb == "FIXED_INSTANT"
+                else None
+            )
+        )
+        e_utc_raw = (
+            patch["end_utc"]
+            if "end_utc" in patch
+            else (
+                format_utc_iso(existing.end_utc)
+                if existing.end_utc is not None and tb == "FIXED_INSTANT"
+                else None
+            )
+        )
+        ld_raw = (
+            patch["local_date"]
+            if "local_date" in patch
+            else (
+                existing.local_date.isoformat()
+                if existing.local_date is not None and tb == "FIXED_LOCAL"
+                else None
+            )
+        )
+        lt_raw = (
+            patch["local_time"]
+            if "local_time" in patch
+            else (
+                existing.local_time.strftime("%H:%M:%S")
+                if existing.local_time is not None and tb != "FIXED_INSTANT"
+                else None
+            )
+        )
+        tz_raw = patch.get("iana_timezone", existing.iana_timezone)
+        amb_raw = patch.get("ambiguous_policy", existing.ambiguous_policy)
+        nonex_raw = patch.get("nonexistent_policy", existing.nonexistent_policy)
+        dur_raw = patch.get("duration_minutes", existing.duration_minutes)
+        resolved_t = resolve_temporal_fields(
+            time_basis=tb,
+            start_utc_raw=s_utc_raw,
+            end_utc_raw=e_utc_raw,
+            local_date_raw=ld_raw,
+            local_time_raw=lt_raw,
+            iana_timezone_raw=tz_raw,
+            ambiguous_policy_raw=amb_raw,
+            nonexistent_policy_raw=nonex_raw,
+            duration_minutes_raw=dur_raw,
+            default_timezone=leg_tz,
+            tz_provider=tz_provider,
+        )
+        t_updates: dict[str, Any] = {
+            "time_basis": resolved_t.time_basis,
+            "start_utc": resolved_t.start_utc,
+            "end_utc": resolved_t.end_utc,
+            "local_date": resolved_t.local_date,
+            "local_time": resolved_t.local_time,
+            "iana_timezone": resolved_t.iana_timezone,
+            "offset_seconds": resolved_t.offset_seconds,
+            "fold": resolved_t.fold,
+            "ambiguous_policy": resolved_t.ambiguous_policy,
+            "nonexistent_policy": resolved_t.nonexistent_policy,
+            "tzdb_version": resolved_t.tzdb_version,
+            "duration_minutes": resolved_t.duration_minutes,
+            "start_minute": resolved_t.start_minute,
+            "end_minute": resolved_t.end_minute,
+        }
+    else:
+        t_updates = {}
+
+    new_place_id = existing.place_id
+    new_legacy_place = existing.legacy_place_key
+    if "place_id" in patch:
+        new_place_id, new_legacy_place = await _resolve_place_reference(
+            domain_uow, raw_place_ref=patch["place_id"], field="body.payload.place_id"
+        )
+
+    updated = replace(
+        existing,
+        title=patch.get("title", existing.title),
+        kind=cast(ScheduleItemKind, patch.get("kind", existing.kind)),
+        leg_key=new_leg_key,
+        day_trip_key=new_day_trip_key,
+        day_index=new_day_index,
+        place_id=new_place_id,
+        legacy_place_key=new_legacy_place,
+        child_place_ids=(
+            tuple(patch["child_place_ids"])
+            if "child_place_ids" in patch
+            else existing.child_place_ids
+        ),
+        meals_included=(
+            tuple(patch["meals_included"]) if "meals_included" in patch else existing.meals_included
+        ),
+        is_meal=patch.get("is_meal", existing.is_meal),
+        is_must_go=patch.get("is_must_go", existing.is_must_go),
+        indoor_suitable=patch.get("indoor_suitable", existing.indoor_suitable),
+        notes=patch.get("notes", existing.notes),
+        segment_transport=patch.get("segment_transport", existing.segment_transport),
+        dismissed_warnings=(
+            tuple(patch["dismissed_warnings"])
+            if "dismissed_warnings" in patch
+            else existing.dismissed_warnings
+        ),
+        version=existing.version + 1,
+        updated_at=now,
+        **t_updates,
+    )
+    persisted = await domain_uow.itinerary.update_schedule_item(updated)
+
+    is_execution_only = set(patch.keys()).issubset(_EXECUTION_ONLY_PATCH_FIELDS)
+    affected: list[AffectedEntityAck] = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="schedule_item",
+            entity_id=persisted.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted.version,
+            operation_id=operation_id,
+            payload_dto=persisted.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    ]
+    effective_plan_rev = plan.plan_revision
+    if not is_execution_only:
+        new_rev = plan.plan_revision + 1
+        refreshed_plan = await domain_uow.itinerary.refresh_plan_projections_and_bump_revision(
+            plan_id=plan.id,
+            new_plan_revision=new_rev,
+            new_plan_revision_id=_plan_revision_id(plan.id, new_rev),
+            updated_at=now,
+        )
+        effective_plan_rev = refreshed_plan.plan_revision
+        affected.append(
+            await _emit_change(
+                domain_uow,
+                scope_id=trip.scope_id,
+                entity_type="trip_plan",
+                entity_id=refreshed_plan.id,
+                change_type=SyncChangeType.UPSERT,
+                entity_version=refreshed_plan.plan_revision,
+                operation_id=operation_id,
+                payload_dto=refreshed_plan.to_sync_dto(),
+                deleted_at=None,
+                now=now,
+            )
+        )
+
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.schedule.item.update",
+        target_type="schedule_item",
+        target_id=str(persisted.id),
+        before_version=existing.version,
+        after_version=persisted.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={
+            "entity_type": "schedule_item",
+            "plan_revision": effective_plan_rev,
+            "affected_count": len(affected),
+        },
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="schedule_item",
+        primary_entity_id=persisted.id,
+        trip=trip,
+        primary_version=persisted.version,
+        primary_deleted_at=None,
+        affected=affected,
+        now=now,
+        status_code=200,
+        ctx=ctx,
+    )
+
+
+async def _handle_schedule_item_delete(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    base_version: int,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+) -> SyncIdempotentOutput:
+    trip, plan = await _lock_trip_and_plan(domain_uow, trip_id=target_trip_id)
+    _check_expected_plan_revision(
+        expected_versions=canonical.get("expected_versions", {}),
+        trip=trip,
+        plan=plan,
+    )
+    existing = await domain_uow.itinerary.get_schedule_item_for_update(item_id=entity_id)
+    if existing is None or existing.trip_id != trip.id or existing.plan_id != plan.id:
+        raise AppError(code=ErrorCode.NOT_FOUND, detail="Schedule item was not found.")
+    if existing.deleted_at is not None or existing.version != base_version:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Schedule item version conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "schedule_item",
+                "conflict_entity_id": str(existing.id),
+                "server_version": existing.version,
+                "server_snapshot": existing.to_sync_dto(),
+                "server_bundle": _build_b2_server_bundle(trip=trip, plan=plan),
+            },
+        )
+    if existing.fixity == "HARD_BOOKING" or existing.booking_id is not None:
+        raise b2_val_err(
+            "body.entity_id",
+            "value_error",
+            "HardBooking schedule item cannot be deleted directly; use booking.cancel.",
+            blocking_reasons=["HARD_BOOKING_PROTECTED"],
+        )
+
+    deleted_item = replace(
+        existing,
+        deleted_at=now,
+        version=existing.version + 1,
+        updated_at=now,
+    )
+    persisted = await domain_uow.itinerary.update_schedule_item(deleted_item)
+    new_rev = plan.plan_revision + 1
+    refreshed_plan = await domain_uow.itinerary.refresh_plan_projections_and_bump_revision(
+        plan_id=plan.id,
+        new_plan_revision=new_rev,
+        new_plan_revision_id=_plan_revision_id(plan.id, new_rev),
+        updated_at=now,
+    )
+
+    affected: list[AffectedEntityAck] = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="schedule_item",
+            entity_id=persisted.id,
+            change_type=SyncChangeType.TOMBSTONE,
+            entity_version=persisted.version,
+            operation_id=operation_id,
+            payload_dto=persisted.to_tombstone_dto(),
+            deleted_at=persisted.deleted_at,
+            now=now,
+        ),
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="trip_plan",
+            entity_id=refreshed_plan.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=refreshed_plan.plan_revision,
+            operation_id=operation_id,
+            payload_dto=refreshed_plan.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        ),
+    ]
+    if canonical.get("return_to_backup", True):
+        await _update_wishlist_assignment_if_present(
+            domain_uow,
+            trip=trip,
+            place_id=existing.place_id,
+            leg_key=existing.leg_key,
+            status="UNSCHEDULED",
+            force_backup_priority=True,
+            operation_id=operation_id,
+            now=now,
+            affected=affected,
+        )
+
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.schedule.item.delete",
+        target_type="schedule_item",
+        target_id=str(persisted.id),
+        before_version=existing.version,
+        after_version=persisted.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={
+            "entity_type": "schedule_item",
+            "plan_revision": refreshed_plan.plan_revision,
+            "affected_count": len(affected),
+        },
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="schedule_item",
+        primary_entity_id=persisted.id,
+        trip=trip,
+        primary_version=persisted.version,
+        primary_deleted_at=persisted.deleted_at,
+        affected=affected,
+        now=now,
+        status_code=200,
+        ctx=ctx,
+    )
+
+
+async def _handle_schedule_item_set_status(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    base_version: int,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+) -> SyncIdempotentOutput:
+    """Pure execution-only status update: bumps item.version without bumping plan_revision."""
+    trip, plan = await _lock_trip_and_plan(domain_uow, trip_id=target_trip_id)
+    existing = await domain_uow.itinerary.get_schedule_item_for_update(item_id=entity_id)
+    if existing is None or existing.trip_id != trip.id or existing.plan_id != plan.id:
+        raise AppError(code=ErrorCode.NOT_FOUND, detail="Schedule item was not found.")
+    active_leg_keys = {lg.leg_key for lg in plan.legs}
+    if (
+        existing.deleted_at is not None
+        or existing.version != base_version
+        or (existing.leg_key is not None and existing.leg_key not in active_leg_keys)
+    ):
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Schedule item is stale, tombstoned, or its leg was removed; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "schedule_item",
+                "conflict_entity_id": str(existing.id),
+                "server_version": existing.version,
+                "server_snapshot": existing.to_sync_dto(),
+                "server_bundle": _build_b2_server_bundle(trip=trip, plan=plan),
+            },
+        )
+
+    new_status = cast(ScheduleExecutionStatus, canonical["execution_status"])
+    updated = replace(
+        existing,
+        execution_status=new_status,
+        version=existing.version + 1,
+        updated_at=now,
+    )
+    persisted = await domain_uow.itinerary.update_schedule_item(updated)
+
+    affected: list[AffectedEntityAck] = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="schedule_item",
+            entity_id=persisted.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted.version,
+            operation_id=operation_id,
+            payload_dto=persisted.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    ]
+    if new_status == "SKIPPED" and canonical.get("return_to_backup", False):
+        await _update_wishlist_assignment_if_present(
+            domain_uow,
+            trip=trip,
+            place_id=existing.place_id,
+            leg_key=existing.leg_key,
+            status="UNSCHEDULED",
+            force_backup_priority=True,
+            operation_id=operation_id,
+            now=now,
+            affected=affected,
+        )
+
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.schedule.item.set_status",
+        target_type="schedule_item",
+        target_id=str(persisted.id),
+        before_version=existing.version,
+        after_version=persisted.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={
+            "entity_type": "schedule_item",
+            "plan_revision": plan.plan_revision,
+            "affected_count": len(affected),
+        },
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="schedule_item",
+        primary_entity_id=persisted.id,
+        trip=trip,
+        primary_version=persisted.version,
+        primary_deleted_at=None,
+        affected=affected,
+        now=now,
+        status_code=200,
+        ctx=ctx,
+    )
+
+
+async def _handle_schedule_item_pin_toggle(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    base_version: int,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+) -> SyncIdempotentOutput:
+    trip, plan = await _lock_trip_and_plan(domain_uow, trip_id=target_trip_id)
+    _check_expected_plan_revision(
+        expected_versions=canonical.get("expected_versions", {}),
+        trip=trip,
+        plan=plan,
+    )
+    existing = await domain_uow.itinerary.get_schedule_item_for_update(item_id=entity_id)
+    if existing is None or existing.trip_id != trip.id or existing.plan_id != plan.id:
+        raise AppError(code=ErrorCode.NOT_FOUND, detail="Schedule item was not found.")
+    if existing.deleted_at is not None or existing.version != base_version:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Schedule item version conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "schedule_item",
+                "conflict_entity_id": str(existing.id),
+                "server_version": existing.version,
+                "server_snapshot": existing.to_sync_dto(),
+                "server_bundle": _build_b2_server_bundle(trip=trip, plan=plan),
+            },
+        )
+    if existing.fixity == "HARD_BOOKING":
+        raise b2_val_err(
+            "body.entity_id",
+            "value_error",
+            "HardBooking fixity cannot be toggled via schedule.item.pin_toggle.",
+            blocking_reasons=["HARD_BOOKING_PROTECTED"],
+        )
+
+    new_fixity: ScheduleFixity = "PINNED" if canonical["pinned"] else "FLEXIBLE"
+    updated = replace(
+        existing,
+        fixity=new_fixity,
+        version=existing.version + 1,
+        updated_at=now,
+    )
+    persisted = await domain_uow.itinerary.update_schedule_item(updated)
+    new_rev = plan.plan_revision + 1
+    refreshed_plan = await domain_uow.itinerary.refresh_plan_projections_and_bump_revision(
+        plan_id=plan.id,
+        new_plan_revision=new_rev,
+        new_plan_revision_id=_plan_revision_id(plan.id, new_rev),
+        updated_at=now,
+    )
+
+    affected: list[AffectedEntityAck] = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="schedule_item",
+            entity_id=persisted.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted.version,
+            operation_id=operation_id,
+            payload_dto=persisted.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        ),
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="trip_plan",
+            entity_id=refreshed_plan.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=refreshed_plan.plan_revision,
+            operation_id=operation_id,
+            payload_dto=refreshed_plan.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        ),
+    ]
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.schedule.item.pin_toggle",
+        target_type="schedule_item",
+        target_id=str(persisted.id),
+        before_version=existing.version,
+        after_version=persisted.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={
+            "entity_type": "schedule_item",
+            "plan_revision": refreshed_plan.plan_revision,
+            "affected_count": len(affected),
+        },
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="schedule_item",
+        primary_entity_id=persisted.id,
+        trip=trip,
+        primary_version=persisted.version,
+        primary_deleted_at=None,
+        affected=affected,
+        now=now,
+        status_code=200,
+        ctx=ctx,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Preview-Backed Execution Apply Handlers (3)
+# ---------------------------------------------------------------------------
+
+
+async def _handle_execution_preview_apply(
+    *,
+    domain_uow: SyncUnitOfWork,
+    command_type: SyncCommandType,
+    auth_principal: Principal,
+    account_id: UUID,
+    plan_id: UUID,
+    target_trip_id: UUID,
+    base_version: int,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+    preview_token_signer: PreviewTokenSigner,
+    execution_rule_set_version: str,
+    tz_provider: TzProvider,
+) -> SyncIdempotentOutput:
+    trip, plan = await _lock_trip_and_plan(
+        domain_uow, trip_id=target_trip_id, expected_plan_id=plan_id
+    )
+    budget = await domain_uow.finance.get_budget_state_by_trip_id_for_update(trip_id=trip.id)
+    bookings = await domain_uow.itinerary.list_bookings_for_plan(plan_id=plan.id)
+    items = await domain_uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
+    places = await domain_uow.places.list_visible_places()
+    wishlist = await domain_uow.places.list_wishlist_items_for_trip(trip_id=trip.id)
+
+    _, manual_travel = parse_manual_travel_estimates(canonical.get("manual_travel_estimates"))
+    _, manual_avail = parse_manual_place_availabilities(
+        canonical.get("manual_place_availabilities")
+    )
+    _, manual_overrides = parse_manual_opening_overrides(canonical.get("manual_opening_overrides"))
+
+    preferred_leg_id: str | None = None
+    if command_type == SyncCommandType.SCHEDULE_RIPPLE_SHIFT_APPLY:
+        _, ripple_req = parse_ripple_shift_request(canonical["request"])
+        preview_kind: PreviewTokenKind = "ripple_shift"
+        disruption_req = None
+        transport_req = None
+    elif command_type == SyncCommandType.SCHEDULE_DISRUPTION_APPLY:
+        _, disruption_req = parse_disruption_recovery_request(canonical["request"])
+        preferred_leg_id = disruption_req.scope_leg_id
+        preview_kind = "disruption_recovery"
+        ripple_req = None
+        transport_req = None
+    else:
+        _, transport_req = parse_transport_switch_request(canonical["request"])
+        preview_kind = "transport_switch"
+        ripple_req = None
+        disruption_req = None
+
+    try:
+        exec_ctx = build_authoritative_execution_context(
+            trip=trip,
+            plan=plan,
+            bookings=bookings,
+            schedule_items=items,
+            places=places,
+            wishlist_items=wishlist,
+            manual_travel_estimates=manual_travel,
+            manual_place_availabilities=manual_avail,
+            manual_opening_overrides=manual_overrides,
+            preferred_scope_leg_id=preferred_leg_id,
+            tz_provider=tz_provider,
+        )
+        fresh_preview: RippleShiftPreview | DisruptionRecoveryPreview | TransportSwitchPreview
+        if ripple_req is not None:
+            fresh_preview = preview_ripple_shift(exec_ctx, ripple_req, tz_provider=tz_provider)
+        elif disruption_req is not None:
+            fresh_preview = preview_disruption_recovery(
+                exec_ctx, disruption_req, tz_provider=tz_provider
+            )
+        elif transport_req is not None:
+            fresh_preview = preview_transport_switch(
+                exec_ctx, transport_req, tz_provider=tz_provider
+            )
+        else:
+            raise RuntimeError(f"Unexpected execution apply command type: {command_type}")
+    except ExecutionDomainError as exc:
+        raise map_execution_domain_error(exc, field="body.payload.request") from exc
+
+    expires_at = now + timedelta(seconds=DEFAULT_PREVIEW_TTL_SECONDS)
+    fresh_token = preview_token_signer.sign(
+        PreviewTokenClaims(
+            kind=preview_kind,
+            account_id=str(account_id),
+            trip_id=str(trip.id),
+            entity_id=str(plan.id),
+            base_revision=plan.plan_revision,
+            rule_set_version=execution_rule_set_version,
+            preview_input_hash=fresh_preview.preview_input_hash,
+            expires_at_utc=expires_at,
+        )
+    )
+    fresh_serialized = fresh_preview.to_canonical_dict()
+    fresh_serialized["rule_set_version"] = execution_rule_set_version
+    fresh_serialized["preview_token"] = fresh_token
+    fresh_serialized["expires_at_utc"] = format_utc_iso(expires_at)
+
+    # Check staleness/mismatch BEFORE applying any write.
+    repreview_reasons: list[str] = []
+    if canonical["rule_set_version"] != execution_rule_set_version:
+        repreview_reasons.append("RULE_SET_VERSION_MISMATCH")
+    if base_version != plan.plan_revision:
+        repreview_reasons.append("STALE_PREVIEW_REVISION")
+    exp_versions: Mapping[str, int] = canonical.get("expected_versions", {})
+    if "trip_version" in exp_versions and exp_versions["trip_version"] != trip.version:
+        repreview_reasons.append("STALE_TRIP_VERSION")
+    if (
+        "budget_version" in exp_versions
+        and budget is not None
+        and exp_versions["budget_version"] != budget.version
+    ):
+        repreview_reasons.append("STALE_BUDGET_VERSION")
+    token_err = _verify_preview_token_if_present(
+        preview_token_signer,
+        raw_token=canonical.get("preview_token"),
+        expected_kind=preview_kind,
+        account_id=str(account_id),
+        trip_id=trip.id,
+        plan_id=plan.id,
+        current_plan_revision=plan.plan_revision,
+        expected_rule_set_version=execution_rule_set_version,
+        expected_hash=fresh_preview.preview_input_hash,
+        now=now,
+    )
+    if token_err is not None:
+        repreview_reasons.append(token_err)
+    if canonical["preview_input_hash"] != fresh_preview.preview_input_hash:
+        repreview_reasons.append("PREVIEW_HASH_MISMATCH")
+
+    if repreview_reasons:
+        raise AppError(
+            code=ErrorCode.REPREVIEW_REQUIRED,
+            detail=(
+                "Execution preview is stale or mismatched against current server state; "
+                "re-preview required."
+            ),
+            extensions={
+                "conflict_entity_type": "trip_plan",
+                "conflict_entity_id": str(plan.id),
+                "current_plan_revision": plan.plan_revision,
+                "rule_set_version": execution_rule_set_version,
+                "blocking_reasons": sorted(set(repreview_reasons)),
+                "impact_preview": fresh_serialized,
+                "server_bundle": _build_b2_server_bundle(
+                    trip=trip,
+                    plan=plan,
+                    budget=budget,
+                    bookings=bookings,
+                    schedule_items=items,
+                ),
+            },
+        )
+
+    # Execute pure B1 Phase-2 apply (fail-closed on unresolved DST / missing decisions / detach).
+    try:
+        if ripple_req is not None and isinstance(fresh_preview, RippleShiftPreview):
+            apply_res = apply_ripple_shift(
+                exec_ctx, ripple_req, fresh_preview, tz_provider=tz_provider
+            )
+        elif disruption_req is not None and isinstance(fresh_preview, DisruptionRecoveryPreview):
+            apply_res = apply_disruption_recovery(
+                exec_ctx, disruption_req, fresh_preview, tz_provider=tz_provider
+            )
+        elif transport_req is not None and isinstance(fresh_preview, TransportSwitchPreview):
+            apply_res = apply_transport_switch(
+                exec_ctx, transport_req, fresh_preview, tz_provider=tz_provider
+            )
+        else:
+            raise RuntimeError(f"Mismatched execution apply preview for {command_type}")
+    except ExecutionDomainError as exc:
+        raise map_execution_domain_error(exc, field="body.payload.request") from exc
+
+    # Build segment_transport override map for SEGMENT_TRANSPORT_UPDATE effects.
+    seg_overrides: dict[str, dict[str, Any]] = {}
+    if transport_req is not None and isinstance(fresh_preview, TransportSwitchPreview):
+        seg_overrides[transport_req.to_item_id] = {
+            "from_item_id": transport_req.from_item_id,
+            "mode": transport_req.new_mode,
+            "planned_mode": transport_req.planned_mode,
+            "duration_minutes": fresh_preview.new_duration_minutes,
+            "cost_minor": fresh_preview.new_cost_trip_minor_str,
+            "cost_currency": (
+                trip.base_currency if fresh_preview.new_cost_trip_minor_str is not None else None
+            ),
+            "source": "MANUAL_OVERRIDE",
+        }
+
+    places_by_str: dict[str, StoredPlace] = {str(p.id): p for p in places if p.deleted_at is None}
+    _, changed_items = apply_b1_context_to_stored_items(
+        existing_items=items,
+        updated_context=apply_res.updated_context,
+        now=now,
+        places_by_str=places_by_str,
+        segment_transport_overrides=seg_overrides or None,
+        tz_provider=tz_provider,
+    )
+
+    changed_items_by_key: dict[str, StoredScheduleItem] = {it.item_key: it for it in changed_items}
+    existing_items_by_key: dict[str, StoredScheduleItem] = {it.item_key: it for it in items}
+    bookings_by_key: dict[str, StoredBooking] = {bk.booking_key: bk for bk in bookings}
+
+    # Process ProposedDomainEffects transactionally.
+    updated_needs_review: list[StoredNeedsReviewEntry] = list(plan.needs_review)
+    existing_nr_keys = {nr.entry_key for nr in updated_needs_review}
+    changed_bookings: dict[UUID, StoredBooking] = {}
+    wishlist_effects: list[tuple[UUID | None, str | None, LegAssignmentStatus, bool]] = []
+
+    for eff in apply_res.proposed_effects:
+        eff_details = dict(eff.details)
+        if eff.effect_type == "BACKUP_RETURN":
+            place_str = str(eff_details.get("place_id") or eff.target_id)
+            leg_k = str(eff_details["leg_id"]) if eff_details.get("leg_id") else None
+            if place_str in places_by_str:
+                wishlist_effects.append((places_by_str[place_str].id, leg_k, "UNSCHEDULED", True))
+        elif eff.effect_type == "BACKUP_SWAP":
+            repl_str = str(eff_details.get("replacement_place_id") or "")
+            target_item = changed_items_by_key.get(eff.target_id) or existing_items_by_key.get(
+                eff.target_id
+            )
+            leg_k = target_item.leg_key if target_item is not None else None
+            if repl_str in places_by_str:
+                wishlist_effects.append((places_by_str[repl_str].id, leg_k, "SCHEDULED", False))
+        elif eff.effect_type == "BOOKING_DETACH_INTENT":
+            # Never auto-cancel external vendor; detach to NEEDS_REVIEW locally with audit.
+            bk_key = str(eff_details.get("booking_id") or eff.target_id)
+            target_bk = bookings_by_key.get(bk_key)
+            if target_bk is not None and target_bk.status == "ACTIVE":
+                detached_bk = replace(
+                    target_bk,
+                    status="NEEDS_REVIEW",
+                    version=target_bk.version + 1,
+                    updated_at=now,
+                )
+                changed_bookings[detached_bk.id] = detached_bk
+                nr_key = f"detach:{target_bk.booking_key}:{plan.plan_revision + 1}"
+                if nr_key not in existing_nr_keys:
+                    existing_nr_keys.add(nr_key)
+                    updated_needs_review.append(
+                        StoredNeedsReviewEntry(
+                            id=uuid4(),
+                            plan_id=plan.id,
+                            entry_key=nr_key,
+                            source_kind="HARD_BOOKING",
+                            source_id=target_bk.booking_key,
+                            reason=eff.reason_code,
+                            original_target_id=target_bk.target_id,
+                            resolution_status="OPEN",
+                            resolved_at=None,
+                        )
+                    )
+                for it in items:
+                    if it.booking_id == target_bk.id or it.booking_key == target_bk.booking_key:
+                        curr = changed_items_by_key.get(it.item_key, it)
+                        if curr.plan_status != "NEEDS_REVIEW":
+                            changed_items_by_key[it.item_key] = replace(
+                                curr,
+                                plan_status="NEEDS_REVIEW",
+                                version=(
+                                    curr.version
+                                    if it.item_key in changed_items_by_key
+                                    else curr.version + 1
+                                ),
+                                updated_at=now,
+                            )
+        elif eff.effect_type == "NEEDS_REVIEW_FLAG":
+            item_k = str(eff_details.get("item_id") or eff.target_id)
+            base_it = changed_items_by_key.get(item_k) or existing_items_by_key.get(item_k)
+            if base_it is not None and base_it.plan_status != "NEEDS_REVIEW":
+                changed_items_by_key[item_k] = replace(
+                    base_it,
+                    plan_status="NEEDS_REVIEW",
+                    version=(
+                        base_it.version if item_k in changed_items_by_key else base_it.version + 1
+                    ),
+                    updated_at=now,
+                )
+            nr_key = f"item_review:{item_k}:{plan.plan_revision + 1}"
+            if nr_key not in existing_nr_keys:
+                existing_nr_keys.add(nr_key)
+                updated_needs_review.append(
+                    StoredNeedsReviewEntry(
+                        id=uuid4(),
+                        plan_id=plan.id,
+                        entry_key=nr_key,
+                        source_kind="SCHEDULE_ITEM",
+                        source_id=item_k,
+                        reason=eff.reason_code,
+                        original_target_id=((base_it.leg_key or "") if base_it is not None else ""),
+                        resolution_status="OPEN",
+                        resolved_at=None,
+                    )
+                )
+
+    affected: list[AffectedEntityAck] = []
+
+    for bk_to_save in sorted(changed_bookings.values(), key=lambda b: str(b.id)):
+        persisted_bk = await domain_uow.itinerary.update_booking(bk_to_save)
+        affected.append(
+            await _emit_change(
+                domain_uow,
+                scope_id=trip.scope_id,
+                entity_type="booking",
+                entity_id=persisted_bk.id,
+                change_type=SyncChangeType.UPSERT,
+                entity_version=persisted_bk.version,
+                operation_id=operation_id,
+                payload_dto=persisted_bk.to_sync_dto(),
+                deleted_at=None,
+                now=now,
+            )
+        )
+
+    for item_to_save in sorted(changed_items_by_key.values(), key=lambda x: str(x.id)):
+        persisted_it = await domain_uow.itinerary.update_schedule_item(item_to_save)
+        affected.append(
+            await _emit_change(
+                domain_uow,
+                scope_id=trip.scope_id,
+                entity_type="schedule_item",
+                entity_id=persisted_it.id,
+                change_type=SyncChangeType.UPSERT,
+                entity_version=persisted_it.version,
+                operation_id=operation_id,
+                payload_dto=persisted_it.to_sync_dto(),
+                deleted_at=None,
+                now=now,
+            )
+        )
+
+    for wl_place_id, wl_leg_key, wl_status, force_backup in wishlist_effects:
+        await _update_wishlist_assignment_if_present(
+            domain_uow,
+            trip=trip,
+            place_id=wl_place_id,
+            leg_key=wl_leg_key,
+            status=wl_status,
+            force_backup_priority=force_backup,
+            operation_id=operation_id,
+            now=now,
+            affected=affected,
+        )
+
+    new_rev = plan.plan_revision + 1
+    refreshed_plan = await domain_uow.itinerary.refresh_plan_projections_and_bump_revision(
+        plan_id=plan.id,
+        new_plan_revision=new_rev,
+        new_plan_revision_id=_plan_revision_id(plan.id, new_rev),
+        updated_at=now,
+        updated_needs_review=(
+            updated_needs_review if len(updated_needs_review) != len(plan.needs_review) else None
+        ),
+    )
+    plan_ack = await _emit_change(
+        domain_uow,
+        scope_id=trip.scope_id,
+        entity_type="trip_plan",
+        entity_id=refreshed_plan.id,
+        change_type=SyncChangeType.UPSERT,
+        entity_version=refreshed_plan.plan_revision,
+        operation_id=operation_id,
+        payload_dto=refreshed_plan.to_sync_dto(),
+        deleted_at=None,
+        now=now,
+    )
+    affected.insert(0, plan_ack)
+
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action=f"sync.command.{command_type.value}",
+        target_type="trip_plan",
+        target_id=str(refreshed_plan.id),
+        before_version=plan.plan_revision,
+        after_version=refreshed_plan.plan_revision,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={
+            "entity_type": "trip_plan",
+            "rule_set_version": execution_rule_set_version,
+            "tzdb_version": tz_provider.tzdb_version,
+            "affected_count": len(affected),
+        },
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="trip_plan",
+        primary_entity_id=refreshed_plan.id,
+        trip=trip,
+        primary_version=refreshed_plan.plan_revision,
+        primary_deleted_at=None,
+        affected=affected,
+        now=now,
+        status_code=200,
+        ctx=ctx,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Booking, Finance Anti-Double-Counting & Needs-Review Handlers (3)
+# ---------------------------------------------------------------------------
+
+
+async def _handle_booking_upsert(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    account_id: UUID,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    base_version: int | None,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+    booking_ref_protector: BookingRefProtector,
+    tz_provider: TzProvider,
+) -> SyncIdempotentOutput:
+    expected_plan_id = UUID(canonical["plan_id"]) if canonical.get("plan_id") else None
+    trip, plan = await _lock_trip_and_plan(
+        domain_uow, trip_id=target_trip_id, expected_plan_id=expected_plan_id
+    )
+    budget = await domain_uow.finance.get_budget_state_by_trip_id_for_update(trip_id=trip.id)
+    exp_versions: Mapping[str, int] = canonical.get("expected_versions", {})
+    _check_expected_plan_revision(
+        expected_versions=exp_versions, trip=trip, plan=plan, budget=budget
+    )
+    if (
+        "budget_version" in exp_versions
+        and budget is not None
+        and exp_versions["budget_version"] != budget.version
+    ):
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="TripBudgetState version conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "trip_budget",
+                "conflict_entity_id": str(budget.id),
+                "server_version": budget.version,
+                "server_bundle": _build_b2_server_bundle(trip=trip, plan=plan, budget=budget),
+            },
+        )
+
+    is_create = base_version is None or base_version == 0
+    existing = await domain_uow.itinerary.get_booking_for_update(booking_id=entity_id)
+    if is_create:
+        if existing is not None:
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Booking identifier already exists.",
+                extensions={
+                    "conflict_entity_type": "booking",
+                    "conflict_entity_id": str(existing.id),
+                    "server_version": existing.version,
+                    "server_snapshot": existing.to_sync_dto(),
+                },
+            )
+        existing_key = await domain_uow.itinerary.get_active_booking_by_key(
+            plan_id=plan.id, booking_key=canonical["booking_key"]
+        )
+        if existing_key is not None:
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Active booking with this booking_key already exists.",
+                extensions={
+                    "conflict_entity_type": "booking",
+                    "conflict_entity_id": str(existing_key.id),
+                    "server_version": existing_key.version,
+                    "server_snapshot": existing_key.to_sync_dto(),
+                },
+            )
+    else:
+        if existing is None or existing.trip_id != trip.id or existing.plan_id != plan.id:
+            raise AppError(code=ErrorCode.NOT_FOUND, detail="Booking was not found.")
+        if existing.deleted_at is not None or existing.version != base_version:
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Booking version conflict; refresh and retry.",
+                extensions={
+                    "conflict_entity_type": "booking",
+                    "conflict_entity_id": str(existing.id),
+                    "server_version": existing.version,
+                    "server_snapshot": existing.to_sync_dto(),
+                    "server_bundle": _build_b2_server_bundle(trip=trip, plan=plan, budget=budget),
+                },
+            )
+
+    target_kind = cast(BookingTargetKind, canonical["target_kind"])
+    leg_key, day_trip_key, default_tz = _validate_booking_target(
+        plan=plan,
+        target_kind=target_kind,
+        target_id=canonical["target_id"],
+        scheduled_day=canonical.get("scheduled_day"),
+    )
+    temporal = resolve_temporal_fields(
+        time_basis=canonical["time_basis"],
+        start_utc_raw=canonical.get("start_utc"),
+        end_utc_raw=canonical.get("end_utc"),
+        local_date_raw=canonical.get("local_date"),
+        local_time_raw=canonical.get("local_time"),
+        iana_timezone_raw=canonical.get("iana_timezone"),
+        ambiguous_policy_raw=canonical.get("ambiguous_policy"),
+        nonexistent_policy_raw=canonical.get("nonexistent_policy"),
+        duration_minutes_raw=canonical.get("duration_minutes"),
+        default_timezone=default_tz,
+        tz_provider=tz_provider,
+    )
+
+    place_uuid: UUID | None = None
+    if canonical.get("place_id") is not None:
+        place_uuid, _ = await _resolve_place_reference(
+            domain_uow, raw_place_ref=canonical["place_id"], field="body.payload.place_id"
+        )
+
+    # Protect confirmation_ref fail-closed (never store plaintext).
+    conf_redacted: str | None
+    conf_stored: str | None
+    if canonical["confirmation_ref_provided"]:
+        raw_conf = canonical["confirmation_ref"]
+        if raw_conf is None:
+            conf_redacted = None
+            conf_stored = None
+        else:
+            protected_ref = booking_ref_protector.protect(
+                raw_ref=raw_conf,
+                owner_account_id=account_id,
+                trip_id=trip.id,
+                booking_id=entity_id,
+            )
+            conf_redacted = protected_ref.redacted
+            conf_stored = protected_ref.encrypted_or_redacted
+    elif existing is not None:
+        conf_redacted = existing.confirmation_ref_redacted
+        conf_stored = existing.confirmation_ref_encrypted_or_redacted
+    else:
+        conf_redacted = None
+        conf_stored = None
+
+    fcd_dt: datetime | None = None
+    if canonical.get("free_cancellation_deadline_utc") is not None:
+        fcd_dt, _ = parse_utc_instant_strict(
+            canonical["free_cancellation_deadline_utc"],
+            "body.payload.free_cancellation_deadline_utc",
+        )
+
+    # Validate & compute monetary conversion + BudgetBookingCommitment (AC-07.7).
+    src_minor = (
+        int(canonical["source_amount_minor"])
+        if canonical.get("source_amount_minor") is not None
+        else None
+    )
+    src_curr: str | None = canonical.get("source_currency")
+    converted_minor: int | None = None
+    trip_curr_val: str | None = None
+    fx_snap: StoredFxRateSnapshot | None = None
+    converted_money_obj = None
+
+    if src_minor is not None and src_curr is not None:
+        fx_snap = await _resolve_fx_snapshot_for_booking(
+            domain_uow,
+            trip=trip,
+            account_id=account_id,
+            source_currency=src_curr,
+            fx_snapshot_id_str=canonical.get("fx_snapshot_id"),
+            inline_fx=canonical.get("fx_snapshot"),
+            now=now,
+        )
+        try:
+            converted_money_obj = convert_money(
+                Money(amount_minor=src_minor, currency=src_curr),
+                fx_snap.to_domain(),
+            )
+        except MoneyDomainError as exc:
+            raise b2_val_err(
+                "body.payload.source_amount_minor",
+                "value_error",
+                exc.message,
+                blocking_reasons=[exc.code],
+            ) from exc
+        converted_minor = converted_money_obj.converted.amount_minor
+        trip_curr_val = trip.base_currency
+
+    booking_key = existing.booking_key if existing is not None else canonical["booking_key"]
+    leg_by_key = {lg.leg_key: lg for lg in plan.legs}
+    country_code = leg_by_key[leg_key].country_code if leg_key in leg_by_key else None
+    linked_est_key: str | None = canonical.get("linked_estimate_key")
+
+    # Pre-validate finance commitment BEFORE any DB write (fail-closed on included_in_main_ticket).
+    updated_domain_budget = None
+    if budget is not None and converted_money_obj is not None:
+        domain_commit = BudgetBookingCommitment(
+            booking_id=booking_key,
+            amount=converted_money_obj,
+            status="CONFIRMED",
+            linked_estimate_id=linked_est_key,
+            leg_id=leg_key,
+            country_code=country_code,
+        )
+        try:
+            updated_domain_budget = upsert_booking_commitment(
+                budget.to_domain(),
+                booking=domain_commit,
+                recorded_at_utc=format_utc_iso(now),
+            )
+        except MoneyDomainError as exc:
+            raise b2_val_err(
+                "body.payload.linked_estimate_key",
+                "value_error",
+                exc.message,
+                blocking_reasons=[exc.code],
+            ) from exc
+
+    # Enforce <= 1,000 schedule items cap BEFORE writing if creating a new linked HardBooking item.
+    existing_items = await domain_uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
+    existing_linked_item: StoredScheduleItem | None = None
+    for it in existing_items:
+        if it.booking_id == entity_id or (
+            existing is not None and it.booking_key == existing.booking_key
+        ):
+            existing_linked_item = it
+            break
+
+    sched_day_for_item = canonical.get("scheduled_day")
+    if sched_day_for_item is None and leg_key is not None and leg_key in leg_by_key:
+        sched_day_for_item = leg_by_key[leg_key].start_day
+    should_sync_hard_item = (
+        canonical["is_hard_booking"] and leg_key is not None and sched_day_for_item is not None
+    )
+    if (
+        should_sync_hard_item
+        and existing_linked_item is None
+        and len(existing_items) >= MAX_SCHEDULE_ITEMS_PER_TRIP
+    ):
+        raise b2_val_err(
+            "body.entity_id",
+            "value_error",
+            (
+                f"Trip schedule already has {len(existing_items)} active items "
+                f"(limit {MAX_SCHEDULE_ITEMS_PER_TRIP})."
+            ),
+            blocking_reasons=["SCHEDULE_ITEM_LIMIT_EXCEEDED"],
+        )
+
+    existing_bookings = await domain_uow.itinerary.list_bookings_for_plan(plan_id=plan.id)
+    new_version = 1 if existing is None else existing.version + 1
+    booking_record = StoredBooking(
+        id=entity_id,
+        plan_id=plan.id,
+        trip_id=trip.id,
+        scope_id=trip.scope_id,
+        owner_account_id=account_id,
+        booking_key=booking_key,
+        sort_order=existing.sort_order if existing is not None else len(existing_bookings),
+        title=canonical["title"],
+        is_hard_booking=canonical["is_hard_booking"],
+        target_kind=target_kind,
+        target_id=canonical["target_id"],
+        scheduled_day=canonical.get("scheduled_day"),
+        status="ACTIVE",
+        time_basis=temporal.time_basis,
+        start_utc=temporal.start_utc,
+        end_utc=temporal.end_utc,
+        local_date=temporal.local_date,
+        local_time=temporal.local_time,
+        iana_timezone=temporal.iana_timezone,
+        offset_seconds=temporal.offset_seconds,
+        fold=temporal.fold,
+        ambiguous_policy=temporal.ambiguous_policy,
+        nonexistent_policy=temporal.nonexistent_policy,
+        tzdb_version=temporal.tzdb_version,
+        duration_minutes=temporal.duration_minutes,
+        check_in_buffer_minutes=canonical["check_in_buffer_minutes"],
+        provider_name=canonical["provider_name"],
+        confirmation_ref_redacted=conf_redacted,
+        confirmation_ref_encrypted_or_redacted=conf_stored,
+        source_amount_minor=src_minor,
+        source_currency=src_curr,
+        converted_trip_minor=converted_minor,
+        trip_currency=trip_curr_val,
+        fx_snapshot_id=fx_snap.id if fx_snap is not None else None,
+        linked_estimate_key=linked_est_key,
+        free_cancellation_deadline_utc=fcd_dt,
+        place_id=place_uuid,
+        notes=canonical["notes"],
+        version=new_version,
+        deleted_at=None,
+        created_at=existing.created_at if existing is not None else now,
+        updated_at=now,
+    )
+    try:
+        persisted_bk = (
+            await domain_uow.itinerary.create_booking(booking_record)
+            if existing is None
+            else await domain_uow.itinerary.update_booking(booking_record)
+        )
+    except DuplicateBookingIdentifierError as exc:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Booking identifier or booking_key already exists.",
+        ) from exc
+
+    affected: list[AffectedEntityAck] = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="booking",
+            entity_id=persisted_bk.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted_bk.version,
+            operation_id=operation_id,
+            payload_dto=persisted_bk.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    ]
+
+    # Sync linked HARD_BOOKING schedule item atomically.
+    if should_sync_hard_item:
+        if existing_linked_item is not None:
+            updated_linked = replace(
+                existing_linked_item,
+                leg_key=leg_key,
+                day_trip_key=day_trip_key,
+                title=persisted_bk.title,
+                fixity="HARD_BOOKING",
+                plan_status="SCHEDULED",
+                day_index=sched_day_for_item,
+                start_minute=temporal.start_minute,
+                end_minute=temporal.end_minute,
+                time_basis=temporal.time_basis,
+                start_utc=temporal.start_utc,
+                end_utc=temporal.end_utc,
+                local_date=temporal.local_date,
+                local_time=temporal.local_time,
+                iana_timezone=temporal.iana_timezone,
+                offset_seconds=temporal.offset_seconds,
+                fold=temporal.fold,
+                ambiguous_policy=temporal.ambiguous_policy,
+                nonexistent_policy=temporal.nonexistent_policy,
+                tzdb_version=temporal.tzdb_version,
+                duration_minutes=temporal.duration_minutes,
+                booking_id=persisted_bk.id,
+                booking_key=persisted_bk.booking_key,
+                place_id=persisted_bk.place_id,
+                version=existing_linked_item.version + 1,
+                updated_at=now,
+            )
+            persisted_linked = await domain_uow.itinerary.update_schedule_item(updated_linked)
+        else:
+            hb_item_key = f"hb:{persisted_bk.booking_key}"
+            hb_item_id = deterministic_schedule_item_uuid(plan.id, hb_item_key)
+            new_linked = StoredScheduleItem(
+                id=hb_item_id,
+                plan_id=plan.id,
+                trip_id=trip.id,
+                scope_id=trip.scope_id,
+                owner_account_id=account_id,
+                item_key=hb_item_key,
+                sort_order=len(existing_items),
+                leg_key=leg_key,
+                day_trip_key=day_trip_key,
+                title=persisted_bk.title,
+                kind="SINGLE_PLACE" if persisted_bk.place_id is not None else "FREE_REST",
+                fixity="HARD_BOOKING",
+                plan_status="SCHEDULED",
+                execution_status="PLANNED",
+                day_index=sched_day_for_item,
+                start_minute=temporal.start_minute,
+                end_minute=temporal.end_minute,
+                time_basis=temporal.time_basis,
+                start_utc=temporal.start_utc,
+                end_utc=temporal.end_utc,
+                local_date=temporal.local_date,
+                local_time=temporal.local_time,
+                iana_timezone=temporal.iana_timezone,
+                offset_seconds=temporal.offset_seconds,
+                fold=temporal.fold,
+                ambiguous_policy=temporal.ambiguous_policy,
+                nonexistent_policy=temporal.nonexistent_policy,
+                tzdb_version=temporal.tzdb_version,
+                duration_minutes=temporal.duration_minutes,
+                booking_id=persisted_bk.id,
+                booking_key=persisted_bk.booking_key,
+                place_id=persisted_bk.place_id,
+                legacy_place_key=None,
+                child_place_ids=(),
+                participants=("owner",),
+                meals_included=(),
+                is_meal=False,
+                is_must_go=False,
+                indoor_suitable=None,
+                dismissed_warnings=(),
+                segment_transport=None,
+                notes=persisted_bk.notes,
+                version=1,
+                deleted_at=None,
+                created_at=now,
+                updated_at=now,
+            )
+            persisted_linked = await domain_uow.itinerary.create_schedule_item(new_linked)
+        affected.append(
+            await _emit_change(
+                domain_uow,
+                scope_id=trip.scope_id,
+                entity_type="schedule_item",
+                entity_id=persisted_linked.id,
+                change_type=SyncChangeType.UPSERT,
+                entity_version=persisted_linked.version,
+                operation_id=operation_id,
+                payload_dto=persisted_linked.to_sync_dto(),
+                deleted_at=None,
+                now=now,
+            )
+        )
+
+    # Persist BudgetBookingCommitment + append-only ForecastRevisionSnapshot.
+    if (
+        budget is not None
+        and updated_domain_budget is not None
+        and fx_snap is not None
+        and src_minor is not None
+        and src_curr is not None
+        and converted_minor is not None
+    ):
+        existing_c = next(
+            (c for c in budget.booking_commitments if c.booking_id == persisted_bk.id),
+            None,
+        )
+        stored_commit = StoredBudgetBookingCommitment(
+            id=existing_c.id if existing_c is not None else uuid4(),
+            budget_state_id=budget.id,
+            booking_id=persisted_bk.id,
+            trip_id=trip.id,
+            scope_id=trip.scope_id,
+            owner_account_id=account_id,
+            booking_key=persisted_bk.booking_key,
+            status="CONFIRMED",
+            source_amount_minor=src_minor,
+            source_currency=src_curr,
+            converted_trip_minor=converted_minor,
+            trip_currency=trip.base_currency,
+            currency_registry_version=fx_snap.currency_registry_version,
+            fx_snapshot_id=fx_snap.id,
+            fx_snapshot=fx_snap,
+            linked_estimate_key=linked_est_key,
+            leg_key=leg_key,
+            country_code=country_code,
+            created_at=existing_c.created_at if existing_c is not None else now,
+            updated_at=now,
+        )
+        persisted_commit = await domain_uow.finance.upsert_booking_commitment(stored_commit)
+        latest_rev = updated_domain_budget.forecast_history[-1]
+        stored_rev = StoredForecastRevisionSnapshot(
+            id=uuid4(),
+            budget_state_id=budget.id,
+            trip_id=trip.id,
+            scope_id=trip.scope_id,
+            owner_account_id=account_id,
+            revision=latest_rev.revision,
+            recorded_at_utc=now,
+            reason=latest_rev.reason,
+            forecast_total_minor=latest_rev.forecast_total_minor,
+            unbooked_estimates_minor=latest_rev.unbooked_estimates_minor,
+            confirmed_bookings_minor=latest_rev.confirmed_bookings_minor,
+            created_at=now,
+        )
+        await domain_uow.finance.append_forecast_revision(stored_rev)
+        new_commitments = (
+            tuple(
+                persisted_commit if c.booking_id == persisted_bk.id else c
+                for c in budget.booking_commitments
+            )
+            if existing_c is not None
+            else (*budget.booking_commitments, persisted_commit)
+        )
+        updated_budget = replace(
+            budget,
+            forecast_revision=updated_domain_budget.forecast_revision,
+            version=budget.version + 1,
+            updated_at=now,
+            forecast_history=(*budget.forecast_history, stored_rev),
+            booking_commitments=new_commitments,
+        )
+        persisted_budget = await domain_uow.finance.update_budget_state(updated_budget)
+        affected.append(
+            await _emit_change(
+                domain_uow,
+                scope_id=trip.scope_id,
+                entity_type="trip_budget",
+                entity_id=persisted_budget.id,
+                change_type=SyncChangeType.UPSERT,
+                entity_version=persisted_budget.version,
+                operation_id=operation_id,
+                payload_dto=persisted_budget.to_sync_dto(),
+                deleted_at=None,
+                now=now,
+            )
+        )
+
+    new_rev = plan.plan_revision + 1
+    refreshed_plan = await domain_uow.itinerary.refresh_plan_projections_and_bump_revision(
+        plan_id=plan.id,
+        new_plan_revision=new_rev,
+        new_plan_revision_id=_plan_revision_id(plan.id, new_rev),
+        updated_at=now,
+    )
+    affected.append(
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="trip_plan",
+            entity_id=refreshed_plan.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=refreshed_plan.plan_revision,
+            operation_id=operation_id,
+            payload_dto=refreshed_plan.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    )
+
+    await _enqueue_booking_outbox_intents(
+        domain_uow, account_id=account_id, booking=persisted_bk, now=now
+    )
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.booking.upsert",
+        target_type="booking",
+        target_id=str(persisted_bk.id),
+        before_version=existing.version if existing is not None else None,
+        after_version=persisted_bk.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={
+            "entity_type": "booking",
+            "plan_revision": refreshed_plan.plan_revision,
+            "affected_count": len(affected),
+        },
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="booking",
+        primary_entity_id=persisted_bk.id,
+        trip=trip,
+        primary_version=persisted_bk.version,
+        primary_deleted_at=None,
+        affected=affected,
+        now=now,
+        status_code=201 if is_create else 200,
+        ctx=ctx,
+    )
+
+
+async def _handle_booking_cancel(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    account_id: UUID,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    base_version: int,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+) -> SyncIdempotentOutput:
+    trip, plan = await _lock_trip_and_plan(domain_uow, trip_id=target_trip_id)
+    exp_versions: Mapping[str, int] = canonical.get("expected_versions", {})
+    _check_expected_plan_revision(expected_versions=exp_versions, trip=trip, plan=plan)
+
+    existing = await domain_uow.itinerary.get_booking_for_update(booking_id=entity_id)
+    if existing is None or existing.trip_id != trip.id or existing.plan_id != plan.id:
+        raise AppError(code=ErrorCode.NOT_FOUND, detail="Booking was not found.")
+    if existing.deleted_at is not None or existing.version != base_version:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Booking version conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "booking",
+                "conflict_entity_id": str(existing.id),
+                "server_version": existing.version,
+                "server_snapshot": existing.to_sync_dto(),
+                "server_bundle": _build_b2_server_bundle(trip=trip, plan=plan),
+            },
+        )
+    if existing.status == "CANCELLED":
+        raise b2_val_err(
+            "body.entity_id",
+            "value_error",
+            "Booking is already cancelled.",
+            blocking_reasons=["BOOKING_ALREADY_CANCELLED"],
+        )
+
+    cancelled_bk = replace(
+        existing,
+        status="CANCELLED",
+        version=existing.version + 1,
+        updated_at=now,
+    )
+    persisted_bk = await domain_uow.itinerary.update_booking(cancelled_bk)
+
+    affected: list[AffectedEntityAck] = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="booking",
+            entity_id=persisted_bk.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted_bk.version,
+            operation_id=operation_id,
+            payload_dto=persisted_bk.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    ]
+
+    # Update or tombstone linked schedule items.
+    active_items = await domain_uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
+    remove_linked = bool(canonical.get("remove_linked_schedule_items", True))
+    for it in active_items:
+        if it.booking_id != persisted_bk.id and it.booking_key != persisted_bk.booking_key:
+            continue
+        if remove_linked:
+            tomb_item = replace(it, deleted_at=now, version=it.version + 1, updated_at=now)
+            saved_it = await domain_uow.itinerary.update_schedule_item(tomb_item)
+            affected.append(
+                await _emit_change(
+                    domain_uow,
+                    scope_id=trip.scope_id,
+                    entity_type="schedule_item",
+                    entity_id=saved_it.id,
+                    change_type=SyncChangeType.TOMBSTONE,
+                    entity_version=saved_it.version,
+                    operation_id=operation_id,
+                    payload_dto=saved_it.to_tombstone_dto(),
+                    deleted_at=saved_it.deleted_at,
+                    now=now,
+                )
+            )
+        else:
+            unlinked = replace(
+                it,
+                fixity="FLEXIBLE",
+                plan_status="UNSCHEDULED",
+                execution_status="SKIPPED",
+                booking_id=None,
+                booking_key=None,
+                version=it.version + 1,
+                updated_at=now,
+            )
+            saved_it = await domain_uow.itinerary.update_schedule_item(unlinked)
+            affected.append(
+                await _emit_change(
+                    domain_uow,
+                    scope_id=trip.scope_id,
+                    entity_type="schedule_item",
+                    entity_id=saved_it.id,
+                    change_type=SyncChangeType.UPSERT,
+                    entity_version=saved_it.version,
+                    operation_id=operation_id,
+                    payload_dto=saved_it.to_sync_dto(),
+                    deleted_at=None,
+                    now=now,
+                )
+            )
+
+    # Restore estimate fallback in CurrentForecast if a commitment exists.
+    await _cancel_booking_budget_commitment_if_present(
+        domain_uow,
+        trip=trip,
+        plan=plan,
+        booking=persisted_bk,
+        expected_versions=exp_versions,
+        operation_id=operation_id,
+        now=now,
+        affected=affected,
+    )
+
+    # Resolve any open NeedsReview entries pointing to this booking.
+    resolved_nr = [
+        (
+            replace(nr, resolution_status="RESOLVED", resolved_at=now)
+            if nr.source_id == persisted_bk.booking_key and nr.resolution_status == "OPEN"
+            else nr
+        )
+        for nr in plan.needs_review
+    ]
+    nr_changed = any(a != b for a, b in zip(plan.needs_review, resolved_nr, strict=True))
+
+    new_rev = plan.plan_revision + 1
+    refreshed_plan = await domain_uow.itinerary.refresh_plan_projections_and_bump_revision(
+        plan_id=plan.id,
+        new_plan_revision=new_rev,
+        new_plan_revision_id=_plan_revision_id(plan.id, new_rev),
+        updated_at=now,
+        updated_needs_review=resolved_nr if nr_changed else None,
+    )
+    affected.append(
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="trip_plan",
+            entity_id=refreshed_plan.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=refreshed_plan.plan_revision,
+            operation_id=operation_id,
+            payload_dto=refreshed_plan.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    )
+
+    await _enqueue_booking_outbox_intents(
+        domain_uow, account_id=account_id, booking=persisted_bk, now=now
+    )
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.booking.cancel",
+        target_type="booking",
+        target_id=str(persisted_bk.id),
+        before_version=existing.version,
+        after_version=persisted_bk.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={
+            "entity_type": "booking",
+            "plan_revision": refreshed_plan.plan_revision,
+            "affected_count": len(affected),
+        },
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="booking",
+        primary_entity_id=persisted_bk.id,
+        trip=trip,
+        primary_version=persisted_bk.version,
+        primary_deleted_at=None,
+        affected=affected,
+        now=now,
+        status_code=200,
+        ctx=ctx,
+    )
+
+
+async def _handle_needs_review_resolve(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    account_id: UUID,
+    plan_id: UUID,
+    target_trip_id: UUID,
+    base_version: int,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+    tz_provider: TzProvider,
+) -> SyncIdempotentOutput:
+    trip, plan = await _lock_trip_and_plan(
+        domain_uow, trip_id=target_trip_id, expected_plan_id=plan_id
+    )
+    if plan.plan_revision != base_version:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="TripPlan revision conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "trip_plan",
+                "conflict_entity_id": str(plan.id),
+                "server_version": plan.plan_revision,
+                "current_plan_revision": plan.plan_revision,
+                "server_bundle": _build_b2_server_bundle(trip=trip, plan=plan),
+            },
+        )
+
+    entry_key = canonical["entry_key"]
+    target_entry = next(
+        (
+            nr
+            for nr in plan.needs_review
+            if nr.entry_key == entry_key and nr.resolution_status == "OPEN"
+        ),
+        None,
+    )
+    if target_entry is None:
+        raise b2_val_err(
+            "body.payload.entry_key",
+            "value_error",
+            f"Open NeedsReview entry '{entry_key}' was not found.",
+            blocking_reasons=["NEEDS_REVIEW_ENTRY_NOT_FOUND"],
+        )
+
+    action: str = canonical["resolution_action"]
+    exp_versions: Mapping[str, int] = canonical.get("expected_versions", {})
+    affected: list[AffectedEntityAck] = []
+
+    target_booking = await domain_uow.itinerary.get_active_booking_by_key(
+        plan_id=plan.id, booking_key=target_entry.source_id
+    )
+    if (
+        target_booking is not None
+        and "booking_version" in exp_versions
+        and exp_versions["booking_version"] != target_booking.version
+    ):
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Referenced booking version conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "booking",
+                "conflict_entity_id": str(target_booking.id),
+                "server_version": target_booking.version,
+                "server_snapshot": target_booking.to_sync_dto(),
+                "server_bundle": _build_b2_server_bundle(trip=trip, plan=plan),
+            },
+        )
+
+    active_items = await domain_uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
+
+    if action in {"REATTACH", "EDIT"}:
+        if target_booking is not None:
+            bu: Mapping[str, Any] = canonical.get("booking_updates", {})
+            new_tk = cast(
+                BookingTargetKind,
+                bu.get("target_kind") or canonical.get("target_kind") or target_booking.target_kind,
+            )
+            new_tid = str(
+                bu.get("target_id") or canonical.get("target_id") or target_booking.target_id
+            )
+            new_day = (
+                bu["scheduled_day"]
+                if "scheduled_day" in bu
+                else (
+                    canonical["scheduled_day"]
+                    if canonical.get("scheduled_day") is not None
+                    else target_booking.scheduled_day
+                )
+            )
+            leg_key, dt_key, default_tz = _validate_booking_target(
+                plan=plan,
+                target_kind=new_tk,
+                target_id=new_tid,
+                scheduled_day=new_day,
+                error_code="HARD_BOOKING_REATTACH_INVALID",
+            )
+            t_updates: dict[str, Any] = {}
+            if any(
+                k in bu
+                for k in (
+                    "time_basis",
+                    "start_utc",
+                    "end_utc",
+                    "local_date",
+                    "local_time",
+                    "iana_timezone",
+                    "ambiguous_policy",
+                    "nonexistent_policy",
+                    "duration_minutes",
+                )
+            ):
+                tb = bu.get("time_basis", target_booking.time_basis)
+                res_t = resolve_temporal_fields(
+                    time_basis=tb,
+                    start_utc_raw=bu.get(
+                        "start_utc",
+                        format_utc_iso(target_booking.start_utc)
+                        if target_booking.start_utc is not None and tb == "FIXED_INSTANT"
+                        else None,
+                    ),
+                    end_utc_raw=bu.get(
+                        "end_utc",
+                        format_utc_iso(target_booking.end_utc)
+                        if target_booking.end_utc is not None and tb == "FIXED_INSTANT"
+                        else None,
+                    ),
+                    local_date_raw=bu.get(
+                        "local_date",
+                        target_booking.local_date.isoformat()
+                        if target_booking.local_date is not None and tb == "FIXED_LOCAL"
+                        else None,
+                    ),
+                    local_time_raw=bu.get(
+                        "local_time",
+                        target_booking.local_time.strftime("%H:%M:%S")
+                        if target_booking.local_time is not None and tb != "FIXED_INSTANT"
+                        else None,
+                    ),
+                    iana_timezone_raw=bu.get("iana_timezone", target_booking.iana_timezone),
+                    ambiguous_policy_raw=bu.get(
+                        "ambiguous_policy", target_booking.ambiguous_policy
+                    ),
+                    nonexistent_policy_raw=bu.get(
+                        "nonexistent_policy", target_booking.nonexistent_policy
+                    ),
+                    duration_minutes_raw=bu.get(
+                        "duration_minutes", target_booking.duration_minutes
+                    ),
+                    default_timezone=default_tz,
+                    field_prefix="body.payload.booking_updates",
+                    tz_provider=tz_provider,
+                )
+                t_updates = {
+                    "time_basis": res_t.time_basis,
+                    "start_utc": res_t.start_utc,
+                    "end_utc": res_t.end_utc,
+                    "local_date": res_t.local_date,
+                    "local_time": res_t.local_time,
+                    "iana_timezone": res_t.iana_timezone,
+                    "offset_seconds": res_t.offset_seconds,
+                    "fold": res_t.fold,
+                    "ambiguous_policy": res_t.ambiguous_policy,
+                    "nonexistent_policy": res_t.nonexistent_policy,
+                    "tzdb_version": res_t.tzdb_version,
+                    "duration_minutes": res_t.duration_minutes,
+                }
+
+            updated_bk = replace(
+                target_booking,
+                title=bu.get("title", target_booking.title),
+                notes=bu.get("notes", target_booking.notes),
+                target_kind=new_tk,
+                target_id=new_tid,
+                scheduled_day=new_day,
+                status="ACTIVE",
+                version=target_booking.version + 1,
+                updated_at=now,
+                **t_updates,
+            )
+            persisted_bk = await domain_uow.itinerary.update_booking(updated_bk)
+            affected.append(
+                await _emit_change(
+                    domain_uow,
+                    scope_id=trip.scope_id,
+                    entity_type="booking",
+                    entity_id=persisted_bk.id,
+                    change_type=SyncChangeType.UPSERT,
+                    entity_version=persisted_bk.version,
+                    operation_id=operation_id,
+                    payload_dto=persisted_bk.to_sync_dto(),
+                    deleted_at=None,
+                    now=now,
+                )
+            )
+            await _enqueue_booking_outbox_intents(
+                domain_uow, account_id=account_id, booking=persisted_bk, now=now
+            )
+            for it in active_items:
+                if it.booking_id == persisted_bk.id or it.booking_key == persisted_bk.booking_key:
+                    reattached_item = replace(
+                        it,
+                        leg_key=leg_key,
+                        day_trip_key=dt_key,
+                        day_index=new_day if new_day is not None else it.day_index,
+                        title=persisted_bk.title,
+                        plan_status="SCHEDULED",
+                        version=it.version + 1,
+                        updated_at=now,
+                    )
+                    saved_it = await domain_uow.itinerary.update_schedule_item(reattached_item)
+                    affected.append(
+                        await _emit_change(
+                            domain_uow,
+                            scope_id=trip.scope_id,
+                            entity_type="schedule_item",
+                            entity_id=saved_it.id,
+                            change_type=SyncChangeType.UPSERT,
+                            entity_version=saved_it.version,
+                            operation_id=operation_id,
+                            payload_dto=saved_it.to_sync_dto(),
+                            deleted_at=None,
+                            now=now,
+                        )
+                    )
+        else:
+            # SCHEDULE_ITEM needs-review entry resolution
+            target_item = next(
+                (it for it in active_items if it.item_key == target_entry.source_id), None
+            )
+            if target_item is not None:
+                bu = canonical.get("booking_updates", {})
+                new_leg = str(canonical.get("target_id") or target_item.leg_key or "")
+                new_day_idx = (
+                    canonical["scheduled_day"]
+                    if canonical.get("scheduled_day") is not None
+                    else target_item.day_index
+                )
+                if new_leg and new_day_idx is not None:
+                    _validate_leg_day_and_day_trip(
+                        plan=plan,
+                        leg_key=new_leg,
+                        day_index=new_day_idx,
+                        day_trip_key=target_item.day_trip_key,
+                    )
+                resolved_it = replace(
+                    target_item,
+                    title=bu.get("title", target_item.title),
+                    notes=bu.get("notes", target_item.notes),
+                    leg_key=new_leg or target_item.leg_key,
+                    day_index=new_day_idx,
+                    plan_status="SCHEDULED",
+                    version=target_item.version + 1,
+                    updated_at=now,
+                )
+                saved_it = await domain_uow.itinerary.update_schedule_item(resolved_it)
+                affected.append(
+                    await _emit_change(
+                        domain_uow,
+                        scope_id=trip.scope_id,
+                        entity_type="schedule_item",
+                        entity_id=saved_it.id,
+                        change_type=SyncChangeType.UPSERT,
+                        entity_version=saved_it.version,
+                        operation_id=operation_id,
+                        payload_dto=saved_it.to_sync_dto(),
+                        deleted_at=None,
+                        now=now,
+                    )
+                )
+    else:
+        # MARK_CANCELLED
+        if target_booking is not None:
+            cancelled_bk = replace(
+                target_booking,
+                status="CANCELLED",
+                version=target_booking.version + 1,
+                updated_at=now,
+            )
+            persisted_bk = await domain_uow.itinerary.update_booking(cancelled_bk)
+            affected.append(
+                await _emit_change(
+                    domain_uow,
+                    scope_id=trip.scope_id,
+                    entity_type="booking",
+                    entity_id=persisted_bk.id,
+                    change_type=SyncChangeType.UPSERT,
+                    entity_version=persisted_bk.version,
+                    operation_id=operation_id,
+                    payload_dto=persisted_bk.to_sync_dto(),
+                    deleted_at=None,
+                    now=now,
+                )
+            )
+            for it in active_items:
+                if it.booking_id == persisted_bk.id or it.booking_key == persisted_bk.booking_key:
+                    tomb_it = replace(it, deleted_at=now, version=it.version + 1, updated_at=now)
+                    saved_it = await domain_uow.itinerary.update_schedule_item(tomb_it)
+                    affected.append(
+                        await _emit_change(
+                            domain_uow,
+                            scope_id=trip.scope_id,
+                            entity_type="schedule_item",
+                            entity_id=saved_it.id,
+                            change_type=SyncChangeType.TOMBSTONE,
+                            entity_version=saved_it.version,
+                            operation_id=operation_id,
+                            payload_dto=saved_it.to_tombstone_dto(),
+                            deleted_at=saved_it.deleted_at,
+                            now=now,
+                        )
+                    )
+            await _cancel_booking_budget_commitment_if_present(
+                domain_uow,
+                trip=trip,
+                plan=plan,
+                booking=persisted_bk,
+                expected_versions=exp_versions,
+                operation_id=operation_id,
+                now=now,
+                affected=affected,
+            )
+            await _enqueue_booking_outbox_intents(
+                domain_uow, account_id=account_id, booking=persisted_bk, now=now
+            )
+        else:
+            target_item = next(
+                (it for it in active_items if it.item_key == target_entry.source_id), None
+            )
+            if target_item is not None:
+                skipped_it = replace(
+                    target_item,
+                    plan_status="UNSCHEDULED",
+                    execution_status="SKIPPED",
+                    version=target_item.version + 1,
+                    updated_at=now,
+                )
+                saved_it = await domain_uow.itinerary.update_schedule_item(skipped_it)
+                affected.append(
+                    await _emit_change(
+                        domain_uow,
+                        scope_id=trip.scope_id,
+                        entity_type="schedule_item",
+                        entity_id=saved_it.id,
+                        change_type=SyncChangeType.UPSERT,
+                        entity_version=saved_it.version,
+                        operation_id=operation_id,
+                        payload_dto=saved_it.to_sync_dto(),
+                        deleted_at=None,
+                        now=now,
+                    )
+                )
+
+    updated_nr = [
+        (
+            replace(nr, resolution_status="RESOLVED", resolved_at=now)
+            if nr.entry_key == entry_key
+            else nr
+        )
+        for nr in plan.needs_review
+    ]
+    new_rev = plan.plan_revision + 1
+    refreshed_plan = await domain_uow.itinerary.refresh_plan_projections_and_bump_revision(
+        plan_id=plan.id,
+        new_plan_revision=new_rev,
+        new_plan_revision_id=_plan_revision_id(plan.id, new_rev),
+        updated_at=now,
+        updated_needs_review=updated_nr,
+    )
+    # Fail closed if resulting TripPlan violates any structural invariant.
+    trip_state = cast(TripState, cast(Literal["PLANNING", "ACTIVE"], trip.status.value))
+    try:
+        assert_plan_invariants(refreshed_plan.to_domain(trip_state=trip_state))
+    except RouteInvariantError as exc:
+        raise b2_val_err(
+            "body.payload",
+            "value_error",
+            exc.message,
+            blocking_reasons=["HARD_BOOKING_REATTACH_INVALID", exc.code],
+        ) from exc
+
+    plan_ack = await _emit_change(
+        domain_uow,
+        scope_id=trip.scope_id,
+        entity_type="trip_plan",
+        entity_id=refreshed_plan.id,
+        change_type=SyncChangeType.UPSERT,
+        entity_version=refreshed_plan.plan_revision,
+        operation_id=operation_id,
+        payload_dto=refreshed_plan.to_sync_dto(),
+        deleted_at=None,
+        now=now,
+    )
+    affected.insert(0, plan_ack)
+
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.needs_review.resolve",
+        target_type="trip_plan",
+        target_id=str(refreshed_plan.id),
+        before_version=plan.plan_revision,
+        after_version=refreshed_plan.plan_revision,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={
+            "entity_type": "trip_plan",
+            "resolution_action": action,
+            "affected_count": len(affected),
+        },
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="trip_plan",
+        primary_entity_id=refreshed_plan.id,
+        trip=trip,
+        primary_version=refreshed_plan.plan_revision,
+        primary_deleted_at=None,
+        affected=affected,
+        now=now,
+        status_code=200,
+        ctx=ctx,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Lodging Handlers (2)
+# ---------------------------------------------------------------------------
+
+
+async def _handle_lodging_upsert(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    account_id: UUID,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    base_version: int | None,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+) -> SyncIdempotentOutput:
+    expected_plan_id = UUID(canonical["plan_id"]) if canonical.get("plan_id") else None
+    trip, plan = await _lock_trip_and_plan(
+        domain_uow, trip_id=target_trip_id, expected_plan_id=expected_plan_id
+    )
+    if canonical["leg_key"] not in {lg.leg_key for lg in plan.legs}:
+        raise b2_val_err(
+            "body.payload.leg_key",
+            "value_error",
+            f"Unknown leg_key '{canonical['leg_key']}' in TripPlan.",
+            blocking_reasons=["CROSS_SCOPE_REFERENCE"],
+        )
+
+    booking_uuid: UUID | None = None
+    if canonical.get("booking_id") is not None:
+        booking_uuid = UUID(canonical["booking_id"])
+        bk = await domain_uow.itinerary.get_booking_by_id(booking_id=booking_uuid)
+        if bk is None or bk.deleted_at is not None or bk.plan_id != plan.id:
+            raise b2_val_err(
+                "body.payload.booking_id",
+                "value_error",
+                "Referenced booking was not found in this TripPlan.",
+                blocking_reasons=["CROSS_SCOPE_REFERENCE"],
+            )
+
+    is_create = base_version is None or base_version == 0
+    existing = await domain_uow.itinerary.get_lodging_for_update(lodging_id=entity_id)
+    if is_create:
+        if existing is not None:
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Lodging identifier already exists.",
+                extensions={
+                    "conflict_entity_type": "trip_lodging",
+                    "conflict_entity_id": str(existing.id),
+                    "server_version": existing.version,
+                    "server_snapshot": existing.to_sync_dto(),
+                },
+            )
+    else:
+        if existing is None or existing.trip_id != trip.id or existing.plan_id != plan.id:
+            raise AppError(code=ErrorCode.NOT_FOUND, detail="Lodging was not found.")
+        if existing.deleted_at is not None or existing.version != base_version:
+            raise AppError(
+                code=ErrorCode.VERSION_CONFLICT,
+                detail="Lodging version conflict; refresh and retry.",
+                extensions={
+                    "conflict_entity_type": "trip_lodging",
+                    "conflict_entity_id": str(existing.id),
+                    "server_version": existing.version,
+                    "server_snapshot": existing.to_sync_dto(),
+                },
+            )
+
+    ci_time: time | None = (
+        parse_local_time_strict(canonical["check_in_local_time"], "check_in_local_time")[0]
+        if canonical.get("check_in_local_time") is not None
+        else None
+    )
+    co_time: time | None = (
+        parse_local_time_strict(canonical["check_out_local_time"], "check_out_local_time")[0]
+        if canonical.get("check_out_local_time") is not None
+        else None
+    )
+    lodging_rec = StoredTripLodging(
+        id=entity_id,
+        plan_id=plan.id,
+        trip_id=trip.id,
+        scope_id=trip.scope_id,
+        owner_account_id=account_id,
+        leg_key=canonical["leg_key"],
+        name=canonical["name"],
+        address=canonical["address"],
+        latitude=float(canonical["latitude"]) if canonical.get("latitude") is not None else None,
+        longitude=float(canonical["longitude"]) if canonical.get("longitude") is not None else None,
+        check_in_local_date=date.fromisoformat(canonical["check_in_local_date"]),
+        check_in_local_time=ci_time,
+        check_out_local_date=date.fromisoformat(canonical["check_out_local_date"]),
+        check_out_local_time=co_time,
+        iana_timezone=canonical["iana_timezone"],
+        occupants=canonical["occupants"],
+        estimated_minor=(
+            int(canonical["estimated_minor"])
+            if canonical.get("estimated_minor") is not None
+            else None
+        ),
+        booking_id=booking_uuid,
+        notes=canonical["notes"],
+        version=1 if existing is None else existing.version + 1,
+        deleted_at=None,
+        created_at=existing.created_at if existing is not None else now,
+        updated_at=now,
+    )
+    try:
+        persisted = (
+            await domain_uow.itinerary.create_lodging(lodging_rec)
+            if existing is None
+            else await domain_uow.itinerary.update_lodging(lodging_rec)
+        )
+    except DuplicateLodgingIdentifierError as exc:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Lodging identifier already exists.",
+        ) from exc
+
+    affected = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="trip_lodging",
+            entity_id=persisted.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted.version,
+            operation_id=operation_id,
+            payload_dto=persisted.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    ]
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.lodging.upsert",
+        target_type="trip_lodging",
+        target_id=str(persisted.id),
+        before_version=existing.version if existing is not None else None,
+        after_version=persisted.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={"entity_type": "trip_lodging", "affected_count": len(affected)},
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="trip_lodging",
+        primary_entity_id=persisted.id,
+        trip=trip,
+        primary_version=persisted.version,
+        primary_deleted_at=None,
+        affected=affected,
+        now=now,
+        status_code=201 if is_create else 200,
+        ctx=ctx,
+    )
+
+
+async def _handle_lodging_delete(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    base_version: int,
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+) -> SyncIdempotentOutput:
+    trip, plan = await _lock_trip_and_plan(domain_uow, trip_id=target_trip_id)
+    existing = await domain_uow.itinerary.get_lodging_for_update(lodging_id=entity_id)
+    if existing is None or existing.trip_id != trip.id or existing.plan_id != plan.id:
+        raise AppError(code=ErrorCode.NOT_FOUND, detail="Lodging was not found.")
+    if existing.deleted_at is not None or existing.version != base_version:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Lodging version conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "trip_lodging",
+                "conflict_entity_id": str(existing.id),
+                "server_version": existing.version,
+                "server_snapshot": existing.to_sync_dto(),
+            },
+        )
+    deleted = replace(existing, deleted_at=now, version=existing.version + 1, updated_at=now)
+    persisted = await domain_uow.itinerary.update_lodging(deleted)
+    affected = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="trip_lodging",
+            entity_id=persisted.id,
+            change_type=SyncChangeType.TOMBSTONE,
+            entity_version=persisted.version,
+            operation_id=operation_id,
+            payload_dto=persisted.to_tombstone_dto(),
+            deleted_at=persisted.deleted_at,
+            now=now,
+        )
+    ]
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.lodging.delete",
+        target_type="trip_lodging",
+        target_id=str(persisted.id),
+        before_version=existing.version,
+        after_version=persisted.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={"entity_type": "trip_lodging", "affected_count": len(affected)},
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="trip_lodging",
+        primary_entity_id=persisted.id,
+        trip=trip,
+        primary_version=persisted.version,
+        primary_deleted_at=persisted.deleted_at,
+        affected=affected,
+        now=now,
+        status_code=200,
+        ctx=ctx,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Checklist Handlers (4 — Decoupled from TripPlan structural locks!)
+# ---------------------------------------------------------------------------
+
+
+async def _load_active_trip_for_checklist(domain_uow: SyncUnitOfWork, *, trip_id: UUID) -> Trip:
+    """Verify active owned Trip WITHOUT locking Trip or TripPlan."""
+    trip = await domain_uow.sync.get_trip_by_id(trip_id=trip_id)
+    if trip is None:
+        raise AppError(code=ErrorCode.NOT_FOUND, detail="The requested trip was not found.")
+    if trip.deleted_at is not None:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Owning trip has been deleted.",
+            extensions={
+                "conflict_entity_type": "trip",
+                "conflict_entity_id": str(trip.id),
+                "server_version": trip.version,
+                "server_snapshot": trip.to_sync_dto(),
+            },
+        )
+    return trip
+
+
+async def _validate_checklist_links(
+    domain_uow: SyncUnitOfWork,
+    *,
+    trip_id: UUID,
+    linked_place_id: str | None,
+    linked_booking_id: str | None,
+) -> tuple[UUID | None, UUID | None]:
+    place_uuid: UUID | None = None
+    if linked_place_id is not None:
+        place_uuid = UUID(linked_place_id)
+        pl = await domain_uow.places.get_place_by_id(place_id=place_uuid)
+        if pl is None or pl.deleted_at is not None:
+            raise b2_val_err(
+                "body.payload.linked_place_id",
+                "value_error",
+                "Referenced place was not found or is not accessible.",
+                blocking_reasons=["CROSS_SCOPE_REFERENCE"],
+            )
+    booking_uuid: UUID | None = None
+    if linked_booking_id is not None:
+        booking_uuid = UUID(linked_booking_id)
+        bk = await domain_uow.itinerary.get_booking_by_id(booking_id=booking_uuid)
+        if bk is None or bk.deleted_at is not None or bk.trip_id != trip_id:
+            raise b2_val_err(
+                "body.payload.linked_booking_id",
+                "value_error",
+                "Referenced booking was not found for this trip.",
+                blocking_reasons=["CROSS_SCOPE_REFERENCE"],
+            )
+    return place_uuid, booking_uuid
+
+
+async def _handle_checklist_create(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    account_id: UUID,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+) -> SyncIdempotentOutput:
+    trip = await _load_active_trip_for_checklist(domain_uow, trip_id=target_trip_id)
+    existing = await domain_uow.execution.get_checklist_item_by_id(item_id=entity_id)
+    if existing is not None:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Checklist item identifier already exists.",
+            extensions={
+                "conflict_entity_type": "checklist_item",
+                "conflict_entity_id": str(existing.id),
+                "server_version": existing.version,
+                "server_snapshot": existing.to_sync_dto(),
+            },
+        )
+    place_uuid, booking_uuid = await _validate_checklist_links(
+        domain_uow,
+        trip_id=trip.id,
+        linked_place_id=canonical.get("linked_place_id"),
+        linked_booking_id=canonical.get("linked_booking_id"),
+    )
+    due_date_obj = date.fromisoformat(canonical["due_date"]) if canonical.get("due_date") else None
+    item = StoredChecklistItem(
+        id=entity_id,
+        trip_id=trip.id,
+        scope_id=trip.scope_id,
+        owner_account_id=account_id,
+        title=canonical["title"],
+        status="NOT_STARTED",
+        phase=cast(ChecklistPhase, canonical["phase"]),
+        due_date=due_date_obj,
+        notes=canonical["notes"],
+        linked_place_id=place_uuid,
+        linked_booking_id=booking_uuid,
+        version=1,
+        deleted_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    try:
+        persisted = await domain_uow.execution.create_checklist_item(item)
+    except DuplicateChecklistIdentifierError as exc:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Checklist item identifier already exists.",
+        ) from exc
+
+    affected = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="checklist_item",
+            entity_id=persisted.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted.version,
+            operation_id=operation_id,
+            payload_dto=persisted.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    ]
+    await _enqueue_checklist_outbox_intents(
+        domain_uow,
+        account_id=account_id,
+        item=persisted,
+        now=now,
+        cancel_existing=False,
+    )
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.checklist.item.create",
+        target_type="checklist_item",
+        target_id=str(persisted.id),
+        before_version=None,
+        after_version=persisted.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={"entity_type": "checklist_item", "affected_count": len(affected)},
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="checklist_item",
+        primary_entity_id=persisted.id,
+        trip=trip,
+        primary_version=persisted.version,
+        primary_deleted_at=None,
+        affected=affected,
+        now=now,
+        status_code=201,
+        ctx=ctx,
+    )
+
+
+async def _handle_checklist_update(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    account_id: UUID,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    base_version: int,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+) -> SyncIdempotentOutput:
+    trip = await _load_active_trip_for_checklist(domain_uow, trip_id=target_trip_id)
+    existing = await domain_uow.execution.get_checklist_item_for_update(item_id=entity_id)
+    if existing is None or existing.trip_id != trip.id:
+        raise AppError(code=ErrorCode.NOT_FOUND, detail="Checklist item was not found.")
+    if existing.deleted_at is not None or existing.version != base_version:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Checklist item version conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "checklist_item",
+                "conflict_entity_id": str(existing.id),
+                "server_version": existing.version,
+                "server_snapshot": existing.to_sync_dto(),
+            },
+        )
+    patch: Mapping[str, Any] = canonical["patch"]
+    new_place_ref = (
+        patch["linked_place_id"]
+        if "linked_place_id" in patch
+        else (str(existing.linked_place_id) if existing.linked_place_id is not None else None)
+    )
+    new_bk_ref = (
+        patch["linked_booking_id"]
+        if "linked_booking_id" in patch
+        else (str(existing.linked_booking_id) if existing.linked_booking_id is not None else None)
+    )
+    place_uuid, booking_uuid = await _validate_checklist_links(
+        domain_uow,
+        trip_id=trip.id,
+        linked_place_id=new_place_ref,
+        linked_booking_id=new_bk_ref,
+    )
+    if "due_date" in patch:
+        new_due = date.fromisoformat(patch["due_date"]) if patch["due_date"] is not None else None
+    else:
+        new_due = existing.due_date
+
+    updated = replace(
+        existing,
+        title=patch.get("title", existing.title),
+        phase=cast(ChecklistPhase, patch.get("phase", existing.phase)),
+        due_date=new_due,
+        notes=patch.get("notes", existing.notes),
+        linked_place_id=place_uuid,
+        linked_booking_id=booking_uuid,
+        version=existing.version + 1,
+        updated_at=now,
+    )
+    persisted = await domain_uow.execution.update_checklist_item(updated)
+    affected = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="checklist_item",
+            entity_id=persisted.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted.version,
+            operation_id=operation_id,
+            payload_dto=persisted.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    ]
+    if "due_date" in patch:
+        await _enqueue_checklist_outbox_intents(
+            domain_uow,
+            account_id=account_id,
+            item=persisted,
+            now=now,
+            cancel_existing=True,
+        )
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.checklist.item.update",
+        target_type="checklist_item",
+        target_id=str(persisted.id),
+        before_version=existing.version,
+        after_version=persisted.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={"entity_type": "checklist_item", "affected_count": len(affected)},
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="checklist_item",
+        primary_entity_id=persisted.id,
+        trip=trip,
+        primary_version=persisted.version,
+        primary_deleted_at=None,
+        affected=affected,
+        now=now,
+        status_code=200,
+        ctx=ctx,
+    )
+
+
+async def _handle_checklist_set_status(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    account_id: UUID,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    base_version: int,
+    canonical: Mapping[str, Any],
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+) -> SyncIdempotentOutput:
+    """Update checklist item status; NEVER auto-creates a Booking."""
+    trip = await _load_active_trip_for_checklist(domain_uow, trip_id=target_trip_id)
+    existing = await domain_uow.execution.get_checklist_item_for_update(item_id=entity_id)
+    if existing is None or existing.trip_id != trip.id:
+        raise AppError(code=ErrorCode.NOT_FOUND, detail="Checklist item was not found.")
+    if existing.deleted_at is not None or existing.version != base_version:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Checklist item version conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "checklist_item",
+                "conflict_entity_id": str(existing.id),
+                "server_version": existing.version,
+                "server_snapshot": existing.to_sync_dto(),
+            },
+        )
+    new_status = cast(ChecklistStatus, canonical["status"])
+    updated = replace(
+        existing,
+        status=new_status,
+        version=existing.version + 1,
+        updated_at=now,
+    )
+    persisted = await domain_uow.execution.update_checklist_item(updated)
+    affected = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="checklist_item",
+            entity_id=persisted.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted.version,
+            operation_id=operation_id,
+            payload_dto=persisted.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    ]
+    await _enqueue_checklist_outbox_intents(
+        domain_uow,
+        account_id=account_id,
+        item=persisted,
+        now=now,
+        cancel_existing=True,
+    )
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.checklist.item.set_status",
+        target_type="checklist_item",
+        target_id=str(persisted.id),
+        before_version=existing.version,
+        after_version=persisted.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={"entity_type": "checklist_item", "affected_count": len(affected)},
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="checklist_item",
+        primary_entity_id=persisted.id,
+        trip=trip,
+        primary_version=persisted.version,
+        primary_deleted_at=None,
+        affected=affected,
+        now=now,
+        status_code=200,
+        ctx=ctx,
+    )
+
+
+async def _handle_checklist_delete(
+    *,
+    domain_uow: SyncUnitOfWork,
+    auth_principal: Principal,
+    account_id: UUID,
+    entity_id: UUID,
+    target_trip_id: UUID,
+    base_version: int,
+    operation_id: str,
+    now: datetime,
+    request_id: str | None,
+    correlation_id: str | None,
+    ctx: CommandExecutionContext,
+) -> SyncIdempotentOutput:
+    trip = await _load_active_trip_for_checklist(domain_uow, trip_id=target_trip_id)
+    existing = await domain_uow.execution.get_checklist_item_for_update(item_id=entity_id)
+    if existing is None or existing.trip_id != trip.id:
+        raise AppError(code=ErrorCode.NOT_FOUND, detail="Checklist item was not found.")
+    if existing.deleted_at is not None or existing.version != base_version:
+        raise AppError(
+            code=ErrorCode.VERSION_CONFLICT,
+            detail="Checklist item version conflict; refresh and retry.",
+            extensions={
+                "conflict_entity_type": "checklist_item",
+                "conflict_entity_id": str(existing.id),
+                "server_version": existing.version,
+                "server_snapshot": existing.to_sync_dto(),
+            },
+        )
+    deleted = replace(existing, deleted_at=now, version=existing.version + 1, updated_at=now)
+    persisted = await domain_uow.execution.update_checklist_item(deleted)
+    affected = [
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="checklist_item",
+            entity_id=persisted.id,
+            change_type=SyncChangeType.TOMBSTONE,
+            entity_version=persisted.version,
+            operation_id=operation_id,
+            payload_dto=persisted.to_tombstone_dto(),
+            deleted_at=persisted.deleted_at,
+            now=now,
+        )
+    ]
+    await _enqueue_checklist_outbox_intents(
+        domain_uow,
+        account_id=account_id,
+        item=persisted,
+        now=now,
+        cancel_existing=True,
+    )
+    await domain_uow.record_audit(
+        principal=auth_principal,
+        action="sync.command.checklist.item.delete",
+        target_type="checklist_item",
+        target_id=str(persisted.id),
+        before_version=existing.version,
+        after_version=persisted.version,
+        request_id=request_id,
+        correlation_id=correlation_id,
+        operation_id=operation_id,
+        metadata={"entity_type": "checklist_item", "affected_count": len(affected)},
+    )
+    return _build_b2_output(
+        operation_id=operation_id,
+        primary_entity_type="checklist_item",
+        primary_entity_id=persisted.id,
+        trip=trip,
+        primary_version=persisted.version,
+        primary_deleted_at=persisted.deleted_at,
+        affected=affected,
+        now=now,
+        status_code=200,
+        ctx=ctx,
+    )

@@ -10,6 +10,7 @@ from travel_partner.core.errors import AppError, ErrorCode
 from travel_partner.modules.accounts.domain.policies import R1PolicyAuthorizer
 from travel_partner.modules.sync.domain.entities import (
     V1_SYNC_COMMAND_TYPES,
+    V3_SYNC_COMMAND_TYPES,
     ZERO_CURSOR,
     SyncCommandType,
     SyncCursor,
@@ -346,8 +347,15 @@ async def test_sync_v2_cursors_protocol_gating_checksum_and_r1_1_policies() -> N
         SyncCursor.parse_for_protocol("v2:10:1", protocol_version=1)
     assert exc_v1_pref.value.code == ErrorCode.VALIDATION_ERROR
 
-    # 2. Per-command protocol gating: v1 accepts trip.* only; R1.1 commands require v2 (426).
+    # 2. Per-command protocol gating: v1 accepts trip.* only; R1.1 requires v2; B2 requires v3.
     for cmd in SyncCommandType:
+        if cmd in V3_SYNC_COMMAND_TYPES:
+            for rejected_ver in (1, 2):
+                with pytest.raises(AppError) as exc_v3:
+                    ensure_command_protocol_version(cmd, rejected_ver)
+                assert exc_v3.value.code == ErrorCode.SYNC_PROTOCOL_UNSUPPORTED
+                assert exc_v3.value.extensions == {"supported_versions": [3]}
+            continue
         ensure_command_protocol_version(cmd, 2)
         if cmd in V1_SYNC_COMMAND_TYPES:
             ensure_command_protocol_version(cmd, 1)

@@ -38,7 +38,11 @@ from travel_partner.core.auth import (
     UnconfiguredTokenVerifier,
 )
 from travel_partner.core.clock import Clock, SystemUtcClock
-from travel_partner.core.ports import ReadinessChecker, UnwiredReadinessChecker
+from travel_partner.core.ports import (
+    BookingRefProtector,
+    ReadinessChecker,
+    UnwiredReadinessChecker,
+)
 from travel_partner.core.preview_tokens import PreviewTokenSigner
 from travel_partner.core.storage import ObjectStorage
 from travel_partner.modules.accounts.application.service import AccountsService
@@ -47,6 +51,11 @@ from travel_partner.modules.accounts.infrastructure.repositories import (
     SqlAlchemyAccountsUnitOfWorkFactory,
 )
 from travel_partner.modules.accounts.presentation.router import create_accounts_router
+from travel_partner.modules.execution.application.service import ExecutionService
+from travel_partner.modules.execution.infrastructure.repositories import (
+    SqlAlchemyExecutionReadUnitOfWorkFactory,
+)
+from travel_partner.modules.execution.presentation.router import create_execution_router
 from travel_partner.modules.exploration.application.service import ExplorationService
 from travel_partner.modules.exploration.domain.entities import ROUTE_RULE_SET_VERSION
 from travel_partner.modules.exploration.infrastructure.repositories import (
@@ -59,6 +68,7 @@ from travel_partner.modules.finance.infrastructure.repositories import (
 )
 from travel_partner.modules.finance.presentation.router import create_finance_router
 from travel_partner.modules.itinerary.application.service import ItineraryService
+from travel_partner.modules.itinerary.domain.execution_types import EXECUTION_RULE_SET_VERSION
 from travel_partner.modules.itinerary.domain.temporal import (
     DEFAULT_TZ_PROVIDER,
     TIME_RULE_SET_VERSION,
@@ -103,6 +113,7 @@ from travel_partner.modules.trips.infrastructure.repositories import (
     SqlAlchemyTripsReadUnitOfWorkFactory,
 )
 from travel_partner.modules.trips.presentation.router import create_trips_router
+from travel_partner.platform.crypto import AesGcmBookingRefProtector
 from travel_partner.platform.database import (
     DatabaseReadinessChecker,
     create_async_db_engine,
@@ -140,6 +151,7 @@ class AppResources:
     sync_service: SyncService | None = None
     exploration_service: ExplorationService | None = None
     itinerary_service: ItineraryService | None = None
+    execution_service: ExecutionService | None = None
     finance_service: FinanceService | None = None
     places_service: PlacesService | None = None
     closed: bool = False
@@ -257,6 +269,7 @@ def create_app(
     sync_service: SyncService | None = None,
     exploration_service: ExplorationService | None = None,
     itinerary_service: ItineraryService | None = None,
+    execution_service: ExecutionService | None = None,
     finance_service: FinanceService | None = None,
     places_service: PlacesService | None = None,
     place_provider: PlaceSearchProvider | None = None,
@@ -269,8 +282,10 @@ def create_app(
     schema_manifest: SchemaManifest | None = None,
     http_client_factory: HttpClientFactory | None = None,
     preview_token_signer: PreviewTokenSigner | None = None,
+    booking_ref_protector: BookingRefProtector | None = None,
     route_rule_set_version: str = ROUTE_RULE_SET_VERSION,
     time_rule_set_version: str = TIME_RULE_SET_VERSION,
+    execution_rule_set_version: str = EXECUTION_RULE_SET_VERSION,
     tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
 ) -> FastAPI:
     """Build the FastAPI application without triggering I/O or cloud calls at creation time."""
@@ -373,6 +388,16 @@ def create_app(
             else:
                 active_trips_service = None
 
+            resolved_booking_ref_protector: BookingRefProtector = (
+                booking_ref_protector
+                if booking_ref_protector is not None
+                else AesGcmBookingRefProtector.from_encoded_key(
+                    resolved_settings.booking_ref_encryption_key.get_secret_value()
+                    if resolved_settings.booking_ref_encryption_key is not None
+                    else None
+                )
+            )
+
             if sync_service is not None:
                 active_sync_service: SyncService | None = sync_service
             elif session_factory is not None:
@@ -388,8 +413,10 @@ def create_app(
                     authorizer=resolved_authorizer,
                     clock=resolved_clock,
                     preview_token_signer=resolved_preview_signer,
+                    booking_ref_protector=resolved_booking_ref_protector,
                     route_rule_set_version=route_rule_set_version,
                     time_rule_set_version=time_rule_set_version,
+                    execution_rule_set_version=execution_rule_set_version,
                     tz_provider=tz_provider,
                 )
             else:
@@ -422,10 +449,25 @@ def create_app(
                     preview_token_signer=resolved_preview_signer,
                     route_rule_set_version=route_rule_set_version,
                     time_rule_set_version=time_rule_set_version,
+                    execution_rule_set_version=execution_rule_set_version,
                     tz_provider=tz_provider,
                 )
             else:
                 active_itinerary_service = None
+
+            if execution_service is not None:
+                active_execution_service: ExecutionService | None = execution_service
+            elif session_factory is not None:
+                active_execution_service = ExecutionService(
+                    uow_factory=SqlAlchemyExecutionReadUnitOfWorkFactory(
+                        session_factory=session_factory,
+                    ),
+                    authorizer=resolved_authorizer,
+                    clock=resolved_clock,
+                    tz_provider=tz_provider,
+                )
+            else:
+                active_execution_service = None
 
             if finance_service is not None:
                 active_finance_service: FinanceService | None = finance_service
@@ -510,6 +552,7 @@ def create_app(
             sync_service=active_sync_service,
             exploration_service=active_exploration_service,
             itinerary_service=active_itinerary_service,
+            execution_service=active_execution_service,
             finance_service=active_finance_service,
             places_service=active_places_service,
         )
@@ -524,6 +567,7 @@ def create_app(
         application.state.sync_service = active_sync_service
         application.state.exploration_service = active_exploration_service
         application.state.itinerary_service = active_itinerary_service
+        application.state.execution_service = active_execution_service
         application.state.finance_service = active_finance_service
         application.state.places_service = active_places_service
         log_event(
@@ -557,6 +601,7 @@ def create_app(
                         application.state.sync_service = None
                         application.state.exploration_service = None
                         application.state.itinerary_service = None
+                        application.state.execution_service = None
                         application.state.finance_service = None
                         application.state.places_service = None
                         log_event(logger, logging.INFO, "app.stopped")
@@ -585,6 +630,7 @@ def create_app(
     app.state.sync_service = None
     app.state.exploration_service = None
     app.state.itinerary_service = None
+    app.state.execution_service = None
     app.state.finance_service = None
     app.state.places_service = None
 
@@ -597,6 +643,7 @@ def create_app(
     app.include_router(create_trips_router())
     app.include_router(create_exploration_router())
     app.include_router(create_itinerary_router())
+    app.include_router(create_execution_router())
     app.include_router(create_finance_router())
     app.include_router(create_places_router())
     app.include_router(create_sync_router())

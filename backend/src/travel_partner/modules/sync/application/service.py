@@ -16,6 +16,7 @@ from travel_partner.core.auth import (
 from travel_partner.core.canonical_json import CanonicalJsonError, compute_command_fingerprint
 from travel_partner.core.clock import Clock
 from travel_partner.core.errors import AppError, ErrorCode
+from travel_partner.core.ports import BookingRefProtector, RedactingBookingRefProtector
 from travel_partner.core.preview_tokens import PreviewTokenSigner
 from travel_partner.modules.accounts.application.service import (
     SESSION_LAST_SEEN_THROTTLE,
@@ -24,6 +25,7 @@ from travel_partner.modules.accounts.application.service import (
 from travel_partner.modules.accounts.domain.entities import SessionStatus
 from travel_partner.modules.accounts.domain.validators import validate_device_id
 from travel_partner.modules.exploration.domain.entities import ROUTE_RULE_SET_VERSION
+from travel_partner.modules.itinerary.domain.execution_types import EXECUTION_RULE_SET_VERSION
 from travel_partner.modules.itinerary.domain.temporal import (
     DEFAULT_TZ_PROVIDER,
     TIME_RULE_SET_VERSION,
@@ -168,8 +170,10 @@ class SyncService:
         authorizer: Authorizer,
         clock: Clock,
         preview_token_signer: PreviewTokenSigner | None = None,
+        booking_ref_protector: BookingRefProtector | None = None,
         route_rule_set_version: str = ROUTE_RULE_SET_VERSION,
         time_rule_set_version: str = TIME_RULE_SET_VERSION,
+        execution_rule_set_version: str = EXECUTION_RULE_SET_VERSION,
         tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
     ) -> None:
         self._uow_factory = uow_factory
@@ -181,8 +185,14 @@ class SyncService:
             if preview_token_signer is not None
             else PreviewTokenSigner.generate()
         )
+        self._booking_ref_protector: BookingRefProtector = (
+            booking_ref_protector
+            if booking_ref_protector is not None
+            else RedactingBookingRefProtector()
+        )
         self._route_rule_set_version = route_rule_set_version
         self._time_rule_set_version = time_rule_set_version
+        self._execution_rule_set_version = execution_rule_set_version
         self._tz_provider = tz_provider
 
     async def execute_sync_command(

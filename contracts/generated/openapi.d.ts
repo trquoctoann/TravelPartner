@@ -326,6 +326,26 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/trips/{trip_id}/bookings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read normalized bookings and needs-review entries for an owned Trip
+         * @description Returns active/needs-review/cancelled normalized bookings (redacted confirmation references only, never raw PNR) and TripPlan needs_review entries.
+         */
+        get: operations["getTripBookings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/trips/{trip_id}/budget": {
         parameters: {
             query?: never;
@@ -338,6 +358,46 @@ export type paths = {
          * @description Returns InitialTargetBaseline (UNSET|SET), CurrentForecast (forecast_revision + BudgetEstimateItems + revision history), and ActualSpending (strictly 0 in R1.1).
          */
         get: operations["getTripBudget"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/checklist": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List active manual checklist items for an owned Trip
+         * @description Returns active trip-scoped manual checklist items decoupled from TripPlan structural revision locking.
+         */
+        get: operations["listTripChecklist"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/conflicts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Evaluate live B1 schedule conflicts for an owned Trip
+         * @description Evaluates deterministic Red errors, Yellow warnings, dismissed warnings, and explicit unknown-data diagnostics over current authoritative DB state.
+         */
+        get: operations["getTripConflicts"];
         put?: never;
         post?: never;
         delete?: never;
@@ -360,6 +420,26 @@ export type paths = {
          * @description Pure Phase-1 TIME-01 preview mapping TripPlan relative days onto real IANA calendar dates with DST gap/fold diagnostics, out-of-range checks, tzdb_version, JCS preview_hash, and a server-signed preview_token.
          */
         post: operations["previewMaterializeTripDates"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/lodgings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read normalized active trip lodgings for an owned Trip
+         * @description Returns active normalized trip_lodgings anchored to TripLegs.
+         */
+        get: operations["getTripLodgings"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -446,6 +526,86 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/trips/{trip_id}/schedule": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read normalized active schedule items for an owned Trip
+         * @description Returns active normalized schedule_items alongside authoritative plan_revision and SourceRevisions without activating or mutating the trip.
+         */
+        get: operations["getTripSchedule"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/schedule/disruption/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview a manual Disruption Recovery over scoped flexible items
+         * @description Pure, non-mutating Phase-1 Disruption Recovery preview returning ranked Backup candidates, suggestions, conflicts, preview_input_hash, and signed preview_token.
+         */
+        post: operations["previewDisruptionRecovery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/schedule/ripple-shift/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview a Ripple Shift over scoped flexible schedule items
+         * @description Pure, non-mutating Phase-1 Ripple Shift preview returning shifted item deltas, protected items, resulting conflicts, preview_input_hash, and signed preview_token.
+         */
+        post: operations["previewRippleShift"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/schedule/transport-switch/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview a Live Transport Switch with duration/cost deltas and conflicts
+         * @description Pure, non-mutating Phase-1 Live Transport Switch preview returning exact minor-unit cost deltas, HardBooking detach guard, conflicts, preview_input_hash, and token.
+         */
+        post: operations["previewTransportSwitch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/trips/{trip_id}/structure/preview": {
         parameters: {
             query?: never;
@@ -460,6 +620,26 @@ export type paths = {
          * @description Pure, non-mutating Phase-1 impact preview for any TripPlan structural command (InsertTripLeg, RemoveTripLeg, MoveTripLeg, AddDayTrip, ScheduleDayTrip, RemoveDayTrip, PromoteDayTripToTripLeg, ApplyScheduleProposal, FullDaySwap) returning HardBooking/transit/Day-Trip impacts, blocking reasons, and a server-signed preview_token.
          */
         post: operations["previewStructureChange"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/trips/{trip_id}/today": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read non-mutating Today projection for an owned Trip
+         * @description Returns UTC-ordered schedule items, active leg context, timezone dividers, and effective trip state evaluated strictly by UTC boundary instants without mutating or activating the trip.
+         */
+        get: operations["getTripToday"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1116,6 +1296,73 @@ export type components = {
             subject: string;
         };
         /**
+         * DisruptionRecoveryPreviewResponse
+         * @description Non-mutating Phase-1 Disruption Recovery preview response.
+         */
+        DisruptionRecoveryPreviewResponse: {
+            /** Backup Anchor Item Id */
+            backup_anchor_item_id?: string | null;
+            /** Backup Anchor Source */
+            backup_anchor_source: string;
+            /** Backup Rankings */
+            backup_rankings: {
+                [key: string]: unknown;
+            }[];
+            /** Blocking Reason Codes */
+            blocking_reason_codes: string[];
+            /** Can Apply */
+            can_apply: boolean;
+            /** Diagnostics */
+            diagnostics: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Expires At Utc
+             * Format: date-time
+             */
+            expires_at_utc: string;
+            /** Impacted Item Ids */
+            impacted_item_ids: string[];
+            /** Operation */
+            operation: string;
+            /** Plan Id */
+            plan_id: string;
+            /** Preview Input Hash */
+            preview_input_hash: string;
+            /** Preview Token */
+            preview_token: string;
+            /** Prioritized Must Go Item Ids */
+            prioritized_must_go_item_ids: string[];
+            /** Proposed Effects */
+            proposed_effects: {
+                [key: string]: unknown;
+            }[];
+            /** Protected Item Ids */
+            protected_item_ids: string[];
+            /** Resulting Conflicts */
+            resulting_conflicts: {
+                [key: string]: unknown;
+            };
+            /** Rule Set Version */
+            rule_set_version: string;
+            /** Source Revisions */
+            source_revisions: {
+                [key: string]: unknown;
+            };
+            /** Suggestions */
+            suggestions: {
+                [key: string]: unknown;
+            }[];
+            /** Trigger */
+            trigger: string;
+            /** Trip Id */
+            trip_id: string;
+            /** Tzdb Version */
+            tzdb_version: string;
+            /** Unresolved Dst Item Ids */
+            unresolved_dst_item_ids: string[];
+        };
+        /**
          * DuplicateCandidateResponse
          * @description Potential nearby/matching saved place from caller-scoped 3-step 100m deduplication.
          */
@@ -1272,6 +1519,46 @@ export type components = {
              * @description Client sync protocol version (1 for R1.0 trips, 2 for R1.1+).
              */
             sync_protocol_version: number;
+        };
+        /**
+         * ExecutionPreviewRequest
+         * @description Strict Phase-1 execution preview request wrapper (`extra='forbid'`).
+         */
+        ExecutionPreviewRequest: {
+            /**
+             * Device Timezone
+             * @description Caller IANA timezone used solely for display validation.
+             * @default UTC
+             */
+            device_timezone: string;
+            /**
+             * Manual Opening Overrides
+             * @description Optional trip-local place opening overrides.
+             */
+            manual_opening_overrides?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Manual Place Availabilities
+             * @description Optional explicit place availability snapshots.
+             */
+            manual_place_availabilities?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Manual Travel Estimates
+             * @description Optional explicit segment travel estimates.
+             */
+            manual_travel_estimates?: {
+                [key: string]: unknown;
+            }[] | null;
+            /**
+             * Request
+             * @description Typed B1 execution preview request payload.
+             */
+            request: {
+                [key: string]: unknown;
+            };
         };
         /** InitialTargetBaselineResponse */
         InitialTargetBaselineResponse: {
@@ -1790,6 +2077,61 @@ export type components = {
              * @constant
              */
             status: "REVOKED";
+        };
+        /**
+         * RippleShiftPreviewResponse
+         * @description Non-mutating Phase-1 Ripple Shift preview response.
+         */
+        RippleShiftPreviewResponse: {
+            /** Blocking Reason Codes */
+            blocking_reason_codes: string[];
+            /** Can Apply */
+            can_apply: boolean;
+            /** Diagnostics */
+            diagnostics: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Expires At Utc
+             * Format: date-time
+             */
+            expires_at_utc: string;
+            /** Is Noop */
+            is_noop: boolean;
+            /** Operation */
+            operation: string;
+            /** Plan Id */
+            plan_id: string;
+            /** Preview Input Hash */
+            preview_input_hash: string;
+            /** Preview Token */
+            preview_token: string;
+            /** Proposed Effects */
+            proposed_effects: {
+                [key: string]: unknown;
+            }[];
+            /** Protected Item Ids */
+            protected_item_ids: string[];
+            /** Resulting Conflicts */
+            resulting_conflicts: {
+                [key: string]: unknown;
+            };
+            /** Rule Set Version */
+            rule_set_version: string;
+            /** Shifted Items */
+            shifted_items: {
+                [key: string]: unknown;
+            }[];
+            /** Source Revisions */
+            source_revisions: {
+                [key: string]: unknown;
+            };
+            /** Trip Id */
+            trip_id: string;
+            /** Tzdb Version */
+            tzdb_version: string;
+            /** Unresolved Dst Item Ids */
+            unresolved_dst_item_ids: string[];
         };
         /** RouteCostBreakdownResponse */
         RouteCostBreakdownResponse: {
@@ -2506,6 +2848,115 @@ export type components = {
             title?: string | null;
         };
         /**
+         * TransportSwitchPreviewResponse
+         * @description Non-mutating Phase-1 Live Transport Switch preview response.
+         */
+        TransportSwitchPreviewResponse: {
+            /** Blocking Reason Codes */
+            blocking_reason_codes: string[];
+            /** Can Apply */
+            can_apply: boolean;
+            /** Combined Ripple Eligible */
+            combined_ripple_eligible: boolean;
+            /** Cost Delta Vs Planned Minor Str */
+            cost_delta_vs_planned_minor_str?: string | null;
+            /** Cost Delta Vs Realtime Quote Minor Str */
+            cost_delta_vs_realtime_quote_minor_str?: string | null;
+            /** Diagnostics */
+            diagnostics: {
+                [key: string]: unknown;
+            }[];
+            /** Duration Delta Minutes */
+            duration_delta_minutes?: number | null;
+            /**
+             * Expires At Utc
+             * Format: date-time
+             */
+            expires_at_utc: string;
+            /** From Item Id */
+            from_item_id: string;
+            /** New Cost Trip Minor Str */
+            new_cost_trip_minor_str?: string | null;
+            /** New Duration Minutes */
+            new_duration_minutes?: number | null;
+            /** New Mode */
+            new_mode: string;
+            /** Operation */
+            operation: string;
+            /** Plan Id */
+            plan_id: string;
+            /** Planned Cost Trip Minor Str */
+            planned_cost_trip_minor_str?: string | null;
+            /** Planned Duration Minutes */
+            planned_duration_minutes?: number | null;
+            /** Planned Mode */
+            planned_mode: string;
+            /** Preview Input Hash */
+            preview_input_hash: string;
+            /** Preview Token */
+            preview_token: string;
+            /** Proposed Effects */
+            proposed_effects: {
+                [key: string]: unknown;
+            }[];
+            /** Realtime Quote Trip Minor Str */
+            realtime_quote_trip_minor_str?: string | null;
+            /** Requires Hard Booking Detach Confirmation */
+            requires_hard_booking_detach_confirmation: boolean;
+            /** Resulting Conflicts */
+            resulting_conflicts: {
+                [key: string]: unknown;
+            };
+            /** Rule Set Version */
+            rule_set_version: string;
+            /** Shifted Items */
+            shifted_items: {
+                [key: string]: unknown;
+            }[];
+            /** Source Revisions */
+            source_revisions: {
+                [key: string]: unknown;
+            };
+            /** To Item Id */
+            to_item_id: string;
+            /** Trip Currency */
+            trip_currency: string;
+            /** Trip Id */
+            trip_id: string;
+            /** Tzdb Version */
+            tzdb_version: string;
+            /** Unresolved Dst Item Ids */
+            unresolved_dst_item_ids: string[];
+        };
+        /**
+         * TripBookingsResponse
+         * @description Normalized trip bookings (redacted confirmation refs only) and needs_review entries.
+         */
+        TripBookingsResponse: {
+            /** Bookings */
+            bookings: {
+                [key: string]: unknown;
+            }[];
+            /** Needs Review */
+            needs_review: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Plan Id
+             * Format: uuid
+             */
+            plan_id: string;
+            /** Plan Revision */
+            plan_revision: number;
+            /** Scope Id */
+            scope_id: string;
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
+        };
+        /**
          * TripBudgetResponse
          * @description Three-View Trip Budget report preserving strict Baseline / Forecast / Actual separation.
          */
@@ -2543,6 +2994,67 @@ export type components = {
             version: number;
         };
         /**
+         * TripChecklistResponse
+         * @description Active manual Solo Checklist items for an owned Trip.
+         */
+        TripChecklistResponse: {
+            /** Items */
+            items: {
+                [key: string]: unknown;
+            }[];
+            /** Scope Id */
+            scope_id: string;
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
+        };
+        /**
+         * TripConflictsResponse
+         * @description Live B1 schedule conflict evaluation over current authoritative DB state.
+         */
+        TripConflictsResponse: {
+            /** Diagnostics */
+            diagnostics: {
+                [key: string]: unknown;
+            }[];
+            /** Dismissed Warnings */
+            dismissed_warnings: {
+                [key: string]: unknown;
+            }[];
+            /** Ordered Item Ids */
+            ordered_item_ids: string[];
+            /**
+             * Plan Id
+             * Format: uuid
+             */
+            plan_id: string;
+            /** Plan Revision */
+            plan_revision: number;
+            /** Red Errors */
+            red_errors: {
+                [key: string]: unknown;
+            }[];
+            /** Rule Set Version */
+            rule_set_version: string;
+            /** Source Revisions */
+            source_revisions: {
+                [key: string]: unknown;
+            };
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
+            /** Tzdb Version */
+            tzdb_version: string;
+            /** Yellow Warnings */
+            yellow_warnings: {
+                [key: string]: unknown;
+            }[];
+        };
+        /**
          * TripListResponse
          * @description Cursor-paginated list of caller-owned active Solo Trips.
          */
@@ -2562,6 +3074,30 @@ export type components = {
              * @description Opaque pagination cursor for fetching the next page, if any.
              */
             next_cursor?: string | null;
+        };
+        /**
+         * TripLodgingsResponse
+         * @description Normalized active trip lodgings anchored to TripLegs.
+         */
+        TripLodgingsResponse: {
+            /** Lodgings */
+            lodgings: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Plan Id
+             * Format: uuid
+             */
+            plan_id: string;
+            /** Plan Revision */
+            plan_revision: number;
+            /** Scope Id */
+            scope_id: string;
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
         };
         /**
          * TripPlanResponse
@@ -2749,6 +3285,76 @@ export type components = {
              * @description Monotonic optimistic concurrency version.
              */
             version: number;
+        };
+        /**
+         * TripScheduleResponse
+         * @description Normalized active schedule items and authoritative SourceRevisions.
+         */
+        TripScheduleResponse: {
+            /** Items */
+            items: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Plan Id
+             * Format: uuid
+             */
+            plan_id: string;
+            /** Plan Revision */
+            plan_revision: number;
+            /** Scope Id */
+            scope_id: string;
+            /** Source Revisions */
+            source_revisions: {
+                [key: string]: unknown;
+            };
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
+            /** Trip State */
+            trip_state: string;
+        };
+        /**
+         * TripTodayResponse
+         * @description Read-only Today projection with UTC-ordered items, leg context, and effective state.
+         */
+        TripTodayResponse: {
+            /** Active Leg */
+            active_leg?: {
+                [key: string]: unknown;
+            } | null;
+            /** Device Timezone */
+            device_timezone: string;
+            /** Effective Trip State */
+            effective_trip_state: string;
+            /**
+             * Evaluated At Utc
+             * Format: date-time
+             */
+            evaluated_at_utc: string;
+            /** Ordered Items */
+            ordered_items: {
+                [key: string]: unknown;
+            }[];
+            /** Plan Id */
+            plan_id?: string | null;
+            /** Scope Id */
+            scope_id: string;
+            /** Stored Trip State */
+            stored_trip_state: string;
+            /** Timezone Dividers */
+            timezone_dividers: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Trip Id
+             * Format: uuid
+             */
+            trip_id: string;
+            /** Tzdb Version */
+            tzdb_version: string;
         };
         /**
          * TripTombstoneResponse
@@ -4034,6 +4640,73 @@ export interface operations {
             };
         };
     };
+    getTripBookings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripBookingsResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip or finalized TripPlan was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid trip_id UUID path parameter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
     getTripBudget: {
         parameters: {
             query?: never;
@@ -4082,6 +4755,142 @@ export interface operations {
                 };
             };
             /** @description Invalid trip_id UUID path parameter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    listTripChecklist: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripChecklistResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid trip_id UUID path parameter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    getTripConflicts: {
+        parameters: {
+            query?: {
+                device_timezone?: string;
+            };
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripConflictsResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip or finalized TripPlan was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid trip_id or device_timezone. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -4153,6 +4962,73 @@ export interface operations {
                 };
             };
             /** @description Invalid date/resolutions or trip not in PLANNING/ACTIVE. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    getTripLodgings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripLodgingsResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip or finalized TripPlan was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid trip_id UUID path parameter. */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -4445,6 +5321,286 @@ export interface operations {
             };
         };
     };
+    getTripSchedule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripScheduleResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip or finalized TripPlan was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid trip_id UUID path parameter. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    previewDisruptionRecovery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExecutionPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DisruptionRecoveryPreviewResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip or finalized TripPlan was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid preview payload or trip not in PLANNING/ACTIVE. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    previewRippleShift: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExecutionPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RippleShiftPreviewResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip or finalized TripPlan was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid preview payload or trip not in PLANNING/ACTIVE. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    previewTransportSwitch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExecutionPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransportSwitchPreviewResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip or finalized TripPlan was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid preview payload or trip not in PLANNING/ACTIVE. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
     previewStructureChange: {
         parameters: {
             query?: never;
@@ -4497,6 +5653,75 @@ export interface operations {
                 };
             };
             /** @description Invalid/unsupported command or trip not in PLANNING/ACTIVE. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Authentication or persistence dependency is unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+        };
+    };
+    getTripToday: {
+        parameters: {
+            query?: {
+                device_timezone?: string;
+            };
+            header?: never;
+            path: {
+                trip_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TripTodayResponse"];
+                };
+            };
+            /** @description Unauthenticated or revoked session. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Unbootstrapped account/session or missing trips:read scope. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Trip was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["ProblemDetails"];
+                };
+            };
+            /** @description Invalid trip_id or device_timezone. */
             422: {
                 headers: {
                     [name: string]: unknown;

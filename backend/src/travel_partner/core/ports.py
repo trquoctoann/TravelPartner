@@ -153,3 +153,51 @@ class PermanentJobError(Exception):
 
 class LeaseLostError(RuntimeError):
     """Raised when a worker attempts to finalize a job with an expired or superseded lease."""
+
+
+@dataclass(frozen=True, slots=True)
+class ProtectedConfirmationRef:
+    """Non-plaintext display mask and protected storage token for booking confirmation refs."""
+
+    redacted: str
+    encrypted_or_redacted: str
+
+
+def redact_confirmation_ref(raw_ref: str) -> str:
+    """Derive a deterministic non-sensitive display mask from a booking confirmation ref."""
+    cleaned = raw_ref.strip()
+    if len(cleaned) >= 6:
+        return f"***{cleaned[-4:]}"
+    return "***"
+
+
+class BookingRefProtector(Protocol):
+    """Port protecting raw booking confirmation references before database persistence."""
+
+    def protect(
+        self,
+        raw_ref: str,
+        *,
+        owner_account_id: UUID,
+        trip_id: UUID,
+        booking_id: UUID,
+    ) -> ProtectedConfirmationRef: ...
+
+
+class RedactingBookingRefProtector:
+    """Fail-closed default protector storing strictly redacted references (zero plaintext)."""
+
+    def protect(
+        self,
+        raw_ref: str,
+        *,
+        owner_account_id: UUID,
+        trip_id: UUID,
+        booking_id: UUID,
+    ) -> ProtectedConfirmationRef:
+        _ = (owner_account_id, trip_id, booking_id)
+        masked = redact_confirmation_ref(raw_ref)
+        return ProtectedConfirmationRef(
+            redacted=masked,
+            encrypted_or_redacted=f"redacted:{masked}",
+        )

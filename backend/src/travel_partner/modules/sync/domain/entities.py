@@ -64,6 +64,23 @@ class SyncCommandType(StrEnum):
     WISHLIST_UPSERT = "wishlist.upsert"
     WISHLIST_REMOVE = "wishlist.remove"
     WISHLIST_OVERRIDE_HOURS = "wishlist.override_hours"
+    SCHEDULE_ITEM_CREATE = "schedule.item.create"
+    SCHEDULE_ITEM_UPDATE = "schedule.item.update"
+    SCHEDULE_ITEM_DELETE = "schedule.item.delete"
+    SCHEDULE_ITEM_SET_STATUS = "schedule.item.set_status"
+    SCHEDULE_ITEM_PIN_TOGGLE = "schedule.item.pin_toggle"
+    SCHEDULE_RIPPLE_SHIFT_APPLY = "schedule.ripple_shift.apply"
+    SCHEDULE_DISRUPTION_APPLY = "schedule.disruption.apply"
+    SCHEDULE_TRANSPORT_SWITCH = "schedule.transport.switch"
+    BOOKING_UPSERT = "booking.upsert"
+    BOOKING_CANCEL = "booking.cancel"
+    NEEDS_REVIEW_RESOLVE = "needs_review.resolve"
+    LODGING_UPSERT = "lodging.upsert"
+    LODGING_DELETE = "lodging.delete"
+    CHECKLIST_ITEM_CREATE = "checklist.item.create"
+    CHECKLIST_ITEM_UPDATE = "checklist.item.update"
+    CHECKLIST_ITEM_SET_STATUS = "checklist.item.set_status"
+    CHECKLIST_ITEM_DELETE = "checklist.item.delete"
 
 
 V1_SYNC_COMMAND_TYPES: frozenset[SyncCommandType] = frozenset(
@@ -71,6 +88,28 @@ V1_SYNC_COMMAND_TYPES: frozenset[SyncCommandType] = frozenset(
         SyncCommandType.TRIP_CREATE,
         SyncCommandType.TRIP_UPDATE,
         SyncCommandType.TRIP_DELETE,
+    }
+)
+
+V3_SYNC_COMMAND_TYPES: frozenset[SyncCommandType] = frozenset(
+    {
+        SyncCommandType.SCHEDULE_ITEM_CREATE,
+        SyncCommandType.SCHEDULE_ITEM_UPDATE,
+        SyncCommandType.SCHEDULE_ITEM_DELETE,
+        SyncCommandType.SCHEDULE_ITEM_SET_STATUS,
+        SyncCommandType.SCHEDULE_ITEM_PIN_TOGGLE,
+        SyncCommandType.SCHEDULE_RIPPLE_SHIFT_APPLY,
+        SyncCommandType.SCHEDULE_DISRUPTION_APPLY,
+        SyncCommandType.SCHEDULE_TRANSPORT_SWITCH,
+        SyncCommandType.BOOKING_UPSERT,
+        SyncCommandType.BOOKING_CANCEL,
+        SyncCommandType.NEEDS_REVIEW_RESOLVE,
+        SyncCommandType.LODGING_UPSERT,
+        SyncCommandType.LODGING_DELETE,
+        SyncCommandType.CHECKLIST_ITEM_CREATE,
+        SyncCommandType.CHECKLIST_ITEM_UPDATE,
+        SyncCommandType.CHECKLIST_ITEM_SET_STATUS,
+        SyncCommandType.CHECKLIST_ITEM_DELETE,
     }
 )
 
@@ -200,13 +239,23 @@ def ensure_command_protocol_version(
     command_type: SyncCommandType,
     protocol_version: int,
 ) -> None:
-    """Reject R1.1-only commands submitted on protocol_version=1 with 426."""
+    """Reject commands submitted below their required sync protocol version with 426."""
     ensure_supported_protocol_version(protocol_version)
+    if command_type in V3_SYNC_COMMAND_TYPES and protocol_version < 3:
+        raise AppError(
+            code=ErrorCode.SYNC_PROTOCOL_UNSUPPORTED,
+            detail=(f"Command '{command_type.value}' requires sync protocol version 3."),
+            extensions={"supported_versions": [3]},
+        )
     if protocol_version == 1 and command_type not in V1_SYNC_COMMAND_TYPES:
         raise AppError(
             code=ErrorCode.SYNC_PROTOCOL_UNSUPPORTED,
             detail=(f"Command '{command_type.value}' requires sync protocol version 2 or higher."),
-            extensions={"supported_versions": [2]},
+            extensions={
+                "supported_versions": [
+                    v for v in sorted(SUPPORTED_SYNC_PROTOCOL_VERSIONS) if v >= 2
+                ]
+            },
         )
 
 

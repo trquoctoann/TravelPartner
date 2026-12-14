@@ -7,9 +7,14 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from travel_partner.modules.itinerary.application.service import (
+    ExecutionPreviewResult,
     PlanDateMaterializationPreviewResult,
     PlanStructurePreviewResult,
+    TripBookingsReadResult,
+    TripConflictsReadResult,
+    TripLodgingsReadResult,
     TripPlanReadResult,
+    TripScheduleReadResult,
 )
 
 
@@ -163,4 +168,231 @@ class MaterializationPreviewResponse(BaseModel):
     def from_result(
         cls, result: PlanDateMaterializationPreviewResult
     ) -> MaterializationPreviewResponse:
+        return cls.model_validate(result.serialized)
+
+
+class TripScheduleResponse(BaseModel):
+    """Normalized active schedule items and authoritative SourceRevisions."""
+
+    trip_id: UUID
+    plan_id: UUID
+    scope_id: str
+    trip_state: str
+    plan_revision: int
+    source_revisions: dict[str, Any]
+    items: list[dict[str, Any]]
+
+    @classmethod
+    def from_result(cls, result: TripScheduleReadResult) -> TripScheduleResponse:
+        return cls(
+            trip_id=result.trip.id,
+            plan_id=result.plan.id,
+            scope_id=result.plan.scope_id,
+            trip_state=result.trip.status.value,
+            plan_revision=result.plan.plan_revision,
+            source_revisions=result.source_revisions.to_canonical_dict(),
+            items=[it.to_sync_dto() for it in result.items],
+        )
+
+
+class TripBookingsResponse(BaseModel):
+    """Normalized trip bookings (redacted confirmation refs only) and needs_review entries."""
+
+    trip_id: UUID
+    plan_id: UUID
+    scope_id: str
+    plan_revision: int
+    bookings: list[dict[str, Any]]
+    needs_review: list[dict[str, Any]]
+
+    @classmethod
+    def from_result(cls, result: TripBookingsReadResult) -> TripBookingsResponse:
+        return cls(
+            trip_id=result.trip.id,
+            plan_id=result.plan.id,
+            scope_id=result.plan.scope_id,
+            plan_revision=result.plan.plan_revision,
+            bookings=[bk.to_sync_dto() for bk in result.bookings],
+            needs_review=[
+                nr.to_sync_dto()
+                for nr in sorted(result.plan.needs_review, key=lambda x: x.entry_key)
+            ],
+        )
+
+
+class TripLodgingsResponse(BaseModel):
+    """Normalized active trip lodgings anchored to TripLegs."""
+
+    trip_id: UUID
+    plan_id: UUID
+    scope_id: str
+    plan_revision: int
+    lodgings: list[dict[str, Any]]
+
+    @classmethod
+    def from_result(cls, result: TripLodgingsReadResult) -> TripLodgingsResponse:
+        return cls(
+            trip_id=result.trip.id,
+            plan_id=result.plan.id,
+            scope_id=result.plan.scope_id,
+            plan_revision=result.plan.plan_revision,
+            lodgings=[lg.to_sync_dto() for lg in result.lodgings],
+        )
+
+
+class TripConflictsResponse(BaseModel):
+    """Live B1 schedule conflict evaluation over current authoritative DB state."""
+
+    trip_id: UUID
+    plan_id: UUID
+    plan_revision: int
+    source_revisions: dict[str, Any]
+    rule_set_version: str
+    tzdb_version: str
+    ordered_item_ids: list[str]
+    red_errors: list[dict[str, Any]]
+    yellow_warnings: list[dict[str, Any]]
+    dismissed_warnings: list[dict[str, Any]]
+    diagnostics: list[dict[str, Any]]
+
+    @classmethod
+    def from_result(cls, result: TripConflictsReadResult) -> TripConflictsResponse:
+        ev = result.evaluation.to_canonical_dict()
+        return cls(
+            trip_id=result.trip.id,
+            plan_id=result.plan.id,
+            plan_revision=result.plan.plan_revision,
+            source_revisions=result.source_revisions.to_canonical_dict(),
+            rule_set_version=ev["rule_set_version"],
+            tzdb_version=ev["tzdb_version"],
+            ordered_item_ids=ev["ordered_item_ids"],
+            red_errors=ev["red_errors"],
+            yellow_warnings=ev["yellow_warnings"],
+            dismissed_warnings=ev["dismissed_warnings"],
+            diagnostics=ev["diagnostics"],
+        )
+
+
+class ExecutionPreviewRequest(BaseModel):
+    """Strict Phase-1 execution preview request wrapper (`extra='forbid'`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request: dict[str, Any] = Field(description="Typed B1 execution preview request payload.")
+    manual_travel_estimates: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Optional explicit segment travel estimates.",
+    )
+    manual_place_availabilities: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Optional explicit place availability snapshots.",
+    )
+    manual_opening_overrides: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Optional trip-local place opening overrides.",
+    )
+    device_timezone: str = Field(
+        default="UTC",
+        min_length=1,
+        max_length=64,
+        description="Caller IANA timezone used solely for display validation.",
+    )
+
+
+class RippleShiftPreviewResponse(BaseModel):
+    """Non-mutating Phase-1 Ripple Shift preview response."""
+
+    operation: str
+    rule_set_version: str
+    tzdb_version: str
+    trip_id: str
+    plan_id: str
+    source_revisions: dict[str, Any]
+    preview_input_hash: str
+    preview_token: str
+    expires_at_utc: datetime
+    is_noop: bool
+    can_apply: bool
+    blocking_reason_codes: list[str]
+    shifted_items: list[dict[str, Any]]
+    protected_item_ids: list[str]
+    unresolved_dst_item_ids: list[str]
+    resulting_conflicts: dict[str, Any]
+    proposed_effects: list[dict[str, Any]]
+    diagnostics: list[dict[str, Any]]
+
+    @classmethod
+    def from_result(cls, result: ExecutionPreviewResult) -> RippleShiftPreviewResponse:
+        return cls.model_validate(result.serialized)
+
+
+class DisruptionRecoveryPreviewResponse(BaseModel):
+    """Non-mutating Phase-1 Disruption Recovery preview response."""
+
+    operation: str
+    rule_set_version: str
+    tzdb_version: str
+    trip_id: str
+    plan_id: str
+    source_revisions: dict[str, Any]
+    preview_input_hash: str
+    preview_token: str
+    expires_at_utc: datetime
+    trigger: str
+    can_apply: bool
+    blocking_reason_codes: list[str]
+    protected_item_ids: list[str]
+    prioritized_must_go_item_ids: list[str]
+    impacted_item_ids: list[str]
+    backup_anchor_source: str
+    backup_anchor_item_id: str | None = None
+    backup_rankings: list[dict[str, Any]]
+    suggestions: list[dict[str, Any]]
+    unresolved_dst_item_ids: list[str]
+    resulting_conflicts: dict[str, Any]
+    proposed_effects: list[dict[str, Any]]
+    diagnostics: list[dict[str, Any]]
+
+    @classmethod
+    def from_result(cls, result: ExecutionPreviewResult) -> DisruptionRecoveryPreviewResponse:
+        return cls.model_validate(result.serialized)
+
+
+class TransportSwitchPreviewResponse(BaseModel):
+    """Non-mutating Phase-1 Live Transport Switch preview response."""
+
+    operation: str
+    rule_set_version: str
+    tzdb_version: str
+    trip_id: str
+    plan_id: str
+    trip_currency: str
+    source_revisions: dict[str, Any]
+    preview_input_hash: str
+    preview_token: str
+    expires_at_utc: datetime
+    from_item_id: str
+    to_item_id: str
+    planned_mode: str
+    new_mode: str
+    planned_duration_minutes: int | None = None
+    new_duration_minutes: int | None = None
+    duration_delta_minutes: int | None = None
+    planned_cost_trip_minor_str: str | None = None
+    realtime_quote_trip_minor_str: str | None = None
+    new_cost_trip_minor_str: str | None = None
+    cost_delta_vs_planned_minor_str: str | None = None
+    cost_delta_vs_realtime_quote_minor_str: str | None = None
+    combined_ripple_eligible: bool
+    requires_hard_booking_detach_confirmation: bool
+    can_apply: bool
+    blocking_reason_codes: list[str]
+    shifted_items: list[dict[str, Any]]
+    unresolved_dst_item_ids: list[str]
+    resulting_conflicts: dict[str, Any]
+    proposed_effects: list[dict[str, Any]]
+    diagnostics: list[dict[str, Any]]
+
+    @classmethod
+    def from_result(cls, result: ExecutionPreviewResult) -> TransportSwitchPreviewResponse:
         return cls.model_validate(result.serialized)

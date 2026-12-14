@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from types import TracebackType
-from typing import Self, cast
+from typing import Any, Self, cast
 from uuid import UUID
 
 from sqlalchemy import select, update
@@ -204,6 +205,32 @@ class SqlAlchemyExecutionReadUnitOfWork:
 
     async def elevate_to_account(self, principal: Principal) -> None:
         await self._uow.bind_actor_context(DbActorContext.from_principal(principal))
+
+    async def record_audit(
+        self,
+        *,
+        principal: Principal,
+        action: str,
+        target_type: str,
+        target_id: str,
+        before_version: int | None = None,
+        after_version: int | None = None,
+        request_id: str | None = None,
+        correlation_id: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        _ = (
+            principal,
+            action,
+            target_type,
+            target_id,
+            before_version,
+            after_version,
+            request_id,
+            correlation_id,
+            metadata,
+        )
+        raise RuntimeError("ExecutionReadUnitOfWork is strictly read-only.")
 
     async def commit(self) -> None:
         await self._uow.commit()

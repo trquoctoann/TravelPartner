@@ -181,6 +181,15 @@ def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
         "/api/v1/trips/{trip_id}/plan",
         "/api/v1/trips/{trip_id}/structure/preview",
         "/api/v1/trips/{trip_id}/dates/materialize/preview",
+        "/api/v1/trips/{trip_id}/schedule",
+        "/api/v1/trips/{trip_id}/bookings",
+        "/api/v1/trips/{trip_id}/lodgings",
+        "/api/v1/trips/{trip_id}/conflicts",
+        "/api/v1/trips/{trip_id}/checklist",
+        "/api/v1/trips/{trip_id}/today",
+        "/api/v1/trips/{trip_id}/schedule/ripple-shift/preview",
+        "/api/v1/trips/{trip_id}/schedule/disruption/preview",
+        "/api/v1/trips/{trip_id}/schedule/transport-switch/preview",
         "/api/v1/trips/{trip_id}/budget",
         "/api/v1/trips/{trip_id}/wishlist",
         "/api/v1/places/search",
@@ -239,6 +248,45 @@ def test_openapi_export_is_deterministic_offline_and_matches_committed_contract(
     assert (
         schema["paths"]["/api/v1/trips/{trip_id}/dates/materialize/preview"]["post"]["operationId"]
         == "previewMaterializeTripDates"
+    )
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/schedule"]["get"]["operationId"]
+        == "getTripSchedule"
+    )
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/bookings"]["get"]["operationId"]
+        == "getTripBookings"
+    )
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/lodgings"]["get"]["operationId"]
+        == "getTripLodgings"
+    )
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/conflicts"]["get"]["operationId"]
+        == "getTripConflicts"
+    )
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/checklist"]["get"]["operationId"]
+        == "listTripChecklist"
+    )
+    assert schema["paths"]["/api/v1/trips/{trip_id}/today"]["get"]["operationId"] == "getTripToday"
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/schedule/ripple-shift/preview"]["post"][
+            "operationId"
+        ]
+        == "previewRippleShift"
+    )
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/schedule/disruption/preview"]["post"][
+            "operationId"
+        ]
+        == "previewDisruptionRecovery"
+    )
+    assert (
+        schema["paths"]["/api/v1/trips/{trip_id}/schedule/transport-switch/preview"]["post"][
+            "operationId"
+        ]
+        == "previewTransportSwitch"
     )
     assert (
         schema["paths"]["/api/v1/trips/{trip_id}/budget"]["get"]["operationId"] == "getTripBudget"

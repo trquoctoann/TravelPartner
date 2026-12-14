@@ -22,10 +22,26 @@ from travel_partner.core.canonical_json import (
     parse_strict_json_object,
 )
 
-PreviewTokenKind = Literal["candidate_route", "trip_plan", "materialize_dates"]
+PreviewTokenKind = Literal[
+    "candidate_route",
+    "trip_plan",
+    "materialize_dates",
+    "ripple_shift",
+    "disruption_recovery",
+    "transport_switch",
+]
 
 _ENVELOPE_VERSION = "tpv1"
-_VALID_KINDS: frozenset[str] = frozenset({"candidate_route", "trip_plan", "materialize_dates"})
+_VALID_KINDS: frozenset[str] = frozenset(
+    {
+        "candidate_route",
+        "trip_plan",
+        "materialize_dates",
+        "ripple_shift",
+        "disruption_recovery",
+        "transport_switch",
+    }
+)
 DEFAULT_PREVIEW_TTL_SECONDS = 900
 
 
@@ -149,11 +165,15 @@ class PreviewTokenSigner:
         ):
             return None
 
-        kind: PreviewTokenKind = (
-            "candidate_route"
-            if kind_raw == "candidate_route"
-            else ("trip_plan" if kind_raw == "trip_plan" else "materialize_dates")
-        )
+        kind_map: dict[str, PreviewTokenKind] = {
+            "candidate_route": "candidate_route",
+            "trip_plan": "trip_plan",
+            "materialize_dates": "materialize_dates",
+            "ripple_shift": "ripple_shift",
+            "disruption_recovery": "disruption_recovery",
+            "transport_switch": "transport_switch",
+        }
+        kind = kind_map[kind_raw]
         return PreviewTokenClaims(
             kind=kind,
             account_id=aid,

@@ -1144,6 +1144,170 @@
         "title": "CurrentPrincipalResponse",
         "type": "object"
       },
+      "DisruptionRecoveryPreviewResponse": {
+        "description": "Non-mutating Phase-1 Disruption Recovery preview response.",
+        "properties": {
+          "backup_anchor_item_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Backup Anchor Item Id"
+          },
+          "backup_anchor_source": {
+            "title": "Backup Anchor Source",
+            "type": "string"
+          },
+          "backup_rankings": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Backup Rankings",
+            "type": "array"
+          },
+          "blocking_reason_codes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocking Reason Codes",
+            "type": "array"
+          },
+          "can_apply": {
+            "title": "Can Apply",
+            "type": "boolean"
+          },
+          "diagnostics": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Diagnostics",
+            "type": "array"
+          },
+          "expires_at_utc": {
+            "format": "date-time",
+            "title": "Expires At Utc",
+            "type": "string"
+          },
+          "impacted_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Impacted Item Ids",
+            "type": "array"
+          },
+          "operation": {
+            "title": "Operation",
+            "type": "string"
+          },
+          "plan_id": {
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "preview_input_hash": {
+            "title": "Preview Input Hash",
+            "type": "string"
+          },
+          "preview_token": {
+            "title": "Preview Token",
+            "type": "string"
+          },
+          "prioritized_must_go_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Prioritized Must Go Item Ids",
+            "type": "array"
+          },
+          "proposed_effects": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Proposed Effects",
+            "type": "array"
+          },
+          "protected_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Protected Item Ids",
+            "type": "array"
+          },
+          "resulting_conflicts": {
+            "additionalProperties": true,
+            "title": "Resulting Conflicts",
+            "type": "object"
+          },
+          "rule_set_version": {
+            "title": "Rule Set Version",
+            "type": "string"
+          },
+          "source_revisions": {
+            "additionalProperties": true,
+            "title": "Source Revisions",
+            "type": "object"
+          },
+          "suggestions": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Suggestions",
+            "type": "array"
+          },
+          "trigger": {
+            "title": "Trigger",
+            "type": "string"
+          },
+          "trip_id": {
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "tzdb_version": {
+            "title": "Tzdb Version",
+            "type": "string"
+          },
+          "unresolved_dst_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unresolved Dst Item Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "operation",
+          "rule_set_version",
+          "tzdb_version",
+          "trip_id",
+          "plan_id",
+          "source_revisions",
+          "preview_input_hash",
+          "preview_token",
+          "expires_at_utc",
+          "trigger",
+          "can_apply",
+          "blocking_reason_codes",
+          "protected_item_ids",
+          "prioritized_must_go_item_ids",
+          "impacted_item_ids",
+          "backup_anchor_source",
+          "backup_rankings",
+          "suggestions",
+          "unresolved_dst_item_ids",
+          "resulting_conflicts",
+          "proposed_effects",
+          "diagnostics"
+        ],
+        "title": "DisruptionRecoveryPreviewResponse",
+        "type": "object"
+      },
       "DuplicateCandidateResponse": {
         "description": "Potential nearby/matching saved place from caller-scoped 3-step 100m deduplication.",
         "properties": {
@@ -1417,6 +1581,79 @@
           "client_created_at"
         ],
         "title": "ExecuteSyncCommandRequest",
+        "type": "object"
+      },
+      "ExecutionPreviewRequest": {
+        "additionalProperties": false,
+        "description": "Strict Phase-1 execution preview request wrapper (`extra='forbid'`).",
+        "properties": {
+          "device_timezone": {
+            "default": "UTC",
+            "description": "Caller IANA timezone used solely for display validation.",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Device Timezone",
+            "type": "string"
+          },
+          "manual_opening_overrides": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional trip-local place opening overrides.",
+            "title": "Manual Opening Overrides"
+          },
+          "manual_place_availabilities": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional explicit place availability snapshots.",
+            "title": "Manual Place Availabilities"
+          },
+          "manual_travel_estimates": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional explicit segment travel estimates.",
+            "title": "Manual Travel Estimates"
+          },
+          "request": {
+            "additionalProperties": true,
+            "description": "Typed B1 execution preview request payload.",
+            "title": "Request",
+            "type": "object"
+          }
+        },
+        "required": [
+          "request"
+        ],
+        "title": "ExecutionPreviewRequest",
         "type": "object"
       },
       "InitialTargetBaselineResponse": {
@@ -2387,6 +2624,129 @@
           "revoked_at"
         ],
         "title": "RevokeSessionResponse",
+        "type": "object"
+      },
+      "RippleShiftPreviewResponse": {
+        "description": "Non-mutating Phase-1 Ripple Shift preview response.",
+        "properties": {
+          "blocking_reason_codes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocking Reason Codes",
+            "type": "array"
+          },
+          "can_apply": {
+            "title": "Can Apply",
+            "type": "boolean"
+          },
+          "diagnostics": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Diagnostics",
+            "type": "array"
+          },
+          "expires_at_utc": {
+            "format": "date-time",
+            "title": "Expires At Utc",
+            "type": "string"
+          },
+          "is_noop": {
+            "title": "Is Noop",
+            "type": "boolean"
+          },
+          "operation": {
+            "title": "Operation",
+            "type": "string"
+          },
+          "plan_id": {
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "preview_input_hash": {
+            "title": "Preview Input Hash",
+            "type": "string"
+          },
+          "preview_token": {
+            "title": "Preview Token",
+            "type": "string"
+          },
+          "proposed_effects": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Proposed Effects",
+            "type": "array"
+          },
+          "protected_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Protected Item Ids",
+            "type": "array"
+          },
+          "resulting_conflicts": {
+            "additionalProperties": true,
+            "title": "Resulting Conflicts",
+            "type": "object"
+          },
+          "rule_set_version": {
+            "title": "Rule Set Version",
+            "type": "string"
+          },
+          "shifted_items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Shifted Items",
+            "type": "array"
+          },
+          "source_revisions": {
+            "additionalProperties": true,
+            "title": "Source Revisions",
+            "type": "object"
+          },
+          "trip_id": {
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "tzdb_version": {
+            "title": "Tzdb Version",
+            "type": "string"
+          },
+          "unresolved_dst_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unresolved Dst Item Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "operation",
+          "rule_set_version",
+          "tzdb_version",
+          "trip_id",
+          "plan_id",
+          "source_revisions",
+          "preview_input_hash",
+          "preview_token",
+          "expires_at_utc",
+          "is_noop",
+          "can_apply",
+          "blocking_reason_codes",
+          "shifted_items",
+          "protected_item_ids",
+          "unresolved_dst_item_ids",
+          "resulting_conflicts",
+          "proposed_effects",
+          "diagnostics"
+        ],
+        "title": "RippleShiftPreviewResponse",
         "type": "object"
       },
       "RouteCostBreakdownResponse": {
@@ -3791,6 +4151,288 @@
         "title": "SyncTripCommandPayload",
         "type": "object"
       },
+      "TransportSwitchPreviewResponse": {
+        "description": "Non-mutating Phase-1 Live Transport Switch preview response.",
+        "properties": {
+          "blocking_reason_codes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocking Reason Codes",
+            "type": "array"
+          },
+          "can_apply": {
+            "title": "Can Apply",
+            "type": "boolean"
+          },
+          "combined_ripple_eligible": {
+            "title": "Combined Ripple Eligible",
+            "type": "boolean"
+          },
+          "cost_delta_vs_planned_minor_str": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Delta Vs Planned Minor Str"
+          },
+          "cost_delta_vs_realtime_quote_minor_str": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost Delta Vs Realtime Quote Minor Str"
+          },
+          "diagnostics": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Diagnostics",
+            "type": "array"
+          },
+          "duration_delta_minutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Delta Minutes"
+          },
+          "expires_at_utc": {
+            "format": "date-time",
+            "title": "Expires At Utc",
+            "type": "string"
+          },
+          "from_item_id": {
+            "title": "From Item Id",
+            "type": "string"
+          },
+          "new_cost_trip_minor_str": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "New Cost Trip Minor Str"
+          },
+          "new_duration_minutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "New Duration Minutes"
+          },
+          "new_mode": {
+            "title": "New Mode",
+            "type": "string"
+          },
+          "operation": {
+            "title": "Operation",
+            "type": "string"
+          },
+          "plan_id": {
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "planned_cost_trip_minor_str": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Planned Cost Trip Minor Str"
+          },
+          "planned_duration_minutes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Planned Duration Minutes"
+          },
+          "planned_mode": {
+            "title": "Planned Mode",
+            "type": "string"
+          },
+          "preview_input_hash": {
+            "title": "Preview Input Hash",
+            "type": "string"
+          },
+          "preview_token": {
+            "title": "Preview Token",
+            "type": "string"
+          },
+          "proposed_effects": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Proposed Effects",
+            "type": "array"
+          },
+          "realtime_quote_trip_minor_str": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Realtime Quote Trip Minor Str"
+          },
+          "requires_hard_booking_detach_confirmation": {
+            "title": "Requires Hard Booking Detach Confirmation",
+            "type": "boolean"
+          },
+          "resulting_conflicts": {
+            "additionalProperties": true,
+            "title": "Resulting Conflicts",
+            "type": "object"
+          },
+          "rule_set_version": {
+            "title": "Rule Set Version",
+            "type": "string"
+          },
+          "shifted_items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Shifted Items",
+            "type": "array"
+          },
+          "source_revisions": {
+            "additionalProperties": true,
+            "title": "Source Revisions",
+            "type": "object"
+          },
+          "to_item_id": {
+            "title": "To Item Id",
+            "type": "string"
+          },
+          "trip_currency": {
+            "title": "Trip Currency",
+            "type": "string"
+          },
+          "trip_id": {
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "tzdb_version": {
+            "title": "Tzdb Version",
+            "type": "string"
+          },
+          "unresolved_dst_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unresolved Dst Item Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "operation",
+          "rule_set_version",
+          "tzdb_version",
+          "trip_id",
+          "plan_id",
+          "trip_currency",
+          "source_revisions",
+          "preview_input_hash",
+          "preview_token",
+          "expires_at_utc",
+          "from_item_id",
+          "to_item_id",
+          "planned_mode",
+          "new_mode",
+          "combined_ripple_eligible",
+          "requires_hard_booking_detach_confirmation",
+          "can_apply",
+          "blocking_reason_codes",
+          "shifted_items",
+          "unresolved_dst_item_ids",
+          "resulting_conflicts",
+          "proposed_effects",
+          "diagnostics"
+        ],
+        "title": "TransportSwitchPreviewResponse",
+        "type": "object"
+      },
+      "TripBookingsResponse": {
+        "description": "Normalized trip bookings (redacted confirmation refs only) and needs_review entries.",
+        "properties": {
+          "bookings": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Bookings",
+            "type": "array"
+          },
+          "needs_review": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Needs Review",
+            "type": "array"
+          },
+          "plan_id": {
+            "format": "uuid",
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "plan_revision": {
+            "title": "Plan Revision",
+            "type": "integer"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "trip_id": {
+            "format": "uuid",
+            "title": "Trip Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trip_id",
+          "plan_id",
+          "scope_id",
+          "plan_revision",
+          "bookings",
+          "needs_review"
+        ],
+        "title": "TripBookingsResponse",
+        "type": "object"
+      },
       "TripBudgetResponse": {
         "description": "Three-View Trip Budget report preserving strict Baseline / Forecast / Actual separation.",
         "properties": {
@@ -3856,6 +4498,121 @@
         "title": "TripBudgetResponse",
         "type": "object"
       },
+      "TripChecklistResponse": {
+        "description": "Active manual Solo Checklist items for an owned Trip.",
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "trip_id": {
+            "format": "uuid",
+            "title": "Trip Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trip_id",
+          "scope_id",
+          "items"
+        ],
+        "title": "TripChecklistResponse",
+        "type": "object"
+      },
+      "TripConflictsResponse": {
+        "description": "Live B1 schedule conflict evaluation over current authoritative DB state.",
+        "properties": {
+          "diagnostics": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Diagnostics",
+            "type": "array"
+          },
+          "dismissed_warnings": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Dismissed Warnings",
+            "type": "array"
+          },
+          "ordered_item_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Ordered Item Ids",
+            "type": "array"
+          },
+          "plan_id": {
+            "format": "uuid",
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "plan_revision": {
+            "title": "Plan Revision",
+            "type": "integer"
+          },
+          "red_errors": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Red Errors",
+            "type": "array"
+          },
+          "rule_set_version": {
+            "title": "Rule Set Version",
+            "type": "string"
+          },
+          "source_revisions": {
+            "additionalProperties": true,
+            "title": "Source Revisions",
+            "type": "object"
+          },
+          "trip_id": {
+            "format": "uuid",
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "tzdb_version": {
+            "title": "Tzdb Version",
+            "type": "string"
+          },
+          "yellow_warnings": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Yellow Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "trip_id",
+          "plan_id",
+          "plan_revision",
+          "source_revisions",
+          "rule_set_version",
+          "tzdb_version",
+          "ordered_item_ids",
+          "red_errors",
+          "yellow_warnings",
+          "dismissed_warnings",
+          "diagnostics"
+        ],
+        "title": "TripConflictsResponse",
+        "type": "object"
+      },
       "TripListResponse": {
         "description": "Cursor-paginated list of caller-owned active Solo Trips.",
         "properties": {
@@ -3890,6 +4647,46 @@
           "has_more"
         ],
         "title": "TripListResponse",
+        "type": "object"
+      },
+      "TripLodgingsResponse": {
+        "description": "Normalized active trip lodgings anchored to TripLegs.",
+        "properties": {
+          "lodgings": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Lodgings",
+            "type": "array"
+          },
+          "plan_id": {
+            "format": "uuid",
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "plan_revision": {
+            "title": "Plan Revision",
+            "type": "integer"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "trip_id": {
+            "format": "uuid",
+            "title": "Trip Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trip_id",
+          "plan_id",
+          "scope_id",
+          "plan_revision",
+          "lodgings"
+        ],
+        "title": "TripLodgingsResponse",
         "type": "object"
       },
       "TripPlanResponse": {
@@ -4247,6 +5044,145 @@
           "updated_at"
         ],
         "title": "TripResponse",
+        "type": "object"
+      },
+      "TripScheduleResponse": {
+        "description": "Normalized active schedule items and authoritative SourceRevisions.",
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "plan_id": {
+            "format": "uuid",
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "plan_revision": {
+            "title": "Plan Revision",
+            "type": "integer"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "source_revisions": {
+            "additionalProperties": true,
+            "title": "Source Revisions",
+            "type": "object"
+          },
+          "trip_id": {
+            "format": "uuid",
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "trip_state": {
+            "title": "Trip State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trip_id",
+          "plan_id",
+          "scope_id",
+          "trip_state",
+          "plan_revision",
+          "source_revisions",
+          "items"
+        ],
+        "title": "TripScheduleResponse",
+        "type": "object"
+      },
+      "TripTodayResponse": {
+        "description": "Read-only Today projection with UTC-ordered items, leg context, and effective state.",
+        "properties": {
+          "active_leg": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Leg"
+          },
+          "device_timezone": {
+            "title": "Device Timezone",
+            "type": "string"
+          },
+          "effective_trip_state": {
+            "title": "Effective Trip State",
+            "type": "string"
+          },
+          "evaluated_at_utc": {
+            "format": "date-time",
+            "title": "Evaluated At Utc",
+            "type": "string"
+          },
+          "ordered_items": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Ordered Items",
+            "type": "array"
+          },
+          "plan_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Id"
+          },
+          "scope_id": {
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "stored_trip_state": {
+            "title": "Stored Trip State",
+            "type": "string"
+          },
+          "timezone_dividers": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Timezone Dividers",
+            "type": "array"
+          },
+          "trip_id": {
+            "format": "uuid",
+            "title": "Trip Id",
+            "type": "string"
+          },
+          "tzdb_version": {
+            "title": "Tzdb Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "trip_id",
+          "scope_id",
+          "stored_trip_state",
+          "effective_trip_state",
+          "evaluated_at_utc",
+          "device_timezone",
+          "tzdb_version",
+          "ordered_items",
+          "timezone_dividers"
+        ],
+        "title": "TripTodayResponse",
         "type": "object"
       },
       "TripTombstoneResponse": {
@@ -6099,6 +7035,95 @@
         ]
       }
     },
+    "/api/v1/trips/{trip_id}/bookings": {
+      "get": {
+        "description": "Returns active/needs-review/cancelled normalized bookings (redacted confirmation references only, never raw PNR) and TripPlan needs_review entries.",
+        "operationId": "getTripBookings",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripBookingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing trips:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip or finalized TripPlan was not found."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid trip_id UUID path parameter."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read normalized bookings and needs-review entries for an owned Trip",
+        "tags": [
+          "Itinerary"
+        ]
+      }
+    },
     "/api/v1/trips/{trip_id}/budget": {
       "get": {
         "description": "Returns InitialTargetBaseline (UNSET|SET), CurrentForecast (forecast_revision + BudgetEstimateItems + revision history), and ActualSpending (strictly 0 in R1.1).",
@@ -6185,6 +7210,196 @@
         "summary": "Read Three-View Trip Budget report for an owned Trip",
         "tags": [
           "Budget"
+        ]
+      }
+    },
+    "/api/v1/trips/{trip_id}/checklist": {
+      "get": {
+        "description": "Returns active trip-scoped manual checklist items decoupled from TripPlan structural revision locking.",
+        "operationId": "listTripChecklist",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripChecklistResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing trips:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip was not found."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid trip_id UUID path parameter."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "List active manual checklist items for an owned Trip",
+        "tags": [
+          "Execution"
+        ]
+      }
+    },
+    "/api/v1/trips/{trip_id}/conflicts": {
+      "get": {
+        "description": "Evaluates deterministic Red errors, Yellow warnings, dismissed warnings, and explicit unknown-data diagnostics over current authoritative DB state.",
+        "operationId": "getTripConflicts",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "device_timezone",
+            "required": false,
+            "schema": {
+              "default": "UTC",
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Device Timezone",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripConflictsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing trips:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip or finalized TripPlan was not found."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid trip_id or device_timezone."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Evaluate live B1 schedule conflicts for an owned Trip",
+        "tags": [
+          "Itinerary"
         ]
       }
     },
@@ -6282,6 +7497,95 @@
           }
         ],
         "summary": "Preview RELATIVE_DAY -> FIXED_LOCAL/FIXED_INSTANT date materialization",
+        "tags": [
+          "Itinerary"
+        ]
+      }
+    },
+    "/api/v1/trips/{trip_id}/lodgings": {
+      "get": {
+        "description": "Returns active normalized trip_lodgings anchored to TripLegs.",
+        "operationId": "getTripLodgings",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripLodgingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing trips:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip or finalized TripPlan was not found."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid trip_id UUID path parameter."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read normalized active trip lodgings for an owned Trip",
         "tags": [
           "Itinerary"
         ]
@@ -6663,6 +7967,392 @@
         ]
       }
     },
+    "/api/v1/trips/{trip_id}/schedule": {
+      "get": {
+        "description": "Returns active normalized schedule_items alongside authoritative plan_revision and SourceRevisions without activating or mutating the trip.",
+        "operationId": "getTripSchedule",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripScheduleResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing trips:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip or finalized TripPlan was not found."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid trip_id UUID path parameter."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read normalized active schedule items for an owned Trip",
+        "tags": [
+          "Itinerary"
+        ]
+      }
+    },
+    "/api/v1/trips/{trip_id}/schedule/disruption/preview": {
+      "post": {
+        "description": "Pure, non-mutating Phase-1 Disruption Recovery preview returning ranked Backup candidates, suggestions, conflicts, preview_input_hash, and signed preview_token.",
+        "operationId": "previewDisruptionRecovery",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecutionPreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DisruptionRecoveryPreviewResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing trips:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip or finalized TripPlan was not found."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid preview payload or trip not in PLANNING/ACTIVE."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preview a manual Disruption Recovery over scoped flexible items",
+        "tags": [
+          "Itinerary"
+        ]
+      }
+    },
+    "/api/v1/trips/{trip_id}/schedule/ripple-shift/preview": {
+      "post": {
+        "description": "Pure, non-mutating Phase-1 Ripple Shift preview returning shifted item deltas, protected items, resulting conflicts, preview_input_hash, and signed preview_token.",
+        "operationId": "previewRippleShift",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecutionPreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RippleShiftPreviewResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing trips:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip or finalized TripPlan was not found."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid preview payload or trip not in PLANNING/ACTIVE."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preview a Ripple Shift over scoped flexible schedule items",
+        "tags": [
+          "Itinerary"
+        ]
+      }
+    },
+    "/api/v1/trips/{trip_id}/schedule/transport-switch/preview": {
+      "post": {
+        "description": "Pure, non-mutating Phase-1 Live Transport Switch preview returning exact minor-unit cost deltas, HardBooking detach guard, conflicts, preview_input_hash, and token.",
+        "operationId": "previewTransportSwitch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExecutionPreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransportSwitchPreviewResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing trips:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip or finalized TripPlan was not found."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid preview payload or trip not in PLANNING/ACTIVE."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Preview a Live Transport Switch with duration/cost deltas and conflicts",
+        "tags": [
+          "Itinerary"
+        ]
+      }
+    },
     "/api/v1/trips/{trip_id}/structure/preview": {
       "post": {
         "description": "Pure, non-mutating Phase-1 impact preview for any TripPlan structural command (InsertTripLeg, RemoveTripLeg, MoveTripLeg, AddDayTrip, ScheduleDayTrip, RemoveDayTrip, PromoteDayTripToTripLeg, ApplyScheduleProposal, FullDaySwap) returning HardBooking/transit/Day-Trip impacts, blocking reasons, and a server-signed preview_token.",
@@ -6759,6 +8449,107 @@
         "summary": "Preview a structural edit on a Planning/Active TripPlan",
         "tags": [
           "Itinerary"
+        ]
+      }
+    },
+    "/api/v1/trips/{trip_id}/today": {
+      "get": {
+        "description": "Returns UTC-ordered schedule items, active leg context, timezone dividers, and effective trip state evaluated strictly by UTC boundary instants without mutating or activating the trip.",
+        "operationId": "getTripToday",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "trip_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Trip Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "device_timezone",
+            "required": false,
+            "schema": {
+              "default": "UTC",
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Device Timezone",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TripTodayResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthenticated or revoked session."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unbootstrapped account/session or missing trips:read scope."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Trip was not found."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid trip_id or device_timezone."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Authentication or persistence dependency is unavailable."
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "summary": "Read non-mutating Today projection for an owned Trip",
+        "tags": [
+          "Execution"
         ]
       }
     },

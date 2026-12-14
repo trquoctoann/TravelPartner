@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from types import TracebackType
-from typing import Protocol, Self
+from typing import Any, Protocol, Self
 from uuid import UUID
 
 from travel_partner.core.auth import Principal
@@ -64,6 +65,20 @@ class ExecutionReadUnitOfWork(Protocol):
     def execution(self) -> ExecutionRepository: ...
 
     async def elevate_to_account(self, principal: Principal) -> None: ...
+
+    async def record_audit(
+        self,
+        *,
+        principal: Principal,
+        action: str,
+        target_type: str,
+        target_id: str,
+        before_version: int | None = None,
+        after_version: int | None = None,
+        request_id: str | None = None,
+        correlation_id: str | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None: ...
 
     async def commit(self) -> None: ...
 

@@ -14,6 +14,7 @@ from travel_partner.platform.models import AuditEventModel
 
 ALLOWED_AUDIT_METADATA_KEYS: frozenset[str] = frozenset(
     {
+        "affected_count",
         "attempt",
         "changed_fields",
         "command_type",
@@ -26,9 +27,11 @@ ALLOWED_AUDIT_METADATA_KEYS: frozenset[str] = frozenset(
         "outcome",
         "previous_status",
         "reason",
+        "resolution_action",
         "rule_set_version",
         "schema_version",
         "source",
+        "tzdb_version",
     }
 )
 
