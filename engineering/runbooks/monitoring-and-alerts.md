@@ -154,7 +154,7 @@ Each section below matches the `runbook_url` annotation configured in `infra/obs
 ### Worker Dispatcher Stale
 
 - **Alert UID**: `tp-worker-dispatcher-stale` (`severity: critical`, `for: 2m`, `noDataState: Alerting`)
-- **Trigger**: `queue_last_successful_poll_timestamp_seconds{stage="dispatcher"}` is stale by `> 120s`, OR `outbox_oldest_undispatched_age_seconds > 60s`.
+- **Trigger**: `queue_last_successful_poll_timestamp_seconds{stage="dispatcher"}` is stale by `> 120s`, OR `outbox_oldest_undispatched_age_seconds > 60s` (evaluated strictly over executable outbox event types; declared deferred R1.3 intents held for future delivery are excluded and exposed separately on `outbox_deferred_held_messages{event_type}`).
 - **Why separated**: Dispatcher health is evaluated independently from the job runner so an idle job queue never masks a stalled outbox dispatcher.
 - **Triage**:
   1. Verify `travel-partner-worker` is running and `up{job="travel-partner-worker"} == 1` on `127.0.0.1:9101/metrics`.
@@ -196,12 +196,12 @@ Each section below matches the `runbook_url` annotation configured in `infra/obs
 
 - **Alert UID**: `tp-worker-lifecycle-overdue` (`severity: warning`, `for: 5m`, `noDataState: OK`)
 - **Trigger**: `(max(trip_lifecycle_overdue_count) or vector(0)) > 0` for 5 minutes.
-- **Activation boundary (`R1.2-B0` vs `R1.2-B3`)**: At `R1.2-B0`, `trip.lifecycle.catchup_sweep` is intentionally seeded with `enabled = false` until `R1.2-B3` registers the real production lifecycle handler and source-mutation hooks. During B0, `trip_lifecycle_overdue_count` and `trip_lifecycle_transition_lag_seconds` provide read-only full-set standing visibility via `worker_discover_due_trip_transitions(now, 0)`; once `R1.2-B3` enables `trip.lifecycle.catchup_sweep`, a sustained overdue count indicates a stalled sweeper or failing lifecycle transitions.
+- **Activation boundary (`R1.2-B3` production enablement)**: `R1.2-B3` registers real `trip.lifecycle.transition` and `trip.lifecycle.catchup_sweep` handlers by default and enables `trip.lifecycle.catchup_sweep` via `TP_WORKER_ENABLED_SCHEDULES`. `trip_lifecycle_overdue_count` and `trip_lifecycle_transition_lag_seconds` report full-set standing overdue visibility via `worker_discover_due_trip_transitions(now, 0)`. A sustained overdue count indicates either a paused schedule (`TP_WORKER_ENABLED_SCHEDULES` / `travel-partner-worker schedules pause`), a stalled sweeper/runner, failing transitions, or a large outage backlog draining across bounded continuation pages.
 - **Triage**:
   1. Check `trip_lifecycle_overdue_count` and `trip_lifecycle_transition_lag_seconds` alongside `queue_last_successful_poll_timestamp_seconds{stage="scheduler"}`.
-  2. Confirm whether `job_schedules.enabled = true` for `trip.lifecycle.catchup_sweep` (expected `false` before `R1.2-B3` activation, `true` afterward).
-  3. Inspect `travel-partner-worker dlq list --job-type trip.lifecycle.catchup_sweep` and worker logs for failing transitions.
-- **Recovery**: Restore worker scheduler/runner health or fix failing handler errors; once recovered, the idempotent catch-up sweeper transitions overdue trips cleanly (including direct `PLANNING -> COMPLETED` across multi-day outages).
+  2. Run `travel-partner-worker schedules list` to confirm `trip.lifecycle.catchup_sweep` is `enabled: true` (not intentionally paused during maintenance/rollback).
+  3. Inspect `travel-partner-worker dlq list --job-type trip.lifecycle.catchup_sweep` and `travel-partner-worker dlq list --job-type trip.lifecycle.transition` plus worker logs for failing transitions.
+- **Recovery**: Restore worker scheduler/runner health, unpause `trip.lifecycle.catchup_sweep` if paused, or fix failing handler errors; once recovered, the idempotent catch-up sweeper transitions overdue trips cleanly (including direct `PLANNING -> COMPLETED` across multi-day outages and bounded continuation for `>limit` sets).
 
 ### Telemetry Target Down
 

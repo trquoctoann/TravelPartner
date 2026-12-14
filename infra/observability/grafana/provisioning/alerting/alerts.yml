@@ -386,7 +386,7 @@ groups:
           component: worker
         annotations:
           summary: One or more PLANNING/ACTIVE trips are past their UTC lifecycle boundary.
-          description: Active enforcement requires R1.2-B3 enabling trip.lifecycle.catchup_sweep; while disabled at B0, this gauge provides read-only standing visibility. Once enabled in B3, check scheduler and lifecycle handler health.
+          description: R1.2-B3 enables trip.lifecycle.catchup_sweep and trip.lifecycle.transition handlers by default under tp_worker; a sustained overdue count indicates a paused/stalled sweeper, failing lifecycle transitions, or a large outage backlog draining across continuation pages.
           runbook_url: https://github.com/trquoctoann/TravelPartner/blob/main/engineering/runbooks/monitoring-and-alerts.md#worker-lifecycle-overdue
         data:
           - refId: A

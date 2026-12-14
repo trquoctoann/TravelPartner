@@ -30,7 +30,7 @@ uv run --no-sync alembic current
 - **Do not** grant DDL privileges to `tp_app` or `tp_worker` and **do not** enable startup auto-migrations.
 - **If Alembic failed mid-transaction**: PostgreSQL transactional DDL rolls back failed statements cleanly; resolve the lock/permission issue (or bootstrap missing `tp_worker`) and re-run `alembic upgrade head`.
 - **If the DB revision is older than the new release manifest**: Complete `alembic upgrade head` before routing traffic to the new API/worker images.
-- **Forward-only production repair vs fail-closed downgrade**: Never run destructive `alembic downgrade` in production. Migration `20261209_0008` includes an atomic fail-closed downgrade preflight that refuses downgrade whenever B0-only state exists (`CANCELLED` outbox/jobs, `DISCARDED` jobs, `trips.previous_status`, non-empty `trips.alert_settings_json`, or enabled/active `job_schedules`) rather than reviving or deleting work. In production, roll back the application/worker image and prepare a forward-only corrective migration.
+- **Forward-only production repair vs fail-closed downgrade**: Never run destructive `alembic downgrade` in production. Migration `20261209_0008` includes an atomic fail-closed downgrade preflight that refuses downgrade whenever B0-only state exists (`CANCELLED` outbox/jobs, `DISCARDED` jobs, `trips.previous_status`, non-empty `trips.alert_settings_json`, or enabled/active `job_schedules`) rather than reviving or deleting work; Migration `20261214_0010` reversibly restores the `0008` worker functions and drops `tzdb_audit_checkpoints` in isolated test cycles only. In production, pause affected schedules if needed, roll back the application/worker image, and prepare a forward-only corrective migration.
 
 ## 2. Readiness Failure and PostgreSQL Pool Exhaustion
 
@@ -85,11 +85,11 @@ uv run --no-sync alembic current
 
 1. Separate the three worker stages:
    - **Scheduler stalled**: `queue_last_successful_poll_timestamp_seconds{stage="scheduler"}` stops advancing or due `enabled = true` `job_schedules` rows fail to advance `next_run_at`.
-   - **Dispatcher stalled**: `outbox_messages` rows stay `PENDING` while `queue_last_successful_poll_timestamp_seconds{stage="dispatcher"}` stops advancing.
+   - **Dispatcher stalled**: Executable `outbox_messages` rows stay `PENDING` while `queue_last_successful_poll_timestamp_seconds{stage="dispatcher"}` stops advancing. Note that declared deferred R1.3 reminder and tzdb-review intents (`reminder.*`, `temporal.tzdb_upgrade.review_required`) are intentionally held in `outbox_messages` and tracked separately on `outbox_deferred_held_messages{event_type}` rather than `outbox_pending_messages`.
    - **Runner stalled**: `job_records` rows stay `PENDING` (due, `available_at <= now()`) or `LEASED` past `lease_expires_at` while `queue_last_successful_poll_timestamp_seconds{stage="runner"}` stops advancing. Future-scheduled jobs (`job_scheduled_future`, `available_at > now()`) are intentionally excluded from due age.
 2. Probe worker private liveness & metrics (`GET http://127.0.0.1:9101/health/live`, `GET http://127.0.0.1:9101/metrics`) and inspect sanitized dead-letter metadata via the authorized CLI (`travel-partner-worker dlq list`) rather than querying raw `payload_json`.
 3. Check `last_error_code`:
-   - `UNKNOWN_HANDLER`: A job was enqueued for a `job_type` not registered in the running worker build (quarantined immediately to `DEAD_LETTER`, never marked `SUCCEEDED`). Verify `job_schedules.enabled` is not enabled before the corresponding business handler is deployed (e.g., `R1.2-B3`).
+   - `UNKNOWN_HANDLER`: A job was enqueued for a `job_type` not registered in the running worker build (quarantined immediately to `DEAD_LETTER`, never marked `SUCCEEDED`). Verify the worker image includes the `R1.2-B3` production handlers (`trip.lifecycle.transition`, `trip.lifecycle.catchup_sweep`, `sync.changes.compact`, `temporal.tzdb_upgrade_audit`, `retention.purge_expired_operational_records`) and that no unexpected unknown executable event type was enqueued.
    - Transient failures: Retried with exponential backoff + `[0, 0.25)` jitter up to `TP_WORKER_MAX_ATTEMPTS` (default `8`), then moved to `DEAD_LETTER`.
    - Lease-loss cancellations (`LEASE_SUPERSEDED`, `HEARTBEAT_TIMEOUT`, `HEARTBEAT_ERROR`): Supervised lease heartbeat lost ownership and cancelled the active handler before finalizing DB state; confirm DB health and lease duration (`TP_WORKER_LEASE_SECONDS`).
 
@@ -111,6 +111,19 @@ uv run --no-sync alembic current
      travel-partner-worker dlq discard <job_uuid> --reason "Superseded by newer aggregate state"
      ```
   5. Never run direct ad-hoc `UPDATE job_records SET status='PENDING'` or `DELETE FROM job_records` SQL in production; doing so bypasses `WorkerOperatorPolicyAuthorizer`, breaks the immutable audit trail, and violates `tp_worker` least-privilege invariants.
+- **Safe Schedule Pause, Rollback, and Maintenance Recovery (`R1.2-B3`)**:
+  1. **Immediate single-schedule pause (audited, preserves `next_run_at`/leases)**:
+     ```bash
+     travel-partner-worker schedules list
+     travel-partner-worker schedules pause <schedule_key> --reason "Pause during incident investigation"
+     ```
+     Supported canonical keys: `trip.lifecycle.catchup_sweep`, `sync.changes.compact`, `temporal.tzdb_upgrade_audit`, `retention.purge_expired_operational_records`.
+  2. **Fleet-wide configuration rollback**: Set `TP_WORKER_ENABLED_SCHEDULES=none` (or omit the affected schedule key) and gracefully restart workers (`SIGTERM` drains the active slot cleanly). On startup, `sync_worker_schedules` reconciles `job_schedules.enabled` idempotently without resetting `next_run_at`, `last_run_at`, or active leases.
+  3. **Maintenance job recovery**:
+     - `trip.lifecycle.catchup_sweep`: Re-enable via config or `travel-partner-worker schedules enable trip.lifecycle.catchup_sweep --reason "..."`; bounded multi-page catch-up (`TP_WORKER_CATCHUP_PAGE_LIMIT`, continuation jobs) drains multi-day backlogs including direct `PLANNING -> COMPLETED` transitions safely.
+     - `sync.changes.compact`: Compaction strictly respects both active snapshot `safe_xmin` and the minimum live-retention `xid8`; if compaction stalls due to a long-running snapshot transaction, clear the stalled reader and allow the next scheduled run (or replayed job) to advance `sync_watermarks`.
+     - `temporal.tzdb_upgrade_audit`: Non-destructive; never mutates `trip_plans`. Durable `(plan_id, plan_revision, audited_tzdb_version)` checkpoints in `tzdb_audit_checkpoints` ensure multi-page retries and restarts resume cleanly without duplicating `temporal.tzdb_upgrade.review_required` intents.
+     - `retention.purge_expired_operational_records`: Purges only eligible expired operational rows in bounded batches while preserving `>=180d` idempotency, active/unresolved jobs, source-outbox FKs, domain data, and immutable `audit_events`. Never hard-purge Trips, Accounts, or Vault data from this job.
 
 ## 5. Idempotency Conflicts and Stuck `IN_PROGRESS` Leases
 
