@@ -122,4 +122,4 @@ Documents show private metadata separately from file availability on this device
 
 ## 4. Implementation gate
 
-Use this package to review interactions, not to authorize production UI integration. The next steps are owner walkthrough, DUX-04 representative usability/full native accessibility, then DUX-05 a bounded Design-ready batch with current accepted engine/sync dependencies. The B1 findings must be fixed and independently accepted before its behavior can support an implementation acceptance. No Foundation/JOB-01 rediscovery, production promotion or application changes are implied.
+Use this package with the accepted [DUX-04 bounded round](dux-04-acceptance.md) and subsequent [DUX-05 handoff](dux-05-implementation-handoff.md). B1 findings are closed and B1 is independently accepted. Actual UI implementation retains the B2/B3/B4 entry gates, scoped B5 assignment and remaining native/participant checks; a prototype is not an integration receipt. No Foundation/JOB-01 rediscovery, production promotion or application changes are implied.

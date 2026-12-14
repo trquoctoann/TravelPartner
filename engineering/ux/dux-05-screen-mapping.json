@@ -1,0 +1,160 @@
+{
+  "schema": "travelpartner.dux05.handoff/v1",
+  "date": "2026-12-14",
+  "status": "DESIGN_READY_BOUNDED_HANDOFF",
+  "design_baseline": "Monochrome Journeys revision 3 with accepted DUX-02 and DUX-04 corrections",
+  "application_implementation": false,
+  "accepted_dux04_commit": "52440341e8e523dc5ced6928e8faaf71754c5146",
+  "accepted_production_baseline": "6e5eede0a0ef3eb3508606085709741cc11b467b",
+  "concurrent_unreviewed_b2_commit": "ebcd7cec298f319dac24734bcfc532e62c44d11f",
+  "runtime_gates": ["B2_ACCEPTED", "B3_ACCEPTED", "B4_ACCEPTED", "EXPLICIT_B5_ASSIGNMENT"],
+  "sources": [
+    "engineering/ux/dux-01-acceptance.md",
+    "engineering/ux/dux-02-foundations.md",
+    "engineering/ux/dux-02-tokens.json",
+    "engineering/ux/dux-03-screen-specs.md",
+    "engineering/ux/dux-03-state-and-release-matrix.md",
+    "engineering/ux/dux-04-acceptance.md",
+    "engineering/ux/dux-04-interaction-refinements.md",
+    "engineering/r1-2-execute-solo-implementation-plan.md"
+  ],
+  "screens": [
+    {
+      "id": "D05-S01", "family": "Trips and creation", "design_status": "READY", "slice": "B5.1",
+      "existing_files": ["apps/mobile/app/trips/index.tsx", "apps/mobile/app/trips/create.tsx", "apps/mobile/src/features/trips/screens/TripsListScreen.tsx", "apps/mobile/src/features/trips/screens/CreateTripScreen.tsx"],
+      "proposed_routes": [], "read_source": "Runtime trips / SyncStore visible overlays",
+      "write_source": "createTripLocalFirst / updateTripLocalFirst",
+      "return_contract": "Cancel creates nothing; creation opens new Overview; no Saved/Profile body duplication",
+      "actions": ["D05-A01"]
+    },
+    {
+      "id": "D05-S02", "family": "Overview and shared trip navigation", "design_status": "READY", "slice": "B5.1",
+      "existing_files": ["apps/mobile/app/trips/[tripId]/index.tsx", "apps/mobile/src/features/trips/screens/TripDetailScreen.tsx", "apps/mobile/src/bootstrap/providers.tsx", "apps/mobile/src/shared/ui/SyncStatusBadge.tsx"],
+      "proposed_routes": ["trips/[tripId]/money", "trips/[tripId]/more", "trips/[tripId]/details"],
+      "read_source": "Runtime trips, loadTripPlan, loadTripBudget, loadTripCandidateRoutes, conflicts; B4 effective-state projection",
+      "write_source": "Read-only Overview; existing metadata update remains a separate task",
+      "return_contract": "Preserve back stack and current route; one quiet sync line; no navigation lifecycle write",
+      "actions": ["D05-A02", "D05-A03"]
+    },
+    {
+      "id": "D05-S03", "family": "Route ideas, comparison and confirmation", "design_status": "READY", "slice": "B5.2",
+      "existing_files": ["apps/mobile/app/trips/[tripId]/explore/index.tsx", "apps/mobile/app/trips/[tripId]/explore/[routeId].tsx", "apps/mobile/app/trips/[tripId]/explore/compare.tsx", "apps/mobile/src/features/explore/screens/RouteCompareScreen.tsx", "apps/mobile/src/features/explore/screens/CandidateRouteEditorScreen.tsx"],
+      "proposed_routes": [], "read_source": "loadTripCandidateRoutes / loadTripPlan / accepted money rollup",
+      "write_source": "Existing finalization/structural runtime actions only after explicit current impact",
+      "return_contract": "Comparison pair and position retained; Current route distinct from In comparison; any two of N",
+      "actions": ["D05-A04", "D05-A05"]
+    },
+    {
+      "id": "D05-S04", "family": "Plan, day chooser and ordinary activity entry", "design_status": "READY", "slice": "B5.2",
+      "existing_files": ["apps/mobile/app/trips/[tripId]/plan/index.tsx", "apps/mobile/src/features/plan/screens/TripPlanScreen.tsx", "apps/mobile/src/features/plan/screens/StructurePreviewScreen.tsx", "apps/mobile/src/features/plan/screens/MaterializationConflictScreen.tsx"],
+      "proposed_routes": ["trips/[tripId]/plan/choose-place", "trips/[tripId]/plan/activity"],
+      "read_source": "Accepted B4 plan/item overlays with exact visit/day/day-trip/time basis",
+      "write_source": "B4 typed schedule.item.create/update plus existing structural/materialization paths",
+      "return_contract": "Return to exact selected day/visit; one ordinary Add to Day; all existing advanced edits remain reachable",
+      "actions": ["D05-A07", "D05-A08"]
+    },
+    {
+      "id": "D05-S05", "family": "Places, saved intent and contextual picker", "design_status": "READY", "slice": "B5.2",
+      "existing_files": ["apps/mobile/app/trips/[tripId]/wishlist/index.tsx", "apps/mobile/app/trips/[tripId]/places/add.tsx", "apps/mobile/src/features/places/screens/TripWishlistScreen.tsx", "apps/mobile/src/features/places/screens/AddPlaceScreen.tsx"],
+      "proposed_routes": ["trips/[tripId]/places/index", "trips/[tripId]/places/[placeId]"],
+      "read_source": "loadTripWishlist / loadLocalPlaces / existing provider facade / B4 scheduled-item overlays",
+      "write_source": "Existing wishlist/private-place operations; schedule is a distinct B4 command",
+      "return_contract": "Wishlist deep link opens Saved for trip; Plan-entry picker retains day and supports categories plus Must-go",
+      "actions": ["D05-A06", "D05-A07"]
+    },
+    {
+      "id": "D05-S06", "family": "Today and execution status", "design_status": "READY", "slice": "B5.3",
+      "first_slice_continuation": "B5.1 provides read-only Today for the Active Overview CTA; B5.3 enables the guarded actions",
+      "existing_files": ["apps/mobile/src/domain/schedule/index.ts", "apps/mobile/src/domain/time/index.ts"],
+      "proposed_routes": ["trips/[tripId]/today/index"],
+      "read_source": "Accepted B4 effective state and authorized UTC-ordered local timeline",
+      "write_source": "B4 schedule.item.set_status/pin_toggle adapters under accepted guards",
+      "return_contract": "Today remains local-first; no activation on open; skipped history remains reachable",
+      "actions": ["D05-A09", "D05-A10"]
+    },
+    {
+      "id": "D05-S07", "family": "Delay workspace", "design_status": "READY", "slice": "B5.3",
+      "existing_files": ["apps/mobile/src/domain/schedule/transforms.ts", "engineering/ux/proofs/Dux04AndroidProof.tsx"],
+      "proposed_routes": ["trips/[tripId]/today/delay"],
+      "read_source": "Current saved B4 context; B1 previewRippleShiftTs; no fixture runtime import",
+      "write_source": "One B4 schedule.ripple_shift.apply queue transaction, with authoritative B2 replay",
+      "return_contract": "Reset stays; Cancel/Back returns to Today with zero writes; Save returns with actual pending state",
+      "actions": ["D05-A11", "D05-A12", "D05-A13"]
+    },
+    {
+      "id": "D05-S08", "family": "Disruption and live transport", "design_status": "READY", "slice": "B5.3",
+      "existing_files": ["apps/mobile/src/domain/schedule/transforms.ts", "apps/mobile/src/features/plan/screens/TransitComparatorScreen.tsx"],
+      "proposed_routes": ["trips/[tripId]/today/recovery", "trips/[tripId]/today/transport"],
+      "read_source": "Accepted B4 context with B1 disruption/transport previews and real supplied sources",
+      "write_source": "B4 schedule.disruption.apply / schedule.transport.switch",
+      "return_contract": "Explicit per-item/booking decisions; one atomic save; no vendor action or optimizer promise",
+      "actions": ["D05-A14"]
+    },
+    {
+      "id": "D05-S09", "family": "Bookings, lodging and Needs Review", "design_status": "READY", "slice": "B5.3",
+      "existing_files": ["apps/mobile/src/features/plan/screens/StructurePreviewScreen.tsx", "engineering/r1-2-b2-implementation-prompt.md"],
+      "proposed_routes": ["trips/[tripId]/bookings/index", "trips/[tripId]/bookings/[bookingId]", "trips/[tripId]/needs-review/index", "trips/[tripId]/lodging/index"],
+      "read_source": "Accepted B4 normalized booking/lodging/review/budget overlays",
+      "write_source": "B4 booking.upsert/cancel, lodging.upsert/delete, needs_review.resolve",
+      "return_contract": "Retain source/history and exact scope; local cancellation never claims external reservation cancellation",
+      "actions": ["D05-A15"]
+    },
+    {
+      "id": "D05-S10", "family": "Checklist and lifecycle", "design_status": "READY", "slice": "B5.3",
+      "existing_files": ["apps/mobile/src/domain/time/index.ts", "engineering/r1-2-execute-solo-implementation-plan.md"],
+      "proposed_routes": ["trips/[tripId]/checklist/index"],
+      "read_source": "Accepted B4 checklist/effective-state overlays and trusted clock anchor",
+      "write_source": "B4 checklist adapters and accepted B3 lifecycle/settings commands",
+      "return_contract": "Independent checklist chain; Not started maps NOT_STARTED; no booking promotion; lifecycle confirmation respects boundaries/terminal history",
+      "actions": ["D05-A16", "D05-A17"]
+    },
+    {
+      "id": "D05-S11", "family": "Per-change recovery, lock and account", "design_status": "READY", "slice": "B5.3",
+      "existing_files": ["apps/mobile/app/trips/conflict/[operationId].tsx", "apps/mobile/src/features/trips/screens/SyncConflictScreen.tsx", "apps/mobile/src/features/auth/components/ProtectedRouteGate.tsx", "apps/mobile/src/platform/sync/syncStore.ts", "apps/mobile/src/platform/sync/syncCoordinator.ts", "apps/mobile/app/account/sessions.tsx"],
+      "proposed_routes": ["trips/[tripId]/more/sync"],
+      "read_source": "Actual pending operation/conflict/dependency and account authorization state",
+      "write_source": "Accepted B4 recovery/discard APIs and existing auth/session lifecycle",
+      "return_contract": "Keep draft preserves intent, not acknowledgment; discard only identified draft; lock hides before render",
+      "actions": ["D05-A18", "D05-A19"]
+    },
+    {
+      "id": "D05-S12", "family": "Global personal collection", "design_status": "HELD", "slice": "SEPARATE_CONTRACT_GATE",
+      "existing_files": ["engineering/ux/dux-03-state-and-release-matrix.md"], "proposed_routes": [],
+      "read_source": "No accepted global read/ownership contract at this baseline", "write_source": "None assigned",
+      "return_contract": "Explicit unavailable explanation and trip-Places recovery; no fabricated collection", "actions": []
+    },
+    {
+      "id": "D05-S13", "family": "Full S-only details and later release capabilities", "design_status": "HELD", "slice": "SEPARATE_DESIGN_AND_RELEASE_GATE",
+      "existing_files": ["engineering/ux/dux-03-state-and-release-matrix.md"], "proposed_routes": [],
+      "read_source": "Applicable future accepted contracts", "write_source": "No R1.3/R2/R3 action assigned here",
+      "return_contract": "Preserve existing current-release editors; do not advertise unsupported providers, maps, optimizer, expenses, Vault or notification delivery", "actions": []
+    }
+  ],
+  "actions": [
+    {"id": "D05-A01", "label": "Create trip", "contract": "Existing local-first creation; cancellation writes nothing"},
+    {"id": "D05-A02", "label": "Open destination / edit trip", "contract": "Read navigation is pure; metadata edit remains reachable"},
+    {"id": "D05-A03", "label": "Open sync details", "contract": "Quiet line reflects actual coordinator state; no acknowledgment on navigation"},
+    {"id": "D05-A04", "label": "Compare these 2 ideas", "contract": "Any two of N, explicit slot replacement, no plan/baseline write"},
+    {"id": "D05-A05", "label": "Confirm route", "contract": "Explicit current impact, same-plan resume versus changed structure, immutable baseline"},
+    {"id": "D05-A06", "label": "Save as Must-go / Backup", "contract": "Wishlist intent only; scheduled visits are independently derived"},
+    {"id": "D05-A07", "label": "Choose place for this day", "contract": "Retain exact visit/day/day-trip identity; category and Must-go filters combine"},
+    {"id": "D05-A08", "label": "Add to Day N", "contract": "One valid ordinary save; inline unknown warnings; retain draft on invalid/stale/impact"},
+    {"id": "D05-A09", "label": "Open Today", "contract": "Authorized local view with trusted effective state; never activates a trip"},
+    {"id": "D05-A10", "label": "Done / Skipped / pin", "contract": "Standalone guarded status task; retains history and protected booking fixity"},
+    {"id": "D05-A11", "label": "Shorten / Skip / Undo choice", "contract": "Reversible draft only; Ripple Skip maps SKIP_TO_BACKUP with SKIPPED/UNSCHEDULED and actual effects"},
+    {"id": "D05-A12", "label": "Reset changes / Cancel changes / Back", "contract": "Zero writes; Reset stays, Cancel/Back return; older saved/pending work survives"},
+    {"id": "D05-A13", "label": "Save changes", "contract": "One current validated local queue write; busy guard; pending until ACK; no fixed/pinned/DONE move"},
+    {"id": "D05-A14", "label": "Save recovery / transport change", "contract": "Current preview and explicit lawful decisions; atomic multi-effect write; no provider cancellation"},
+    {"id": "D05-A15", "label": "Save booking / resolve review", "contract": "Exact target, source history and commitment effects; local cancellation clearly scoped"},
+    {"id": "D05-A16", "label": "Update checklist", "contract": "NOT_STARTED/IN_PROGRESS/DONE/SKIPPED, independent queue chain; no booking creation or notification delivery"},
+    {"id": "D05-A17", "label": "Start / finish / cancel / archive / restore", "contract": "Accepted B3/B4 boundary, trusted-clock and terminal guards with explicit confirmation"},
+    {"id": "D05-A18", "label": "Keep draft / review / discard identified change", "contract": "Per-operation dependencies retained; fresh preview required; no force or clear-all"},
+    {"id": "D05-A19", "label": "Reauthenticate / manage device / sign out", "contract": "Existing hide-first account gate, purge ordering and unsent-change warning"}
+  ],
+  "evidence_limits": [
+    "Design mapping, not implemented route/component/API inventory",
+    "B2 draft and B3/B4 adapters are not accepted by this handoff",
+    "Owner pilot familiarity and original failed/inconclusive results remain explicit",
+    "Full native TalkBack/keyboard/IME/iOS/dark and integrated security/sync/device checks retain their gates"
+  ]
+}
