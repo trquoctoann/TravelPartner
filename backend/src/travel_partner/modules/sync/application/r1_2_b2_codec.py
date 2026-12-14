@@ -809,6 +809,7 @@ def validate_and_canonicalize_b2_command(
                     "indoor_suitable",
                     "notes",
                     "segment_transport",
+                    "allow_needs_review",
                     "expected_versions",
                 }
             ),
@@ -873,6 +874,9 @@ def validate_and_canonicalize_b2_command(
             "segment_transport": parse_segment_transport(
                 raw_payload.get("segment_transport"), f"{pf}.segment_transport"
             ),
+            "allow_needs_review": parse_bool_strict(
+                raw_payload.get("allow_needs_review", False), f"{pf}.allow_needs_review"
+            ),
             "expected_versions": parse_expected_versions(
                 raw_payload.get("expected_versions"),
                 allowed_keys=frozenset({"plan_revision"}),
@@ -910,6 +914,7 @@ def validate_and_canonicalize_b2_command(
                 "notes",
                 "segment_transport",
                 "dismissed_warnings",
+                "allow_needs_review",
                 "expected_versions",
             }
         )
@@ -972,6 +977,9 @@ def validate_and_canonicalize_b2_command(
             "entity_id": str(entity_id),
             "base_version": bv,
             "patch": patch,
+            "allow_needs_review": parse_bool_strict(
+                raw_payload.get("allow_needs_review", False), f"{pf}.allow_needs_review"
+            ),
             "expected_versions": parse_expected_versions(
                 raw_payload.get("expected_versions"),
                 allowed_keys=frozenset({"plan_revision"}),

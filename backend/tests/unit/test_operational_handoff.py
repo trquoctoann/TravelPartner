@@ -10,6 +10,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 ENGINEERING_DIR = REPO_ROOT / "engineering"
 
 _MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_SOURCE_LINE_ANCHOR_RE = re.compile(r"^L([1-9][0-9]*)(?:-L([1-9][0-9]*))?$")
 
 
 def _github_heading_anchors(markdown_text: str) -> set[str]:
@@ -97,6 +98,20 @@ def test_required_operational_documents_exist_and_avoid_local_only_links() -> No
             )
 
             if fragment:
+                if target_path.suffix.lower() != ".md":
+                    line_match = _SOURCE_LINE_ANCHOR_RE.fullmatch(fragment)
+                    assert line_match is not None, (
+                        f"Unsupported non-markdown anchor #{fragment} in "
+                        f"{doc_path.relative_to(REPO_ROOT).as_posix()} -> {rel_to_repo}"
+                    )
+                    line_count = len(target_path.read_text(encoding="utf-8").splitlines())
+                    start_line = int(line_match.group(1))
+                    end_line = int(line_match.group(2)) if line_match.group(2) else start_line
+                    assert 1 <= start_line <= end_line <= line_count, (
+                        f"Out-of-bounds line anchor #{fragment} (file has {line_count} lines) in "
+                        f"{doc_path.relative_to(REPO_ROOT).as_posix()} -> {rel_to_repo}"
+                    )
+                    continue
                 if target_path not in anchor_cache:
                     anchor_cache[target_path] = _github_heading_anchors(
                         target_path.read_text(encoding="utf-8")

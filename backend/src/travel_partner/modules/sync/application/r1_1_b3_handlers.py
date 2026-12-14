@@ -1441,6 +1441,7 @@ async def emit_plan_diff_sync_changes(
                     snapshot=dto,
                 )
             )
+    retired_by_plan: dict[UUID, dict[UUID, set[str | None]]] = {}
     for it in diff.changed_schedule_items:
         is_deleted = it.deleted_at is not None
         change_type = SyncChangeType.TOMBSTONE.value if is_deleted else SyncChangeType.UPSERT.value
@@ -1468,54 +1469,82 @@ async def emit_plan_diff_sync_changes(
                 )
             )
         if (is_deleted or it.plan_status == "UNSCHEDULED") and it.place_id is not None:
+            retired_by_plan.setdefault(it.plan_id, {}).setdefault(it.place_id, set()).add(
+                it.leg_key
+            )
+
+    for plan_id, place_legs in retired_by_plan.items():
+        active_items = await domain_uow.itinerary.list_schedule_items_for_plan(plan_id=plan_id)
+        surviving_scopes: set[tuple[UUID, str]] = {
+            (active.place_id, active.leg_key)
+            for active in active_items
+            if (
+                active.deleted_at is None
+                and active.place_id is not None
+                and active.leg_key is not None
+                and active.plan_status in ("SCHEDULED", "NEEDS_REVIEW")
+                and active.execution_status != "SKIPPED"
+            )
+        }
+        for place_id in sorted(place_legs.keys(), key=str):
             wl = await domain_uow.places.get_active_wishlist_item_for_trip_place(
                 trip_id=trip.id,
-                place_id=it.place_id,
+                place_id=place_id,
             )
-            if wl is not None:
-                assignments = wl.leg_assignments_dict()
-                needs_update = False
-                if it.leg_key is not None and assignments.get(it.leg_key) == "SCHEDULED":
-                    assignments[it.leg_key] = "UNSCHEDULED"
+            if wl is None:
+                continue
+            assignments = wl.leg_assignments_dict()
+            needs_update = False
+            retired_legs = place_legs[place_id]
+            if None in retired_legs:
+                candidate_legs = [
+                    key_leg
+                    for key_leg, val_status in assignments.items()
+                    if val_status == "SCHEDULED"
+                ]
+            else:
+                candidate_legs = [
+                    lk
+                    for lk in sorted(k for k in retired_legs if k is not None)
+                    if assignments.get(lk) == "SCHEDULED"
+                ]
+            for key_leg in candidate_legs:
+                if (place_id, key_leg) not in surviving_scopes:
+                    assignments[key_leg] = "UNSCHEDULED"
                     needs_update = True
-                elif it.leg_key is None:
-                    for key_leg, val_status in list(assignments.items()):
-                        if val_status == "SCHEDULED":
-                            assignments[key_leg] = "UNSCHEDULED"
-                            needs_update = True
-                if needs_update:
-                    next_priority: WishlistPriority = "BACKUP"
-                    updated_wl = replace(
-                        wl,
-                        priority=next_priority,
-                        leg_assignments=tuple(sorted(assignments.items())),
-                        version=wl.version + 1,
-                        updated_at=now,
-                    )
-                    saved_wl = await domain_uow.places.update_wishlist_item(updated_wl)
-                    wl_dto = saved_wl.to_sync_dto()
-                    wl_ch = await domain_uow.sync.append_sync_change(
-                        scope_id=trip.scope_id,
-                        entity_type="wishlist_item",
-                        entity_id=saved_wl.id,
-                        change_type=SyncChangeType.UPSERT.value,
-                        entity_version=saved_wl.version,
-                        origin_operation_id=operation_id,
-                        payload_json=wl_dto,
-                        occurred_at=now,
-                    )
-                    if sync_protocol_version >= 3:
-                        affected.append(
-                            AffectedEntityAck(
-                                entity_type="wishlist_item",
-                                entity_id=saved_wl.id,
-                                scope_id=trip.scope_id,
-                                committed_version=saved_wl.version,
-                                change_seq=wl_ch.change_seq,
-                                deleted_at=None,
-                                snapshot=wl_dto,
-                            )
+            if needs_update:
+                next_priority: WishlistPriority = "BACKUP"
+                updated_wl = replace(
+                    wl,
+                    priority=next_priority,
+                    leg_assignments=tuple(sorted(assignments.items())),
+                    version=wl.version + 1,
+                    updated_at=now,
+                )
+                saved_wl = await domain_uow.places.update_wishlist_item(updated_wl)
+                wl_dto = saved_wl.to_sync_dto()
+                wl_ch = await domain_uow.sync.append_sync_change(
+                    scope_id=trip.scope_id,
+                    entity_type="wishlist_item",
+                    entity_id=saved_wl.id,
+                    change_type=SyncChangeType.UPSERT.value,
+                    entity_version=saved_wl.version,
+                    origin_operation_id=operation_id,
+                    payload_json=wl_dto,
+                    occurred_at=now,
+                )
+                if sync_protocol_version >= 3:
+                    affected.append(
+                        AffectedEntityAck(
+                            entity_type="wishlist_item",
+                            entity_id=saved_wl.id,
+                            scope_id=trip.scope_id,
+                            committed_version=saved_wl.version,
+                            change_seq=wl_ch.change_seq,
+                            deleted_at=None,
+                            snapshot=wl_dto,
                         )
+                    )
 
 
 async def execute_r1_1_b3_sync_command(

@@ -699,7 +699,7 @@ async def test_b2_booking_finance_privacy_checklist_outbox_and_b1_f1_f7_persiste
                 s1_id = uuid4()
                 s2_id = uuid4()
                 dst_id = uuid4()
-                for op_k, eid, ikey, title, ldate, ltime, tz_name, amb in (
+                for op_k, eid, ikey, title, ldate, ltime, tz_name, amb, allow_nr in (
                     (
                         "f6-s1",
                         s1_id,
@@ -709,6 +709,7 @@ async def test_b2_booking_finance_privacy_checklist_outbox_and_b1_f1_f7_persiste
                         "10:00:05",
                         "Asia/Tokyo",
                         None,
+                        False,
                     ),
                     (
                         "f6-s2",
@@ -719,6 +720,7 @@ async def test_b2_booking_finance_privacy_checklist_outbox_and_b1_f1_f7_persiste
                         "10:00:45",
                         "Asia/Tokyo",
                         None,
+                        True,
                     ),
                     (
                         "f1-dst",
@@ -729,6 +731,7 @@ async def test_b2_booking_finance_privacy_checklist_outbox_and_b1_f1_f7_persiste
                         "01:45:00",
                         "America/New_York",
                         "EARLIER",
+                        False,
                     ),
                 ):
                     pl: dict[str, Any] = {
@@ -745,6 +748,22 @@ async def test_b2_booking_finance_privacy_checklist_outbox_and_b1_f1_f7_persiste
                     }
                     if amb is not None:
                         pl["ambiguous_policy"] = amb
+                    if allow_nr:
+                        # First prove overlapping create WITHOUT allow_needs_review fails closed!
+                        r_rej = await _post_cmd(
+                            client,
+                            tok,
+                            op_id=f"{op_k}-rej",
+                            command_type="schedule.item.create",
+                            entity_id=uuid4(),
+                            base_version=0,
+                            now=now,
+                            protocol_version=3,
+                            payload=pl,
+                        )
+                        assert r_rej.status_code == 422, r_rej.text
+                        assert "SCHEDULE_OVERLAP_OR_TRAVEL_GAP" in r_rej.text
+                        pl = {**pl, "allow_needs_review": True}
                     r_cr = await _post_cmd(
                         client,
                         tok,
@@ -1174,5 +1193,889 @@ async def test_b2_sync_v3_postgres_safe_xmin_concurrent_commits_replay_and_v1_v2
                     checklist_items=sn3["checklist_items"],
                     checklist_item_tombstones=sn3["checklist_item_tombstones"],
                 )
+    finally:
+        await _cleanup_b2_and_all(migrator_db_url)
+
+
+async def test_b2_review_findings_f1_to_f4_end_to_end_postgres_db(
+    app_db_url: str,
+    migrator_db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real PG17 + HTTP regression proof for independent R1.2-B2 review findings F1-F4."""
+    assert _run_alembic(migrator_db_url, "upgrade", "head").returncode == 0
+    await _cleanup_b2_and_all(migrator_db_url)
+
+    now = datetime(2026, 12, 14, 14, 0, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+
+    try:
+        with _running_ec_jwks() as (jwks_server, ec_priv):
+            settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                auth_enabled=True,
+                auth_issuer=jwks_server.issuer,
+                auth_audience=("authenticated",),
+                auth_jwks_url=jwks_server.jwks_url,
+                auth_algorithms=(AuthAlgorithm.ES256,),
+                booking_ref_encryption_key=_TEST_KEY_HEX,
+            )
+            app = create_app(settings, clock=clock)
+            tok = _sign_es256(
+                ec_priv,
+                issuer=jwks_server.issuer,
+                subject="pg-b2-f1-f4",
+                session_id="pg-b2-sess-f1-f4",
+                iat=now,
+                exp=now + timedelta(hours=1),
+            )
+            hdr = {"Authorization": f"Bearer {tok}"}
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                acct_id_str, _ = await _bootstrap_user(
+                    client,
+                    token=tok,
+                    device_id="pg-b2-dev-f1-f4",
+                    display_name="Review Fix Owner",
+                    preferred_currency="JPY",
+                )
+                acct_id = UUID(acct_id_str)
+                trip_id, plan_id, budget_id, leg1_key, leg2_key = await _create_planning_trip_v3(
+                    client, tok, now=now, prefix="f14"
+                )
+                scope_id = f"trip:{trip_id}"
+
+                # Seed two real PG17 places (place1 with Mon 06:00-17:00 hours; place2 unknown),
+                # wishlist items, scheduled Day-2 DayTrip (return 18:00), unscheduled DayTrip,
+                # and an unbooked LOCAL_TRANSIT estimate (3,000 JPY) on leg1_key.
+                p1_id = uuid4()
+                p2_id = uuid4()
+                wl1_id = uuid4()
+                wl2_id = uuid4()
+                r_p1 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f14-p1",
+                    command_type="place.create_manual",
+                    entity_id=p1_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "display_name": "Senso-ji Temple",
+                        "city": "Tokyo",
+                        "country_code": "JP",
+                        "iana_timezone": "Asia/Tokyo",
+                        "category": "sightseeing",
+                        "opening_hours": {
+                            "weekly": {
+                                "mon": "06:00-17:00",
+                                "tue": "06:00-17:00",
+                                "thu": "06:00-17:00",
+                            }
+                        },
+                    },
+                )
+                assert r_p1.status_code == 201, r_p1.text
+
+                r_p2 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f14-p2",
+                    command_type="place.create_manual",
+                    entity_id=p2_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "display_name": "Meiji Jingu Shrine",
+                        "city": "Tokyo",
+                        "country_code": "JP",
+                        "iana_timezone": "Asia/Tokyo",
+                        "category": "sightseeing",
+                    },
+                )
+                assert r_p2.status_code == 201, r_p2.text
+
+                for op_k, wid, pid, prio in (
+                    ("f14-wl1", wl1_id, p1_id, "MUST_GO"),
+                    ("f14-wl2", wl2_id, p2_id, "BACKUP"),
+                ):
+                    r_wl = await _post_cmd(
+                        client,
+                        tok,
+                        op_id=op_k,
+                        command_type="wishlist.upsert",
+                        entity_id=wid,
+                        base_version=0,
+                        now=now,
+                        protocol_version=3,
+                        payload={
+                            "trip_id": str(trip_id),
+                            "place_id": str(pid),
+                            "priority": prio,
+                            "leg_assignments": {leg1_key: "UNSCHEDULED"},
+                        },
+                    )
+                    assert r_wl.status_code == 201, r_wl.text
+
+                mig_engine = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine.begin() as conn:
+                        fx_id = await conn.scalar(
+                            text(
+                                "SELECT id FROM public.fx_rate_snapshots "
+                                "WHERE trip_id = :tid LIMIT 1"
+                            ),
+                            {"tid": trip_id},
+                        )
+                        assert fx_id is not None
+                        # Add scheduled Day-2 DayTrip (return 18:00) + unscheduled DayTrip
+                        await conn.execute(
+                            text(
+                                "INSERT INTO public.day_trip_destinations "
+                                "(id, plan_id, trip_id, scope_id, owner_account_id, day_trip_key, "
+                                "base_leg_key, city_code, country_code, scheduled_day, "
+                                "return_minute_of_day, place_ids_json, estimated_minor, notes, "
+                                "created_at, updated_at) "
+                                "VALUES "
+                                "(:id1, :pid, :tid, :sid, :aid, 'dt-nikko', :leg, 'NIK', 'JP', "
+                                "2, 1080, '[]'::jsonb, 5000, '', :now, :now), "
+                                "(:id2, :pid, :tid, :sid, :aid, 'dt-kamakura-unsched', :leg, "
+                                "'KAM', 'JP', NULL, 1080, '[]'::jsonb, 3000, '', :now, :now)"
+                            ),
+                            {
+                                "id1": uuid4(),
+                                "id2": uuid4(),
+                                "pid": plan_id,
+                                "tid": trip_id,
+                                "sid": scope_id,
+                                "aid": acct_id,
+                                "leg": leg1_key,
+                                "now": now,
+                            },
+                        )
+                        # Add active unbooked LOCAL_TRANSIT estimate (3,000 JPY) on leg1_key
+                        await conn.execute(
+                            text(
+                                "INSERT INTO public.budget_estimate_items "
+                                "(id, budget_state_id, trip_id, scope_id, owner_account_id, "
+                                "estimate_key, level, source_ref_id, category, unit_basis, "
+                                "unit_amount_minor, days_applied, nights_applied, room_capacity, "
+                                "vehicle_capacity, trips_count, source_amount_minor, "
+                                "source_currency, converted_trip_minor, trip_currency, "
+                                "currency_registry_version, fx_snapshot_id, "
+                                "included_in_main_ticket, country_code, is_reentry_surcharge, "
+                                "is_active, notes, created_at, updated_at) "
+                                "VALUES "
+                                "(:id, :bid, :tid, :sid, :aid, 'est-local-tyo', "
+                                "'DESTINATION_MAIN_STOP', :leg, 'LOCAL_TRANSIT', 'GROUP_FLAT', "
+                                "3000, 1, 0, 1, 1, 1, 3000, 'JPY', 3000, 'JPY', "
+                                "'iso4217-subset/v1', :fxid, false, 'JP', false, true, '', "
+                                ":now, :now)"
+                            ),
+                            {
+                                "id": uuid4(),
+                                "bid": budget_id,
+                                "tid": trip_id,
+                                "sid": scope_id,
+                                "aid": acct_id,
+                                "leg": leg1_key,
+                                "fxid": fx_id,
+                                "now": now,
+                            },
+                        )
+                finally:
+                    await mig_engine.dispose()
+
+                # Baseline=49,000; Forecast=49,000 + 3,000 = 52,000
+                b0 = (await client.get(f"/api/v1/trips/{trip_id}/budget", headers=hdr)).json()
+                assert b0["initial_target_baseline"]["amount_minor"] == "49000"
+                assert b0["current_forecast"]["total_minor"] == "52000"
+
+                # --------------------------------------------------------------
+                # F1 on real PG17: create/update/hard-booking/closed-hours/unknown
+                # --------------------------------------------------------------
+                si1_id = uuid4()
+                r_si1 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f1-si1",
+                    command_type="schedule.item.create",
+                    entity_id=si1_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "item_key": "pg-it-1",
+                        "title": "Senso-ji Morning",
+                        "leg_key": leg1_key,
+                        "day_index": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-21",
+                        "local_time": "10:00:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                        "place_id": str(p1_id),
+                    },
+                )
+                assert r_si1.status_code == 201, r_si1.text
+
+                # Overlapping create rejected 422 + zero DB row created
+                bad_ov_id = uuid4()
+                r_ov = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f1-overlap",
+                    command_type="schedule.item.create",
+                    entity_id=bad_ov_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "item_key": "pg-it-ov",
+                        "title": "Overlapping Walk",
+                        "leg_key": leg1_key,
+                        "day_index": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-21",
+                        "local_time": "10:30:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                    },
+                )
+                assert r_ov.status_code == 422
+                assert "SCHEDULE_OVERLAP_OR_TRAVEL_GAP" in r_ov.json()["blocking_reasons"]
+
+                # Closed hours (18:00 > 17:00) rejected 422
+                r_cl = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f1-closed",
+                    command_type="schedule.item.create",
+                    entity_id=uuid4(),
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "item_key": "pg-it-closed",
+                        "title": "Closed Temple",
+                        "leg_key": leg1_key,
+                        "day_index": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-21",
+                        "local_time": "18:00:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                        "place_id": str(p1_id),
+                    },
+                )
+                assert r_cl.status_code == 422
+                assert "PLACE_CLOSED" in r_cl.json()["blocking_reasons"]
+
+                # Unknown opening hours (p2) at 12:00 succeeds 201
+                si2_id = uuid4()
+                r_si2 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f1-si2",
+                    command_type="schedule.item.create",
+                    entity_id=si2_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "item_key": "pg-it-2",
+                        "title": "Meiji Jingu",
+                        "leg_key": leg1_key,
+                        "day_index": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-21",
+                        "local_time": "12:00:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                        "place_id": str(p2_id),
+                    },
+                )
+                assert r_si2.status_code == 201, r_si2.text
+
+                # Updating si2 to 10:30 rejected 422
+                r_u_ov = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f1-upd-ov",
+                    command_type="schedule.item.update",
+                    entity_id=si2_id,
+                    base_version=1,
+                    now=now,
+                    protocol_version=3,
+                    payload={"local_time": "10:30:00"},
+                )
+                assert r_u_ov.status_code == 422
+                assert "SCHEDULE_OVERLAP_OR_TRAVEL_GAP" in r_u_ov.json()["blocking_reasons"]
+
+                # HardBooking 14:00-15:00 + 15m buffer rejects encroaching create
+                hb_id = uuid4()
+                r_hb = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f1-hb",
+                    command_type="booking.upsert",
+                    entity_id=hb_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "booking_key": "pg-bk-train",
+                        "title": "Reserved Museum Entry",
+                        "is_hard_booking": True,
+                        "target_kind": "LEG",
+                        "target_id": leg1_key,
+                        "scheduled_day": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-21",
+                        "local_time": "14:00:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                        "check_in_buffer_minutes": 15,
+                        "source_amount_minor": "4000",
+                        "source_currency": "JPY",
+                    },
+                )
+                assert r_hb.status_code == 201, r_hb.text
+
+                r_hb_enc = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f1-hb-enc",
+                    command_type="schedule.item.create",
+                    entity_id=uuid4(),
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "item_key": "pg-it-hb-enc",
+                        "title": "Encroaching Cafe",
+                        "leg_key": leg1_key,
+                        "day_index": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-21",
+                        "local_time": "13:15:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 45,
+                    },
+                )
+                assert r_hb_enc.status_code == 422
+                assert "HARD_BOOKING_ENCROACHMENT" in r_hb_enc.json()["blocking_reasons"]
+
+                # Explicit allow_needs_review=True persists NEEDS_REVIEW & keeps Red in /conflicts
+                nr_si_id = uuid4()
+                r_nr_cr = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f1-allow-nr",
+                    command_type="schedule.item.create",
+                    entity_id=nr_si_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "item_key": "pg-it-nr",
+                        "title": "Explicit Needs Review",
+                        "leg_key": leg1_key,
+                        "day_index": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-21",
+                        "local_time": "10:30:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 30,
+                        "allow_needs_review": True,
+                    },
+                )
+                assert r_nr_cr.status_code == 201, r_nr_cr.text
+                cf_res = (
+                    await client.get(f"/api/v1/trips/{trip_id}/conflicts", headers=hdr)
+                ).json()
+                assert any(
+                    e["code"] == "SCHEDULE_OVERLAP_OR_TRAVEL_GAP"
+                    and "pg-it-nr" in e["affected_item_ids"]
+                    for e in cf_res["red_errors"]
+                )
+                # Move pg-it-nr to 08:00 so it clears cleanly
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-f1-clear-nr",
+                        command_type="schedule.item.update",
+                        entity_id=nr_si_id,
+                        base_version=1,
+                        now=now,
+                        protocol_version=3,
+                        payload={"local_time": "08:00:00"},
+                    )
+                ).status_code == 200
+
+                # --------------------------------------------------------------
+                # F2 on real PG17: forecast delta, receipt, replay, rollback,
+                # unknown price, and booked-detach commitment preservation!
+                # --------------------------------------------------------------
+                # Current forecast: 49k + 3k (local) + 4k (hb) = 56,000 JPY
+                b_pre_ts = (await client.get(f"/api/v1/trips/{trip_id}/budget", headers=hdr)).json()
+                assert b_pre_ts["current_forecast"]["total_minor"] == "56000"
+                plan_rev_ts = (
+                    await client.get(f"/api/v1/trips/{trip_id}/plan", headers=hdr)
+                ).json()["plan_revision"]
+                ts_drop_req = {
+                    "from_item_id": "pg-it-1",
+                    "to_item_id": "pg-it-2",
+                    "planned_mode": "TAXI",
+                    "new_mode": "WALK",
+                    "planned_duration_minutes": 15,
+                    "new_duration_minutes": 30,
+                    "planned_cost_minor": "1500",
+                    "planned_cost_currency": "JPY",
+                    "new_cost_minor": "0",
+                    "new_cost_currency": "JPY",
+                }
+                ts_prev1 = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/schedule/transport-switch/preview",
+                        json={"request": ts_drop_req},
+                        headers=hdr,
+                    )
+                ).json()
+                assert ts_prev1["cost_delta_vs_planned_minor_str"] == "-1500"
+                ts_apply_payload = {
+                    "preview_input_hash": ts_prev1["preview_input_hash"],
+                    "preview_token": ts_prev1["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": ts_drop_req,
+                }
+                r_ts_apply = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f2-ts-drop",
+                    command_type="schedule.transport.switch",
+                    entity_id=plan_id,
+                    base_version=plan_rev_ts,
+                    now=now,
+                    protocol_version=3,
+                    payload=ts_apply_payload,
+                )
+                assert r_ts_apply.status_code == 200, r_ts_apply.text
+                ts_aff = {e["entity_type"]: e for e in r_ts_apply.json()["affected_entities"]}
+                assert "trip_budget" in ts_aff
+                ts_budget_ver = ts_aff["trip_budget"]["committed_version"]
+
+                b_post_ts = (
+                    await client.get(f"/api/v1/trips/{trip_id}/budget", headers=hdr)
+                ).json()
+                assert b_post_ts["current_forecast"]["total_minor"] == "54500"  # -1,500 JPY!
+                assert b_post_ts["initial_target_baseline"]["amount_minor"] == "49000"
+                assert b_post_ts["actual_spending"]["total_minor"] == "0"
+                assert b_post_ts["current_forecast"]["confirmed_bookings_minor"] == "4000"
+
+                # Lost-ACK replay preserves exact trip_budget committed_version!
+                r_ts_replay = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f2-ts-drop",
+                    command_type="schedule.transport.switch",
+                    entity_id=plan_id,
+                    base_version=plan_rev_ts,
+                    now=now,
+                    protocol_version=3,
+                    payload=ts_apply_payload,
+                )
+                assert r_ts_replay.status_code == 200
+                assert r_ts_replay.json()["replayed"] is True
+                rep_aff = {e["entity_type"]: e for e in r_ts_replay.json()["affected_entities"]}
+                assert rep_aff["trip_budget"]["committed_version"] == ts_budget_ver
+
+                # Injected Audit failure on transport switch MUST roll back budget in real PG17!
+                plan_rev_rb = (
+                    await client.get(f"/api/v1/trips/{trip_id}/plan", headers=hdr)
+                ).json()["plan_revision"]
+                ts_rb_req = {
+                    "from_item_id": "pg-it-1",
+                    "to_item_id": "pg-it-2",
+                    "planned_mode": "WALK",
+                    "new_mode": "TAXI",
+                    "planned_duration_minutes": 30,
+                    "new_duration_minutes": 15,
+                    "planned_cost_minor": "0",
+                    "planned_cost_currency": "JPY",
+                    "new_cost_minor": "2500",
+                    "new_cost_currency": "JPY",
+                }
+                ts_prev_rb = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/schedule/transport-switch/preview",
+                        json={"request": ts_rb_req},
+                        headers=hdr,
+                    )
+                ).json()
+                orig_audit_rec = AuditWriter.record
+
+                async def _boom_audit_f2(
+                    self_aw: AuditWriter, session: AsyncSession, event: AuditEventInput
+                ) -> Any:
+                    _ = (self_aw, session, event)
+                    raise RuntimeError("injected audit fault on transport switch")
+
+                monkeypatch.setattr(AuditWriter, "record", _boom_audit_f2)
+                r_ts_fail = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f2-ts-rollback",
+                    command_type="schedule.transport.switch",
+                    entity_id=plan_id,
+                    base_version=plan_rev_rb,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "preview_input_hash": ts_prev_rb["preview_input_hash"],
+                        "preview_token": ts_prev_rb["preview_token"],
+                        "rule_set_version": "execution-rules/v1",
+                        "request": ts_rb_req,
+                    },
+                )
+                assert r_ts_fail.status_code == 500
+                monkeypatch.setattr(AuditWriter, "record", orig_audit_rec)
+                b_after_rb = (
+                    await client.get(f"/api/v1/trips/{trip_id}/budget", headers=hdr)
+                ).json()
+                assert b_after_rb["current_forecast"]["total_minor"] == "54500"
+                assert b_after_rb["version"] == ts_budget_ver
+
+                # Booked-detach switch keeps booking NEEDS_REVIEW & CONFIRMED commitment intact!
+                ts_det_req = {
+                    "from_item_id": "pg-it-1",
+                    "to_item_id": "pg-it-2",
+                    "planned_mode": "TRAIN",
+                    "new_mode": "BUS",
+                    "planned_duration_minutes": 25,
+                    "new_duration_minutes": 40,
+                    "new_cost_minor": "1200",
+                    "new_cost_currency": "JPY",
+                    "inter_leg_booking_id": "pg-bk-train",
+                    "confirm_hard_booking_detach": True,
+                }
+                ts_prev_det = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/schedule/transport-switch/preview",
+                        json={"request": ts_det_req},
+                        headers=hdr,
+                    )
+                ).json()
+                r_ts_det = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f2-ts-detach",
+                    command_type="schedule.transport.switch",
+                    entity_id=plan_id,
+                    base_version=plan_rev_rb,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "preview_input_hash": ts_prev_det["preview_input_hash"],
+                        "preview_token": ts_prev_det["preview_token"],
+                        "rule_set_version": "execution-rules/v1",
+                        "request": ts_det_req,
+                    },
+                )
+                assert r_ts_det.status_code == 200, r_ts_det.text
+                b_post_det = (
+                    await client.get(f"/api/v1/trips/{trip_id}/budget", headers=hdr)
+                ).json()
+                assert b_post_det["current_forecast"]["confirmed_bookings_minor"] == "4000"
+                assert b_post_det["current_forecast"]["total_minor"] == "55700"  # 54500 + 1200
+                bks_det = (
+                    await client.get(f"/api/v1/trips/{trip_id}/bookings", headers=hdr)
+                ).json()["bookings"]
+                assert next(b for b in bks_det if b["booking_key"] == "pg-bk-train")["status"] == (
+                    "NEEDS_REVIEW"
+                )
+
+                # Unknown new_cost_minor leaves forecast and budget version untouched (no fake 0)
+                plan_rev_unk = (
+                    await client.get(f"/api/v1/trips/{trip_id}/plan", headers=hdr)
+                ).json()["plan_revision"]
+                b_ver_pre_unk = b_post_det["version"]
+                ts_unk_req = {
+                    "from_item_id": "pg-it-1",
+                    "to_item_id": "pg-it-2",
+                    "planned_mode": "BUS",
+                    "new_mode": "PRIVATE_TRANSFER",
+                    "planned_duration_minutes": 40,
+                    "new_duration_minutes": 20,
+                    "planned_cost_minor": "1200",
+                    "planned_cost_currency": "JPY",
+                }
+                ts_prev_unk = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/schedule/transport-switch/preview",
+                        json={"request": ts_unk_req},
+                        headers=hdr,
+                    )
+                ).json()
+                assert ts_prev_unk["cost_delta_vs_planned_minor_str"] is None
+                r_ts_unk = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f2-ts-unknown",
+                    command_type="schedule.transport.switch",
+                    entity_id=plan_id,
+                    base_version=plan_rev_unk,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "preview_input_hash": ts_prev_unk["preview_input_hash"],
+                        "preview_token": ts_prev_unk["preview_token"],
+                        "rule_set_version": "execution-rules/v1",
+                        "request": ts_unk_req,
+                    },
+                )
+                assert r_ts_unk.status_code == 200, r_ts_unk.text
+                b_post_unk = (
+                    await client.get(f"/api/v1/trips/{trip_id}/budget", headers=hdr)
+                ).json()
+                assert b_post_unk["current_forecast"]["total_minor"] == "55700"
+                assert b_post_unk["version"] == b_ver_pre_unk
+
+                # --------------------------------------------------------------
+                # F3 on real PG17: DayTrip wrong-day, unscheduled, return window
+                # --------------------------------------------------------------
+                r_f3_wrong = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f3-wrong-day",
+                    command_type="schedule.item.create",
+                    entity_id=uuid4(),
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "item_key": "pg-nikko-bad-day",
+                        "title": "Nikko Wrong Day",
+                        "leg_key": leg1_key,
+                        "day_trip_key": "dt-nikko",
+                        "day_index": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-21",
+                        "local_time": "16:00:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                    },
+                )
+                assert r_f3_wrong.status_code == 422
+                assert "DAY_TRIP_DAY_MISMATCH" in r_f3_wrong.json()["blocking_reasons"]
+
+                r_f3_unsched = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f3-unsched",
+                    command_type="schedule.item.create",
+                    entity_id=uuid4(),
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "item_key": "pg-kam-unsched",
+                        "title": "Kamakura Unscheduled",
+                        "leg_key": leg1_key,
+                        "day_trip_key": "dt-kamakura-unsched",
+                        "day_index": 2,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-22",
+                        "local_time": "10:00:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                    },
+                )
+                assert r_f3_unsched.status_code == 422
+                assert "DAY_TRIP_UNSCHEDULED" in r_f3_unsched.json()["blocking_reasons"]
+
+                r_f3_ret = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f3-return-overflow",
+                    command_type="schedule.item.create",
+                    entity_id=uuid4(),
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "item_key": "pg-nikko-late",
+                        "title": "Nikko Past Return",
+                        "leg_key": leg1_key,
+                        "day_trip_key": "dt-nikko",
+                        "day_index": 2,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-22",
+                        "local_time": "17:30:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                    },
+                )
+                assert r_f3_ret.status_code == 422
+                assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_f3_ret.json()["blocking_reasons"]
+
+                # Valid Day-2 Nikko visit (second visit of p1_id on leg1_key for F4!)
+                si_nikko_id = uuid4()
+                r_f3_ok = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f3-ok",
+                    command_type="schedule.item.create",
+                    entity_id=si_nikko_id,
+                    base_version=0,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "item_key": "pg-nikko-ok",
+                        "title": "Nikko Toshogu",
+                        "leg_key": leg1_key,
+                        "day_trip_key": "dt-nikko",
+                        "day_index": 2,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-22",
+                        "local_time": "10:00:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                        "place_id": str(p1_id),
+                    },
+                )
+                assert r_f3_ok.status_code == 201, r_f3_ok.text
+
+                # Updating Day-2 Nikko item to Day 1 rejected 422 with zero DB change
+                r_f3_u = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f3-u-bad",
+                    command_type="schedule.item.update",
+                    entity_id=si_nikko_id,
+                    base_version=1,
+                    now=now,
+                    protocol_version=3,
+                    payload={"day_index": 1},
+                )
+                assert r_f3_u.status_code == 422
+                assert "DAY_TRIP_DAY_MISMATCH" in r_f3_u.json()["blocking_reasons"]
+
+                # --------------------------------------------------------------
+                # F4 on real PG17: multi-visit delete, place swap, leg move
+                # --------------------------------------------------------------
+                async def _wl_state(wid: UUID) -> tuple[str, dict[str, str], int]:
+                    sn = (
+                        await client.get("/api/v1/sync/snapshot?protocol_version=3", headers=hdr)
+                    ).json()
+                    row = next(w for w in sn["wishlist_items"] if w["id"] == str(wid))
+                    return row["priority"], row["leg_assignments"], row["version"]
+
+                # Delete Day 1 visit of p1 -> Day 2 survives -> leg1 stays SCHEDULED, MUST_GO!
+                r_del1 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f4-del1",
+                    command_type="schedule.item.delete",
+                    entity_id=si1_id,
+                    base_version=1,
+                    now=now,
+                    protocol_version=3,
+                    payload={"return_to_backup": True},
+                )
+                assert r_del1.status_code == 200, r_del1.text
+                prio1, asgn1, _ = await _wl_state(wl1_id)
+                assert prio1 == "MUST_GO"
+                assert asgn1[leg1_key] == "SCHEDULED"
+
+                # Delete Day 2 visit (last visit of p1) -> leg1 becomes UNSCHEDULED + BACKUP!
+                r_del2 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f4-del2",
+                    command_type="schedule.item.delete",
+                    entity_id=si_nikko_id,
+                    base_version=1,
+                    now=now,
+                    protocol_version=3,
+                    payload={"return_to_backup": True},
+                )
+                assert r_del2.status_code == 200, r_del2.text
+                prio1b, asgn1b, _ = await _wl_state(wl1_id)
+                assert prio1b == "BACKUP"
+                assert asgn1b[leg1_key] == "UNSCHEDULED"
+
+                # Replace place on si2 (p2 -> p1): p2 -> UNSCHEDULED, p1 -> SCHEDULED!
+                si2_cur_ver = next(
+                    it["version"]
+                    for it in (
+                        await client.get(f"/api/v1/trips/{trip_id}/schedule", headers=hdr)
+                    ).json()["items"]
+                    if it["id"] == str(si2_id)
+                )
+                r_rep_p = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f4-replace-place",
+                    command_type="schedule.item.update",
+                    entity_id=si2_id,
+                    base_version=si2_cur_ver,
+                    now=now,
+                    protocol_version=3,
+                    payload={"place_id": str(p1_id)},
+                )
+                assert r_rep_p.status_code == 200, r_rep_p.text
+                _, asgn1c, wl1_v_before_move = await _wl_state(wl1_id)
+                _, asgn2c, _ = await _wl_state(wl2_id)
+                assert asgn1c[leg1_key] == "SCHEDULED"
+                assert asgn2c[leg1_key] == "UNSCHEDULED"
+
+                # Move si2 from leg1_key to leg2_key -> leg1 UNSCHEDULED, leg2 SCHEDULED (1 bump)!
+                r_mv = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f4-move-leg",
+                    command_type="schedule.item.update",
+                    entity_id=si2_id,
+                    base_version=si2_cur_ver + 1,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "leg_key": leg2_key,
+                        "day_index": 4,
+                        "local_date": "2026-12-24",
+                    },
+                )
+                assert r_mv.status_code == 200, r_mv.text
+                _, asgn1d, wl1_v_after_move = await _wl_state(wl1_id)
+                assert asgn1d[leg1_key] == "UNSCHEDULED"
+                assert asgn1d[leg2_key] == "SCHEDULED"
+                assert wl1_v_after_move == wl1_v_before_move + 1
     finally:
         await _cleanup_b2_and_all(migrator_db_url)

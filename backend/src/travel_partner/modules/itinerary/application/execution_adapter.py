@@ -75,6 +75,7 @@ from travel_partner.modules.itinerary.domain.execution_types import (
 )
 from travel_partner.modules.itinerary.domain.records import (
     StoredBooking,
+    StoredDayTripDestination,
     StoredScheduleItem,
     StoredTripPlan,
     _format_coord_canonical,
@@ -1090,6 +1091,58 @@ def _extract_wishlist_opening_overrides(
     return overrides
 
 
+def validate_day_trip_scope_for_plan(
+    *,
+    plan: StoredTripPlan,
+    leg_key: str,
+    day_index: int,
+    day_trip_key: str | None,
+    field_prefix: str = "body.payload",
+    day_trip_field: str = "day_trip_key",
+    error_code: str = "CROSS_SCOPE_REFERENCE",
+) -> StoredDayTripDestination | None:
+    """Validate that a referenced DayTrip belongs to `leg_key` and is scheduled on `day_index`."""
+    if day_trip_key is None:
+        return None
+    dt_map = {dt.day_trip_key: dt for dt in plan.day_trips}
+    dt = dt_map.get(day_trip_key)
+    if dt is None or dt.base_leg_key != leg_key:
+        raise _val_err(
+            f"{field_prefix}.{day_trip_field}",
+            "value_error",
+            f"{day_trip_field} '{day_trip_key}' does not belong to leg '{leg_key}'.",
+            blocking_reasons=[error_code],
+        )
+    if dt.scheduled_day is None:
+        reasons = (
+            [error_code, "DAY_TRIP_UNSCHEDULED"]
+            if error_code != "DAY_TRIP_UNSCHEDULED"
+            else ["DAY_TRIP_UNSCHEDULED"]
+        )
+        raise _val_err(
+            f"{field_prefix}.{day_trip_field}",
+            "value_error",
+            f"Day-Trip '{day_trip_key}' is not scheduled on any day in TripPlan.",
+            blocking_reasons=reasons,
+        )
+    if day_index != dt.scheduled_day:
+        reasons = (
+            [error_code, "DAY_TRIP_DAY_MISMATCH"]
+            if error_code != "DAY_TRIP_DAY_MISMATCH"
+            else ["DAY_TRIP_DAY_MISMATCH"]
+        )
+        raise _val_err(
+            f"{field_prefix}.{day_trip_field}",
+            "value_error",
+            (
+                f"day_index={day_index} does not match Day-Trip '{day_trip_key}' "
+                f"scheduled_day={dt.scheduled_day}."
+            ),
+            blocking_reasons=reasons,
+        )
+    return dt
+
+
 def build_authoritative_execution_context(
     *,
     trip: Trip,
@@ -1108,10 +1161,10 @@ def build_authoritative_execution_context(
 ) -> ExecutionScheduleContext:
     """Build a complete, authoritative B1 ExecutionScheduleContext from normalized DB state."""
     dt_by_leg: dict[str, list[str]] = {}
-    all_dt_to_leg: dict[str, str] = {}
+    all_dt_by_key: dict[str, StoredDayTripDestination] = {}
     for dt in plan.day_trips:
         dt_by_leg.setdefault(dt.base_leg_key, []).append(dt.day_trip_key)
-        all_dt_to_leg[dt.day_trip_key] = dt.base_leg_key
+        all_dt_by_key[dt.day_trip_key] = dt
 
     leg_tz: dict[str, str] = {}
     leg_by_key: dict[str, LegExecutionContext] = {}
@@ -1165,8 +1218,15 @@ def build_authoritative_execution_context(
             continue
         if bk.target_kind == "LEG" and bk.target_id not in leg_by_key:
             continue
-        if bk.target_kind == "DAY_TRIP" and bk.target_id not in all_dt_to_leg:
-            continue
+        if bk.target_kind == "DAY_TRIP":
+            dt_bk = all_dt_by_key.get(bk.target_id)
+            if (
+                dt_bk is None
+                or dt_bk.base_leg_key not in leg_by_key
+                or dt_bk.scheduled_day is None
+                or (bk.scheduled_day is not None and bk.scheduled_day != dt_bk.scheduled_day)
+            ):
+                continue
         bk_tz = bk.iana_timezone or leg_tz.get(bk.target_id, default_tz)
         included_bookings.append(
             BookingSnapshot(
@@ -1205,8 +1265,15 @@ def build_authoritative_execution_context(
             continue
         if not (leg_ctx_opt.start_day <= it.day_index <= leg_ctx_opt.end_day):
             continue
-        if it.day_trip_key is not None and all_dt_to_leg.get(it.day_trip_key) != it.leg_key:
-            continue
+        if it.day_trip_key is not None:
+            dt_it = all_dt_by_key.get(it.day_trip_key)
+            if (
+                dt_it is None
+                or dt_it.base_leg_key != it.leg_key
+                or dt_it.scheduled_day is None
+                or dt_it.scheduled_day != it.day_index
+            ):
+                continue
 
         item_tz = it.iana_timezone or leg_ctx_opt.iana_timezone
         linked_bk: StoredBooking | None = None
@@ -1676,12 +1743,18 @@ def apply_b1_context_to_stored_items(
                 merged_st["mode"] = b1.incoming_transport_mode
                 new_segment_transport = merged_st
 
+        new_day_trip_key = (
+            None
+            if (existing.day_trip_key is not None and b1.day_index != existing.day_index)
+            else existing.day_trip_key
+        )
         candidate = replace(
             existing,
             title=b1.title,
             kind=b1.kind,
             plan_status=b1.schedule_status,
             execution_status=b1.execution_status,
+            day_trip_key=new_day_trip_key,
             day_index=b1.day_index,
             start_minute=new_start_min,
             end_minute=new_end_min,

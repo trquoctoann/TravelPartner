@@ -31,6 +31,7 @@ from travel_partner.modules.itinerary.application.execution_adapter import (
     parse_manual_travel_estimates,
     parse_ripple_shift_request,
     parse_transport_switch_request,
+    validate_day_trip_scope_for_plan,
 )
 from travel_partner.modules.itinerary.application.ports import (
     ItineraryReadUnitOfWork,
@@ -683,6 +684,16 @@ class ItineraryService:
             places = await uow.places.list_visible_places()
             wishlist = await uow.places.list_wishlist_items_for_trip(trip_id=trip.id)
 
+        if domain_req.scope_day_trip_id is not None:
+            validate_day_trip_scope_for_plan(
+                plan=plan,
+                leg_key=domain_req.scope_leg_id,
+                day_index=domain_req.scope_day_index,
+                day_trip_key=domain_req.scope_day_trip_id,
+                field_prefix="body.request",
+                day_trip_field="scope_day_trip_id",
+            )
+
         try:
             ctx = build_authoritative_execution_context(
                 trip=trip,
@@ -760,6 +771,16 @@ class ItineraryService:
             bookings = await uow.itinerary.list_bookings_for_plan(plan_id=plan.id)
             places = await uow.places.list_visible_places()
             wishlist = await uow.places.list_wishlist_items_for_trip(trip_id=trip.id)
+
+        if domain_req.scope_day_trip_id is not None:
+            validate_day_trip_scope_for_plan(
+                plan=plan,
+                leg_key=domain_req.scope_leg_id,
+                day_index=domain_req.scope_day_index,
+                day_trip_key=domain_req.scope_day_trip_id,
+                field_prefix="body.request",
+                day_trip_field="scope_day_trip_id",
+            )
 
         try:
             ctx = build_authoritative_execution_context(

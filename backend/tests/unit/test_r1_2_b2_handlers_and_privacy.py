@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import base64
+from dataclasses import replace as dc_replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1226,12 +1227,1137 @@ async def test_b2_read_and_preview_http_endpoints_and_repreview_required() -> No
 
 
 def test_preview_tokens_is_python_312_syntax_compatible_for_mobile_ci_bridge() -> None:
-    """Ensure preview_tokens.py stays parseable by Ubuntu system Python 3.12 in Mobile CI."""
-    src_path = (
-        Path(__file__).resolve().parents[2]
-        / "src"
-        / "travel_partner"
-        / "core"
-        / "preview_tokens.py"
+    """Ensure preview_tokens.py & codec modules stay parseable by Python 3.12 in Mobile CI."""
+    src_root = Path(__file__).resolve().parents[2] / "src" / "travel_partner"
+    for rel_path in (
+        "core/preview_tokens.py",
+        "modules/sync/application/r1_2_b2_codec.py",
+        "modules/itinerary/application/execution_adapter.py",
+    ):
+        src_path = src_root / rel_path
+        ast.parse(
+            src_path.read_text(encoding="utf-8"), filename=str(src_path), feature_version=(3, 12)
+        )
+
+
+async def test_b2_review_findings_f1_to_f4_unit_and_api_regressions() -> None:
+    """Regression suite for independent R1.2-B2 review findings F1, F2, F3, and F4."""
+    from travel_partner.modules.itinerary.domain.records import PlanSnapshotDiff
+    from travel_partner.modules.sync.application.r1_1_b3_handlers import emit_plan_diff_sync_changes
+
+    now = datetime(2026, 12, 14, 7, 0, 0, tzinfo=UTC)
+    clock = FixedClock(now)
+    accounts_store = _InMemoryAccountsStore()
+    sync_store = _InMemorySyncStore(accounts_store)
+    uow_factory = _InMemorySyncUoWFactory(sync_store)
+    authorizer = R1PolicyAuthorizer()
+    signer = PreviewTokenSigner.generate()
+    protector = AesGcmBookingRefProtector.from_encoded_key(TEST_KEY_HEX)
+
+    accounts_service = AccountsService(
+        uow_factory=_InMemoryAccountsUoWFactory(accounts_store),
+        authorizer=authorizer,
+        clock=clock,
     )
-    ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path), feature_version=(3, 12))
+    trips_service = TripsService(uow_factory=uow_factory, authorizer=authorizer)
+    sync_service = SyncService(
+        uow_factory=uow_factory,
+        idempotency_coordinator=_InMemoryIdempotencyCoordinator(sync_store, uow_factory),
+        authorizer=authorizer,
+        clock=clock,
+        preview_token_signer=signer,
+        booking_ref_protector=protector,
+    )
+    exploration_service = ExplorationService(
+        uow_factory=uow_factory, authorizer=authorizer, clock=clock, preview_token_signer=signer
+    )
+    itinerary_service = ItineraryService(
+        uow_factory=uow_factory, authorizer=authorizer, clock=clock, preview_token_signer=signer
+    )
+    execution_service = ExecutionService(
+        uow_factory=uow_factory, authorizer=authorizer, clock=clock
+    )
+    finance_service = FinanceService(uow_factory=uow_factory, authorizer=authorizer)
+
+    with _running_ec_jwks() as (jwks_server, ec_priv):
+        settings = load_app_settings(
+            env_file=None,
+            auth_enabled=True,
+            auth_issuer=jwks_server.issuer,
+            auth_jwks_url=jwks_server.jwks_url,
+            auth_audience=("authenticated",),
+            auth_algorithms=(AuthAlgorithm.ES256,),
+            database_enabled=False,
+        )
+        app = create_app(
+            settings=settings,
+            clock=clock,
+            authorizer=authorizer,
+            accounts_service=accounts_service,
+            trips_service=trips_service,
+            sync_service=sync_service,
+            exploration_service=exploration_service,
+            itinerary_service=itinerary_service,
+            execution_service=execution_service,
+            finance_service=finance_service,
+            preview_token_signer=signer,
+            booking_ref_protector=protector,
+        )
+        token = _mint_jwt(
+            ec_priv,
+            issuer=jwks_server.issuer,
+            subject="sub-b2-f1-f4",
+            session_id="sess-b2-f1-f4",
+            iat=now,
+            exp=now + timedelta(hours=1),
+            role="authenticated",
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            boot = await client.post(
+                "/api/v1/account/bootstrap",
+                json={"device_id": "b2-fix-dev", "preferred_currency": "JPY"},
+                headers=headers,
+            )
+            assert boot.status_code == 201
+            account_id = UUID(boot.json()["account_id"])
+
+            trip, plan, budget, place1, wl1 = _seed_planning_trip(
+                sync_store,
+                account_id=account_id,
+                now=now,
+            )
+            # Set place1 wishlist to MUST_GO; add place2 (unknown hours, BACKUP), unscheduled
+            # DayTrip, and an unbooked LOCAL_TRANSIT budget bucket on leg-tokyo.
+            wl1_must = StoredTripWishlistItem(
+                id=wl1.id,
+                trip_id=trip.id,
+                scope_id=trip.scope_id,
+                owner_account_id=account_id,
+                place_id=place1.id,
+                city_key="tyo",
+                priority="MUST_GO",
+                leg_assignments=(("leg-tokyo", "UNSCHEDULED"),),
+                opening_hours_override=None,
+                notes="",
+                version=1,
+                deleted_at=None,
+                created_at=now,
+                updated_at=now,
+            )
+            sync_store.r1_1.wishlist_items[wl1.id] = wl1_must
+
+            place2_id = uuid4()
+            place2 = StoredPlace(
+                id=place2_id,
+                owner_account_id=account_id,
+                display_name="Meiji Jingu Shrine",
+                native_name=None,
+                normalized_name="meiji jingu shrine",
+                city="Tokyo",
+                city_key="tyo",
+                country_code="JP",
+                iana_timezone="Asia/Tokyo",
+                address="Shibuya",
+                category="sightseeing",
+                latitude=35.676398,
+                longitude=139.699326,
+                source_type="MANUAL_USER",
+                source_ref=None,
+                attribution_text="",
+                is_verified=False,
+                opening_hours=None,  # Explicit unknown opening hours
+                observed_at_utc=now,
+                expires_at_utc=None,
+                notes="",
+                version=1,
+                deleted_at=None,
+                created_at=now,
+                updated_at=now,
+            )
+            sync_store.r1_1.places[place2_id] = place2
+            wl2_id = uuid4()
+            sync_store.r1_1.wishlist_items[wl2_id] = StoredTripWishlistItem(
+                id=wl2_id,
+                trip_id=trip.id,
+                scope_id=trip.scope_id,
+                owner_account_id=account_id,
+                place_id=place2_id,
+                city_key="tyo",
+                priority="BACKUP",
+                leg_assignments=(("leg-tokyo", "UNSCHEDULED"),),
+                opening_hours_override=None,
+                notes="",
+                version=1,
+                deleted_at=None,
+                created_at=now,
+                updated_at=now,
+            )
+
+            # Add an unscheduled DayTrip alongside dt-nikko (Day 2, return 18:00).
+            dt_unsched = StoredDayTripDestination(
+                id=uuid4(),
+                plan_id=plan.id,
+                day_trip_key="dt-kamakura-unsched",
+                base_leg_key="leg-tokyo",
+                city_code="KAM",
+                country_code="JP",
+                scheduled_day=None,
+                return_minute_of_day=1080,
+                place_ids=(),
+                estimated_minor=3000,
+                notes="",
+            )
+            sync_store.r1_1.plans[plan.id] = StoredTripPlan(
+                id=plan.id,
+                trip_id=plan.trip_id,
+                scope_id=plan.scope_id,
+                owner_account_id=plan.owner_account_id,
+                plan_revision=plan.plan_revision,
+                plan_revision_id=plan.plan_revision_id,
+                rule_set_version=plan.rule_set_version,
+                total_days=plan.total_days,
+                expected_travelers=plan.expected_travelers,
+                start_boundary=plan.start_boundary,
+                end_boundary=plan.end_boundary,
+                day_budget_contexts=plan.day_budget_contexts,
+                wishlist_place_ids=(str(place1.id), str(place2_id)),
+                bookings=plan.bookings,
+                schedule_items=plan.schedule_items,
+                source_candidate_route_id=plan.source_candidate_route_id,
+                created_at=plan.created_at,
+                updated_at=plan.updated_at,
+                legs=plan.legs,
+                inter_leg_transits=plan.inter_leg_transits,
+                boundary_transits=plan.boundary_transits,
+                day_trips=(*plan.day_trips, dt_unsched),
+                needs_review=plan.needs_review,
+                materialized_events=plan.materialized_events,
+            )
+
+            # Seed an active unbooked LOCAL_TRANSIT budget bucket (3,000 JPY) on leg-tokyo.
+            fx_seed = next(iter(sync_store.r1_1.fx_snapshots.values()))
+            est_local_tyo = StoredBudgetEstimateItem(
+                id=uuid4(),
+                budget_state_id=budget.id,
+                trip_id=trip.id,
+                scope_id=trip.scope_id,
+                owner_account_id=account_id,
+                estimate_key="est-local-transit-tyo",
+                level="DESTINATION_MAIN_STOP",
+                source_ref_id="leg-tokyo",
+                category="LOCAL_TRANSIT",
+                unit_basis="GROUP_FLAT",
+                unit_amount_minor=3000,
+                days_applied=1,
+                nights_applied=0,
+                room_capacity=1,
+                vehicle_capacity=1,
+                trips_count=1,
+                source_amount_minor=3000,
+                source_currency="JPY",
+                converted_trip_minor=3000,
+                trip_currency="JPY",
+                currency_registry_version=CURRENCY_REGISTRY_VERSION,
+                fx_snapshot_id=fx_seed.id,
+                fx_snapshot=fx_seed,
+                included_in_main_ticket=False,
+                country_code="JP",
+                is_reentry_surcharge=False,
+                is_active=True,
+                notes="",
+                created_at=now,
+                updated_at=now,
+            )
+            sync_store.r1_1.estimates[budget.id].append(est_local_tyo)
+            sync_store.r1_1.budgets[budget.id] = StoredTripBudgetState(
+                id=budget.id,
+                trip_id=budget.trip_id,
+                scope_id=budget.scope_id,
+                owner_account_id=budget.owner_account_id,
+                trip_currency=budget.trip_currency,
+                currency_registry_version=budget.currency_registry_version,
+                initial_target_budget_status="SET",
+                initial_target_budget_minor=23000,
+                baseline_set_at_utc=now,
+                baseline_source_revision=1,
+                forecast_revision=1,
+                version=1,
+                created_at=now,
+                updated_at=now,
+                estimates=(*budget.estimates, est_local_tyo),
+                forecast_history=(),
+                booking_commitments=(),
+            )
+
+            async def _cmd(
+                op_id: str,
+                command_type: str,
+                entity_id: UUID,
+                payload: dict[str, Any],
+                *,
+                base_version: int | None = None,
+            ) -> httpx.Response:
+                body: dict[str, Any] = {
+                    "operation_id": op_id,
+                    "device_id": "b2-fix-dev",
+                    "sync_protocol_version": 3,
+                    "command_type": command_type,
+                    "entity_id": str(entity_id),
+                    "client_created_at": now.isoformat(),
+                    "payload": payload,
+                }
+                if base_version is not None:
+                    body["base_version"] = base_version
+                return await client.post("/api/v1/sync/commands", json=body, headers=headers)
+
+            # ------------------------------------------------------------------
+            # F1: Live Red conflict evaluation on schedule.item.create & update
+            # ------------------------------------------------------------------
+            it1_id = uuid4()
+            r1 = await _cmd(
+                "f1-c1",
+                "schedule.item.create",
+                it1_id,
+                {
+                    "trip_id": str(trip.id),
+                    "item_key": "it-f1-1",
+                    "title": "Senso-ji Morning",
+                    "leg_key": "leg-tokyo",
+                    "day_index": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-21",  # Monday: Senso-ji open 06:00-17:00
+                    "local_time": "10:00:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 60,
+                    "place_id": str(place1.id),
+                },
+                base_version=0,
+            )
+            assert r1.status_code == 201, r1.text
+            rev_after_1 = sync_store.r1_1.plans[plan.id].plan_revision
+
+            # Overlapping create (10:30-11:30) MUST fail closed with 422 and zero partial writes!
+            bad_overlap_id = uuid4()
+            r_ov = await _cmd(
+                "f1-c-overlap",
+                "schedule.item.create",
+                bad_overlap_id,
+                {
+                    "trip_id": str(trip.id),
+                    "item_key": "it-f1-overlap",
+                    "title": "Overlapping Walk",
+                    "leg_key": "leg-tokyo",
+                    "day_index": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-21",
+                    "local_time": "10:30:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 60,
+                },
+                base_version=0,
+            )
+            assert r_ov.status_code == 422
+            ov_body = r_ov.json()
+            assert "RED_CONFLICTS_REQUIRE_DECISION" in ov_body["blocking_reasons"]
+            assert "SCHEDULE_OVERLAP_OR_TRAVEL_GAP" in ov_body["blocking_reasons"]
+            assert ov_body["required_decisions"] == ["it-f1-overlap"]
+            assert len(ov_body["impact_preview"]["red_errors"]) == 1
+            assert bad_overlap_id not in sync_store.r1_1.schedule_items
+            assert sync_store.r1_1.plans[plan.id].plan_revision == rev_after_1
+
+            # Unknown opening hours (place2) & non-overlapping 12:00 MUST succeed (never blocked!).
+            it2_id = uuid4()
+            r2 = await _cmd(
+                "f1-c2-unknown-hours",
+                "schedule.item.create",
+                it2_id,
+                {
+                    "trip_id": str(trip.id),
+                    "item_key": "it-f1-2",
+                    "title": "Meiji Jingu Visit",
+                    "leg_key": "leg-tokyo",
+                    "day_index": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-21",
+                    "local_time": "12:00:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 60,
+                    "place_id": str(place2_id),
+                },
+                base_version=0,
+            )
+            assert r2.status_code == 201, r2.text
+            assert sync_store.r1_1.schedule_items[it2_id].plan_status == "SCHEDULED"
+
+            # Updating it2 from 12:00 -> 10:30 MUST fail closed with 422 and zero mutation!
+            r_upd_ov = await _cmd(
+                "f1-upd-overlap",
+                "schedule.item.update",
+                it2_id,
+                {"local_time": "10:30:00"},
+                base_version=1,
+            )
+            assert r_upd_ov.status_code == 422
+            assert "SCHEDULE_OVERLAP_OR_TRAVEL_GAP" in r_upd_ov.json()["blocking_reasons"]
+            assert sync_store.r1_1.schedule_items[it2_id].version == 1
+            lt_it2 = sync_store.r1_1.schedule_items[it2_id].local_time
+            assert lt_it2 is not None and lt_it2.strftime("%H:%M:%S") == "12:00:00"
+
+            # Closed-hours create (Senso-ji closes 17:00 on Monday) MUST fail closed with 422!
+            r_closed = await _cmd(
+                "f1-c-closed",
+                "schedule.item.create",
+                uuid4(),
+                {
+                    "trip_id": str(trip.id),
+                    "item_key": "it-f1-closed",
+                    "title": "Late Senso-ji",
+                    "leg_key": "leg-tokyo",
+                    "day_index": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-21",
+                    "local_time": "18:00:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 60,
+                    "place_id": str(place1.id),
+                },
+                base_version=0,
+            )
+            assert r_closed.status_code == 422
+            assert "PLACE_CLOSED" in r_closed.json()["blocking_reasons"]
+
+            # Confirmed HARD_BOOKING (14:00-15:00, 15m check-in buffer) rejects encroaching create!
+            hb_bk_id = uuid4()
+            r_hb = await _cmd(
+                "f1-hb-create",
+                "booking.upsert",
+                hb_bk_id,
+                {
+                    "trip_id": str(trip.id),
+                    "booking_key": "bk-museum-ticket",
+                    "title": "Ghibli Museum Ticket",
+                    "is_hard_booking": True,
+                    "target_kind": "LEG",
+                    "target_id": "leg-tokyo",
+                    "scheduled_day": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-21",
+                    "local_time": "14:00:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 60,
+                    "check_in_buffer_minutes": 15,
+                    "source_amount_minor": "4000",
+                    "source_currency": "JPY",
+                },
+                base_version=0,
+            )
+            assert r_hb.status_code == 201, r_hb.text
+
+            r_hb_ov = await _cmd(
+                "f1-c-over-hb",
+                "schedule.item.create",
+                uuid4(),
+                {
+                    "trip_id": str(trip.id),
+                    "item_key": "it-over-hb",
+                    "title": "Encroaching Lunch",
+                    "leg_key": "leg-tokyo",
+                    "day_index": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-21",
+                    "local_time": "13:15:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 45,  # ends 14:00 > 13:45 deadline
+                },
+                base_version=0,
+            )
+            assert r_hb_ov.status_code == 422
+            assert "HARD_BOOKING_ENCROACHMENT" in r_hb_ov.json()["blocking_reasons"]
+
+            # Explicit allow_needs_review=True saves NEEDS_REVIEW + open NeedsReview, keeping Red!
+            nr_item_id = uuid4()
+            r_nr_ok = await _cmd(
+                "f1-c-allow-nr",
+                "schedule.item.create",
+                nr_item_id,
+                {
+                    "trip_id": str(trip.id),
+                    "item_key": "it-f1-nr",
+                    "title": "Confirmed NeedsReview Overlap",
+                    "leg_key": "leg-tokyo",
+                    "day_index": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-21",
+                    "local_time": "10:30:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 30,
+                    "allow_needs_review": True,
+                },
+                base_version=0,
+            )
+            assert r_nr_ok.status_code == 201, r_nr_ok.text
+            assert sync_store.r1_1.schedule_items[nr_item_id].plan_status == "NEEDS_REVIEW"
+            assert any(
+                nr.source_id == "it-f1-nr" and nr.resolution_status == "OPEN"
+                for nr in sync_store.r1_1.plans[plan.id].needs_review
+            )
+            r_cf = await client.get(f"/api/v1/trips/{trip.id}/conflicts", headers=headers)
+            assert r_cf.status_code == 200
+            assert any(
+                err["code"] == "SCHEDULE_OVERLAP_OR_TRAVEL_GAP"
+                and "it-f1-nr" in err["affected_item_ids"]
+                for err in r_cf.json()["red_errors"]
+            )
+            # Resolving the conflict via schedule.item.update clears NEEDS_REVIEW -> SCHEDULED!
+            r_nr_clear = await _cmd(
+                "f1-u-clear-nr",
+                "schedule.item.update",
+                nr_item_id,
+                {"local_time": "08:00:00"},
+                base_version=1,
+            )
+            assert r_nr_clear.status_code == 200, r_nr_clear.text
+            assert sync_store.r1_1.schedule_items[nr_item_id].plan_status == "SCHEDULED"
+            assert all(
+                nr.resolution_status == "RESOLVED"
+                for nr in sync_store.r1_1.plans[plan.id].needs_review
+                if nr.source_id == "it-f1-nr"
+            )
+
+            # ------------------------------------------------------------------
+            # F2: Transport switch persists BUDGET_COST_IMPACT atomically
+            # ------------------------------------------------------------------
+            # Budget: Baseline=23,000; Forecast=20,000(lodging)+3,000(local)+4,000(bk)=27,000
+            b_before = (await client.get(f"/api/v1/trips/{trip.id}/budget", headers=headers)).json()
+            assert b_before["current_forecast"]["total_minor"] == "27000"
+            assert b_before["initial_target_baseline"]["amount_minor"] == "23000"
+            assert b_before["actual_spending"]["total_minor"] == "0"
+            bv_before = b_before["version"]
+
+            ts_req_drop = {
+                "from_item_id": "it-f1-1",
+                "to_item_id": "it-f1-2",
+                "planned_mode": "TAXI",
+                "new_mode": "WALK",
+                "planned_duration_minutes": 15,
+                "new_duration_minutes": 30,
+                "planned_cost_minor": "1500",
+                "planned_cost_currency": "JPY",
+                "new_cost_minor": "0",
+                "new_cost_currency": "JPY",
+            }
+            r_tsp1 = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/transport-switch/preview",
+                json={"request": ts_req_drop},
+                headers=headers,
+            )
+            assert r_tsp1.status_code == 200
+            tsp1 = r_tsp1.json()
+            assert tsp1["cost_delta_vs_planned_minor_str"] == "-1500"
+            r_tsa1 = await _cmd(
+                "f2-ts-drop",
+                "schedule.transport.switch",
+                plan.id,
+                {
+                    "preview_input_hash": tsp1["preview_input_hash"],
+                    "preview_token": tsp1["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": ts_req_drop,
+                    "expected_versions": {"budget_version": bv_before},
+                },
+                base_version=sync_store.r1_1.plans[plan.id].plan_revision,
+            )
+            assert r_tsa1.status_code == 200, r_tsa1.text
+            tsa1_aff = {e["entity_type"]: e for e in r_tsa1.json()["affected_entities"]}
+            assert "trip_budget" in tsa1_aff
+            assert tsa1_aff["trip_budget"]["committed_version"] == bv_before + 1
+            b_after1 = (await client.get(f"/api/v1/trips/{trip.id}/budget", headers=headers)).json()
+            # Forecast drops by EXACT -1,500 JPY (27,000 -> 25,500); baseline & actual untouched!
+            assert b_after1["current_forecast"]["total_minor"] == "25500"
+            assert b_after1["initial_target_baseline"]["amount_minor"] == "23000"
+            assert b_after1["actual_spending"]["total_minor"] == "0"
+            assert b_after1["current_forecast"]["confirmed_bookings_minor"] == "4000"
+            est_map1 = {e["estimate_key"]: e for e in b_after1["current_forecast"]["estimates"]}
+            assert est_map1["est-hotel-tyo"]["converted_trip_minor"] == "20000"
+            assert est_map1["est-local-transit-tyo"]["converted_trip_minor"] == "1500"
+
+            # Subsequent switch on SAME segment WALK (0) -> TAXI (2000) raises forecast +2,000!
+            ts_req_up = {
+                "from_item_id": "it-f1-1",
+                "to_item_id": "it-f1-2",
+                "planned_mode": "WALK",
+                "new_mode": "TAXI",
+                "planned_duration_minutes": 30,
+                "new_duration_minutes": 15,
+                "planned_cost_minor": "0",
+                "planned_cost_currency": "JPY",
+                "new_cost_minor": "2000",
+                "new_cost_currency": "JPY",
+            }
+            r_tsp2 = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/transport-switch/preview",
+                json={"request": ts_req_up},
+                headers=headers,
+            )
+            assert r_tsp2.status_code == 200
+            tsp2 = r_tsp2.json()
+            r_tsa2 = await _cmd(
+                "f2-ts-up",
+                "schedule.transport.switch",
+                plan.id,
+                {
+                    "preview_input_hash": tsp2["preview_input_hash"],
+                    "preview_token": tsp2["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": ts_req_up,
+                },
+                base_version=sync_store.r1_1.plans[plan.id].plan_revision,
+            )
+            assert r_tsa2.status_code == 200
+            b_after2 = (await client.get(f"/api/v1/trips/{trip.id}/budget", headers=headers)).json()
+            assert b_after2["current_forecast"]["total_minor"] == "27500"
+            assert b_after2["initial_target_baseline"]["amount_minor"] == "23000"
+
+            # Unknown price (new_cost_minor=None) MUST NOT fabricate 0 or mutate budget!
+            bv_before_unk = b_after2["version"]
+            ts_req_unk = {
+                "from_item_id": "it-f1-1",
+                "to_item_id": "it-f1-2",
+                "planned_mode": "TAXI",
+                "new_mode": "PUBLIC_TRANSIT",
+                "planned_duration_minutes": 15,
+                "new_duration_minutes": 25,
+            }
+            r_tsp_unk = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/transport-switch/preview",
+                json={"request": ts_req_unk},
+                headers=headers,
+            )
+            assert r_tsp_unk.status_code == 200
+            tsp_unk = r_tsp_unk.json()
+            r_tsa_unk = await _cmd(
+                "f2-ts-unknown",
+                "schedule.transport.switch",
+                plan.id,
+                {
+                    "preview_input_hash": tsp_unk["preview_input_hash"],
+                    "preview_token": tsp_unk["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": ts_req_unk,
+                },
+                base_version=sync_store.r1_1.plans[plan.id].plan_revision,
+            )
+            assert r_tsa_unk.status_code == 200
+            assert "trip_budget" not in {
+                e["entity_type"] for e in r_tsa_unk.json()["affected_entities"]
+            }
+            assert sync_store.r1_1.budgets[budget.id].version == bv_before_unk
+
+            # Unbooked TAXI -> WALK on a leg with NO LOCAL_TRANSIT estimate (only unrelated
+            # LODGING) MUST NOT blindly subtract from unrelated LODGING while recording revision!
+            it_kyo_1 = uuid4()
+            it_kyo_2 = uuid4()
+            for op_k, iid, ikey, ltime in (
+                ("f2-kyo-1", it_kyo_1, "it-kyo-a", "09:00:00"),
+                ("f2-kyo-2", it_kyo_2, "it-kyo-b", "11:00:00"),
+            ):
+                r_kc = await _cmd(
+                    op_k,
+                    "schedule.item.create",
+                    iid,
+                    {
+                        "trip_id": str(trip.id),
+                        "item_key": ikey,
+                        "title": f"Kyoto {ikey}",
+                        "leg_key": "leg-kyoto",
+                        "day_index": 4,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-24",
+                        "local_time": ltime,
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                    },
+                    base_version=0,
+                )
+                assert r_kc.status_code == 201, r_kc.text
+
+            b_before_kyo = (
+                await client.get(f"/api/v1/trips/{trip.id}/budget", headers=headers)
+            ).json()
+            bv_before_kyo_ts = b_before_kyo["version"]
+            fc_before_kyo_ts = b_before_kyo["current_forecast"]["total_minor"]
+            ts_kyo_req = {
+                "from_item_id": "it-kyo-a",
+                "to_item_id": "it-kyo-b",
+                "planned_mode": "TAXI",
+                "new_mode": "WALK",
+                "planned_duration_minutes": 15,
+                "new_duration_minutes": 30,
+                "planned_cost_minor": "1500",
+                "planned_cost_currency": "JPY",
+                "new_cost_minor": "0",
+                "new_cost_currency": "JPY",
+            }
+            r_tsp_kyo = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/transport-switch/preview",
+                json={"request": ts_kyo_req},
+                headers=headers,
+            )
+            assert r_tsp_kyo.status_code == 200
+            tsp_kyo = r_tsp_kyo.json()
+            r_tsa_kyo = await _cmd(
+                "f2-ts-kyo-no-local",
+                "schedule.transport.switch",
+                plan.id,
+                {
+                    "preview_input_hash": tsp_kyo["preview_input_hash"],
+                    "preview_token": tsp_kyo["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": ts_kyo_req,
+                },
+                base_version=sync_store.r1_1.plans[plan.id].plan_revision,
+            )
+            assert r_tsa_kyo.status_code == 200
+            assert "trip_budget" in {
+                e["entity_type"] for e in r_tsa_kyo.json()["affected_entities"]
+            }
+            b_after_kyo = (
+                await client.get(f"/api/v1/trips/{trip.id}/budget", headers=headers)
+            ).json()
+            assert b_after_kyo["version"] == bv_before_kyo_ts + 1
+            # Unrelated LODGING (est-hotel-tyo = 20,000) MUST NOT be reduced!
+            assert b_after_kyo["current_forecast"]["total_minor"] == fc_before_kyo_ts
+            assert (
+                next(
+                    e
+                    for e in b_after_kyo["current_forecast"]["estimates"]
+                    if e["estimate_key"] == "est-hotel-tyo"
+                )["converted_trip_minor"]
+                == "20000"
+            )
+
+            # Booked-detach switch keeps booking NEEDS_REVIEW & CONFIRMED commitment intact!
+            ts_req_det = {
+                "from_item_id": "it-f1-1",
+                "to_item_id": "it-f1-2",
+                "planned_mode": "TRAIN",
+                "new_mode": "BUS",
+                "planned_duration_minutes": 30,
+                "new_duration_minutes": 40,
+                "new_cost_minor": "1200",
+                "new_cost_currency": "JPY",
+                "inter_leg_booking_id": "bk-museum-ticket",
+                "confirm_hard_booking_detach": True,
+            }
+            r_tsp_det = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/transport-switch/preview",
+                json={"request": ts_req_det},
+                headers=headers,
+            )
+            assert r_tsp_det.status_code == 200
+            tsp_det = r_tsp_det.json()
+            r_tsa_det = await _cmd(
+                "f2-ts-detach",
+                "schedule.transport.switch",
+                plan.id,
+                {
+                    "preview_input_hash": tsp_det["preview_input_hash"],
+                    "preview_token": tsp_det["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": ts_req_det,
+                },
+                base_version=sync_store.r1_1.plans[plan.id].plan_revision,
+            )
+            assert r_tsa_det.status_code == 200
+            assert sync_store.r1_1.bookings[hb_bk_id].status == "NEEDS_REVIEW"
+            b_after_det = (
+                await client.get(f"/api/v1/trips/{trip.id}/budget", headers=headers)
+            ).json()
+            assert b_after_det["current_forecast"]["confirmed_bookings_minor"] == "4000"
+            assert b_after_det["current_forecast"]["total_minor"] == "26700"  # 20k+1.5k+1.2k+4k
+
+            # ------------------------------------------------------------------
+            # F3: DayTrip scheduled_day & return_minute_of_day validation
+            # ------------------------------------------------------------------
+            # dt-nikko is scheduled on Day 2 (return 18:00). Day 1 MUST fail closed!
+            bad_dt_day_id = uuid4()
+            r_dt_wrong = await _cmd(
+                "f3-wrong-day",
+                "schedule.item.create",
+                bad_dt_day_id,
+                {
+                    "trip_id": str(trip.id),
+                    "item_key": "it-nikko-wrong-day",
+                    "title": "Toshogu Shrine",
+                    "leg_key": "leg-tokyo",
+                    "day_trip_key": "dt-nikko",
+                    "day_index": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-21",
+                    "local_time": "16:00:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 60,
+                },
+                base_version=0,
+            )
+            assert r_dt_wrong.status_code == 422
+            assert "DAY_TRIP_DAY_MISMATCH" in r_dt_wrong.json()["blocking_reasons"]
+            assert bad_dt_day_id not in sync_store.r1_1.schedule_items
+
+            # Unscheduled DayTrip MUST fail closed!
+            r_dt_unsched = await _cmd(
+                "f3-unsched",
+                "schedule.item.create",
+                uuid4(),
+                {
+                    "trip_id": str(trip.id),
+                    "item_key": "it-kamakura",
+                    "title": "Great Buddha",
+                    "leg_key": "leg-tokyo",
+                    "day_trip_key": "dt-kamakura-unsched",
+                    "day_index": 2,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-22",
+                    "local_time": "10:00:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 60,
+                },
+                base_version=0,
+            )
+            assert r_dt_unsched.status_code == 422
+            assert "DAY_TRIP_UNSCHEDULED" in r_dt_unsched.json()["blocking_reasons"]
+
+            # Return-window overflow (17:30 + 60m = 18:30 > 18:00) MUST fail closed!
+            r_dt_ret = await _cmd(
+                "f3-ret-overflow",
+                "schedule.item.create",
+                uuid4(),
+                {
+                    "trip_id": str(trip.id),
+                    "item_key": "it-nikko-late",
+                    "title": "Late Lake Chuzenji",
+                    "leg_key": "leg-tokyo",
+                    "day_trip_key": "dt-nikko",
+                    "day_index": 2,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-22",
+                    "local_time": "17:30:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 60,
+                },
+                base_version=0,
+            )
+            assert r_dt_ret.status_code == 422
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_dt_ret.json()["blocking_reasons"]
+
+            # Valid Day-2 Nikko item inside return window (10:00-11:00) MUST succeed!
+            nikko_ok_id = uuid4()
+            r_dt_ok = await _cmd(
+                "f3-ok-day2",
+                "schedule.item.create",
+                nikko_ok_id,
+                {
+                    "trip_id": str(trip.id),
+                    "item_key": "it-nikko-day2",
+                    "title": "Nikko Toshogu",
+                    "leg_key": "leg-tokyo",
+                    "day_trip_key": "dt-nikko",
+                    "day_index": 2,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-22",
+                    "local_time": "10:00:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 60,
+                    "place_id": str(place1.id),  # Second visit of place1 in leg-tokyo (for F4!)
+                },
+                base_version=0,
+            )
+            assert r_dt_ok.status_code == 201, r_dt_ok.text
+
+            # Updating valid Day-2 Nikko item to Day 1 or past return window MUST fail closed!
+            r_dt_upd_bad = await _cmd(
+                "f3-upd-day1",
+                "schedule.item.update",
+                nikko_ok_id,
+                {"day_index": 1},
+                base_version=1,
+            )
+            assert r_dt_upd_bad.status_code == 422
+            assert "DAY_TRIP_DAY_MISMATCH" in r_dt_upd_bad.json()["blocking_reasons"]
+            assert sync_store.r1_1.schedule_items[nikko_ok_id].day_index == 2
+
+            r_dt_upd_late = await _cmd(
+                "f3-upd-late",
+                "schedule.item.update",
+                nikko_ok_id,
+                {"local_time": "17:30:00"},
+                base_version=1,
+            )
+            assert r_dt_upd_late.status_code == 422
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_dt_upd_late.json()["blocking_reasons"]
+
+            # Preview targeting dt-nikko on Day 1 MUST also fail closed!
+            r_dt_prev_bad = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/ripple-shift/preview",
+                json={
+                    "request": {
+                        "anchor_item_id": "it-nikko-day2",
+                        "delta_minutes": 15,
+                        "scope_leg_id": "leg-tokyo",
+                        "scope_day_index": 1,
+                        "scope_day_trip_id": "dt-nikko",
+                    }
+                },
+                headers=headers,
+            )
+            assert r_dt_prev_bad.status_code == 422
+            assert "DAY_TRIP_DAY_MISMATCH" in r_dt_prev_bad.json()["blocking_reasons"]
+
+            # Booking upsert targeting dt-nikko on wrong day rejected; omitted day defaults Day 2!
+            r_dt_bk_bad = await _cmd(
+                "f3-bk-wrong-day",
+                "booking.upsert",
+                uuid4(),
+                {
+                    "trip_id": str(trip.id),
+                    "booking_key": "bk-nikko-bad",
+                    "title": "Nikko Express Bad",
+                    "target_kind": "DAY_TRIP",
+                    "target_id": "dt-nikko",
+                    "scheduled_day": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-21",
+                    "local_time": "08:00:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 60,
+                },
+                base_version=0,
+            )
+            assert r_dt_bk_bad.status_code == 422
+            assert "DAY_TRIP_DAY_MISMATCH" in r_dt_bk_bad.json()["blocking_reasons"]
+
+            dt_bk_ok_id = uuid4()
+            r_dt_bk_ok = await _cmd(
+                "f3-bk-ok",
+                "booking.upsert",
+                dt_bk_ok_id,
+                {
+                    "trip_id": str(trip.id),
+                    "booking_key": "bk-nikko-pass",
+                    "title": "Nikko Shrine Pass",
+                    "target_kind": "DAY_TRIP",
+                    "target_id": "dt-nikko",
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-22",
+                    "local_time": "14:00:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 60,
+                },
+                base_version=0,
+            )
+            assert r_dt_bk_ok.status_code == 201, r_dt_bk_ok.text
+            linked_dt_hb = next(
+                it for it in sync_store.r1_1.schedule_items.values() if it.booking_id == dt_bk_ok_id
+            )
+            assert linked_dt_hb.day_index == 2  # Defaulted to dt.scheduled_day=2, NOT leg start 1!
+
+            # ------------------------------------------------------------------
+            # F4: Wishlist assignments stay synchronized with surviving visits
+            # ------------------------------------------------------------------
+            # place1 currently has TWO active visits in leg-tokyo: it-f1-1 (Day 1) & it-nikko-day2
+            assert dict(sync_store.r1_1.wishlist_items[wl1.id].leg_assignments)["leg-tokyo"] == (
+                "SCHEDULED"
+            )
+            assert sync_store.r1_1.wishlist_items[wl1.id].priority == "MUST_GO"
+
+            # Deleting Day 1 visit ONLY MUST keep leg-tokyo=SCHEDULED and priority=MUST_GO!
+            r_del_one = await _cmd(
+                "f4-del-first-visit",
+                "schedule.item.delete",
+                it1_id,
+                {"return_to_backup": True},
+                base_version=sync_store.r1_1.schedule_items[it1_id].version,
+            )
+            assert r_del_one.status_code == 200, r_del_one.text
+            assert dict(sync_store.r1_1.wishlist_items[wl1.id].leg_assignments)["leg-tokyo"] == (
+                "SCHEDULED"
+            )
+            assert sync_store.r1_1.wishlist_items[wl1.id].priority == "MUST_GO"
+
+            # Deleting the LAST surviving visit of place1 MUST flip leg-tokyo=UNSCHEDULED + BACKUP!
+            r_del_last = await _cmd(
+                "f4-del-last-visit",
+                "schedule.item.delete",
+                nikko_ok_id,
+                {"return_to_backup": True},
+                base_version=sync_store.r1_1.schedule_items[nikko_ok_id].version,
+            )
+            assert r_del_last.status_code == 200, r_del_last.text
+            assert "wishlist_item" in {
+                e["entity_type"] for e in r_del_last.json()["affected_entities"]
+            }
+            assert dict(sync_store.r1_1.wishlist_items[wl1.id].leg_assignments)["leg-tokyo"] == (
+                "UNSCHEDULED"
+            )
+            assert sync_store.r1_1.wishlist_items[wl1.id].priority == "BACKUP"
+
+            # Same-city place replacement via schedule.item.update (place2 -> place1):
+            # place2 MUST flip to UNSCHEDULED and place1 MUST flip to SCHEDULED!
+            assert dict(sync_store.r1_1.wishlist_items[wl2_id].leg_assignments)["leg-tokyo"] == (
+                "SCHEDULED"
+            )
+            r_swap_place = await _cmd(
+                "f4-replace-place",
+                "schedule.item.update",
+                it2_id,
+                {"place_id": str(place1.id)},
+                base_version=sync_store.r1_1.schedule_items[it2_id].version,
+            )
+            assert r_swap_place.status_code == 200, r_swap_place.text
+            wl_acks = [
+                e
+                for e in r_swap_place.json()["affected_entities"]
+                if e["entity_type"] == "wishlist_item"
+            ]
+            assert len(wl_acks) == 2
+            assert dict(sync_store.r1_1.wishlist_items[wl2_id].leg_assignments)["leg-tokyo"] == (
+                "UNSCHEDULED"
+            )
+            assert dict(sync_store.r1_1.wishlist_items[wl1.id].leg_assignments)["leg-tokyo"] == (
+                "SCHEDULED"
+            )
+
+            # Moving item from leg-tokyo to leg-kyoto updates BOTH legs in ONE version bump!
+            wl1_ver_before_move = sync_store.r1_1.wishlist_items[wl1.id].version
+            r_move_leg = await _cmd(
+                "f4-move-leg",
+                "schedule.item.update",
+                it2_id,
+                {"leg_key": "leg-kyoto", "day_index": 4, "local_date": "2026-12-24"},
+                base_version=sync_store.r1_1.schedule_items[it2_id].version,
+            )
+            assert r_move_leg.status_code == 200, r_move_leg.text
+            wl1_moved = sync_store.r1_1.wishlist_items[wl1.id]
+            assert wl1_moved.version == wl1_ver_before_move + 1
+            assert dict(wl1_moved.leg_assignments)["leg-tokyo"] == "UNSCHEDULED"
+            assert dict(wl1_moved.leg_assignments)["leg-kyoto"] == "SCHEDULED"
+
+            # v2 structural retirement (emit_plan_diff_sync_changes) keeps surviving leg SCHEDULED!
+            # Schedule place1 again on leg-tokyo Day 1, then simulate v2 retiring ONLY leg-kyoto.
+            it_tyo_surv_id = uuid4()
+            r_surv = await _cmd(
+                "f4-recreate-tyo",
+                "schedule.item.create",
+                it_tyo_surv_id,
+                {
+                    "trip_id": str(trip.id),
+                    "item_key": "it-tyo-surv",
+                    "title": "Senso-ji Surviving",
+                    "leg_key": "leg-tokyo",
+                    "day_index": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-21",
+                    "local_time": "09:00:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 45,
+                    "place_id": str(place1.id),
+                },
+                base_version=0,
+            )
+            assert r_surv.status_code == 201, r_surv.text
+            assert dict(sync_store.r1_1.wishlist_items[wl1.id].leg_assignments) == {
+                "leg-kyoto": "SCHEDULED",
+                "leg-tokyo": "SCHEDULED",
+            }
+
+            principal_v2 = Principal(
+                subject="sub-b2-f1-f4",
+                issuer=jwks_server.issuer,
+                scopes=frozenset({"trips:read", "trips:write"}),
+                internal_account_id=str(account_id),
+            )
+            kyoto_item = sync_store.r1_1.schedule_items[it2_id]
+            retired_kyoto_item = dc_replace(
+                kyoto_item,
+                leg_key=None,
+                day_index=None,
+                plan_status="UNSCHEDULED",
+                version=kyoto_item.version + 1,
+                updated_at=now,
+            )
+            sync_store.r1_1.schedule_items[it2_id] = retired_kyoto_item
+            v2_aff: list[Any] = []
+            async with uow_factory.open_for_principal(principal_v2) as uow:
+                await emit_plan_diff_sync_changes(
+                    uow,
+                    trip=trip,
+                    diff=PlanSnapshotDiff(
+                        plan=sync_store.r1_1.plans[plan.id],
+                        changed_bookings=(),
+                        changed_schedule_items=(retired_kyoto_item,),
+                    ),
+                    operation_id="op-v2-retire-kyoto",
+                    now=now,
+                    sync_protocol_version=3,
+                    affected=v2_aff,
+                )
+                await uow.commit()
+            assert dict(sync_store.r1_1.wishlist_items[wl1.id].leg_assignments) == {
+                "leg-kyoto": "UNSCHEDULED",
+                "leg-tokyo": "SCHEDULED",
+            }
+            assert any(a.entity_type == "wishlist_item" for a in v2_aff)
+
+            # Multi-item Disruption SWAP_WITH_BACKUP: swap place1 (only Tokyo visit) for place2!
+            dis_req = {
+                "trigger": "PLACE_CLOSED",
+                "scope_leg_id": "leg-tokyo",
+                "scope_day_index": 1,
+                "resume_after_utc": "2026-12-20T23:00:00Z",
+                "disrupted_item_id": "it-tyo-surv",
+                "decisions": {
+                    "item_actions": {
+                        "it-tyo-surv": {
+                            "action": "SWAP_WITH_BACKUP",
+                            "backup_place_id": str(place2_id),
+                            "return_to_backup": True,
+                        }
+                    }
+                },
+            }
+            r_dis_p = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/disruption/preview",
+                json={"request": dis_req},
+                headers=headers,
+            )
+            assert r_dis_p.status_code == 200, r_dis_p.text
+            dis_p = r_dis_p.json()
+            assert dis_p["can_apply"] is True
+            r_dis_a = await _cmd(
+                "f4-disruption-swap",
+                "schedule.disruption.apply",
+                plan.id,
+                {
+                    "preview_input_hash": dis_p["preview_input_hash"],
+                    "preview_token": dis_p["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": dis_req,
+                },
+                base_version=sync_store.r1_1.plans[plan.id].plan_revision,
+            )
+            assert r_dis_a.status_code == 200, r_dis_a.text
+            assert dict(sync_store.r1_1.wishlist_items[wl1.id].leg_assignments)["leg-tokyo"] == (
+                "UNSCHEDULED"
+            )
+            assert sync_store.r1_1.wishlist_items[wl1.id].priority == "BACKUP"
+            assert dict(sync_store.r1_1.wishlist_items[wl2_id].leg_assignments)["leg-tokyo"] == (
+                "SCHEDULED"
+            )

@@ -16,13 +16,14 @@ Enforces:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 from travel_partner.core.auth import Principal
+from travel_partner.core.canonical_json import compute_sha256_hex
 from travel_partner.core.errors import AppError, ErrorCode
 from travel_partner.core.outbox_keys import (
     build_notification_dedup_key,
@@ -53,6 +54,9 @@ from travel_partner.modules.exploration.domain.entities import (
 )
 from travel_partner.modules.finance.domain.budget import (
     BudgetBookingCommitment,
+    CostCategory,
+    CostLevel,
+    update_forecast_estimates,
     upsert_booking_commitment,
 )
 from travel_partner.modules.finance.domain.money import (
@@ -64,6 +68,7 @@ from travel_partner.modules.finance.domain.money import (
 )
 from travel_partner.modules.finance.domain.records import (
     StoredBudgetBookingCommitment,
+    StoredBudgetEstimateItem,
     StoredForecastRevisionSnapshot,
     StoredFxRateSnapshot,
     StoredTripBudgetState,
@@ -78,6 +83,7 @@ from travel_partner.modules.itinerary.application.execution_adapter import (
     parse_manual_travel_estimates,
     parse_ripple_shift_request,
     parse_transport_switch_request,
+    validate_day_trip_scope_for_plan,
 )
 from travel_partner.modules.itinerary.application.ports import (
     DuplicateBookingIdentifierError,
@@ -85,10 +91,14 @@ from travel_partner.modules.itinerary.application.ports import (
     DuplicateScheduleItemIdentifierError,
 )
 from travel_partner.modules.itinerary.domain.entities import assert_plan_invariants
+from travel_partner.modules.itinerary.domain.execution_conflicts import (
+    evaluate_schedule_conflicts,
+)
 from travel_partner.modules.itinerary.domain.execution_transforms import (
     DisruptionRecoveryPreview,
     RippleShiftPreview,
     TransportSwitchPreview,
+    TransportSwitchRequest,
     apply_disruption_recovery,
     apply_ripple_shift,
     apply_transport_switch,
@@ -107,6 +117,7 @@ from travel_partner.modules.itinerary.domain.records import (
     ScheduleExecutionStatus,
     ScheduleItemKind,
     StoredBooking,
+    StoredDayTripDestination,
     StoredNeedsReviewEntry,
     StoredScheduleItem,
     StoredTripLodging,
@@ -120,10 +131,12 @@ from travel_partner.modules.itinerary.domain.temporal import (
 from travel_partner.modules.places.domain.entities import (
     LegAssignmentStatus,
     StoredPlace,
+    WishlistPriority,
 )
 from travel_partner.modules.sync.application.ports import SyncIdempotentOutput, SyncUnitOfWork
 from travel_partner.modules.sync.application.r1_1_handlers import CommandExecutionContext
 from travel_partner.modules.sync.application.r1_2_b2_codec import (
+    ResolvedTemporalFields,
     b2_val_err,
     checklist_due_milestone_utc,
     resolve_temporal_fields,
@@ -312,54 +325,343 @@ def _check_expected_plan_revision(
         )
 
 
-async def _update_wishlist_assignment_if_present(
+def _is_active_scheduled_visit_for_wishlist(item: StoredScheduleItem) -> bool:
+    """Return True iff an active schedule item still occupies a scheduled visit on a leg."""
+    return (
+        item.deleted_at is None
+        and item.place_id is not None
+        and item.leg_key is not None
+        and item.plan_status in ("SCHEDULED", "NEEDS_REVIEW")
+        and item.execution_status != "SKIPPED"
+    )
+
+
+async def _reconcile_wishlist_assignments(
     domain_uow: SyncUnitOfWork,
     *,
     trip: Trip,
-    place_id: UUID | None,
-    leg_key: str | None,
-    status: LegAssignmentStatus,
-    force_backup_priority: bool,
+    plan_id: UUID,
+    touched_scopes: set[tuple[UUID, str]],
+    backup_intent_scopes: set[tuple[UUID, str]],
     operation_id: str,
     now: datetime,
     affected: list[AffectedEntityAck],
 ) -> None:
-    """Update TripWishlistItem assignment without ever deleting the shared Place."""
-    if place_id is None or leg_key is None:
+    """Derive affected wishlist leg assignments from surviving active schedule items atomically.
+
+    Preserves unrelated visits and shared Place rows, updates each touched TripWishlistItem at
+    most once per command, and applies BACKUP priority only when backup intent is explicitly
+    requested and no surviving active visit remains on that leg.
+    """
+    if not touched_scopes:
         return
-    wl = await domain_uow.places.get_active_wishlist_item_for_trip_place(
-        trip_id=trip.id,
-        place_id=place_id,
-    )
-    if wl is None:
-        return
-    assignments = dict(wl.leg_assignments)
-    new_priority = "BACKUP" if force_backup_priority else wl.priority
-    if assignments.get(leg_key) == status and wl.priority == new_priority:
-        return
-    assignments[leg_key] = status
-    updated_wl = replace(
-        wl,
-        priority=new_priority,
-        leg_assignments=tuple(sorted(assignments.items())),
-        version=wl.version + 1,
-        updated_at=now,
-    )
-    persisted_wl = await domain_uow.places.update_wishlist_item(updated_wl)
-    affected.append(
-        await _emit_change(
-            domain_uow,
-            scope_id=trip.scope_id,
-            entity_type="wishlist_item",
-            entity_id=persisted_wl.id,
-            change_type=SyncChangeType.UPSERT,
-            entity_version=persisted_wl.version,
-            operation_id=operation_id,
-            payload_dto=persisted_wl.to_sync_dto(),
-            deleted_at=None,
-            now=now,
+    active_items = await domain_uow.itinerary.list_schedule_items_for_plan(plan_id=plan_id)
+    surviving_scopes: set[tuple[UUID, str]] = {
+        (it.place_id, it.leg_key)
+        for it in active_items
+        if _is_active_scheduled_visit_for_wishlist(it)
+        and it.place_id is not None
+        and it.leg_key is not None
+    }
+    legs_by_place: dict[UUID, set[str]] = {}
+    for pid, lk in touched_scopes:
+        legs_by_place.setdefault(pid, set()).add(lk)
+
+    for place_id in sorted(legs_by_place.keys(), key=str):
+        wl = await domain_uow.places.get_active_wishlist_item_for_trip_place(
+            trip_id=trip.id,
+            place_id=place_id,
         )
-    )
+        if wl is None:
+            continue
+        assignments: dict[str, LegAssignmentStatus] = dict(wl.leg_assignments)
+        new_priority: WishlistPriority = wl.priority
+        changed = False
+        for leg_key in sorted(legs_by_place[place_id]):
+            has_surviving = (place_id, leg_key) in surviving_scopes
+            if has_surviving:
+                if assignments.get(leg_key) != "SCHEDULED":
+                    assignments[leg_key] = "SCHEDULED"
+                    changed = True
+            else:
+                has_backup_intent = (place_id, leg_key) in backup_intent_scopes
+                if leg_key in assignments:
+                    if assignments[leg_key] != "UNSCHEDULED":
+                        assignments[leg_key] = "UNSCHEDULED"
+                        changed = True
+                elif has_backup_intent:
+                    assignments[leg_key] = "UNSCHEDULED"
+                    changed = True
+                if has_backup_intent and new_priority != "BACKUP":
+                    new_priority = "BACKUP"
+                    changed = True
+        if not changed:
+            continue
+        updated_wl = replace(
+            wl,
+            priority=new_priority,
+            leg_assignments=tuple(sorted(assignments.items())),
+            version=wl.version + 1,
+            updated_at=now,
+        )
+        persisted_wl = await domain_uow.places.update_wishlist_item(updated_wl)
+        affected.append(
+            await _emit_change(
+                domain_uow,
+                scope_id=trip.scope_id,
+                entity_type="wishlist_item",
+                entity_id=persisted_wl.id,
+                change_type=SyncChangeType.UPSERT,
+                entity_version=persisted_wl.version,
+                operation_id=operation_id,
+                payload_dto=persisted_wl.to_sync_dto(),
+                deleted_at=None,
+                now=now,
+            )
+        )
+
+
+def _segment_transport_estimate_key(from_item_id: str, to_item_id: str) -> str:
+    """Build a deterministic <=64-char budget estimate_key for a switched transport segment."""
+    digest = compute_sha256_hex(f"{from_item_id}->{to_item_id}")[:16]
+    return f"segtr:{digest}"
+
+
+def _validate_day_trip_return_window(
+    *,
+    plan: StoredTripPlan,
+    day_trip: StoredDayTripDestination | None,
+    leg_timezone: str,
+    temporal: ResolvedTemporalFields | None = None,
+    item: StoredScheduleItem | None = None,
+    booking: StoredBooking | None = None,
+    field_prefix: str = "body.payload",
+    error_code: str = "DAY_TRIP_RETURN_WINDOW_EXCEEDED",
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+) -> None:
+    """Enforce a DayTrip's return_minute_of_day and any same-day outgoing transit cutoff."""
+    if day_trip is None or day_trip.scheduled_day is None:
+        return
+    cutoffs: list[int] = []
+    if day_trip.return_minute_of_day is not None:
+        cutoffs.append(day_trip.return_minute_of_day)
+    for tr in plan.inter_leg_transits:
+        if (
+            tr.from_leg_key == day_trip.base_leg_key
+            and tr.departure_day == day_trip.scheduled_day
+            and tr.departure_minute_of_day is not None
+        ):
+            cutoffs.append(tr.departure_minute_of_day)
+    if not cutoffs:
+        return
+    cutoff_minute = min(cutoffs)
+    cutoff_sec = cutoff_minute * 60
+
+    start_utc: datetime | None = None
+    end_utc: datetime | None = None
+    local_time_obj: time | None = None
+    duration_minutes: int = 0
+    start_min_fallback: int = 0
+    end_min_fallback: int = 0
+
+    if temporal is not None:
+        start_utc = temporal.start_utc
+        end_utc = temporal.end_utc
+        local_time_obj = temporal.local_time
+        duration_minutes = temporal.duration_minutes
+        start_min_fallback = temporal.start_minute
+        end_min_fallback = temporal.end_minute
+    elif item is not None:
+        start_utc = item.start_utc
+        end_utc = item.end_utc
+        local_time_obj = item.local_time
+        duration_minutes = item.duration_minutes
+        start_min_fallback = item.start_minute
+        end_min_fallback = item.end_minute
+    elif booking is not None:
+        start_utc = booking.start_utc
+        end_utc = booking.end_utc
+        local_time_obj = booking.local_time
+        duration_minutes = booking.duration_minutes or 0
+        if local_time_obj is not None:
+            start_min_fallback = local_time_obj.hour * 60 + local_time_obj.minute
+            end_min_fallback = start_min_fallback + duration_minutes
+    else:
+        return
+
+    if start_utc is not None and end_utc is not None:
+        tz_info = tz_provider.get_tzinfo(leg_timezone)
+        s_local = start_utc.astimezone(tz_info)
+        e_local = end_utc.astimezone(tz_info)
+        start_sec = s_local.hour * 3600 + s_local.minute * 60 + s_local.second
+        day_diff = (e_local.date() - s_local.date()).days
+        end_sec = day_diff * 86400 + e_local.hour * 3600 + e_local.minute * 60 + e_local.second
+    elif local_time_obj is not None:
+        start_sec = local_time_obj.hour * 3600 + local_time_obj.minute * 60 + local_time_obj.second
+        end_sec = start_sec + duration_minutes * 60
+    else:
+        start_sec = start_min_fallback * 60
+        end_sec = end_min_fallback * 60
+
+    if start_sec > cutoff_sec or end_sec > cutoff_sec:
+        reasons = (
+            [error_code, "DAY_TRIP_RETURN_WINDOW_EXCEEDED"]
+            if error_code != "DAY_TRIP_RETURN_WINDOW_EXCEEDED"
+            else ["DAY_TRIP_RETURN_WINDOW_EXCEEDED"]
+        )
+        hh, mm = divmod(cutoff_minute, 60)
+        raise b2_val_err(
+            f"{field_prefix}.local_time",
+            "value_error",
+            (
+                f"Activity exceeds Day-Trip '{day_trip.day_trip_key}' return cutoff "
+                f"{hh:02d}:{mm:02d} in {leg_timezone}."
+            ),
+            blocking_reasons=reasons,
+        )
+
+
+async def _evaluate_ordinary_schedule_write_conflicts(
+    *,
+    domain_uow: SyncUnitOfWork,
+    trip: Trip,
+    plan: StoredTripPlan,
+    existing_items: Sequence[StoredScheduleItem],
+    candidate_item: StoredScheduleItem,
+    allow_needs_review: bool,
+    new_plan_revision: int,
+    now: datetime,
+    tz_provider: TzProvider,
+) -> tuple[StoredScheduleItem, list[StoredNeedsReviewEntry] | None]:
+    """Run live B1 conflict checks for ordinary schedule writes and enforce Red-conflict policy."""
+    bookings = await domain_uow.itinerary.list_bookings_for_plan(plan_id=plan.id)
+    places = await domain_uow.places.list_visible_places()
+    wishlist = await domain_uow.places.list_wishlist_items_for_trip(trip_id=trip.id)
+
+    try:
+        pre_ctx = build_authoritative_execution_context(
+            trip=trip,
+            plan=plan,
+            bookings=bookings,
+            schedule_items=existing_items,
+            places=places,
+            wishlist_items=wishlist,
+            tz_provider=tz_provider,
+        )
+        pre_eval = evaluate_schedule_conflicts(pre_ctx, tz_provider=tz_provider)
+        pre_red_fps = {rf.finding_fingerprint for rf in pre_eval.red_errors}
+
+        eval_candidate = replace(candidate_item, plan_status="SCHEDULED")
+        found_existing = False
+        proposed_items: list[StoredScheduleItem] = []
+        for it in existing_items:
+            if it.id == candidate_item.id:
+                proposed_items.append(eval_candidate)
+                found_existing = True
+            else:
+                proposed_items.append(it)
+        if not found_existing:
+            proposed_items.append(eval_candidate)
+
+        post_ctx = build_authoritative_execution_context(
+            trip=trip,
+            plan=plan,
+            bookings=bookings,
+            schedule_items=proposed_items,
+            places=places,
+            wishlist_items=wishlist,
+            tz_provider=tz_provider,
+        )
+        post_eval = evaluate_schedule_conflicts(post_ctx, tz_provider=tz_provider)
+    except ExecutionDomainError as exc:
+        raise map_execution_domain_error(exc, field="body.payload") from exc
+
+    relevant_red = [
+        rf
+        for rf in post_eval.red_errors
+        if (
+            candidate_item.item_key in rf.affected_item_ids
+            or rf.finding_fingerprint not in pre_red_fps
+        )
+    ]
+
+    if relevant_red:
+        red_codes = sorted({rf.code for rf in relevant_red})
+        if not allow_needs_review:
+            raise AppError(
+                code=ErrorCode.VALIDATION_ERROR,
+                detail=(
+                    f"Schedule change introduces Red conflict(s): {', '.join(red_codes)}. "
+                    "Resolve the conflict or explicitly confirm saving with "
+                    "allow_needs_review=true."
+                ),
+                validation_issues=(
+                    {
+                        "field": "body.payload",
+                        "code": "value_error",
+                        "message": (
+                            f"Schedule change introduces Red conflict(s): {', '.join(red_codes)}."
+                        ),
+                    },
+                ),
+                extensions={
+                    "rule_set_version": EXECUTION_RULE_SET_VERSION,
+                    "blocking_reasons": ["RED_CONFLICTS_REQUIRE_DECISION", *red_codes],
+                    "required_decisions": [candidate_item.item_key],
+                    "impact_preview": post_eval.to_canonical_dict(),
+                },
+            )
+        final_item = replace(candidate_item, plan_status="NEEDS_REVIEW")
+        reason_str = ",".join(red_codes)[:128]
+        updated_nr = list(plan.needs_review)
+        has_open_entry = False
+        for idx, nr in enumerate(updated_nr):
+            if (
+                nr.source_kind == "SCHEDULE_ITEM"
+                and nr.source_id == candidate_item.item_key
+                and nr.resolution_status == "OPEN"
+            ):
+                updated_nr[idx] = replace(
+                    nr,
+                    reason=reason_str,
+                    original_target_id=candidate_item.leg_key or nr.original_target_id,
+                )
+                has_open_entry = True
+                break
+        if not has_open_entry:
+            updated_nr.append(
+                StoredNeedsReviewEntry(
+                    id=uuid4(),
+                    plan_id=plan.id,
+                    entry_key=f"item_review:{candidate_item.item_key}:{new_plan_revision}",
+                    source_kind="SCHEDULE_ITEM",
+                    source_id=candidate_item.item_key,
+                    reason=reason_str,
+                    original_target_id=candidate_item.leg_key or "",
+                    resolution_status="OPEN",
+                    resolved_at=None,
+                )
+            )
+        return final_item, updated_nr
+
+    if candidate_item.plan_status == "NEEDS_REVIEW":
+        cleared_item = replace(candidate_item, plan_status="SCHEDULED")
+        resolved_nr = [
+            (
+                replace(nr, resolution_status="RESOLVED", resolved_at=now)
+                if (
+                    nr.source_kind == "SCHEDULE_ITEM"
+                    and nr.source_id == candidate_item.item_key
+                    and nr.resolution_status == "OPEN"
+                )
+                else nr
+            )
+            for nr in plan.needs_review
+        ]
+        nr_changed = any(a != b for a, b in zip(plan.needs_review, resolved_nr, strict=True))
+        return cleared_item, (resolved_nr if nr_changed else None)
+
+    return candidate_item, None
 
 
 async def _resolve_place_reference(
@@ -392,8 +694,9 @@ def _validate_leg_day_and_day_trip(
     day_index: int,
     day_trip_key: str | None,
     field_prefix: str = "body.payload",
-) -> str:
-    """Validate leg/day/day-trip invariants and return the leg's IANA timezone."""
+    error_code: str = "CROSS_SCOPE_REFERENCE",
+) -> tuple[str, StoredDayTripDestination | None]:
+    """Validate leg/day/day-trip invariants and return `(leg_timezone, day_trip_or_none)`."""
     leg_map = {lg.leg_key: lg for lg in plan.legs}
     leg = leg_map.get(leg_key)
     if leg is None:
@@ -401,7 +704,7 @@ def _validate_leg_day_and_day_trip(
             f"{field_prefix}.leg_key",
             "value_error",
             f"Unknown leg_key '{leg_key}' in TripPlan.",
-            blocking_reasons=["CROSS_SCOPE_REFERENCE"],
+            blocking_reasons=[error_code],
         )
     if not (leg.start_day <= day_index <= leg.end_day):
         raise b2_val_err(
@@ -411,19 +714,17 @@ def _validate_leg_day_and_day_trip(
                 f"day_index={day_index} is outside leg '{leg_key}' "
                 f"range {leg.start_day}..{leg.end_day}."
             ),
-            blocking_reasons=["CROSS_SCOPE_REFERENCE"],
+            blocking_reasons=[error_code],
         )
-    if day_trip_key is not None:
-        dt_map = {dt.day_trip_key: dt for dt in plan.day_trips}
-        dt = dt_map.get(day_trip_key)
-        if dt is None or dt.base_leg_key != leg_key:
-            raise b2_val_err(
-                f"{field_prefix}.day_trip_key",
-                "value_error",
-                f"day_trip_key '{day_trip_key}' does not belong to leg '{leg_key}'.",
-                blocking_reasons=["CROSS_SCOPE_REFERENCE"],
-            )
-    return leg.timezone
+    day_trip = validate_day_trip_scope_for_plan(
+        plan=plan,
+        leg_key=leg_key,
+        day_index=day_index,
+        day_trip_key=day_trip_key,
+        field_prefix=field_prefix,
+        error_code=error_code,
+    )
+    return leg.timezone, day_trip
 
 
 def _validate_booking_target(
@@ -434,8 +735,8 @@ def _validate_booking_target(
     scheduled_day: int | None,
     field_prefix: str = "body.payload",
     error_code: str = "CROSS_SCOPE_REFERENCE",
-) -> tuple[str | None, str | None, str]:
-    """Validate booking target against TripPlan; return `(leg_key, day_trip_key, default_tz)`."""
+) -> tuple[str | None, str | None, str, StoredDayTripDestination | None]:
+    """Validate booking target against TripPlan; return `(leg_key, dt_key, tz, day_trip)`."""
     leg_map = {lg.leg_key: lg for lg in plan.legs}
     dt_map = {dt.day_trip_key: dt for dt in plan.day_trips}
     tr_map = {tr.transit_key: tr for tr in plan.inter_leg_transits}
@@ -461,7 +762,7 @@ def _validate_booking_target(
                 ),
                 blocking_reasons=[error_code],
             )
-        return leg.leg_key, None, leg.timezone
+        return leg.leg_key, None, leg.timezone, None
 
     if target_kind == "DAY_TRIP":
         dt = dt_map.get(target_id)
@@ -473,16 +774,34 @@ def _validate_booking_target(
                 blocking_reasons=[error_code],
             )
         base_leg = leg_map[dt.base_leg_key]
-        if scheduled_day is not None and not (
-            base_leg.start_day <= scheduled_day <= base_leg.end_day
-        ):
+        if dt.scheduled_day is None:
+            reasons = (
+                [error_code, "DAY_TRIP_UNSCHEDULED"]
+                if error_code != "DAY_TRIP_UNSCHEDULED"
+                else ["DAY_TRIP_UNSCHEDULED"]
+            )
+            raise b2_val_err(
+                f"{field_prefix}.target_id",
+                "value_error",
+                f"Target day_trip '{target_id}' has no scheduled_day assigned in TripPlan.",
+                blocking_reasons=reasons,
+            )
+        if scheduled_day is not None and scheduled_day != dt.scheduled_day:
+            reasons = (
+                [error_code, "DAY_TRIP_DAY_MISMATCH"]
+                if error_code != "DAY_TRIP_DAY_MISMATCH"
+                else ["DAY_TRIP_DAY_MISMATCH"]
+            )
             raise b2_val_err(
                 f"{field_prefix}.scheduled_day",
                 "value_error",
-                f"scheduled_day={scheduled_day} outside base leg '{base_leg.leg_key}'.",
-                blocking_reasons=[error_code],
+                (
+                    f"scheduled_day={scheduled_day} does not match day_trip '{target_id}' "
+                    f"scheduled_day={dt.scheduled_day}."
+                ),
+                blocking_reasons=reasons,
             )
-        return base_leg.leg_key, dt.day_trip_key, base_leg.timezone
+        return base_leg.leg_key, dt.day_trip_key, base_leg.timezone, dt
 
     if target_kind == "TRANSIT":
         tr = tr_map.get(target_id)
@@ -505,6 +824,7 @@ def _validate_booking_target(
             from_leg.leg_key if from_leg is not None else None,
             None,
             from_leg.timezone if from_leg is not None else default_tz,
+            None,
         )
 
     # BOUNDARY_TRANSIT
@@ -530,6 +850,7 @@ def _validate_booking_target(
         chosen.leg_key if chosen is not None else None,
         None,
         chosen.timezone if chosen is not None else default_tz,
+        None,
     )
 
 
@@ -885,6 +1206,379 @@ async def _cancel_booking_budget_commitment_if_present(
             cancelled_stored_commit if c.id == existing_commit.id else c
             for c in budget.booking_commitments
         ),
+    )
+    persisted_budget = await domain_uow.finance.update_budget_state(updated_budget)
+    affected.append(
+        await _emit_change(
+            domain_uow,
+            scope_id=trip.scope_id,
+            entity_type="trip_budget",
+            entity_id=persisted_budget.id,
+            change_type=SyncChangeType.UPSERT,
+            entity_version=persisted_budget.version,
+            operation_id=operation_id,
+            payload_dto=persisted_budget.to_sync_dto(),
+            deleted_at=None,
+            now=now,
+        )
+    )
+    return persisted_budget
+
+
+async def _prepare_and_persist_transport_switch_budget_impact(
+    domain_uow: SyncUnitOfWork,
+    *,
+    trip: Trip,
+    plan: StoredTripPlan,
+    budget: StoredTripBudgetState,
+    account_id: UUID,
+    transport_req: TransportSwitchRequest,
+    fresh_preview: TransportSwitchPreview,
+    from_item: StoredScheduleItem | None,
+    to_item: StoredScheduleItem | None,
+    bookings_by_key: Mapping[str, StoredBooking],
+    is_booked_detach: bool,
+    operation_id: str,
+    now: datetime,
+    affected: list[AffectedEntityAck],
+) -> StoredTripBudgetState | None:
+    """Persist accepted transport-switch BUDGET_COST_IMPACT atomically without corrupting baseline.
+
+    Preserves InitialTargetBaseline immutability, BudgetBookingCommitment anti-double-counting,
+    and ActualSpending separation. Never fabricates 0 for unknown prices, never auto-cancels an
+    external booking commitment on detach, and never blindly subtracts from unrelated estimates.
+    """
+    if fresh_preview.new_cost_trip_minor_str is None:
+        return None
+    new_cost_minor = int(fresh_preview.new_cost_trip_minor_str)
+    planned_cost_minor = (
+        int(fresh_preview.planned_cost_trip_minor_str)
+        if fresh_preview.planned_cost_trip_minor_str is not None
+        else None
+    )
+    delta_str = fresh_preview.cost_delta_vs_planned_minor_str
+    seg_key = _segment_transport_estimate_key(transport_req.from_item_id, transport_req.to_item_id)
+
+    matched_transit = None
+    if (
+        from_item is not None
+        and to_item is not None
+        and from_item.leg_key is not None
+        and to_item.leg_key is not None
+        and from_item.leg_key != to_item.leg_key
+    ):
+        matched_transit = next(
+            (
+                tr
+                for tr in plan.inter_leg_transits
+                if tr.from_leg_key == from_item.leg_key and tr.to_leg_key == to_item.leg_key
+            ),
+            None,
+        )
+    if matched_transit is None and transport_req.inter_leg_booking_id is not None:
+        target_bk = bookings_by_key.get(transport_req.inter_leg_booking_id)
+        if target_bk is not None and target_bk.target_kind == "TRANSIT":
+            matched_transit = next(
+                (tr for tr in plan.inter_leg_transits if tr.transit_key == target_bk.target_id),
+                None,
+            )
+
+    leg_by_key = {lg.leg_key: lg for lg in plan.legs}
+    target_leg_key = (
+        (to_item.leg_key if to_item is not None else None)
+        or (from_item.leg_key if from_item is not None else None)
+        or (plan.legs[0].leg_key if plan.legs else "trip")
+    )
+    target_dt_key = to_item.day_trip_key if to_item is not None else None
+    target_country = (
+        leg_by_key[target_leg_key].country_code if target_leg_key in leg_by_key else None
+    )
+
+    confirmed_replaced_keys = {
+        c.linked_estimate_key
+        for c in budget.booking_commitments
+        if c.status == "CONFIRMED" and c.linked_estimate_key is not None
+    }
+    identity_fx = await _resolve_fx_snapshot_for_booking(
+        domain_uow,
+        trip=trip,
+        account_id=account_id,
+        source_currency=trip.base_currency,
+        fx_snapshot_id_str=None,
+        inline_fx=None,
+        now=now,
+    )
+
+    def _build_estimate(
+        existing_row: StoredBudgetEstimateItem | None,
+        *,
+        estimate_key: str,
+        level: CostLevel,
+        source_ref_id: str,
+        category: CostCategory,
+        amount_minor: int,
+        note: str,
+    ) -> StoredBudgetEstimateItem:
+        return StoredBudgetEstimateItem(
+            id=existing_row.id if existing_row is not None else uuid4(),
+            budget_state_id=budget.id,
+            trip_id=trip.id,
+            scope_id=trip.scope_id,
+            owner_account_id=account_id,
+            estimate_key=estimate_key,
+            level=level,
+            source_ref_id=source_ref_id,
+            category=category,
+            unit_basis="GROUP_FLAT",
+            unit_amount_minor=amount_minor,
+            days_applied=1,
+            nights_applied=0,
+            room_capacity=existing_row.room_capacity if existing_row is not None else 2,
+            vehicle_capacity=existing_row.vehicle_capacity if existing_row is not None else 4,
+            trips_count=1,
+            source_amount_minor=amount_minor,
+            source_currency=trip.base_currency,
+            converted_trip_minor=amount_minor,
+            trip_currency=trip.base_currency,
+            currency_registry_version=identity_fx.currency_registry_version,
+            fx_snapshot_id=identity_fx.id,
+            fx_snapshot=identity_fx,
+            included_in_main_ticket=False,
+            country_code=existing_row.country_code if existing_row is not None else target_country,
+            is_reentry_surcharge=False,
+            is_active=True,
+            notes=note[:1000],
+            created_at=existing_row.created_at if existing_row is not None else now,
+            updated_at=now,
+        )
+
+    seg_level: CostLevel = (
+        "INTERNAL_TRANSIT"
+        if matched_transit is not None
+        else ("DESTINATION_DAY_TRIP" if target_dt_key is not None else "DESTINATION_MAIN_STOP")
+    )
+    seg_source_ref = (
+        matched_transit.transit_key
+        if matched_transit is not None
+        else (target_dt_key or target_leg_key)
+    )
+    seg_category: CostCategory = (
+        "INTER_LEG_TRANSIT" if matched_transit is not None else "LOCAL_TRANSIT"
+    )
+    switch_note = (
+        f"transport_switch:{transport_req.planned_mode}->{transport_req.new_mode}"
+        f";new_minor={new_cost_minor}"
+        + (f";delta_minor={delta_str}" if delta_str is not None else "")
+    )
+
+    existing_seg = next(
+        (
+            e
+            for e in budget.estimates
+            if e.is_active
+            and e.estimate_key == seg_key
+            and e.estimate_key not in confirmed_replaced_keys
+        ),
+        None,
+    )
+
+    estimates_to_upsert: list[StoredBudgetEstimateItem] = []
+    if is_booked_detach:
+        # Keep existing confirmed booking commitment intact; add replacement mode estimate.
+        estimates_to_upsert.append(
+            _build_estimate(
+                existing_seg,
+                estimate_key=seg_key,
+                level=seg_level,
+                source_ref_id=seg_source_ref,
+                category=seg_category,
+                amount_minor=new_cost_minor,
+                note=switch_note,
+            )
+        )
+    elif existing_seg is not None:
+        # Direct replacement of an existing segment transport estimate.
+        estimates_to_upsert.append(
+            _build_estimate(
+                existing_seg,
+                estimate_key=seg_key,
+                level=existing_seg.level,
+                source_ref_id=existing_seg.source_ref_id,
+                category=existing_seg.category,
+                amount_minor=new_cost_minor,
+                note=switch_note,
+            )
+        )
+    elif matched_transit is not None:
+        if matched_transit.included_in_main_ticket:
+            estimates_to_upsert.append(
+                _build_estimate(
+                    None,
+                    estimate_key=seg_key,
+                    level="INTERNAL_TRANSIT",
+                    source_ref_id=matched_transit.transit_key,
+                    category="INTER_LEG_TRANSIT",
+                    amount_minor=new_cost_minor,
+                    note=switch_note,
+                )
+            )
+        else:
+            existing_tr_est = next(
+                (
+                    e
+                    for e in budget.estimates
+                    if e.is_active
+                    and not e.included_in_main_ticket
+                    and e.level == "INTERNAL_TRANSIT"
+                    and e.source_ref_id == matched_transit.transit_key
+                    and e.estimate_key not in confirmed_replaced_keys
+                ),
+                None,
+            )
+            if existing_tr_est is not None:
+                estimates_to_upsert.append(
+                    _build_estimate(
+                        existing_tr_est,
+                        estimate_key=existing_tr_est.estimate_key,
+                        level=existing_tr_est.level,
+                        source_ref_id=existing_tr_est.source_ref_id,
+                        category=existing_tr_est.category,
+                        amount_minor=new_cost_minor,
+                        note=switch_note,
+                    )
+                )
+            else:
+                estimates_to_upsert.append(
+                    _build_estimate(
+                        None,
+                        estimate_key=seg_key,
+                        level="INTERNAL_TRANSIT",
+                        source_ref_id=matched_transit.transit_key,
+                        category="INTER_LEG_TRANSIT",
+                        amount_minor=new_cost_minor,
+                        note=switch_note,
+                    )
+                )
+    else:
+        # Intra-leg switch: if a matching unbooked LOCAL_TRANSIT bucket exists, carve out the
+        # planned cost once into a dedicated segment line so forecast reflects the exact delta
+        # without ever touching unrelated LODGING or SIGHTSEEING estimates.
+        existing_local_est: StoredBudgetEstimateItem | None = None
+        if target_dt_key is not None:
+            existing_local_est = next(
+                (
+                    e
+                    for e in budget.estimates
+                    if e.is_active
+                    and not e.included_in_main_ticket
+                    and e.category == "LOCAL_TRANSIT"
+                    and e.level == "DESTINATION_DAY_TRIP"
+                    and e.source_ref_id == target_dt_key
+                    and e.estimate_key not in confirmed_replaced_keys
+                    and not e.estimate_key.startswith("segtr:")
+                ),
+                None,
+            )
+        if existing_local_est is None:
+            existing_local_est = next(
+                (
+                    e
+                    for e in budget.estimates
+                    if e.is_active
+                    and not e.included_in_main_ticket
+                    and e.category == "LOCAL_TRANSIT"
+                    and e.level == "DESTINATION_MAIN_STOP"
+                    and e.source_ref_id == target_leg_key
+                    and e.estimate_key not in confirmed_replaced_keys
+                    and not e.estimate_key.startswith("segtr:")
+                ),
+                None,
+            )
+        if (
+            existing_local_est is not None
+            and planned_cost_minor is not None
+            and planned_cost_minor > 0
+            and existing_local_est.converted_trip_minor > 0
+        ):
+            carve = min(existing_local_est.converted_trip_minor, planned_cost_minor)
+            remaining_local = existing_local_est.converted_trip_minor - carve
+            estimates_to_upsert.append(
+                _build_estimate(
+                    existing_local_est,
+                    estimate_key=existing_local_est.estimate_key,
+                    level=existing_local_est.level,
+                    source_ref_id=existing_local_est.source_ref_id,
+                    category=existing_local_est.category,
+                    amount_minor=remaining_local,
+                    note=existing_local_est.notes,
+                )
+            )
+        estimates_to_upsert.append(
+            _build_estimate(
+                None,
+                estimate_key=seg_key,
+                level=seg_level,
+                source_ref_id=seg_source_ref,
+                category="LOCAL_TRANSIT",
+                amount_minor=new_cost_minor,
+                note=switch_note,
+            )
+        )
+
+    upsert_by_key = {e.estimate_key: e for e in estimates_to_upsert}
+    merged_estimates: list[StoredBudgetEstimateItem] = [
+        upsert_by_key.get(e.estimate_key, e) for e in budget.estimates
+    ]
+    existing_keys = {e.estimate_key for e in budget.estimates}
+    for est in estimates_to_upsert:
+        if est.estimate_key not in existing_keys:
+            merged_estimates.append(est)
+
+    rev_reason = f"TRANSPORT_SWITCH:{transport_req.planned_mode}->{transport_req.new_mode}"
+    try:
+        updated_domain_budget = update_forecast_estimates(
+            budget.to_domain(),
+            estimates=[e.to_domain() for e in merged_estimates],
+            updated_at_utc=format_utc_iso(now),
+            reason=rev_reason,
+        )
+    except MoneyDomainError as exc:
+        raise b2_val_err(
+            "body.payload.request",
+            "value_error",
+            exc.message,
+            blocking_reasons=[exc.code],
+        ) from exc
+
+    persisted_upserts: dict[str, StoredBudgetEstimateItem] = {}
+    for est in estimates_to_upsert:
+        saved_est = await domain_uow.finance.upsert_budget_estimate(est)
+        persisted_upserts[saved_est.estimate_key] = saved_est
+
+    final_estimates = tuple(persisted_upserts.get(e.estimate_key, e) for e in merged_estimates)
+    latest_rev = updated_domain_budget.forecast_history[-1]
+    stored_rev = StoredForecastRevisionSnapshot(
+        id=uuid4(),
+        budget_state_id=budget.id,
+        trip_id=trip.id,
+        scope_id=trip.scope_id,
+        owner_account_id=account_id,
+        revision=latest_rev.revision,
+        recorded_at_utc=now,
+        reason=latest_rev.reason,
+        forecast_total_minor=latest_rev.forecast_total_minor,
+        unbooked_estimates_minor=latest_rev.unbooked_estimates_minor,
+        confirmed_bookings_minor=latest_rev.confirmed_bookings_minor,
+        created_at=now,
+    )
+    await domain_uow.finance.append_forecast_revision(stored_rev)
+    updated_budget = replace(
+        budget,
+        forecast_revision=updated_domain_budget.forecast_revision,
+        version=budget.version + 1,
+        updated_at=now,
+        estimates=final_estimates,
+        forecast_history=(*budget.forecast_history, stored_rev),
     )
     persisted_budget = await domain_uow.finance.update_budget_state(updated_budget)
     affected.append(
@@ -1311,7 +2005,7 @@ async def _handle_schedule_item_create(
             blocking_reasons=["SCHEDULE_ITEM_LIMIT_EXCEEDED"],
         )
 
-    leg_tz = _validate_leg_day_and_day_trip(
+    leg_tz, day_trip = _validate_leg_day_and_day_trip(
         plan=plan,
         leg_key=canonical["leg_key"],
         day_index=canonical["day_index"],
@@ -1328,6 +2022,13 @@ async def _handle_schedule_item_create(
         nonexistent_policy_raw=canonical.get("nonexistent_policy"),
         duration_minutes_raw=canonical.get("duration_minutes"),
         default_timezone=leg_tz,
+        tz_provider=tz_provider,
+    )
+    _validate_day_trip_return_window(
+        plan=plan,
+        day_trip=day_trip,
+        leg_timezone=leg_tz,
+        temporal=temporal,
         tz_provider=tz_provider,
     )
     place_uuid, legacy_place_key = await _resolve_place_reference(
@@ -1409,20 +2110,33 @@ async def _handle_schedule_item_create(
         created_at=now,
         updated_at=now,
     )
+    new_rev = plan.plan_revision + 1
+    existing_items = await domain_uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
+    checked_item, updated_needs_review = await _evaluate_ordinary_schedule_write_conflicts(
+        domain_uow=domain_uow,
+        trip=trip,
+        plan=plan,
+        existing_items=existing_items,
+        candidate_item=new_item,
+        allow_needs_review=bool(canonical.get("allow_needs_review", False)),
+        new_plan_revision=new_rev,
+        now=now,
+        tz_provider=tz_provider,
+    )
     try:
-        persisted = await domain_uow.itinerary.create_schedule_item(new_item)
+        persisted = await domain_uow.itinerary.create_schedule_item(checked_item)
     except DuplicateScheduleItemIdentifierError as exc:
         raise AppError(
             code=ErrorCode.VERSION_CONFLICT,
             detail="Schedule item identifier or item_key already exists.",
         ) from exc
 
-    new_rev = plan.plan_revision + 1
     refreshed_plan = await domain_uow.itinerary.refresh_plan_projections_and_bump_revision(
         plan_id=plan.id,
         new_plan_revision=new_rev,
         new_plan_revision_id=_plan_revision_id(plan.id, new_rev),
         updated_at=now,
+        updated_needs_review=updated_needs_review,
     )
 
     affected: list[AffectedEntityAck] = [
@@ -1451,17 +2165,17 @@ async def _handle_schedule_item_create(
             now=now,
         ),
     ]
-    await _update_wishlist_assignment_if_present(
-        domain_uow,
-        trip=trip,
-        place_id=persisted.place_id,
-        leg_key=persisted.leg_key,
-        status="SCHEDULED",
-        force_backup_priority=False,
-        operation_id=operation_id,
-        now=now,
-        affected=affected,
-    )
+    if persisted.place_id is not None and persisted.leg_key is not None:
+        await _reconcile_wishlist_assignments(
+            domain_uow,
+            trip=trip,
+            plan_id=plan.id,
+            touched_scopes={(persisted.place_id, persisted.leg_key)},
+            backup_intent_scopes=set(),
+            operation_id=operation_id,
+            now=now,
+            affected=affected,
+        )
     await domain_uow.record_audit(
         principal=auth_principal,
         action="sync.command.schedule.item.create",
@@ -1540,12 +2254,14 @@ async def _handle_schedule_item_update(
                 blocking_reasons=["HARD_BOOKING_PROTECTED"],
             )
 
+    is_execution_only = set(patch.keys()).issubset(_EXECUTION_ONLY_PATCH_FIELDS)
     new_leg_key = patch.get("leg_key", existing.leg_key)
     new_day_index = patch.get("day_index", existing.day_index)
     new_day_trip_key = patch.get("day_trip_key", existing.day_trip_key)
     leg_tz = existing.iana_timezone or (plan.legs[0].timezone if plan.legs else "UTC")
-    if new_leg_key is not None and new_day_index is not None:
-        leg_tz = _validate_leg_day_and_day_trip(
+    day_trip: StoredDayTripDestination | None = None
+    if not is_execution_only and new_leg_key is not None and new_day_index is not None:
+        leg_tz, day_trip = _validate_leg_day_and_day_trip(
             plan=plan,
             leg_key=new_leg_key,
             day_index=new_day_index,
@@ -1677,9 +2393,30 @@ async def _handle_schedule_item_update(
         updated_at=now,
         **t_updates,
     )
-    persisted = await domain_uow.itinerary.update_schedule_item(updated)
+    updated_needs_review: list[StoredNeedsReviewEntry] | None = None
+    item_to_save = updated
+    if not is_execution_only:
+        _validate_day_trip_return_window(
+            plan=plan,
+            day_trip=day_trip,
+            leg_timezone=leg_tz,
+            item=updated,
+            tz_provider=tz_provider,
+        )
+        existing_items = await domain_uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
+        item_to_save, updated_needs_review = await _evaluate_ordinary_schedule_write_conflicts(
+            domain_uow=domain_uow,
+            trip=trip,
+            plan=plan,
+            existing_items=existing_items,
+            candidate_item=updated,
+            allow_needs_review=bool(canonical.get("allow_needs_review", False)),
+            new_plan_revision=plan.plan_revision + 1,
+            now=now,
+            tz_provider=tz_provider,
+        )
+    persisted = await domain_uow.itinerary.update_schedule_item(item_to_save)
 
-    is_execution_only = set(patch.keys()).issubset(_EXECUTION_ONLY_PATCH_FIELDS)
     affected: list[AffectedEntityAck] = [
         await _emit_change(
             domain_uow,
@@ -1702,6 +2439,7 @@ async def _handle_schedule_item_update(
             new_plan_revision=new_rev,
             new_plan_revision_id=_plan_revision_id(plan.id, new_rev),
             updated_at=now,
+            updated_needs_review=updated_needs_review,
         )
         effective_plan_rev = refreshed_plan.plan_revision
         affected.append(
@@ -1718,6 +2456,26 @@ async def _handle_schedule_item_update(
                 now=now,
             )
         )
+        if (
+            existing.place_id != persisted.place_id
+            or existing.leg_key != persisted.leg_key
+            or existing.plan_status != persisted.plan_status
+        ):
+            touched_wl: set[tuple[UUID, str]] = set()
+            if existing.place_id is not None and existing.leg_key is not None:
+                touched_wl.add((existing.place_id, existing.leg_key))
+            if persisted.place_id is not None and persisted.leg_key is not None:
+                touched_wl.add((persisted.place_id, persisted.leg_key))
+            await _reconcile_wishlist_assignments(
+                domain_uow,
+                trip=trip,
+                plan_id=plan.id,
+                touched_scopes=touched_wl,
+                backup_intent_scopes=set(),
+                operation_id=operation_id,
+                now=now,
+                affected=affected,
+            )
 
     await domain_uow.record_audit(
         principal=auth_principal,
@@ -1833,14 +2591,14 @@ async def _handle_schedule_item_delete(
             now=now,
         ),
     ]
-    if canonical.get("return_to_backup", True):
-        await _update_wishlist_assignment_if_present(
+    if existing.place_id is not None and existing.leg_key is not None:
+        del_scope = {(existing.place_id, existing.leg_key)}
+        await _reconcile_wishlist_assignments(
             domain_uow,
             trip=trip,
-            place_id=existing.place_id,
-            leg_key=existing.leg_key,
-            status="UNSCHEDULED",
-            force_backup_priority=True,
+            plan_id=plan.id,
+            touched_scopes=del_scope,
+            backup_intent_scopes=del_scope if canonical.get("return_to_backup", True) else set(),
             operation_id=operation_id,
             now=now,
             affected=affected,
@@ -1936,18 +2694,21 @@ async def _handle_schedule_item_set_status(
             now=now,
         )
     ]
-    if new_status == "SKIPPED" and canonical.get("return_to_backup", False):
-        await _update_wishlist_assignment_if_present(
-            domain_uow,
-            trip=trip,
-            place_id=existing.place_id,
-            leg_key=existing.leg_key,
-            status="UNSCHEDULED",
-            force_backup_priority=True,
-            operation_id=operation_id,
-            now=now,
-            affected=affected,
-        )
+    if existing.place_id is not None and existing.leg_key is not None:
+        is_skip_backup = new_status == "SKIPPED" and bool(canonical.get("return_to_backup", False))
+        is_unskip = existing.execution_status == "SKIPPED" and new_status != "SKIPPED"
+        if is_skip_backup or is_unskip:
+            st_scope = {(existing.place_id, existing.leg_key)}
+            await _reconcile_wishlist_assignments(
+                domain_uow,
+                trip=trip,
+                plan_id=plan.id,
+                touched_scopes=st_scope,
+                backup_intent_scopes=st_scope if is_skip_backup else set(),
+                operation_id=operation_id,
+                now=now,
+                affected=affected,
+            )
 
     await domain_uow.record_audit(
         principal=auth_principal,
@@ -2136,11 +2897,29 @@ async def _handle_execution_preview_apply(
     preferred_leg_id: str | None = None
     if command_type == SyncCommandType.SCHEDULE_RIPPLE_SHIFT_APPLY:
         _, ripple_req = parse_ripple_shift_request(canonical["request"])
+        if ripple_req.scope_day_trip_id is not None:
+            validate_day_trip_scope_for_plan(
+                plan=plan,
+                leg_key=ripple_req.scope_leg_id,
+                day_index=ripple_req.scope_day_index,
+                day_trip_key=ripple_req.scope_day_trip_id,
+                field_prefix="body.payload.request",
+                day_trip_field="scope_day_trip_id",
+            )
         preview_kind: PreviewTokenKind = "ripple_shift"
         disruption_req = None
         transport_req = None
     elif command_type == SyncCommandType.SCHEDULE_DISRUPTION_APPLY:
         _, disruption_req = parse_disruption_recovery_request(canonical["request"])
+        if disruption_req.scope_day_trip_id is not None:
+            validate_day_trip_scope_for_plan(
+                plan=plan,
+                leg_key=disruption_req.scope_leg_id,
+                day_index=disruption_req.scope_day_index,
+                day_trip_key=disruption_req.scope_day_trip_id,
+                field_prefix="body.payload.request",
+                day_trip_field="scope_day_trip_id",
+            )
         preferred_leg_id = disruption_req.scope_leg_id
         preview_kind = "disruption_recovery"
         ripple_req = None
@@ -2307,24 +3086,35 @@ async def _handle_execution_preview_apply(
     updated_needs_review: list[StoredNeedsReviewEntry] = list(plan.needs_review)
     existing_nr_keys = {nr.entry_key for nr in updated_needs_review}
     changed_bookings: dict[UUID, StoredBooking] = {}
-    wishlist_effects: list[tuple[UUID | None, str | None, LegAssignmentStatus, bool]] = []
+    touched_wishlist_scopes: set[tuple[UUID, str]] = set()
+    backup_intent_scopes: set[tuple[UUID, str]] = set()
+    has_budget_cost_impact = False
+    has_booking_detach_intent = False
 
     for eff in apply_res.proposed_effects:
         eff_details = dict(eff.details)
         if eff.effect_type == "BACKUP_RETURN":
             place_str = str(eff_details.get("place_id") or eff.target_id)
             leg_k = str(eff_details["leg_id"]) if eff_details.get("leg_id") else None
-            if place_str in places_by_str:
-                wishlist_effects.append((places_by_str[place_str].id, leg_k, "UNSCHEDULED", True))
+            if place_str in places_by_str and leg_k is not None:
+                scope_pair = (places_by_str[place_str].id, leg_k)
+                touched_wishlist_scopes.add(scope_pair)
+                backup_intent_scopes.add(scope_pair)
         elif eff.effect_type == "BACKUP_SWAP":
             repl_str = str(eff_details.get("replacement_place_id") or "")
+            prev_str = str(eff_details.get("previous_place_id") or "")
             target_item = changed_items_by_key.get(eff.target_id) or existing_items_by_key.get(
                 eff.target_id
             )
             leg_k = target_item.leg_key if target_item is not None else None
-            if repl_str in places_by_str:
-                wishlist_effects.append((places_by_str[repl_str].id, leg_k, "SCHEDULED", False))
+            if repl_str in places_by_str and leg_k is not None:
+                touched_wishlist_scopes.add((places_by_str[repl_str].id, leg_k))
+            if prev_str in places_by_str and leg_k is not None:
+                touched_wishlist_scopes.add((places_by_str[prev_str].id, leg_k))
+        elif eff.effect_type == "BUDGET_COST_IMPACT":
+            has_budget_cost_impact = True
         elif eff.effect_type == "BOOKING_DETACH_INTENT":
+            has_booking_detach_intent = True
             # Never auto-cancel external vendor; detach to NEEDS_REVIEW locally with audit.
             bk_key = str(eff_details.get("booking_id") or eff.target_id)
             target_bk = bookings_by_key.get(bk_key)
@@ -2395,6 +3185,24 @@ async def _handle_execution_preview_apply(
                     )
                 )
 
+    for item_k, new_it in changed_items_by_key.items():
+        old_it = existing_items_by_key.get(item_k)
+        visit_changed = old_it is None or (
+            old_it.place_id != new_it.place_id
+            or old_it.leg_key != new_it.leg_key
+            or old_it.plan_status != new_it.plan_status
+            or old_it.execution_status != new_it.execution_status
+        )
+        if (
+            old_it is not None
+            and old_it.place_id is not None
+            and old_it.leg_key is not None
+            and visit_changed
+        ):
+            touched_wishlist_scopes.add((old_it.place_id, old_it.leg_key))
+        if new_it.place_id is not None and new_it.leg_key is not None and visit_changed:
+            touched_wishlist_scopes.add((new_it.place_id, new_it.leg_key))
+
     affected: list[AffectedEntityAck] = []
 
     for bk_to_save in sorted(changed_bookings.values(), key=lambda b: str(b.id)):
@@ -2431,14 +3239,42 @@ async def _handle_execution_preview_apply(
             )
         )
 
-    for wl_place_id, wl_leg_key, wl_status, force_backup in wishlist_effects:
-        await _update_wishlist_assignment_if_present(
+    if (
+        has_budget_cost_impact
+        and budget is not None
+        and transport_req is not None
+        and isinstance(fresh_preview, TransportSwitchPreview)
+    ):
+        from_it = existing_items_by_key.get(transport_req.from_item_id)
+        to_it = changed_items_by_key.get(
+            transport_req.to_item_id, existing_items_by_key.get(transport_req.to_item_id)
+        )
+        await _prepare_and_persist_transport_switch_budget_impact(
             domain_uow,
             trip=trip,
-            place_id=wl_place_id,
-            leg_key=wl_leg_key,
-            status=wl_status,
-            force_backup_priority=force_backup,
+            plan=plan,
+            budget=budget,
+            account_id=account_id,
+            transport_req=transport_req,
+            fresh_preview=fresh_preview,
+            from_item=from_it,
+            to_item=to_it,
+            bookings_by_key=bookings_by_key,
+            is_booked_detach=(
+                has_booking_detach_intent or transport_req.inter_leg_booking_id is not None
+            ),
+            operation_id=operation_id,
+            now=now,
+            affected=affected,
+        )
+
+    if touched_wishlist_scopes:
+        await _reconcile_wishlist_assignments(
+            domain_uow,
+            trip=trip,
+            plan_id=plan.id,
+            touched_scopes=touched_wishlist_scopes,
+            backup_intent_scopes=backup_intent_scopes,
             operation_id=operation_id,
             now=now,
             affected=affected,
@@ -2591,7 +3427,7 @@ async def _handle_booking_upsert(
             )
 
     target_kind = cast(BookingTargetKind, canonical["target_kind"])
-    leg_key, day_trip_key, default_tz = _validate_booking_target(
+    leg_key, day_trip_key, default_tz, target_day_trip = _validate_booking_target(
         plan=plan,
         target_kind=target_kind,
         target_id=canonical["target_id"],
@@ -2608,6 +3444,13 @@ async def _handle_booking_upsert(
         nonexistent_policy_raw=canonical.get("nonexistent_policy"),
         duration_minutes_raw=canonical.get("duration_minutes"),
         default_timezone=default_tz,
+        tz_provider=tz_provider,
+    )
+    _validate_day_trip_return_window(
+        plan=plan,
+        day_trip=target_day_trip,
+        leg_timezone=default_tz,
+        temporal=temporal,
         tz_provider=tz_provider,
     )
 
@@ -2743,6 +3586,8 @@ async def _handle_booking_upsert(
             break
 
     sched_day_for_item = canonical.get("scheduled_day")
+    if sched_day_for_item is None and target_day_trip is not None:
+        sched_day_for_item = target_day_trip.scheduled_day
     if sched_day_for_item is None and leg_key is not None and leg_key in leg_by_key:
         sched_day_for_item = leg_by_key[leg_key].start_day
     should_sync_hard_item = (
@@ -2934,6 +3779,26 @@ async def _handle_booking_upsert(
                 now=now,
             )
         )
+        bk_wl_scopes: set[tuple[UUID, str]] = set()
+        if (
+            existing_linked_item is not None
+            and existing_linked_item.place_id is not None
+            and existing_linked_item.leg_key is not None
+        ):
+            bk_wl_scopes.add((existing_linked_item.place_id, existing_linked_item.leg_key))
+        if persisted_linked.place_id is not None and persisted_linked.leg_key is not None:
+            bk_wl_scopes.add((persisted_linked.place_id, persisted_linked.leg_key))
+        if bk_wl_scopes:
+            await _reconcile_wishlist_assignments(
+                domain_uow,
+                trip=trip,
+                plan_id=plan.id,
+                touched_scopes=bk_wl_scopes,
+                backup_intent_scopes=set(),
+                operation_id=operation_id,
+                now=now,
+                affected=affected,
+            )
 
     # Persist BudgetBookingCommitment + append-only ForecastRevisionSnapshot.
     if (
@@ -3142,9 +4007,12 @@ async def _handle_booking_cancel(
     # Update or tombstone linked schedule items.
     active_items = await domain_uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
     remove_linked = bool(canonical.get("remove_linked_schedule_items", True))
+    cancel_wl_scopes: set[tuple[UUID, str]] = set()
     for it in active_items:
         if it.booking_id != persisted_bk.id and it.booking_key != persisted_bk.booking_key:
             continue
+        if it.place_id is not None and it.leg_key is not None:
+            cancel_wl_scopes.add((it.place_id, it.leg_key))
         if remove_linked:
             tomb_item = replace(it, deleted_at=now, version=it.version + 1, updated_at=now)
             saved_it = await domain_uow.itinerary.update_schedule_item(tomb_item)
@@ -3188,6 +4056,18 @@ async def _handle_booking_cancel(
                     now=now,
                 )
             )
+
+    if cancel_wl_scopes:
+        await _reconcile_wishlist_assignments(
+            domain_uow,
+            trip=trip,
+            plan_id=plan.id,
+            touched_scopes=cancel_wl_scopes,
+            backup_intent_scopes=set(),
+            operation_id=operation_id,
+            now=now,
+            affected=affected,
+        )
 
     # Restore estimate fallback in CurrentForecast if a commitment exists.
     await _cancel_booking_budget_commitment_if_present(
@@ -3343,6 +4223,7 @@ async def _handle_needs_review_resolve(
 
     active_items = await domain_uow.itinerary.list_schedule_items_for_plan(plan_id=plan.id)
 
+    nr_wl_scopes: set[tuple[UUID, str]] = set()
     if action in {"REATTACH", "EDIT"}:
         if target_booking is not None:
             bu: Mapping[str, Any] = canonical.get("booking_updates", {})
@@ -3362,14 +4243,17 @@ async def _handle_needs_review_resolve(
                     else target_booking.scheduled_day
                 )
             )
-            leg_key, dt_key, default_tz = _validate_booking_target(
+            leg_key, dt_key, default_tz, resolved_dt = _validate_booking_target(
                 plan=plan,
                 target_kind=new_tk,
                 target_id=new_tid,
                 scheduled_day=new_day,
                 error_code="HARD_BOOKING_REATTACH_INVALID",
             )
+            if new_day is None and resolved_dt is not None:
+                new_day = resolved_dt.scheduled_day
             t_updates: dict[str, Any] = {}
+            res_t: ResolvedTemporalFields | None = None
             if any(
                 k in bu
                 for k in (
@@ -3439,6 +4323,15 @@ async def _handle_needs_review_resolve(
                     "tzdb_version": res_t.tzdb_version,
                     "duration_minutes": res_t.duration_minutes,
                 }
+            _validate_day_trip_return_window(
+                plan=plan,
+                day_trip=resolved_dt,
+                leg_timezone=default_tz,
+                temporal=res_t,
+                booking=target_booking if res_t is None else None,
+                error_code="HARD_BOOKING_REATTACH_INVALID",
+                tz_provider=tz_provider,
+            )
 
             updated_bk = replace(
                 target_booking,
@@ -3472,6 +4365,8 @@ async def _handle_needs_review_resolve(
             )
             for it in active_items:
                 if it.booking_id == persisted_bk.id or it.booking_key == persisted_bk.booking_key:
+                    if it.place_id is not None and it.leg_key is not None:
+                        nr_wl_scopes.add((it.place_id, it.leg_key))
                     reattached_item = replace(
                         it,
                         leg_key=leg_key,
@@ -3483,6 +4378,8 @@ async def _handle_needs_review_resolve(
                         updated_at=now,
                     )
                     saved_it = await domain_uow.itinerary.update_schedule_item(reattached_item)
+                    if saved_it.place_id is not None and saved_it.leg_key is not None:
+                        nr_wl_scopes.add((saved_it.place_id, saved_it.leg_key))
                     affected.append(
                         await _emit_change(
                             domain_uow,
@@ -3511,12 +4408,21 @@ async def _handle_needs_review_resolve(
                     else target_item.day_index
                 )
                 if new_leg and new_day_idx is not None:
-                    _validate_leg_day_and_day_trip(
+                    nr_leg_tz, nr_dt = _validate_leg_day_and_day_trip(
                         plan=plan,
                         leg_key=new_leg,
                         day_index=new_day_idx,
                         day_trip_key=target_item.day_trip_key,
                     )
+                    _validate_day_trip_return_window(
+                        plan=plan,
+                        day_trip=nr_dt,
+                        leg_timezone=nr_leg_tz,
+                        item=target_item,
+                        tz_provider=tz_provider,
+                    )
+                if target_item.place_id is not None and target_item.leg_key is not None:
+                    nr_wl_scopes.add((target_item.place_id, target_item.leg_key))
                 resolved_it = replace(
                     target_item,
                     title=bu.get("title", target_item.title),
@@ -3528,6 +4434,8 @@ async def _handle_needs_review_resolve(
                     updated_at=now,
                 )
                 saved_it = await domain_uow.itinerary.update_schedule_item(resolved_it)
+                if saved_it.place_id is not None and saved_it.leg_key is not None:
+                    nr_wl_scopes.add((saved_it.place_id, saved_it.leg_key))
                 affected.append(
                     await _emit_change(
                         domain_uow,
@@ -3568,6 +4476,8 @@ async def _handle_needs_review_resolve(
             )
             for it in active_items:
                 if it.booking_id == persisted_bk.id or it.booking_key == persisted_bk.booking_key:
+                    if it.place_id is not None and it.leg_key is not None:
+                        nr_wl_scopes.add((it.place_id, it.leg_key))
                     tomb_it = replace(it, deleted_at=now, version=it.version + 1, updated_at=now)
                     saved_it = await domain_uow.itinerary.update_schedule_item(tomb_it)
                     affected.append(
@@ -3602,6 +4512,8 @@ async def _handle_needs_review_resolve(
                 (it for it in active_items if it.item_key == target_entry.source_id), None
             )
             if target_item is not None:
+                if target_item.place_id is not None and target_item.leg_key is not None:
+                    nr_wl_scopes.add((target_item.place_id, target_item.leg_key))
                 skipped_it = replace(
                     target_item,
                     plan_status="UNSCHEDULED",
@@ -3624,6 +4536,18 @@ async def _handle_needs_review_resolve(
                         now=now,
                     )
                 )
+
+    if nr_wl_scopes:
+        await _reconcile_wishlist_assignments(
+            domain_uow,
+            trip=trip,
+            plan_id=plan.id,
+            touched_scopes=nr_wl_scopes,
+            backup_intent_scopes=set(),
+            operation_id=operation_id,
+            now=now,
+            affected=affected,
+        )
 
     updated_nr = [
         (
