@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ast
 import base64
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -1221,3 +1223,15 @@ async def test_b2_read_and_preview_http_endpoints_and_repreview_required() -> No
                 assert lt_b is not None
                 assert lt_b.strftime("%H:%M:%S") == "11:30:00"
                 assert sync_store.r1_1.plans[plan.id].plan_revision == 4
+
+
+def test_preview_tokens_is_python_312_syntax_compatible_for_mobile_ci_bridge() -> None:
+    """Ensure preview_tokens.py stays parseable by Ubuntu system Python 3.12 in Mobile CI."""
+    src_path = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "travel_partner"
+        / "core"
+        / "preview_tokens.py"
+    )
+    ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path), feature_version=(3, 12))

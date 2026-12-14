@@ -64,13 +64,16 @@ def _b64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
+_B64_DECODE_ERRORS: tuple[type[Exception], ...] = (ValueError, TypeError)
+
+
 def _b64url_decode(segment: str) -> bytes | None:
     if not segment or not segment.isascii():
         return None
     pad = "=" * ((4 - (len(segment) % 4)) % 4)
     try:
         return base64.urlsafe_b64decode(segment + pad)
-    except ValueError, TypeError:
+    except _B64_DECODE_ERRORS:
         return None
 
 

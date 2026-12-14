@@ -35,7 +35,9 @@ function resolveBackendPython(): { readonly pythonExe: string; readonly backendS
     ? winPython
     : fs.existsSync(posixPython)
       ? posixPython
-      : "python";
+      : process.platform === "win32"
+        ? "python"
+        : "python3";
   return { pythonExe, backendSrc: path.join(backendDir, "src") };
 }
 
