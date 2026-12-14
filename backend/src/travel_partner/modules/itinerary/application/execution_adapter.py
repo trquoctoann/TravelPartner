@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, overload
 from uuid import UUID
 
 from travel_partner.core.canonical_json import canonicalize_jcs, compute_sha256_hex
@@ -25,14 +25,21 @@ from travel_partner.modules.finance.domain.money import (
     RoundingMode,
     get_currency_spec,
 )
-from travel_partner.modules.itinerary.domain.execution_conflicts import resolve_execution_item
+from travel_partner.modules.itinerary.domain.execution_conflicts import (
+    ScheduleConflictFinding,
+    make_conflict_finding,
+    resolve_execution_item,
+)
 from travel_partner.modules.itinerary.domain.execution_transforms import (
     DisruptionDecisions,
     DisruptionItemDecision,
+    DisruptionRecoveryPreview,
     DisruptionRecoveryRequest,
     RippleItemDecision,
     RippleShiftDecisions,
+    RippleShiftPreview,
     RippleShiftRequest,
+    TransportSwitchPreview,
     TransportSwitchRequest,
 )
 from travel_partner.modules.itinerary.domain.execution_types import (
@@ -1141,6 +1148,278 @@ def validate_day_trip_scope_for_plan(
             blocking_reasons=reasons,
         )
     return dt
+
+
+@dataclass(frozen=True, slots=True)
+class DayTripReturnWindowViolation:
+    """Authoritative server violation when a proposed Day-Trip item exceeds its return cutoff."""
+
+    item_key: str
+    day_trip_key: str
+    leg_timezone: str
+    cutoff_minute: int
+    cutoff_hhmm: str
+    start_sec: int
+    end_sec: int
+
+
+def day_trip_return_cutoff_minute(
+    *,
+    plan: StoredTripPlan,
+    day_trip: StoredDayTripDestination | None,
+) -> int | None:
+    """Return the strictest minute-of-day cutoff for a scheduled Day-Trip (`AC-04.17`)."""
+    if day_trip is None or day_trip.scheduled_day is None:
+        return None
+    cutoffs: list[int] = []
+    if day_trip.return_minute_of_day is not None:
+        cutoffs.append(day_trip.return_minute_of_day)
+    for tr in plan.inter_leg_transits:
+        if (
+            tr.from_leg_key == day_trip.base_leg_key
+            and tr.departure_day == day_trip.scheduled_day
+            and tr.departure_minute_of_day is not None
+        ):
+            cutoffs.append(tr.departure_minute_of_day)
+    return min(cutoffs) if cutoffs else None
+
+
+def compute_local_window_seconds(
+    *,
+    leg_timezone: str,
+    start_utc: datetime | None,
+    end_utc: datetime | None,
+    local_time_obj: time | None,
+    duration_minutes: int,
+    start_min_fallback: int = 0,
+    end_min_fallback: int = 0,
+    reference_date: date | None = None,
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+) -> tuple[int, int]:
+    """Compute `(start_sec, end_sec)` in `leg_timezone` relative to `reference_date`.
+
+    Preserves exact `HH:MM:SS` precision, catches midnight rollover into a following calendar day,
+    and accounts for real elapsed duration across DST fall-back folds.
+    """
+    if start_utc is not None and end_utc is not None:
+        tz_info = tz_provider.get_tzinfo(leg_timezone)
+        s_local = start_utc.astimezone(tz_info)
+        e_local = end_utc.astimezone(tz_info)
+        ref = reference_date if reference_date is not None else s_local.date()
+        start_day_diff = (s_local.date() - ref).days
+        end_day_diff = (e_local.date() - ref).days
+        start_sec = (
+            start_day_diff * 86400 + s_local.hour * 3600 + s_local.minute * 60 + s_local.second
+        )
+        end_sec = end_day_diff * 86400 + e_local.hour * 3600 + e_local.minute * 60 + e_local.second
+        elapsed_sec = int((end_utc - start_utc).total_seconds())
+        if elapsed_sec > 0 and end_sec < start_sec:
+            end_sec = start_sec + elapsed_sec
+        return start_sec, end_sec
+    if local_time_obj is not None:
+        start_sec = local_time_obj.hour * 3600 + local_time_obj.minute * 60 + local_time_obj.second
+        return start_sec, start_sec + duration_minutes * 60
+    return start_min_fallback * 60, end_min_fallback * 60
+
+
+def find_day_trip_return_window_violations(
+    *,
+    trip: Trip,
+    plan: StoredTripPlan,
+    existing_items: Sequence[StoredScheduleItem],
+    before_context: ExecutionScheduleContext,
+    proposed_context: ExecutionScheduleContext,
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+) -> tuple[DayTripReturnWindowViolation, ...]:
+    """Detect proposed execution items that exceed their Day-Trip return/outgoing cutoff."""
+    dt_by_key = {dt.day_trip_key: dt for dt in plan.day_trips}
+    leg_by_key = {lg.leg_key: lg for lg in plan.legs}
+    existing_by_key = {it.item_key: it for it in existing_items if it.deleted_at is None}
+    before_by_key = {it.item_id: it for it in before_context.items}
+    before_bk_by_key = {bk.booking_id: bk for bk in before_context.bookings}
+    proposed_bk_by_key = {bk.booking_id: bk for bk in proposed_context.bookings}
+
+    violations: list[DayTripReturnWindowViolation] = []
+    for b1 in proposed_context.items:
+        if b1.schedule_status == "UNSCHEDULED" or b1.execution_status == "SKIPPED":
+            continue
+        existing = existing_by_key.get(b1.item_id)
+        if existing is None or existing.day_trip_key is None:
+            continue
+        # DEFER_TO_DAY moves an item off its Day-Trip (apply_b1_context clears day_trip_key).
+        if b1.day_index != existing.day_index:
+            continue
+
+        before_b1 = before_by_key.get(b1.item_id)
+        timing_or_active_changed = before_b1 is None or (
+            b1.day_index != before_b1.day_index
+            or b1.time_basis != before_b1.time_basis
+            or b1.local_date != before_b1.local_date
+            or b1.local_time != before_b1.local_time
+            or b1.start_utc != before_b1.start_utc
+            or b1.end_utc != before_b1.end_utc
+            or b1.duration_minutes != before_b1.duration_minutes
+            or b1.iana_timezone != before_b1.iana_timezone
+            or b1.fold != before_b1.fold
+            or before_b1.schedule_status == "UNSCHEDULED"
+            or before_b1.execution_status == "SKIPPED"
+        )
+        if not timing_or_active_changed:
+            continue
+
+        dt = dt_by_key.get(existing.day_trip_key)
+        cutoff_minute = day_trip_return_cutoff_minute(plan=plan, day_trip=dt)
+        if dt is None or cutoff_minute is None:
+            continue
+        leg = leg_by_key.get(dt.base_leg_key)
+        leg_timezone = leg.timezone if leg is not None else b1.iana_timezone
+
+        resolved = resolve_execution_item(
+            b1, booking_by_id=proposed_bk_by_key, tz_provider=tz_provider
+        )
+        ref_date: date | None = None
+        if trip.start_at_utc is not None and dt.scheduled_day is not None:
+            trip_start_local = trip.start_at_utc.astimezone(
+                tz_provider.get_tzinfo(trip.start_timezone or leg_timezone)
+            ).date()
+            ref_date = trip_start_local + timedelta(days=dt.scheduled_day - 1)
+        elif before_b1 is not None:
+            before_res = resolve_execution_item(
+                before_b1, booking_by_id=before_bk_by_key, tz_provider=tz_provider
+            )
+            if before_res.start_utc is not None:
+                ref_date = before_res.start_utc.astimezone(
+                    tz_provider.get_tzinfo(leg_timezone)
+                ).date()
+            elif existing.local_date is not None:
+                ref_date = existing.local_date
+        elif existing.local_date is not None:
+            ref_date = existing.local_date
+
+        lt_obj: time | None = None
+        if b1.local_time is not None:
+            lt_obj = parse_local_time_strict(b1.local_time, "local_time")[0]
+        elif resolved.local_start_second is not None:
+            h, rem = divmod(resolved.local_start_second, 3600)
+            m, s = divmod(rem, 60)
+            if 0 <= h <= 23:
+                lt_obj = time(h, m, s)
+
+        start_sec, end_sec = compute_local_window_seconds(
+            leg_timezone=leg_timezone,
+            start_utc=resolved.start_utc,
+            end_utc=resolved.end_utc,
+            local_time_obj=lt_obj,
+            duration_minutes=b1.duration_minutes,
+            start_min_fallback=existing.start_minute,
+            end_min_fallback=existing.end_minute,
+            reference_date=ref_date,
+            tz_provider=tz_provider,
+        )
+        cutoff_sec = cutoff_minute * 60
+        if start_sec > cutoff_sec or end_sec > cutoff_sec:
+            hh, mm = divmod(cutoff_minute, 60)
+            violations.append(
+                DayTripReturnWindowViolation(
+                    item_key=b1.item_id,
+                    day_trip_key=dt.day_trip_key,
+                    leg_timezone=leg_timezone,
+                    cutoff_minute=cutoff_minute,
+                    cutoff_hhmm=f"{hh:02d}:{mm:02d}",
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                )
+            )
+
+    return tuple(sorted(violations, key=lambda v: (v.item_key, v.day_trip_key)))
+
+
+@overload
+def apply_day_trip_return_window_to_preview(
+    preview: RippleShiftPreview,
+    violations: Sequence[DayTripReturnWindowViolation],
+) -> RippleShiftPreview: ...
+
+
+@overload
+def apply_day_trip_return_window_to_preview(
+    preview: DisruptionRecoveryPreview,
+    violations: Sequence[DayTripReturnWindowViolation],
+) -> DisruptionRecoveryPreview: ...
+
+
+@overload
+def apply_day_trip_return_window_to_preview(
+    preview: TransportSwitchPreview,
+    violations: Sequence[DayTripReturnWindowViolation],
+) -> TransportSwitchPreview: ...
+
+
+@overload
+def apply_day_trip_return_window_to_preview(
+    preview: RippleShiftPreview | DisruptionRecoveryPreview | TransportSwitchPreview,
+    violations: Sequence[DayTripReturnWindowViolation],
+) -> RippleShiftPreview | DisruptionRecoveryPreview | TransportSwitchPreview: ...
+
+
+def apply_day_trip_return_window_to_preview(
+    preview: RippleShiftPreview | DisruptionRecoveryPreview | TransportSwitchPreview,
+    violations: Sequence[DayTripReturnWindowViolation],
+) -> RippleShiftPreview | DisruptionRecoveryPreview | TransportSwitchPreview:
+    """Attach server Day-Trip return-window blocking & RED findings to an execution preview."""
+    if not violations:
+        return preview
+    extra_red: list[ScheduleConflictFinding] = [
+        make_conflict_finding(
+            code="DAY_TRIP_RETURN_WINDOW_EXCEEDED",
+            severity="RED",
+            affected_item_ids=(v.item_key,),
+            scope_key=f"day_trip_return:{v.day_trip_key}:{v.item_key}",
+            material_inputs={
+                "cutoff_hhmm": v.cutoff_hhmm,
+                "cutoff_minute": v.cutoff_minute,
+                "day_trip_key": v.day_trip_key,
+                "item_id": v.item_key,
+                "leg_timezone": v.leg_timezone,
+                "proposed_end_sec": v.end_sec,
+                "proposed_start_sec": v.start_sec,
+            },
+            details={
+                "cutoff_hhmm": v.cutoff_hhmm,
+                "cutoff_minute": v.cutoff_minute,
+                "day_trip_key": v.day_trip_key,
+                "leg_timezone": v.leg_timezone,
+            },
+        )
+        for v in violations
+    ]
+    merged_red = tuple(
+        sorted(
+            [*preview.resulting_conflicts.red_errors, *extra_red],
+            key=lambda f: (f.code, f.affected_item_ids, f.finding_fingerprint),
+        )
+    )
+    updated_conflicts = replace(preview.resulting_conflicts, red_errors=merged_red)
+    merged_blocking = tuple(
+        sorted({*preview.blocking_reason_codes, "DAY_TRIP_RETURN_WINDOW_EXCEEDED"})
+    )
+    if isinstance(preview, DisruptionRecoveryPreview):
+        merged_impacted = tuple(
+            sorted({*preview.impacted_item_ids, *(v.item_key for v in violations)})
+        )
+        return replace(
+            preview,
+            can_apply=False,
+            blocking_reason_codes=merged_blocking,
+            impacted_item_ids=merged_impacted,
+            resulting_conflicts=updated_conflicts,
+        )
+    return replace(
+        preview,
+        can_apply=False,
+        blocking_reason_codes=merged_blocking,
+        resulting_conflicts=updated_conflicts,
+    )
 
 
 def build_authoritative_execution_context(

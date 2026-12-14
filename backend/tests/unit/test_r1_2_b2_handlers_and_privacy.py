@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import base64
 from dataclasses import replace as dc_replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -40,8 +40,11 @@ from travel_partner.modules.finance.domain.records import (
 )
 from travel_partner.modules.itinerary.application.service import ItineraryService
 from travel_partner.modules.itinerary.domain.records import (
+    StoredBooking,
     StoredDayTripDestination,
     StoredInterLegTransit,
+    StoredNeedsReviewEntry,
+    StoredScheduleItem,
     StoredTripLeg,
     StoredTripPlan,
 )
@@ -1232,7 +1235,9 @@ def test_preview_tokens_is_python_312_syntax_compatible_for_mobile_ci_bridge() -
     for rel_path in (
         "core/preview_tokens.py",
         "modules/sync/application/r1_2_b2_codec.py",
+        "modules/sync/application/r1_2_b2_handlers.py",
         "modules/itinerary/application/execution_adapter.py",
+        "modules/itinerary/domain/execution_transforms.py",
     ):
         src_path = src_root / rel_path
         ast.parse(
@@ -2360,4 +2365,788 @@ async def test_b2_review_findings_f1_to_f4_unit_and_api_regressions() -> None:
             assert sync_store.r1_1.wishlist_items[wl1.id].priority == "BACKUP"
             assert dict(sync_store.r1_1.wishlist_items[wl2_id].leg_assignments)["leg-tokyo"] == (
                 "SCHEDULED"
+            )
+
+
+async def test_b2_rereview_f3_execution_day_trip_window_and_f5_needs_review_guard() -> None:
+    """Unit/API regression suite for R1.2-B2 re-review findings F3 (execution) and F5."""
+    now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=UTC)
+    clock = FixedClock(now)
+    accounts_store = _InMemoryAccountsStore()
+    sync_store = _InMemorySyncStore(accounts_store)
+    uow_factory = _InMemorySyncUoWFactory(sync_store)
+    authorizer = R1PolicyAuthorizer()
+    signer = PreviewTokenSigner.generate()
+    protector = AesGcmBookingRefProtector.from_encoded_key(TEST_KEY_HEX)
+    accounts_service = AccountsService(
+        uow_factory=_InMemoryAccountsUoWFactory(accounts_store),
+        authorizer=authorizer,
+        clock=clock,
+    )
+    trips_service = TripsService(uow_factory=uow_factory, authorizer=authorizer)
+    sync_service = SyncService(
+        uow_factory=uow_factory,
+        idempotency_coordinator=_InMemoryIdempotencyCoordinator(sync_store, uow_factory),
+        authorizer=authorizer,
+        clock=clock,
+        preview_token_signer=signer,
+        booking_ref_protector=protector,
+    )
+    exploration_service = ExplorationService(
+        uow_factory=uow_factory, authorizer=authorizer, clock=clock, preview_token_signer=signer
+    )
+    itinerary_service = ItineraryService(
+        uow_factory=uow_factory, authorizer=authorizer, clock=clock, preview_token_signer=signer
+    )
+    execution_service = ExecutionService(
+        uow_factory=uow_factory, authorizer=authorizer, clock=clock
+    )
+    finance_service = FinanceService(uow_factory=uow_factory, authorizer=authorizer)
+
+    with _running_ec_jwks() as (jwks_server, ec_priv):
+        settings = load_app_settings(
+            env_file=None,
+            auth_enabled=True,
+            auth_issuer=jwks_server.issuer,
+            auth_jwks_url=jwks_server.jwks_url,
+            auth_audience=("authenticated",),
+            auth_algorithms=(AuthAlgorithm.ES256,),
+            database_enabled=False,
+        )
+        app = create_app(
+            settings=settings,
+            clock=clock,
+            authorizer=authorizer,
+            accounts_service=accounts_service,
+            trips_service=trips_service,
+            sync_service=sync_service,
+            exploration_service=exploration_service,
+            itinerary_service=itinerary_service,
+            execution_service=execution_service,
+            finance_service=finance_service,
+            preview_token_signer=signer,
+            booking_ref_protector=protector,
+        )
+        token = _mint_jwt(
+            ec_priv,
+            issuer=jwks_server.issuer,
+            subject="sub-b2-rerev-f3-f5",
+            session_id="sess-b2-rerev-f3-f5",
+            iat=now,
+            exp=now + timedelta(hours=1),
+            role="authenticated",
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            boot = await client.post(
+                "/api/v1/account/bootstrap",
+                json={"device_id": "dev-b2-rerev", "preferred_currency": "JPY"},
+                headers=headers,
+            )
+            assert boot.status_code == 201
+            account_id = UUID(boot.json()["account_id"])
+
+            trip, plan, _budget, _place1, _wl1 = _seed_planning_trip(
+                sync_store, account_id=account_id, now=now
+            )
+            leg_tyo = plan.legs[0]
+
+            async def _cmd(
+                op_id: str,
+                ctype: str,
+                eid: UUID,
+                payload: dict[str, Any],
+                *,
+                base_version: int | None,
+            ) -> httpx.Response:
+                body: dict[str, Any] = {
+                    "operation_id": op_id,
+                    "device_id": "dev-b2-rerev",
+                    "sync_protocol_version": 3,
+                    "command_type": ctype,
+                    "entity_id": str(eid),
+                    "client_created_at": now.isoformat(),
+                    "payload": payload,
+                }
+                if base_version is not None:
+                    body["base_version"] = base_version
+                return await client.post("/api/v1/sync/commands", json=body, headers=headers)
+
+            # -----------------------------------------------------------------
+            # F3: Execution preview + locked Apply enforce DayTrip return cutoff
+            # -----------------------------------------------------------------
+            it_prot_id = uuid4()
+            it_a_id = uuid4()
+            it_b_id = uuid4()
+            assert (
+                await _cmd(
+                    "f3-prot",
+                    "schedule.item.create",
+                    it_prot_id,
+                    {
+                        "trip_id": str(trip.id),
+                        "item_key": "it-dt-prot",
+                        "title": "Pinned Shrine",
+                        "fixity": "PINNED",
+                        "leg_key": leg_tyo.leg_key,
+                        "day_trip_key": "dt-nikko",
+                        "day_index": 2,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-22",
+                        "local_time": "15:00:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 30,
+                    },
+                    base_version=0,
+                )
+            ).status_code == 201
+            assert (
+                await _cmd(
+                    "f3-a",
+                    "schedule.item.create",
+                    it_a_id,
+                    {
+                        "trip_id": str(trip.id),
+                        "item_key": "it-dt-a",
+                        "title": "Nikko Tea",
+                        "leg_key": leg_tyo.leg_key,
+                        "day_trip_key": "dt-nikko",
+                        "day_index": 2,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-22",
+                        "local_time": "16:30:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 30,
+                    },
+                    base_version=0,
+                )
+            ).status_code == 201
+            assert (
+                await _cmd(
+                    "f3-b",
+                    "schedule.item.create",
+                    it_b_id,
+                    {
+                        "trip_id": str(trip.id),
+                        "item_key": "it-dt-b",
+                        "title": "Nikko Souvenirs",
+                        "leg_key": leg_tyo.leg_key,
+                        "day_trip_key": "dt-nikko",
+                        "day_index": 2,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-22",
+                        "local_time": "17:00:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 30,
+                    },
+                    base_version=0,
+                )
+            ).status_code == 201
+
+            # 1) Exact reviewer repro: +60m moves it-dt-a -> 17:30-18:00 (exact cutoff OK)
+            #    and it-dt-b -> 18:00-18:30 (EXCEEDS 18:00)! Preview MUST set can_apply=False
+            #    and Apply MUST reject 422 with ZERO partial writes (it-dt-a stays 16:30!).
+            rev_before_f3 = sync_store.r1_1.plans[plan.id].plan_revision
+            rip_overflow_req = {
+                "anchor_item_id": "it-dt-a",
+                "delta_minutes": 60,
+                "scope_leg_id": leg_tyo.leg_key,
+                "scope_day_index": 2,
+                "scope_day_trip_id": "dt-nikko",
+            }
+            r_rp_ov = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/ripple-shift/preview",
+                json={"request": rip_overflow_req},
+                headers=headers,
+            )
+            assert r_rp_ov.status_code == 200, r_rp_ov.text
+            rp_ov = r_rp_ov.json()
+            assert rp_ov["can_apply"] is False
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in rp_ov["blocking_reason_codes"]
+            dt_reds = [
+                e
+                for e in rp_ov["resulting_conflicts"]["red_errors"]
+                if e["code"] == "DAY_TRIP_RETURN_WINDOW_EXCEEDED"
+            ]
+            assert len(dt_reds) == 1
+            assert dt_reds[0]["affected_item_ids"] == ["it-dt-b"]
+
+            r_ra_ov = await _cmd(
+                "f3-rip-overflow-apply",
+                "schedule.ripple_shift.apply",
+                plan.id,
+                {
+                    "preview_input_hash": rp_ov["preview_input_hash"],
+                    "preview_token": rp_ov["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": rip_overflow_req,
+                },
+                base_version=rev_before_f3,
+            )
+            assert r_ra_ov.status_code == 422, r_ra_ov.text
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_ra_ov.json()["blocking_reasons"]
+            assert r_ra_ov.json()["required_decisions"] == ["it-dt-b"]
+            # Zero partial writes!
+            assert sync_store.r1_1.plans[plan.id].plan_revision == rev_before_f3
+            assert sync_store.r1_1.schedule_items[it_a_id].local_time == time(16, 30, 0)
+            assert sync_store.r1_1.schedule_items[it_b_id].local_time == time(17, 0, 0)
+            assert sync_store.r1_1.schedule_items[it_prot_id].local_time == time(15, 0, 0)
+
+            # 2) KEEP_NEEDS_REVIEW MUST NOT bypass DayTrip return cutoff!
+            rip_keep_nr_req = {
+                **rip_overflow_req,
+                "decisions": {"item_actions": {"it-dt-b": {"action": "KEEP_NEEDS_REVIEW"}}},
+            }
+            r_rp_knr = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/ripple-shift/preview",
+                json={"request": rip_keep_nr_req},
+                headers=headers,
+            )
+            assert r_rp_knr.status_code == 200
+            rp_knr = r_rp_knr.json()
+            assert rp_knr["can_apply"] is False
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in rp_knr["blocking_reason_codes"]
+            r_ra_knr = await _cmd(
+                "f3-rip-knr-apply",
+                "schedule.ripple_shift.apply",
+                plan.id,
+                {
+                    "preview_input_hash": rp_knr["preview_input_hash"],
+                    "preview_token": rp_knr["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": rip_keep_nr_req,
+                },
+                base_version=rev_before_f3,
+            )
+            assert r_ra_knr.status_code == 422
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_ra_knr.json()["blocking_reasons"]
+
+            # 3) Exact-seconds precision: 16:30:05 (25m -> 16:55:05) + 65m -> ends 18:00:05 blocked!
+            r_upd_sec = await _cmd(
+                "f3-a-sec",
+                "schedule.item.update",
+                it_a_id,
+                {"local_time": "16:30:05", "duration_minutes": 25},
+                base_version=1,
+            )
+            assert r_upd_sec.status_code == 200, r_upd_sec.text
+            r_rp_sec = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/ripple-shift/preview",
+                json={"request": {**rip_overflow_req, "delta_minutes": 65}},
+                headers=headers,
+            )
+            assert r_rp_sec.status_code == 200
+            sec_ids = [
+                e["affected_item_ids"][0]
+                for e in r_rp_sec.json()["resulting_conflicts"]["red_errors"]
+                if e["code"] == "DAY_TRIP_RETURN_WINDOW_EXCEEDED"
+            ]
+            assert sorted(sec_ids) == ["it-dt-a", "it-dt-b"]
+            # Restore exact 16:30:00 (30m) for exact-cutoff acceptance proof
+            assert (
+                await _cmd(
+                    "f3-a-restore",
+                    "schedule.item.update",
+                    it_a_id,
+                    {"local_time": "16:30:00", "duration_minutes": 30},
+                    base_version=2,
+                )
+            ).status_code == 200
+
+            # 4) Resolving it-dt-b via SKIP_TO_BACKUP -> it-dt-a lands on exact 18:00 cutoff!
+            rip_ok_req = {
+                **rip_overflow_req,
+                "decisions": {
+                    "item_actions": {
+                        "it-dt-b": {"action": "SKIP_TO_BACKUP", "return_to_backup": True},
+                    }
+                },
+            }
+            r_rp_ok = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/ripple-shift/preview",
+                json={"request": rip_ok_req},
+                headers=headers,
+            )
+            assert r_rp_ok.status_code == 200, r_rp_ok.text
+            rp_ok = r_rp_ok.json()
+            assert rp_ok["can_apply"] is True
+            r_ra_ok = await _cmd(
+                "f3-rip-ok-apply",
+                "schedule.ripple_shift.apply",
+                plan.id,
+                {
+                    "preview_input_hash": rp_ok["preview_input_hash"],
+                    "preview_token": rp_ok["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": rip_ok_req,
+                },
+                base_version=sync_store.r1_1.plans[plan.id].plan_revision,
+            )
+            assert r_ra_ok.status_code == 200, r_ra_ok.text
+            assert sync_store.r1_1.schedule_items[it_a_id].local_time == time(17, 30, 0)
+            assert sync_store.r1_1.schedule_items[it_a_id].day_trip_key == "dt-nikko"
+            assert sync_store.r1_1.schedule_items[it_b_id].plan_status == "UNSCHEDULED"
+            assert sync_store.r1_1.schedule_items[it_prot_id].local_time == time(15, 0, 0)
+
+            # 5) Disruption DELAY (+30m on it-dt-a at 17:30-18:00 -> 18:00-18:30) blocked!
+            dis_ov_req = {
+                "trigger": "DELAY",
+                "scope_leg_id": leg_tyo.leg_key,
+                "scope_day_index": 2,
+                "scope_day_trip_id": "dt-nikko",
+                "resume_after_utc": "2026-12-22T07:00:00Z",
+                "delay_minutes": 30,
+            }
+            r_dp_ov = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/disruption/preview",
+                json={"request": dis_ov_req},
+                headers=headers,
+            )
+            assert r_dp_ov.status_code == 200, r_dp_ov.text
+            dp_ov = r_dp_ov.json()
+            assert dp_ov["can_apply"] is False
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in dp_ov["blocking_reason_codes"]
+            assert "it-dt-a" in dp_ov["impacted_item_ids"]
+            rev_pre_dis = sync_store.r1_1.plans[plan.id].plan_revision
+            r_da_ov = await _cmd(
+                "f3-dis-ov-apply",
+                "schedule.disruption.apply",
+                plan.id,
+                {
+                    "preview_input_hash": dp_ov["preview_input_hash"],
+                    "preview_token": dp_ov["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": dis_ov_req,
+                },
+                base_version=rev_pre_dis,
+            )
+            assert r_da_ov.status_code == 422
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_da_ov.json()["blocking_reasons"]
+            assert sync_store.r1_1.plans[plan.id].plan_revision == rev_pre_dis
+
+            # 6) Transport Switch with apply_ripple_shift=True pushing it-dt-a past 18:00 blocked!
+            ts_ov_req = {
+                "from_item_id": "it-dt-prot",
+                "to_item_id": "it-dt-a",
+                "planned_mode": "BUS",
+                "new_mode": "WALK",
+                "planned_duration_minutes": 15,
+                "new_duration_minutes": 45,
+                "apply_ripple_shift": True,
+                "confirm_keep_needs_review": True,
+            }
+            r_tp_ov = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/transport-switch/preview",
+                json={"request": ts_ov_req},
+                headers=headers,
+            )
+            assert r_tp_ov.status_code == 200, r_tp_ov.text
+            tp_ov = r_tp_ov.json()
+            assert tp_ov["can_apply"] is False
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in tp_ov["blocking_reason_codes"]
+            r_ta_ov = await _cmd(
+                "f3-ts-ov-apply",
+                "schedule.transport.switch",
+                plan.id,
+                {
+                    "preview_input_hash": tp_ov["preview_input_hash"],
+                    "preview_token": tp_ov["preview_token"],
+                    "rule_set_version": "execution-rules/v1",
+                    "request": ts_ov_req,
+                },
+                base_version=rev_pre_dis,
+            )
+            assert r_ta_ov.status_code == 422
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_ta_ov.json()["blocking_reasons"]
+            assert sync_store.r1_1.schedule_items[it_a_id].local_time == time(17, 30, 0)
+
+            # 7) Same-day outgoing InterLegTransit cutoff (17:00 < 18:00) enforced in preview!
+            cur_plan = sync_store.r1_1.plans[plan.id]
+            sync_store.r1_1.plans[plan.id] = dc_replace(
+                cur_plan,
+                inter_leg_transits=(
+                    StoredInterLegTransit(
+                        id=uuid4(),
+                        plan_id=plan.id,
+                        transit_key="tr-out-day2",
+                        from_leg_key=leg_tyo.leg_key,
+                        to_leg_key="leg-kyoto",
+                        position=0,
+                        status="SPECIFIED",
+                        options=(),
+                        selected_option_id=None,
+                        overnight_kind="NONE",
+                        overnight_nights=0,
+                        departure_day=2,
+                        departure_minute_of_day=1020,  # 17:00 tighter than 18:00
+                        started=False,
+                        estimated_minor=14000,
+                        estimated_duration_minutes=140,
+                        included_in_main_ticket=False,
+                    ),
+                ),
+            )
+            # Shifting it-dt-a from 17:30 by -45m -> 16:45-17:15 still exceeds 17:00 transit cutoff!
+            rip_tr_req = {
+                "anchor_item_id": "it-dt-a",
+                "delta_minutes": -45,
+                "scope_leg_id": leg_tyo.leg_key,
+                "scope_day_index": 2,
+                "scope_day_trip_id": "dt-nikko",
+            }
+            r_rp_tr = await client.post(
+                f"/api/v1/trips/{trip.id}/schedule/ripple-shift/preview",
+                json={"request": rip_tr_req},
+                headers=headers,
+            )
+            assert r_rp_tr.status_code == 200
+            assert r_rp_tr.json()["can_apply"] is False
+            assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_rp_tr.json()["blocking_reason_codes"]
+
+            # -----------------------------------------------------------------
+            # F5: Metadata edits MUST NOT promote parked/booking/structural NEEDS_REVIEW
+            # -----------------------------------------------------------------
+            # Clear temporary day-2 transit for F5 checks
+            sync_store.r1_1.plans[plan.id] = dc_replace(
+                sync_store.r1_1.plans[plan.id], inter_leg_transits=()
+            )
+
+            # Case A (exact reviewer repro): parked HardBooking with null leg/day,
+            # booking NEEDS_REVIEW, linked item NEEDS_REVIEW, open HARD_BOOKING review entry.
+            parked_bk_id = uuid4()
+            parked_it_id = uuid4()
+            parked_bk = StoredBooking(
+                id=parked_bk_id,
+                plan_id=plan.id,
+                trip_id=trip.id,
+                scope_id=trip.scope_id,
+                owner_account_id=account_id,
+                booking_key="bk-parked-f5",
+                sort_order=0,
+                title="Orphaned Shinkansen",
+                is_hard_booking=True,
+                target_kind="LEG",
+                target_id="leg-removed",
+                scheduled_day=None,
+                status="NEEDS_REVIEW",
+                time_basis="FIXED_LOCAL",
+                start_utc=None,
+                end_utc=None,
+                local_date=date(2026, 12, 23),
+                local_time=time(10, 0, 0),
+                iana_timezone="Asia/Tokyo",
+                offset_seconds=32400,
+                fold=0,
+                ambiguous_policy="REJECT",
+                nonexistent_policy="REJECT",
+                tzdb_version="2026a",
+                duration_minutes=60,
+                check_in_buffer_minutes=0,
+                provider_name="",
+                confirmation_ref_redacted=None,
+                confirmation_ref_encrypted_or_redacted=None,
+                source_amount_minor=None,
+                source_currency=None,
+                converted_trip_minor=None,
+                trip_currency=None,
+                fx_snapshot_id=None,
+                linked_estimate_key=None,
+                free_cancellation_deadline_utc=None,
+                place_id=None,
+                notes="",
+                version=1,
+                deleted_at=None,
+                created_at=now,
+                updated_at=now,
+            )
+            parked_it = StoredScheduleItem(
+                id=parked_it_id,
+                plan_id=plan.id,
+                trip_id=trip.id,
+                scope_id=trip.scope_id,
+                owner_account_id=account_id,
+                item_key="it-parked-bk-f5",
+                sort_order=20,
+                leg_key=None,
+                day_trip_key=None,
+                title="Orphaned Shinkansen",
+                kind="SINGLE_PLACE",
+                fixity="HARD_BOOKING",
+                plan_status="NEEDS_REVIEW",
+                execution_status="PLANNED",
+                day_index=None,
+                start_minute=600,
+                end_minute=660,
+                time_basis="FIXED_LOCAL",
+                start_utc=None,
+                end_utc=None,
+                local_date=date(2026, 12, 23),
+                local_time=time(10, 0, 0),
+                iana_timezone="Asia/Tokyo",
+                offset_seconds=32400,
+                fold=0,
+                ambiguous_policy="REJECT",
+                nonexistent_policy="REJECT",
+                tzdb_version="2026a",
+                duration_minutes=60,
+                booking_id=parked_bk_id,
+                booking_key="bk-parked-f5",
+                place_id=None,
+                legacy_place_key=None,
+                child_place_ids=(),
+                participants=("owner",),
+                meals_included=(),
+                is_meal=False,
+                is_must_go=False,
+                indoor_suitable=None,
+                dismissed_warnings=(),
+                segment_transport=None,
+                notes="",
+                version=1,
+                deleted_at=None,
+                created_at=now,
+                updated_at=now,
+            )
+            nr_parked_bk = StoredNeedsReviewEntry(
+                id=uuid4(),
+                plan_id=plan.id,
+                entry_key="nr-bk-parked-f5",
+                source_kind="HARD_BOOKING",
+                source_id="bk-parked-f5",
+                reason="STRUCTURAL_ROUTE_CHANGE",
+                original_target_id="leg-removed",
+                resolution_status="OPEN",
+                resolved_at=None,
+            )
+
+            # Case B: Detached HardBooking STILL placed on leg-tokyo Day 1 (non-null leg/day!)
+            det_bk_id = uuid4()
+            det_it_id = uuid4()
+            det_bk = dc_replace(
+                parked_bk,
+                id=det_bk_id,
+                booking_key="bk-detached-f5",
+                title="Detached Express",
+                target_id=leg_tyo.leg_key,
+                scheduled_day=1,
+                local_date=date(2026, 12, 21),
+                local_time=time(14, 0, 0),
+            )
+            det_it = dc_replace(
+                parked_it,
+                id=det_it_id,
+                item_key="it-detached-bk-f5",
+                sort_order=21,
+                leg_key=leg_tyo.leg_key,
+                title="Detached Express",
+                day_index=1,
+                start_minute=840,
+                end_minute=900,
+                local_date=date(2026, 12, 21),
+                local_time=time(14, 0, 0),
+                booking_id=det_bk_id,
+                booking_key="bk-detached-f5",
+            )
+            nr_det_bk = StoredNeedsReviewEntry(
+                id=uuid4(),
+                plan_id=plan.id,
+                entry_key="detach:bk-detached-f5:2",
+                source_kind="HARD_BOOKING",
+                source_id="bk-detached-f5",
+                reason="INTER_LEG_TRANSPORT_SWITCH",
+                original_target_id=leg_tyo.leg_key,
+                resolution_status="OPEN",
+                resolved_at=None,
+            )
+
+            # Case C: Parked flexible structural item (REPLACED_BY_NEW_CANDIDATE_ROUTE)
+            parked_flex_id = uuid4()
+            parked_flex = dc_replace(
+                parked_it,
+                id=parked_flex_id,
+                item_key="it-parked-flex-f5",
+                sort_order=22,
+                title="Refinalized Walk",
+                fixity="FLEXIBLE",
+                start_minute=660,
+                end_minute=720,
+                local_time=time(11, 0, 0),
+                booking_id=None,
+                booking_key=None,
+            )
+            nr_parked_flex = StoredNeedsReviewEntry(
+                id=uuid4(),
+                plan_id=plan.id,
+                entry_key="nr-refinalize-item-it-parked-flex-f5",
+                source_kind="SCHEDULE_ITEM",
+                source_id="it-parked-flex-f5",
+                reason="REPLACED_BY_NEW_CANDIDATE_ROUTE",
+                original_target_id="leg-old",
+                resolution_status="OPEN",
+                resolved_at=None,
+            )
+
+            sync_store.r1_1.bookings[parked_bk_id] = parked_bk
+            sync_store.r1_1.bookings[det_bk_id] = det_bk
+            sync_store.r1_1.schedule_items[parked_it_id] = parked_it
+            sync_store.r1_1.schedule_items[det_it_id] = det_it
+            sync_store.r1_1.schedule_items[parked_flex_id] = parked_flex
+            sync_store.r1_1.plans[plan.id] = dc_replace(
+                sync_store.r1_1.plans[plan.id],
+                needs_review=(
+                    *sync_store.r1_1.plans[plan.id].needs_review,
+                    nr_parked_bk,
+                    nr_det_bk,
+                    nr_parked_flex,
+                ),
+            )
+
+            # Title-only edit on parked HardBooking preserves NEEDS_REVIEW + null leg/day!
+            r_f5_a = await _cmd(
+                "f5-rename-parked-bk",
+                "schedule.item.update",
+                parked_it_id,
+                {"title": "Renamed Parked Shinkansen"},
+                base_version=1,
+            )
+            assert r_f5_a.status_code == 200, r_f5_a.text
+            saved_parked = sync_store.r1_1.schedule_items[parked_it_id]
+            assert saved_parked.title == "Renamed Parked Shinkansen"
+            assert saved_parked.plan_status == "NEEDS_REVIEW"
+            assert saved_parked.leg_key is None
+            assert saved_parked.day_index is None
+            assert sync_store.r1_1.bookings[parked_bk_id].status == "NEEDS_REVIEW"
+            assert (
+                next(
+                    nr
+                    for nr in sync_store.r1_1.plans[plan.id].needs_review
+                    if nr.entry_key == "nr-bk-parked-f5"
+                ).resolution_status
+                == "OPEN"
+            )
+
+            # Title-only edit on detached HardBooking (non-null leg/day) preserves NEEDS_REVIEW!
+            r_f5_b = await _cmd(
+                "f5-rename-detached-bk",
+                "schedule.item.update",
+                det_it_id,
+                {"title": "Renamed Detached Express"},
+                base_version=1,
+            )
+            assert r_f5_b.status_code == 200, r_f5_b.text
+            assert sync_store.r1_1.schedule_items[det_it_id].plan_status == "NEEDS_REVIEW"
+            assert sync_store.r1_1.bookings[det_bk_id].status == "NEEDS_REVIEW"
+            assert (
+                next(
+                    nr
+                    for nr in sync_store.r1_1.plans[plan.id].needs_review
+                    if nr.entry_key == "detach:bk-detached-f5:2"
+                ).resolution_status
+                == "OPEN"
+            )
+
+            # Title-only edit on parked flexible structural item preserves NEEDS_REVIEW + entry!
+            r_f5_c = await _cmd(
+                "f5-rename-parked-flex",
+                "schedule.item.update",
+                parked_flex_id,
+                {"title": "Renamed Refinalized Walk"},
+                base_version=1,
+            )
+            assert r_f5_c.status_code == 200, r_f5_c.text
+            assert sync_store.r1_1.schedule_items[parked_flex_id].plan_status == "NEEDS_REVIEW"
+            assert sync_store.r1_1.schedule_items[parked_flex_id].leg_key is None
+            assert (
+                next(
+                    nr
+                    for nr in sync_store.r1_1.plans[plan.id].needs_review
+                    if nr.entry_key == "nr-refinalize-item-it-parked-flex-f5"
+                ).resolution_status
+                == "OPEN"
+            )
+
+            # Half-placed leg_key without day_index rejected 422!
+            r_f5_half = await _cmd(
+                "f5-half-place",
+                "schedule.item.update",
+                parked_flex_id,
+                {"leg_key": leg_tyo.leg_key},
+                base_version=2,
+            )
+            assert r_f5_half.status_code == 422
+
+            # Normal F1 conflict resolution STILL clears NEEDS_REVIEW -> SCHEDULED cleanly
+            # while leaving structural & booking review entries untouched!
+            base_it_id = uuid4()
+            ov_it_id = uuid4()
+            assert (
+                await _cmd(
+                    "f5-base-ok",
+                    "schedule.item.create",
+                    base_it_id,
+                    {
+                        "trip_id": str(trip.id),
+                        "item_key": "it-f5-base",
+                        "title": "Morning Coffee",
+                        "leg_key": leg_tyo.leg_key,
+                        "day_index": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-21",
+                        "local_time": "09:00:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                    },
+                    base_version=0,
+                )
+            ).status_code == 201
+            assert (
+                await _cmd(
+                    "f5-ov-nr",
+                    "schedule.item.create",
+                    ov_it_id,
+                    {
+                        "trip_id": str(trip.id),
+                        "item_key": "it-f5-ov",
+                        "title": "Overlapping Walk",
+                        "leg_key": leg_tyo.leg_key,
+                        "day_index": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-21",
+                        "local_time": "09:30:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 45,
+                        "allow_needs_review": True,
+                    },
+                    base_version=0,
+                )
+            ).status_code == 201
+            assert sync_store.r1_1.schedule_items[ov_it_id].plan_status == "NEEDS_REVIEW"
+            r_f5_clear = await _cmd(
+                "f5-ov-clear",
+                "schedule.item.update",
+                ov_it_id,
+                {"local_time": "11:00:00"},
+                base_version=1,
+            )
+            assert r_f5_clear.status_code == 200, r_f5_clear.text
+            assert sync_store.r1_1.schedule_items[ov_it_id].plan_status == "SCHEDULED"
+            assert all(
+                nr.resolution_status == "RESOLVED"
+                for nr in sync_store.r1_1.plans[plan.id].needs_review
+                if nr.source_id == "it-f5-ov"
+            )
+            assert (
+                next(
+                    nr
+                    for nr in sync_store.r1_1.plans[plan.id].needs_review
+                    if nr.entry_key == "nr-bk-parked-f5"
+                ).resolution_status
+                == "OPEN"
             )

@@ -75,7 +75,11 @@ from travel_partner.modules.finance.domain.records import (
 )
 from travel_partner.modules.itinerary.application.execution_adapter import (
     apply_b1_context_to_stored_items,
+    apply_day_trip_return_window_to_preview,
     build_authoritative_execution_context,
+    compute_local_window_seconds,
+    day_trip_return_cutoff_minute,
+    find_day_trip_return_window_violations,
     map_execution_domain_error,
     parse_disruption_recovery_request,
     parse_manual_opening_overrides,
@@ -102,9 +106,9 @@ from travel_partner.modules.itinerary.domain.execution_transforms import (
     apply_disruption_recovery,
     apply_ripple_shift,
     apply_transport_switch,
-    preview_disruption_recovery,
-    preview_ripple_shift,
-    preview_transport_switch,
+    preview_disruption_recovery_with_context,
+    preview_ripple_shift_with_context,
+    preview_transport_switch_with_context,
 )
 from travel_partner.modules.itinerary.domain.execution_types import (
     EXECUTION_RULE_SET_VERSION,
@@ -432,6 +436,7 @@ def _validate_day_trip_return_window(
     plan: StoredTripPlan,
     day_trip: StoredDayTripDestination | None,
     leg_timezone: str,
+    trip: Trip | None = None,
     temporal: ResolvedTemporalFields | None = None,
     item: StoredScheduleItem | None = None,
     booking: StoredBooking | None = None,
@@ -440,21 +445,9 @@ def _validate_day_trip_return_window(
     tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
 ) -> None:
     """Enforce a DayTrip's return_minute_of_day and any same-day outgoing transit cutoff."""
-    if day_trip is None or day_trip.scheduled_day is None:
+    cutoff_minute = day_trip_return_cutoff_minute(plan=plan, day_trip=day_trip)
+    if day_trip is None or cutoff_minute is None:
         return
-    cutoffs: list[int] = []
-    if day_trip.return_minute_of_day is not None:
-        cutoffs.append(day_trip.return_minute_of_day)
-    for tr in plan.inter_leg_transits:
-        if (
-            tr.from_leg_key == day_trip.base_leg_key
-            and tr.departure_day == day_trip.scheduled_day
-            and tr.departure_minute_of_day is not None
-        ):
-            cutoffs.append(tr.departure_minute_of_day)
-    if not cutoffs:
-        return
-    cutoff_minute = min(cutoffs)
     cutoff_sec = cutoff_minute * 60
 
     start_utc: datetime | None = None
@@ -489,19 +482,29 @@ def _validate_day_trip_return_window(
     else:
         return
 
-    if start_utc is not None and end_utc is not None:
-        tz_info = tz_provider.get_tzinfo(leg_timezone)
-        s_local = start_utc.astimezone(tz_info)
-        e_local = end_utc.astimezone(tz_info)
-        start_sec = s_local.hour * 3600 + s_local.minute * 60 + s_local.second
-        day_diff = (e_local.date() - s_local.date()).days
-        end_sec = day_diff * 86400 + e_local.hour * 3600 + e_local.minute * 60 + e_local.second
-    elif local_time_obj is not None:
-        start_sec = local_time_obj.hour * 3600 + local_time_obj.minute * 60 + local_time_obj.second
-        end_sec = start_sec + duration_minutes * 60
-    else:
-        start_sec = start_min_fallback * 60
-        end_sec = end_min_fallback * 60
+    ref_date = (
+        trip.start_at_utc.astimezone(
+            tz_provider.get_tzinfo(trip.start_timezone or leg_timezone)
+        ).date()
+        + timedelta(days=day_trip.scheduled_day - 1)
+        if (
+            trip is not None
+            and trip.start_at_utc is not None
+            and day_trip.scheduled_day is not None
+        )
+        else None
+    )
+    start_sec, end_sec = compute_local_window_seconds(
+        leg_timezone=leg_timezone,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        local_time_obj=local_time_obj,
+        duration_minutes=duration_minutes,
+        start_min_fallback=start_min_fallback,
+        end_min_fallback=end_min_fallback,
+        reference_date=ref_date,
+        tz_provider=tz_provider,
+    )
 
     if start_sec > cutoff_sec or end_sec > cutoff_sec:
         reasons = (
@@ -521,6 +524,122 @@ def _validate_day_trip_return_window(
         )
 
 
+_CONFLICT_REVIEW_REASONS: frozenset[str] = frozenset(
+    {
+        "SCHEDULE_OVERLAP_OR_TRAVEL_GAP",
+        "HARD_BOOKING_ENCROACHMENT",
+        "PLACE_CLOSED",
+        "DAY_BOUNDARY_OVERFLOW",
+        "RIPPLE_KEEP_NEEDS_REVIEW",
+        "TRANSPORT_SWITCH_KEEP_NEEDS_REVIEW",
+    }
+)
+
+_CONFLICT_INPUT_PATCH_FIELDS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "leg_key",
+        "day_trip_key",
+        "day_index",
+        "time_basis",
+        "start_utc",
+        "end_utc",
+        "local_date",
+        "local_time",
+        "iana_timezone",
+        "ambiguous_policy",
+        "nonexistent_policy",
+        "duration_minutes",
+        "place_id",
+        "child_place_ids",
+    }
+)
+
+
+def _is_conflict_review_entry(nr: StoredNeedsReviewEntry, item_key: str) -> bool:
+    """Return True iff `nr` is an OPEN Red-conflict review entry owned by `item_key`."""
+    if (
+        nr.source_kind != "SCHEDULE_ITEM"
+        or nr.source_id != item_key
+        or nr.resolution_status != "OPEN"
+        or not nr.entry_key.startswith(f"item_review:{item_key}:")
+    ):
+        return False
+    tokens = [tok.strip() for tok in nr.reason.split(",") if tok.strip()]
+    return bool(tokens) and all(tok in _CONFLICT_REVIEW_REASONS for tok in tokens)
+
+
+def _is_auto_clearable_conflict_needs_review(
+    *,
+    plan: StoredTripPlan,
+    bookings: Sequence[StoredBooking],
+    candidate_item: StoredScheduleItem,
+) -> bool:
+    """Fail-closed check that `candidate_item` is NEEDS_REVIEW solely from an item Red conflict.
+
+    Parked/orphaned items (null or invalid scope), structural review entries (e.g. route change /
+    refinalization), and items linked to a non-ACTIVE booking or open booking review entry MUST
+    NEVER be auto-promoted to SCHEDULED by ordinary schedule.item.update.
+    """
+    if candidate_item.plan_status != "NEEDS_REVIEW":
+        return False
+    if candidate_item.leg_key is None or candidate_item.day_index is None:
+        return False
+    leg_by_key = {lg.leg_key: lg for lg in plan.legs}
+    leg = leg_by_key.get(candidate_item.leg_key)
+    if leg is None or not (leg.start_day <= candidate_item.day_index <= leg.end_day):
+        return False
+    if candidate_item.day_trip_key is not None:
+        dt_by_key = {dt.day_trip_key: dt for dt in plan.day_trips}
+        dt = dt_by_key.get(candidate_item.day_trip_key)
+        if (
+            dt is None
+            or dt.base_leg_key != candidate_item.leg_key
+            or dt.scheduled_day != candidate_item.day_index
+        ):
+            return False
+
+    if candidate_item.booking_id is not None or candidate_item.booking_key is not None:
+        active_bks = [bk for bk in bookings if bk.deleted_at is None]
+        linked_bk = next(
+            (
+                bk
+                for bk in active_bks
+                if (
+                    (candidate_item.booking_id is not None and bk.id == candidate_item.booking_id)
+                    or (
+                        candidate_item.booking_key is not None
+                        and bk.booking_key == candidate_item.booking_key
+                    )
+                )
+            ),
+            None,
+        )
+        if linked_bk is None or linked_bk.status != "ACTIVE":
+            return False
+        bk_ids = {k for k in (candidate_item.booking_key, linked_bk.booking_key) if k is not None}
+        if any(
+            nr.resolution_status == "OPEN"
+            and nr.source_kind in ("HARD_BOOKING", "BOOKING")
+            and nr.source_id in bk_ids
+            for nr in plan.needs_review
+        ):
+            return False
+
+    open_item_entries = [
+        nr
+        for nr in plan.needs_review
+        if (
+            nr.source_kind == "SCHEDULE_ITEM"
+            and nr.source_id == candidate_item.item_key
+            and nr.resolution_status == "OPEN"
+        )
+    ]
+    if not open_item_entries:
+        return False
+    return all(_is_conflict_review_entry(nr, candidate_item.item_key) for nr in open_item_entries)
+
+
 async def _evaluate_ordinary_schedule_write_conflicts(
     *,
     domain_uow: SyncUnitOfWork,
@@ -532,9 +651,25 @@ async def _evaluate_ordinary_schedule_write_conflicts(
     new_plan_revision: int,
     now: datetime,
     tz_provider: TzProvider,
+    patch_keys: frozenset[str] | None = None,
 ) -> tuple[StoredScheduleItem, list[StoredNeedsReviewEntry] | None]:
     """Run live B1 conflict checks for ordinary schedule writes and enforce Red-conflict policy."""
     bookings = await domain_uow.itinerary.list_bookings_for_plan(plan_id=plan.id)
+    can_auto_clear_conflict = _is_auto_clearable_conflict_needs_review(
+        plan=plan,
+        bookings=bookings,
+        candidate_item=candidate_item,
+    )
+    if (
+        candidate_item.plan_status == "NEEDS_REVIEW"
+        and not can_auto_clear_conflict
+        and patch_keys is not None
+        and patch_keys.isdisjoint(_CONFLICT_INPUT_PATCH_FIELDS)
+    ):
+        # Metadata-only edits (e.g. title/notes) on structural or booking NEEDS_REVIEW items
+        # preserve NEEDS_REVIEW and open structural/booking review entries untouched.
+        return candidate_item, None
+
     places = await domain_uow.places.list_visible_places()
     wishlist = await domain_uow.places.list_wishlist_items_for_trip(trip_id=trip.id)
 
@@ -551,7 +686,11 @@ async def _evaluate_ordinary_schedule_write_conflicts(
         pre_eval = evaluate_schedule_conflicts(pre_ctx, tz_provider=tz_provider)
         pre_red_fps = {rf.finding_fingerprint for rf in pre_eval.red_errors}
 
-        eval_candidate = replace(candidate_item, plan_status="SCHEDULED")
+        eval_candidate = (
+            replace(candidate_item, plan_status="SCHEDULED")
+            if (candidate_item.plan_status == "SCHEDULED" or can_auto_clear_conflict)
+            else candidate_item
+        )
         found_existing = False
         proposed_items: list[StoredScheduleItem] = []
         for it in existing_items:
@@ -616,11 +755,7 @@ async def _evaluate_ordinary_schedule_write_conflicts(
         updated_nr = list(plan.needs_review)
         has_open_entry = False
         for idx, nr in enumerate(updated_nr):
-            if (
-                nr.source_kind == "SCHEDULE_ITEM"
-                and nr.source_id == candidate_item.item_key
-                and nr.resolution_status == "OPEN"
-            ):
+            if _is_conflict_review_entry(nr, candidate_item.item_key):
                 updated_nr[idx] = replace(
                     nr,
                     reason=reason_str,
@@ -644,16 +779,13 @@ async def _evaluate_ordinary_schedule_write_conflicts(
             )
         return final_item, updated_nr
 
-    if candidate_item.plan_status == "NEEDS_REVIEW":
+    post_ctx_item_ids = {it.item_id for it in post_ctx.items}
+    if can_auto_clear_conflict and candidate_item.item_key in post_ctx_item_ids:
         cleared_item = replace(candidate_item, plan_status="SCHEDULED")
         resolved_nr = [
             (
                 replace(nr, resolution_status="RESOLVED", resolved_at=now)
-                if (
-                    nr.source_kind == "SCHEDULE_ITEM"
-                    and nr.source_id == candidate_item.item_key
-                    and nr.resolution_status == "OPEN"
-                )
+                if _is_conflict_review_entry(nr, candidate_item.item_key)
                 else nr
             )
             for nr in plan.needs_review
@@ -2028,6 +2160,7 @@ async def _handle_schedule_item_create(
         plan=plan,
         day_trip=day_trip,
         leg_timezone=leg_tz,
+        trip=trip,
         temporal=temporal,
         tz_provider=tz_provider,
     )
@@ -2260,6 +2393,13 @@ async def _handle_schedule_item_update(
     new_day_trip_key = patch.get("day_trip_key", existing.day_trip_key)
     leg_tz = existing.iana_timezone or (plan.legs[0].timezone if plan.legs else "UTC")
     day_trip: StoredDayTripDestination | None = None
+    if not is_execution_only and (new_leg_key is None) != (new_day_index is None):
+        raise b2_val_err(
+            "body.payload.leg_key" if new_leg_key is None else "body.payload.day_index",
+            "value_error",
+            "Both leg_key and day_index must be set together when placing a schedule item.",
+            blocking_reasons=["CROSS_SCOPE_REFERENCE"],
+        )
     if not is_execution_only and new_leg_key is not None and new_day_index is not None:
         leg_tz, day_trip = _validate_leg_day_and_day_trip(
             plan=plan,
@@ -2400,6 +2540,7 @@ async def _handle_schedule_item_update(
             plan=plan,
             day_trip=day_trip,
             leg_timezone=leg_tz,
+            trip=trip,
             item=updated,
             tz_provider=tz_provider,
         )
@@ -2414,6 +2555,7 @@ async def _handle_schedule_item_update(
             new_plan_revision=plan.plan_revision + 1,
             now=now,
             tz_provider=tz_provider,
+            patch_keys=frozenset(patch.keys()),
         )
     persisted = await domain_uow.itinerary.update_schedule_item(item_to_save)
 
@@ -2946,17 +3088,28 @@ async def _handle_execution_preview_apply(
         )
         fresh_preview: RippleShiftPreview | DisruptionRecoveryPreview | TransportSwitchPreview
         if ripple_req is not None:
-            fresh_preview = preview_ripple_shift(exec_ctx, ripple_req, tz_provider=tz_provider)
+            fresh_preview, proposed_ctx = preview_ripple_shift_with_context(
+                exec_ctx, ripple_req, tz_provider=tz_provider
+            )
         elif disruption_req is not None:
-            fresh_preview = preview_disruption_recovery(
+            fresh_preview, proposed_ctx = preview_disruption_recovery_with_context(
                 exec_ctx, disruption_req, tz_provider=tz_provider
             )
         elif transport_req is not None:
-            fresh_preview = preview_transport_switch(
+            fresh_preview, proposed_ctx = preview_transport_switch_with_context(
                 exec_ctx, transport_req, tz_provider=tz_provider
             )
         else:
             raise RuntimeError(f"Unexpected execution apply command type: {command_type}")
+        dt_violations = find_day_trip_return_window_violations(
+            trip=trip,
+            plan=plan,
+            existing_items=items,
+            before_context=exec_ctx,
+            proposed_context=proposed_ctx,
+            tz_provider=tz_provider,
+        )
+        fresh_preview = apply_day_trip_return_window_to_preview(fresh_preview, dt_violations)
     except ExecutionDomainError as exc:
         raise map_execution_domain_error(exc, field="body.payload.request") from exc
 
@@ -3034,6 +3187,35 @@ async def _handle_execution_preview_apply(
             },
         )
 
+    if dt_violations:
+        first_v = dt_violations[0]
+        offending_ids = [v.item_key for v in dt_violations]
+        raise AppError(
+            code=ErrorCode.VALIDATION_ERROR,
+            detail=(
+                f"Execution change exceeds Day-Trip '{first_v.day_trip_key}' return cutoff "
+                f"{first_v.cutoff_hhmm} in {first_v.leg_timezone} for item(s): "
+                f"{', '.join(offending_ids)}."
+            ),
+            validation_issues=(
+                {
+                    "field": "body.payload.request",
+                    "code": "value_error",
+                    "message": (
+                        f"Proposed item(s) {', '.join(offending_ids)} exceed Day-Trip "
+                        f"'{first_v.day_trip_key}' return cutoff {first_v.cutoff_hhmm} "
+                        f"in {first_v.leg_timezone}."
+                    ),
+                },
+            ),
+            extensions={
+                "rule_set_version": execution_rule_set_version,
+                "blocking_reasons": ["DAY_TRIP_RETURN_WINDOW_EXCEEDED"],
+                "required_decisions": offending_ids,
+                "impact_preview": fresh_serialized,
+            },
+        )
+
     # Execute pure B1 Phase-2 apply (fail-closed on unresolved DST / missing decisions / detach).
     try:
         if ripple_req is not None and isinstance(fresh_preview, RippleShiftPreview):
@@ -3077,6 +3259,32 @@ async def _handle_execution_preview_apply(
         segment_transport_overrides=seg_overrides or None,
         tz_provider=tz_provider,
     )
+
+    # Defense-in-depth: validate every active projected Day-Trip item before any DB write.
+    dt_by_key_apply = {dt.day_trip_key: dt for dt in plan.day_trips}
+    leg_tz_apply = {lg.leg_key: lg.timezone for lg in plan.legs}
+    for ch_it in changed_items:
+        if (
+            ch_it.deleted_at is None
+            and ch_it.plan_status in ("SCHEDULED", "NEEDS_REVIEW")
+            and ch_it.execution_status != "SKIPPED"
+            and ch_it.day_trip_key is not None
+        ):
+            ch_dt = dt_by_key_apply.get(ch_it.day_trip_key)
+            ch_tz = (
+                leg_tz_apply.get(ch_dt.base_leg_key, ch_it.iana_timezone or "UTC")
+                if ch_dt is not None
+                else (ch_it.iana_timezone or "UTC")
+            )
+            _validate_day_trip_return_window(
+                plan=plan,
+                day_trip=ch_dt,
+                leg_timezone=ch_tz,
+                trip=trip,
+                item=ch_it,
+                field_prefix="body.payload.request",
+                tz_provider=tz_provider,
+            )
 
     changed_items_by_key: dict[str, StoredScheduleItem] = {it.item_key: it for it in changed_items}
     existing_items_by_key: dict[str, StoredScheduleItem] = {it.item_key: it for it in items}
@@ -3450,6 +3658,7 @@ async def _handle_booking_upsert(
         plan=plan,
         day_trip=target_day_trip,
         leg_timezone=default_tz,
+        trip=trip,
         temporal=temporal,
         tz_provider=tz_provider,
     )
@@ -4327,6 +4536,7 @@ async def _handle_needs_review_resolve(
                 plan=plan,
                 day_trip=resolved_dt,
                 leg_timezone=default_tz,
+                trip=trip,
                 temporal=res_t,
                 booking=target_booking if res_t is None else None,
                 error_code="HARD_BOOKING_REATTACH_INVALID",
@@ -4418,6 +4628,7 @@ async def _handle_needs_review_resolve(
                         plan=plan,
                         day_trip=nr_dt,
                         leg_timezone=nr_leg_tz,
+                        trip=trip,
                         item=target_item,
                         tz_provider=tz_provider,
                     )

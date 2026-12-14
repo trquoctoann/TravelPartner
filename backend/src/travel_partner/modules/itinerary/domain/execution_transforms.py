@@ -876,6 +876,16 @@ def preview_ripple_shift(
     return preview
 
 
+def preview_ripple_shift_with_context(
+    context: ExecutionScheduleContext,
+    request: RippleShiftRequest,
+    *,
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+) -> tuple[RippleShiftPreview, ExecutionScheduleContext]:
+    """Pure Phase-1 Ripple Shift preview plus proposed context for server-policy validation."""
+    return _compute_ripple_state(context, request, tz_provider=tz_provider)
+
+
 def apply_ripple_shift(
     context: ExecutionScheduleContext,
     request: RippleShiftRequest,
@@ -1745,6 +1755,16 @@ def preview_disruption_recovery(
     return preview
 
 
+def preview_disruption_recovery_with_context(
+    context: ExecutionScheduleContext,
+    request: DisruptionRecoveryRequest,
+    *,
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+) -> tuple[DisruptionRecoveryPreview, ExecutionScheduleContext]:
+    """Pure Phase-1 disruption recovery preview plus proposed context for server validation."""
+    return _compute_disruption_state(context, request, tz_provider=tz_provider)
+
+
 def apply_disruption_recovery(
     context: ExecutionScheduleContext,
     request: DisruptionRecoveryRequest,
@@ -2368,6 +2388,16 @@ def preview_transport_switch(
     return preview
 
 
+def preview_transport_switch_with_context(
+    context: ExecutionScheduleContext,
+    request: TransportSwitchRequest,
+    *,
+    tz_provider: TzProvider = DEFAULT_TZ_PROVIDER,
+) -> tuple[TransportSwitchPreview, ExecutionScheduleContext]:
+    """Pure Phase-1 live transport switch preview plus proposed context for server validation."""
+    return _compute_transport_switch_state(context, request, tz_provider=tz_provider)
+
+
 def apply_transport_switch(
     context: ExecutionScheduleContext,
     request: TransportSwitchRequest,
@@ -2434,6 +2464,9 @@ __all__ = [
     "apply_ripple_shift",
     "apply_transport_switch",
     "preview_disruption_recovery",
+    "preview_disruption_recovery_with_context",
     "preview_ripple_shift",
+    "preview_ripple_shift_with_context",
     "preview_transport_switch",
+    "preview_transport_switch_with_context",
 ]

@@ -23,7 +23,9 @@ from travel_partner.modules.exploration.domain.entities import (
     UnsupportedCommandError,
 )
 from travel_partner.modules.itinerary.application.execution_adapter import (
+    apply_day_trip_return_window_to_preview,
     build_authoritative_execution_context,
+    find_day_trip_return_window_violations,
     map_execution_domain_error,
     parse_disruption_recovery_request,
     parse_manual_opening_overrides,
@@ -56,9 +58,9 @@ from travel_partner.modules.itinerary.domain.execution_transforms import (
     DisruptionRecoveryPreview,
     RippleShiftPreview,
     TransportSwitchPreview,
-    preview_disruption_recovery,
-    preview_ripple_shift,
-    preview_transport_switch,
+    preview_disruption_recovery_with_context,
+    preview_ripple_shift_with_context,
+    preview_transport_switch_with_context,
 )
 from travel_partner.modules.itinerary.domain.execution_types import (
     EXECUTION_RULE_SET_VERSION,
@@ -708,7 +710,18 @@ class ItineraryService:
                 device_timezone=device_timezone,
                 tz_provider=self._tz_provider,
             )
-            preview = preview_ripple_shift(ctx, domain_req, tz_provider=self._tz_provider)
+            preview, proposed_ctx = preview_ripple_shift_with_context(
+                ctx, domain_req, tz_provider=self._tz_provider
+            )
+            dt_violations = find_day_trip_return_window_violations(
+                trip=trip,
+                plan=plan,
+                existing_items=items,
+                before_context=ctx,
+                proposed_context=proposed_ctx,
+                tz_provider=self._tz_provider,
+            )
+            preview = apply_day_trip_return_window_to_preview(preview, dt_violations)
         except ExecutionDomainError as exc:
             raise map_execution_domain_error(exc, field="body.request") from exc
 
@@ -797,7 +810,18 @@ class ItineraryService:
                 device_timezone=device_timezone,
                 tz_provider=self._tz_provider,
             )
-            preview = preview_disruption_recovery(ctx, domain_req, tz_provider=self._tz_provider)
+            preview, proposed_ctx = preview_disruption_recovery_with_context(
+                ctx, domain_req, tz_provider=self._tz_provider
+            )
+            dt_violations = find_day_trip_return_window_violations(
+                trip=trip,
+                plan=plan,
+                existing_items=items,
+                before_context=ctx,
+                proposed_context=proposed_ctx,
+                tz_provider=self._tz_provider,
+            )
+            preview = apply_day_trip_return_window_to_preview(preview, dt_violations)
         except ExecutionDomainError as exc:
             raise map_execution_domain_error(exc, field="body.request") from exc
 
@@ -875,7 +899,18 @@ class ItineraryService:
                 device_timezone=device_timezone,
                 tz_provider=self._tz_provider,
             )
-            preview = preview_transport_switch(ctx, domain_req, tz_provider=self._tz_provider)
+            preview, proposed_ctx = preview_transport_switch_with_context(
+                ctx, domain_req, tz_provider=self._tz_provider
+            )
+            dt_violations = find_day_trip_return_window_violations(
+                trip=trip,
+                plan=plan,
+                existing_items=items,
+                before_context=ctx,
+                proposed_context=proposed_ctx,
+                tz_provider=self._tz_provider,
+            )
+            preview = apply_day_trip_return_window_to_preview(preview, dt_violations)
         except ExecutionDomainError as exc:
             raise map_execution_domain_error(exc, field="body.request") from exc
 

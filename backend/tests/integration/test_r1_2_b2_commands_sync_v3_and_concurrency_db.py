@@ -2079,3 +2079,533 @@ async def test_b2_review_findings_f1_to_f4_end_to_end_postgres_db(
                 assert wl1_v_after_move == wl1_v_before_move + 1
     finally:
         await _cleanup_b2_and_all(migrator_db_url)
+
+
+async def test_b2_rereview_f3_execution_window_and_f5_needs_review_postgres_db(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    """Real PG17 + HTTP regression proof for re-review findings F3 (execution) and F5."""
+    assert _run_alembic(migrator_db_url, "upgrade", "head").returncode == 0
+    await _cleanup_b2_and_all(migrator_db_url)
+
+    now = datetime(2026, 12, 14, 15, 0, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+
+    try:
+        with _running_ec_jwks() as (jwks_server, ec_priv):
+            settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                auth_enabled=True,
+                auth_issuer=jwks_server.issuer,
+                auth_audience=("authenticated",),
+                auth_jwks_url=jwks_server.jwks_url,
+                auth_algorithms=(AuthAlgorithm.ES256,),
+                booking_ref_encryption_key=_TEST_KEY_HEX,
+            )
+            app = create_app(settings, clock=clock)
+            tok = _sign_es256(
+                ec_priv,
+                issuer=jwks_server.issuer,
+                subject="pg-b2-rerev-f3-f5",
+                session_id="pg-b2-sess-rerev",
+                iat=now,
+                exp=now + timedelta(hours=1),
+            )
+            hdr = {"Authorization": f"Bearer {tok}"}
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                acct_id_str, _ = await _bootstrap_user(
+                    client,
+                    token=tok,
+                    device_id="pg-b2-dev-rerev",
+                    display_name="ReReview PG Owner",
+                    preferred_currency="JPY",
+                )
+                acct_id = UUID(acct_id_str)
+                trip_id, plan_id, _budget_id, leg1_key, _leg2_key = await _create_planning_trip_v3(
+                    client, tok, now=now, prefix="rerev"
+                )
+                scope_id = f"trip:{trip_id}"
+
+                # Seed Day-2 DayTrip dt-nikko (return 18:00 Asia/Tokyo)
+                mig_engine = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine.begin() as conn:
+                        await conn.execute(
+                            text(
+                                "INSERT INTO public.day_trip_destinations "
+                                "(id, plan_id, trip_id, scope_id, owner_account_id, day_trip_key, "
+                                "base_leg_key, city_code, country_code, scheduled_day, "
+                                "return_minute_of_day, place_ids_json, estimated_minor, notes, "
+                                "created_at, updated_at) "
+                                "VALUES (:id, :pid, :tid, :sid, :aid, 'dt-nikko', :leg, "
+                                "'NIK', 'JP', 2, 1080, '[]'::jsonb, 5000, '', :now, :now)"
+                            ),
+                            {
+                                "id": uuid4(),
+                                "pid": plan_id,
+                                "tid": trip_id,
+                                "sid": scope_id,
+                                "aid": acct_id,
+                                "leg": leg1_key,
+                                "now": now,
+                            },
+                        )
+                finally:
+                    await mig_engine.dispose()
+
+                # --------------------------------------------------------------
+                # F3 on real PG17: Ripple/Disruption/Transport vs DayTrip cutoff
+                # --------------------------------------------------------------
+                prot_id = uuid4()
+                a_id = uuid4()
+                b_id = uuid4()
+                for op_k, iid, ikey, fix, ltime in (
+                    ("pg-f3-prot", prot_id, "pg-dt-prot", "PINNED", "15:00:00"),
+                    ("pg-f3-a", a_id, "pg-dt-a", "FLEXIBLE", "16:30:00"),
+                    ("pg-f3-b", b_id, "pg-dt-b", "FLEXIBLE", "17:00:00"),
+                ):
+                    r_cr = await _post_cmd(
+                        client,
+                        tok,
+                        op_id=op_k,
+                        command_type="schedule.item.create",
+                        entity_id=iid,
+                        base_version=0,
+                        now=now,
+                        protocol_version=3,
+                        payload={
+                            "trip_id": str(trip_id),
+                            "item_key": ikey,
+                            "title": f"Nikko {ikey}",
+                            "fixity": fix,
+                            "leg_key": leg1_key,
+                            "day_trip_key": "dt-nikko",
+                            "day_index": 2,
+                            "time_basis": "FIXED_LOCAL",
+                            "local_date": "2026-12-22",
+                            "local_time": ltime,
+                            "iana_timezone": "Asia/Tokyo",
+                            "duration_minutes": 30,
+                        },
+                    )
+                    assert r_cr.status_code == 201, r_cr.text
+
+                # Reviewer repro: +60m moves pg-dt-a -> 17:30-18:00 (OK) & pg-dt-b -> 18:00-18:30!
+                rev_before = (
+                    await client.get(f"/api/v1/trips/{trip_id}/plan", headers=hdr)
+                ).json()["plan_revision"]
+                rip_ov_req = {
+                    "anchor_item_id": "pg-dt-a",
+                    "delta_minutes": 60,
+                    "scope_leg_id": leg1_key,
+                    "scope_day_index": 2,
+                    "scope_day_trip_id": "dt-nikko",
+                }
+                r_rp_ov = await client.post(
+                    f"/api/v1/trips/{trip_id}/schedule/ripple-shift/preview",
+                    json={"request": rip_ov_req},
+                    headers=hdr,
+                )
+                assert r_rp_ov.status_code == 200, r_rp_ov.text
+                rp_ov = r_rp_ov.json()
+                assert rp_ov["can_apply"] is False
+                assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in rp_ov["blocking_reason_codes"]
+
+                r_ra_ov = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f3-rip-ov-apply",
+                    command_type="schedule.ripple_shift.apply",
+                    entity_id=plan_id,
+                    base_version=rev_before,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "preview_input_hash": rp_ov["preview_input_hash"],
+                        "preview_token": rp_ov["preview_token"],
+                        "rule_set_version": "execution-rules/v1",
+                        "request": rip_ov_req,
+                    },
+                )
+                assert r_ra_ov.status_code == 422, r_ra_ov.text
+                assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_ra_ov.json()["blocking_reasons"]
+                # Verify zero partial writes in PostgreSQL!
+                sched_after_rej = {
+                    it["item_key"]: it
+                    for it in (
+                        await client.get(f"/api/v1/trips/{trip_id}/schedule", headers=hdr)
+                    ).json()["items"]
+                }
+                assert sched_after_rej["pg-dt-a"]["local_time"] == "16:30:00"
+                assert sched_after_rej["pg-dt-a"]["version"] == 1
+                assert sched_after_rej["pg-dt-b"]["local_time"] == "17:00:00"
+                assert sched_after_rej["pg-dt-b"]["version"] == 1
+                assert sched_after_rej["pg-dt-prot"]["local_time"] == "15:00:00"
+                assert (await client.get(f"/api/v1/trips/{trip_id}/plan", headers=hdr)).json()[
+                    "plan_revision"
+                ] == rev_before
+
+                # Skip pg-dt-b to backup so pg-dt-a lands on EXACT 18:00 cutoff -> succeeds!
+                rip_ok_req = {
+                    **rip_ov_req,
+                    "decisions": {
+                        "item_actions": {
+                            "pg-dt-b": {"action": "SKIP_TO_BACKUP", "return_to_backup": True},
+                        }
+                    },
+                }
+                rp_ok = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/schedule/ripple-shift/preview",
+                        json={"request": rip_ok_req},
+                        headers=hdr,
+                    )
+                ).json()
+                assert rp_ok["can_apply"] is True
+                r_ra_ok = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f3-rip-exact-cutoff",
+                    command_type="schedule.ripple_shift.apply",
+                    entity_id=plan_id,
+                    base_version=rev_before,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "preview_input_hash": rp_ok["preview_input_hash"],
+                        "preview_token": rp_ok["preview_token"],
+                        "rule_set_version": "execution-rules/v1",
+                        "request": rip_ok_req,
+                    },
+                )
+                assert r_ra_ok.status_code == 200, r_ra_ok.text
+                sched_ok = {
+                    it["item_key"]: it
+                    for it in (
+                        await client.get(f"/api/v1/trips/{trip_id}/schedule", headers=hdr)
+                    ).json()["items"]
+                }
+                assert sched_ok["pg-dt-a"]["local_time"] == "17:30:00"
+                assert sched_ok["pg-dt-a"]["day_trip_key"] == "dt-nikko"
+                assert sched_ok["pg-dt-b"]["plan_status"] == "UNSCHEDULED"
+                assert sched_ok["pg-dt-prot"]["local_time"] == "15:00:00"
+
+                # Disruption DELAY (+30m on pg-dt-a at 17:30-18:00) blocked in preview & Apply!
+                rev_post_rip = (
+                    await client.get(f"/api/v1/trips/{trip_id}/plan", headers=hdr)
+                ).json()["plan_revision"]
+                dis_ov_req = {
+                    "trigger": "DELAY",
+                    "scope_leg_id": leg1_key,
+                    "scope_day_index": 2,
+                    "scope_day_trip_id": "dt-nikko",
+                    "resume_after_utc": "2026-12-22T07:00:00Z",
+                    "delay_minutes": 30,
+                }
+                dp_ov = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/schedule/disruption/preview",
+                        json={"request": dis_ov_req},
+                        headers=hdr,
+                    )
+                ).json()
+                assert dp_ov["can_apply"] is False
+                assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in dp_ov["blocking_reason_codes"]
+                r_da_ov = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f3-dis-ov-apply",
+                    command_type="schedule.disruption.apply",
+                    entity_id=plan_id,
+                    base_version=rev_post_rip,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "preview_input_hash": dp_ov["preview_input_hash"],
+                        "preview_token": dp_ov["preview_token"],
+                        "rule_set_version": "execution-rules/v1",
+                        "request": dis_ov_req,
+                    },
+                )
+                assert r_da_ov.status_code == 422
+                assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_da_ov.json()["blocking_reasons"]
+
+                # Transport Switch with apply_ripple_shift=True pushing pg-dt-a past 18:00 blocked!
+                ts_ov_req = {
+                    "from_item_id": "pg-dt-prot",
+                    "to_item_id": "pg-dt-a",
+                    "planned_mode": "BUS",
+                    "new_mode": "WALK",
+                    "planned_duration_minutes": 15,
+                    "new_duration_minutes": 45,
+                    "apply_ripple_shift": True,
+                    "confirm_keep_needs_review": True,
+                }
+                tp_ov = (
+                    await client.post(
+                        f"/api/v1/trips/{trip_id}/schedule/transport-switch/preview",
+                        json={"request": ts_ov_req},
+                        headers=hdr,
+                    )
+                ).json()
+                assert tp_ov["can_apply"] is False
+                assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in tp_ov["blocking_reason_codes"]
+                r_ta_ov = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f3-ts-ov-apply",
+                    command_type="schedule.transport.switch",
+                    entity_id=plan_id,
+                    base_version=rev_post_rip,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "preview_input_hash": tp_ov["preview_input_hash"],
+                        "preview_token": tp_ov["preview_token"],
+                        "rule_set_version": "execution-rules/v1",
+                        "request": ts_ov_req,
+                    },
+                )
+                assert r_ta_ov.status_code == 422
+                assert "DAY_TRIP_RETURN_WINDOW_EXCEEDED" in r_ta_ov.json()["blocking_reasons"]
+                assert (await client.get(f"/api/v1/trips/{trip_id}/plan", headers=hdr)).json()[
+                    "plan_revision"
+                ] == rev_post_rip
+
+                # --------------------------------------------------------------
+                # F5 on real PG17: Parked & detached HardBooking title edit must
+                # preserve NEEDS_REVIEW, while normal Red-conflict clear succeeds
+                # --------------------------------------------------------------
+                parked_bk_id = uuid4()
+                parked_it_id = uuid4()
+                mig_engine = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine.begin() as conn:
+                        await conn.execute(
+                            text(
+                                "INSERT INTO public.bookings "
+                                "(id, plan_id, trip_id, scope_id, owner_account_id, booking_key, "
+                                "sort_order, title, is_hard_booking, target_kind, target_id, "
+                                "scheduled_day, status, time_basis, local_date, local_time, "
+                                "iana_timezone, duration_minutes, check_in_buffer_minutes, "
+                                "provider_name, notes, version, created_at, updated_at) "
+                                "VALUES (:bid, :pid, :tid, :sid, :aid, 'pg-bk-parked', 0, "
+                                "'Orphaned Shinkansen', true, 'LEG', 'leg-removed', NULL, "
+                                "'NEEDS_REVIEW', 'FIXED_LOCAL', DATE '2026-12-23', "
+                                "TIME '10:00:00', 'Asia/Tokyo', 60, 0, '', '', 1, :now, :now)"
+                            ),
+                            {
+                                "bid": parked_bk_id,
+                                "pid": plan_id,
+                                "tid": trip_id,
+                                "sid": scope_id,
+                                "aid": acct_id,
+                                "now": now,
+                            },
+                        )
+                        await conn.execute(
+                            text(
+                                "INSERT INTO public.schedule_items "
+                                "(id, plan_id, trip_id, scope_id, owner_account_id, item_key, "
+                                "sort_order, leg_key, day_trip_key, title, kind, fixity, "
+                                "plan_status, execution_status, day_index, start_minute, "
+                                "end_minute, time_basis, local_date, local_time, iana_timezone, "
+                                "duration_minutes, booking_id, version, "
+                                "created_at, updated_at) "
+                                "VALUES (:iid, :pid, :tid, :sid, :aid, 'pg-it-parked-bk', 50, "
+                                "NULL, NULL, 'Orphaned Shinkansen', 'SINGLE_PLACE', "
+                                "'HARD_BOOKING', 'NEEDS_REVIEW', 'PLANNED', NULL, 600, 660, "
+                                "'FIXED_LOCAL', DATE '2026-12-23', TIME '10:00:00', 'Asia/Tokyo', "
+                                "60, :bid, 1, :now, :now)"
+                            ),
+                            {
+                                "iid": parked_it_id,
+                                "pid": plan_id,
+                                "tid": trip_id,
+                                "sid": scope_id,
+                                "aid": acct_id,
+                                "bid": parked_bk_id,
+                                "now": now,
+                            },
+                        )
+                        await conn.execute(
+                            text(
+                                "INSERT INTO public.needs_review_entries "
+                                "(id, plan_id, trip_id, scope_id, owner_account_id, entry_key, "
+                                "source_kind, source_id, reason, original_target_id, "
+                                "resolution_status, resolved_at, created_at, updated_at) "
+                                "VALUES (:nid, :pid, :tid, :sid, :aid, 'pg-nr-parked-bk', "
+                                "'HARD_BOOKING', 'pg-bk-parked', 'STRUCTURAL_ROUTE_CHANGE', "
+                                "'leg-removed', 'OPEN', NULL, :now, :now)"
+                            ),
+                            {
+                                "nid": uuid4(),
+                                "pid": plan_id,
+                                "tid": trip_id,
+                                "sid": scope_id,
+                                "aid": acct_id,
+                                "now": now,
+                            },
+                        )
+                finally:
+                    await mig_engine.dispose()
+
+                # Exact reviewer repro: title-only update on parked HardBooking keeps NEEDS_REVIEW!
+                r_f5_pg = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="pg-f5-rename-parked",
+                    command_type="schedule.item.update",
+                    entity_id=parked_it_id,
+                    base_version=1,
+                    now=now,
+                    protocol_version=3,
+                    payload={"title": "Renamed Parked Shinkansen"},
+                )
+                assert r_f5_pg.status_code == 200, r_f5_pg.text
+
+                mig_engine = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine.connect() as conn:
+                        row_it = (
+                            await conn.execute(
+                                text(
+                                    "SELECT title, plan_status, leg_key, day_index "
+                                    "FROM public.schedule_items WHERE id = :id"
+                                ),
+                                {"id": parked_it_id},
+                            )
+                        ).one()
+                        assert row_it == ("Renamed Parked Shinkansen", "NEEDS_REVIEW", None, None)
+                        bk_status = await conn.scalar(
+                            text("SELECT status FROM public.bookings WHERE id = :id"),
+                            {"id": parked_bk_id},
+                        )
+                        assert bk_status == "NEEDS_REVIEW"
+                        nr_status = await conn.scalar(
+                            text(
+                                "SELECT resolution_status FROM public.needs_review_entries "
+                                "WHERE entry_key = 'pg-nr-parked-bk'"
+                            )
+                        )
+                        assert nr_status == "OPEN"
+                finally:
+                    await mig_engine.dispose()
+
+                # Normal F1 conflict clear STILL works on PG17 without disturbing parked entries!
+                d1_a = uuid4()
+                d1_b = uuid4()
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-f5-d1a",
+                        command_type="schedule.item.create",
+                        entity_id=d1_a,
+                        base_version=0,
+                        now=now,
+                        protocol_version=3,
+                        payload={
+                            "trip_id": str(trip_id),
+                            "item_key": "pg-d1-a",
+                            "title": "Tokyo Morning",
+                            "leg_key": leg1_key,
+                            "day_index": 1,
+                            "time_basis": "FIXED_LOCAL",
+                            "local_date": "2026-12-21",
+                            "local_time": "09:00:00",
+                            "iana_timezone": "Asia/Tokyo",
+                            "duration_minutes": 60,
+                        },
+                    )
+                ).status_code == 201
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-f5-d1b-nr",
+                        command_type="schedule.item.create",
+                        entity_id=d1_b,
+                        base_version=0,
+                        now=now,
+                        protocol_version=3,
+                        payload={
+                            "trip_id": str(trip_id),
+                            "item_key": "pg-d1-b",
+                            "title": "Overlapping Coffee",
+                            "leg_key": leg1_key,
+                            "day_index": 1,
+                            "time_basis": "FIXED_LOCAL",
+                            "local_date": "2026-12-21",
+                            "local_time": "09:30:00",
+                            "iana_timezone": "Asia/Tokyo",
+                            "duration_minutes": 30,
+                            "allow_needs_review": True,
+                        },
+                    )
+                ).status_code == 201
+                assert (
+                    await _post_cmd(
+                        client,
+                        tok,
+                        op_id="pg-f5-d1b-clear",
+                        command_type="schedule.item.update",
+                        entity_id=d1_b,
+                        base_version=1,
+                        now=now,
+                        protocol_version=3,
+                        payload={"local_time": "11:00:00"},
+                    )
+                ).status_code == 200
+                mig_engine = create_async_db_engine(
+                    migrator_db_url, pool_size=1, max_overflow=0, connect_timeout_seconds=3.0
+                )
+                try:
+                    async with mig_engine.connect() as conn:
+                        assert (
+                            await conn.scalar(
+                                text(
+                                    "SELECT plan_status FROM public.schedule_items WHERE id = :id"
+                                ),
+                                {"id": d1_b},
+                            )
+                            == "SCHEDULED"
+                        )
+                        assert (
+                            await conn.scalar(
+                                text(
+                                    "SELECT resolution_status FROM public.needs_review_entries "
+                                    "WHERE source_id = 'pg-d1-b'"
+                                )
+                            )
+                            == "RESOLVED"
+                        )
+                        assert (
+                            await conn.scalar(
+                                text(
+                                    "SELECT resolution_status FROM public.needs_review_entries "
+                                    "WHERE entry_key = 'pg-nr-parked-bk'"
+                                )
+                            )
+                            == "OPEN"
+                        )
+                finally:
+                    await mig_engine.dispose()
+    finally:
+        await _cleanup_b2_and_all(migrator_db_url)
