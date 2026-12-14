@@ -72,6 +72,7 @@ class ResolvedExecutionItem:
     offset_seconds: int | None
     fold: int | None
     effective_check_in_buffer_minutes: int
+    local_start_second: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,6 +218,7 @@ def resolve_execution_item(
             offset_seconds=off_sec,
             fold=s_local.fold,
             effective_check_in_buffer_minutes=eff_buf,
+            local_start_second=s_local.hour * 3600 + s_local.minute * 60 + s_local.second,
         )
 
     if item.time_basis == "FIXED_LOCAL":
@@ -264,6 +266,9 @@ def resolve_execution_item(
             offset_seconds=cand.offset_seconds,
             fold=cand.fold,
             effective_check_in_buffer_minutes=eff_buf,
+            local_start_second=(
+                cand.local_time.hour * 3600 + cand.local_time.minute * 60 + cand.local_time.second
+            ),
         )
 
     # RELATIVE_DAY: strictly NO fabricated UTC instants!
@@ -284,6 +289,7 @@ def resolve_execution_item(
         )
     l_time, _ = parse_local_time_strict(item.local_time, "item.local_time")
     start_min = l_time.hour * 60 + l_time.minute
+    start_sec = l_time.hour * 3600 + l_time.minute * 60 + l_time.second
     end_min = start_min + item.duration_minutes
     return ResolvedExecutionItem(
         item=item,
@@ -298,6 +304,7 @@ def resolve_execution_item(
         offset_seconds=None,
         fold=None,
         effective_check_in_buffer_minutes=eff_buf,
+        local_start_second=start_sec,
     )
 
 
@@ -542,7 +549,7 @@ def evaluate_schedule_conflicts(
         relative_items,
         key=lambda r: (
             r.item.day_index,
-            r.local_start_minute if r.local_start_minute is not None else 99999,
+            r.local_start_second if r.local_start_second is not None else 999999,
             r.item.item_id,
         ),
     )

@@ -282,14 +282,17 @@ function shiftRelativeDayItemTs(
   }
   const origT = parseLocalTimeStrictTs(item.local_time, "item.local_time");
   const origStartSec = origT.hour * 3600 + origT.minute * 60 + origT.second;
+  const origEndSec = origStartSec + item.duration_minutes * 60;
+  const origEndedSameDay = origEndSec <= 86400;
   const newStartSec = origStartSec + deltaMinutes * 60;
   const newEndSec = newStartSec + newDurationMinutes * 60;
   const newStartMin = origT.hour * 60 + origT.minute + deltaMinutes;
   const newEndMin = newStartMin + newDurationMinutes;
   const unrepresentableStart = newStartSec < 0 || newStartSec >= 86400;
+  const newlyIntroducedEndOverflow = origEndedSameDay && newEndSec > 86400;
 
   let overflowFinding: ScheduleConflictFindingDto | null = null;
-  if (unrepresentableStart || newEndSec > 86400) {
+  if (unrepresentableStart || newlyIntroducedEndOverflow) {
     overflowFinding = makeConflictFindingTs({
       code: "DAY_BOUNDARY_OVERFLOW",
       severity: "RED",
@@ -499,9 +502,10 @@ function computeRippleStateTs(
     "INVALID_TIME_VALUE",
     "scope_day_index"
   );
-  const cutoffParsed = request.cutoff_utc
-    ? parseUtcStrictTs(request.cutoff_utc, "cutoff_utc")
-    : null;
+  const cutoffParsed =
+    request.cutoff_utc !== undefined && request.cutoff_utc !== null
+      ? parseUtcStrictTs(request.cutoff_utc, "cutoff_utc")
+      : null;
 
   const legById = new Map(context.legs.map((lg) => [lg.leg_id, lg]));
   const scopeLeg = legById.get(request.scope_leg_id);
@@ -511,13 +515,14 @@ function computeRippleStateTs(
       `Scope (${request.scope_leg_id}, day ${scopeDay}) is outside trip legs.`
     );
   }
+  const scopeDayTripId = request.scope_day_trip_id ?? null;
   if (
-    request.scope_day_trip_id &&
-    !(scopeLeg.day_trip_ids ?? []).includes(request.scope_day_trip_id)
+    scopeDayTripId !== null &&
+    !(scopeLeg.day_trip_ids ?? []).includes(scopeDayTripId)
   ) {
     throw new ExecutionDomainErrorTs(
       "CROSS_SCOPE_REFERENCE",
-      `scope_day_trip_id=${request.scope_day_trip_id} does not belong to leg ${scopeLeg.leg_id}.`
+      `scope_day_trip_id=${scopeDayTripId} does not belong to leg ${scopeLeg.leg_id}.`
     );
   }
 
@@ -532,7 +537,7 @@ function computeRippleStateTs(
   if (
     anchor.leg_id !== request.scope_leg_id ||
     anchor.day_index !== scopeDay ||
-    (request.scope_day_trip_id && anchor.day_trip_id !== request.scope_day_trip_id)
+    (scopeDayTripId !== null && (anchor.day_trip_id ?? null) !== scopeDayTripId)
   ) {
     throw new ExecutionDomainErrorTs(
       "CROSS_SCOPE_REFERENCE",
@@ -562,14 +567,14 @@ function computeRippleStateTs(
   const inScope = (it: ExecutionScheduleItemDto): boolean =>
     it.leg_id === request.scope_leg_id &&
     it.day_index === scopeDay &&
-    (!request.scope_day_trip_id || it.day_trip_id === request.scope_day_trip_id);
+    (scopeDayTripId === null || (it.day_trip_id ?? null) === scopeDayTripId);
 
   const afterOrAtAnchor = (res: ResolvedExecutionItemTs): boolean => {
     if (anchorRes.start_utc_ms !== null && res.start_utc_ms !== null) {
       return res.start_utc_ms >= anchorRes.start_utc_ms;
     }
-    if (anchorRes.local_start_minute !== null && res.local_start_minute !== null) {
-      return res.local_start_minute >= anchorRes.local_start_minute;
+    if (anchorRes.local_start_second !== null && res.local_start_second !== null) {
+      return res.local_start_second >= anchorRes.local_start_second;
     }
     return false;
   };
@@ -1039,11 +1044,11 @@ function resolveBackupAnchorTs(params: {
   readonly point: GeoPointDto | null;
 } {
   const { request, scopeItems, resumeMs, availByKey } = params;
+  const scopeDt = request.scope_day_trip_id ?? null;
+  const locDt = request.current_location_day_trip_id ?? null;
   if (
     request.current_location &&
-    (!request.scope_day_trip_id ||
-      !request.current_location_day_trip_id ||
-      request.current_location_day_trip_id === request.scope_day_trip_id)
+    (scopeDt === null || locDt === null || locDt === scopeDt)
   ) {
     return { source: "CURRENT_LOCATION", itemId: null, point: request.current_location };
   }
@@ -1185,34 +1190,36 @@ function computeDisruptionStateTs(
       `Scope (${request.scope_leg_id}, day ${scopeDay}) is outside trip legs.`
     );
   }
+  const scopeDayTripId = request.scope_day_trip_id ?? null;
   if (
-    request.scope_day_trip_id &&
-    !(scopeLeg.day_trip_ids ?? []).includes(request.scope_day_trip_id)
+    scopeDayTripId !== null &&
+    !(scopeLeg.day_trip_ids ?? []).includes(scopeDayTripId)
   ) {
     throw new ExecutionDomainErrorTs(
       "CROSS_SCOPE_REFERENCE",
-      `scope_day_trip_id=${request.scope_day_trip_id} does not belong to leg ${scopeLeg.leg_id}.`
+      `scope_day_trip_id=${scopeDayTripId} does not belong to leg ${scopeLeg.leg_id}.`
     );
   }
 
   const inScope = (it: ExecutionScheduleItemDto): boolean =>
     it.leg_id === request.scope_leg_id &&
     it.day_index === scopeDay &&
-    (!request.scope_day_trip_id || it.day_trip_id === request.scope_day_trip_id);
+    (scopeDayTripId === null || (it.day_trip_id ?? null) === scopeDayTripId);
 
   const itemById = new Map(context.items.map((it) => [it.item_id, it]));
-  if (trigger === "PLACE_CLOSED" && !request.disrupted_item_id) {
+  const disruptedItemId = request.disrupted_item_id ?? null;
+  if (trigger === "PLACE_CLOSED" && disruptedItemId === null) {
     throw new ExecutionDomainErrorTs(
       "INVALID_DISRUPTION_TRIGGER",
       "PLACE_CLOSED trigger requires disrupted_item_id."
     );
   }
-  if (request.disrupted_item_id) {
-    const dItem = itemById.get(request.disrupted_item_id);
+  if (disruptedItemId !== null) {
+    const dItem = itemById.get(disruptedItemId);
     if (!dItem || !inScope(dItem)) {
       throw new ExecutionDomainErrorTs(
         "CROSS_SCOPE_REFERENCE",
-        `disrupted_item_id=${request.disrupted_item_id} is outside scope.`
+        `disrupted_item_id=${disruptedItemId} is outside scope.`
       );
     }
   }
@@ -1831,12 +1838,13 @@ function computeTransportSwitchStateTs(
 
   const bookingById = new Map((context.bookings ?? []).map((bk) => [bk.booking_id, bk]));
   let interLegBk: BookingSnapshotDto | null = null;
-  if (request.inter_leg_booking_id) {
-    interLegBk = bookingById.get(request.inter_leg_booking_id) ?? null;
+  const interLegBookingId = request.inter_leg_booking_id ?? null;
+  if (interLegBookingId !== null) {
+    interLegBk = bookingById.get(interLegBookingId) ?? null;
     if (!interLegBk) {
       throw new ExecutionDomainErrorTs(
         "CROSS_SCOPE_REFERENCE",
-        `Unknown inter_leg_booking_id: ${request.inter_leg_booking_id}.`
+        `Unknown inter_leg_booking_id: ${interLegBookingId}.`
       );
     }
   }

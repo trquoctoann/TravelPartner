@@ -1056,10 +1056,18 @@ export function validateExecutionContextTs(ctx: ExecutionScheduleContextDto): {
     if (requireStrictIntTs(bk.version ?? 1, "INVALID_REVISION", "booking.version") < 1) {
       throw new ExecutionDomainErrorTs("INVALID_REVISION", "booking.version must be >= 1.");
     }
-    if (bk.start_utc) parseUtcStrictTs(bk.start_utc, "booking.start_utc");
-    if (bk.end_utc) parseUtcStrictTs(bk.end_utc, "booking.end_utc");
-    if (bk.local_date) parseIsoDateStrictTs(bk.local_date, "booking.local_date");
-    if (bk.local_time) parseLocalTimeStrictTs(bk.local_time, "booking.local_time");
+    if (bk.start_utc !== undefined && bk.start_utc !== null) {
+      parseUtcStrictTs(bk.start_utc, "booking.start_utc");
+    }
+    if (bk.end_utc !== undefined && bk.end_utc !== null) {
+      parseUtcStrictTs(bk.end_utc, "booking.end_utc");
+    }
+    if (bk.local_date !== undefined && bk.local_date !== null) {
+      parseIsoDateStrictTs(bk.local_date, "booking.local_date");
+    }
+    if (bk.local_time !== undefined && bk.local_time !== null) {
+      parseLocalTimeStrictTs(bk.local_time, "booking.local_time");
+    }
     if (bookingById.has(bk.booking_id)) {
       throw new ExecutionDomainErrorTs("DUPLICATE_ID", `Duplicate booking_id: ${bk.booking_id}`);
     }
@@ -1165,13 +1173,16 @@ export function validateExecutionContextTs(ctx: ExecutionScheduleContextDto): {
       parseIsoDateStrictTs(item.local_date, "local_date");
       parseLocalTimeStrictTs(item.local_time, "local_time");
     } else {
-      if (item.start_utc || item.end_utc) {
+      if (
+        (item.start_utc !== undefined && item.start_utc !== null) ||
+        (item.end_utc !== undefined && item.end_utc !== null)
+      ) {
         throw new ExecutionDomainErrorTs(
           "INVALID_TIME_VALUE",
           `RELATIVE_DAY item ${item.item_id} must not carry fabricated UTC instants.`
         );
       }
-      if (item.local_time) {
+      if (item.local_time !== undefined && item.local_time !== null) {
         parseLocalTimeStrictTs(item.local_time, "local_time");
       }
     }
@@ -1193,7 +1204,7 @@ export function validateExecutionContextTs(ctx: ExecutionScheduleContextDto): {
         `Item ${item.item_id} day_index=${dayIdx} outside leg ${leg.leg_id}.`
       );
     }
-    if (item.day_trip_id) {
+    if (item.day_trip_id !== undefined && item.day_trip_id !== null) {
       requireNonEmptyIdTs(item.day_trip_id, "day_trip_id");
       if (dtToLeg.get(item.day_trip_id) !== item.leg_id) {
         throw new ExecutionDomainErrorTs(
@@ -1202,7 +1213,10 @@ export function validateExecutionContextTs(ctx: ExecutionScheduleContextDto): {
         );
       }
     }
-    if (item.booking_id) {
+    if (item.place_id !== undefined && item.place_id !== null) {
+      requireNonEmptyIdTs(item.place_id, "place_id");
+    }
+    if (item.booking_id !== undefined && item.booking_id !== null) {
       requireNonEmptyIdTs(item.booking_id, "booking_id");
       if (!bookingById.has(item.booking_id)) {
         throw new ExecutionDomainErrorTs(
@@ -1343,7 +1357,7 @@ export function validateExecutionContextTs(ctx: ExecutionScheduleContextDto): {
         `BackupCandidate ${bc.place_id} references unknown leg ${bc.leg_id}.`
       );
     }
-    if (bc.day_trip_id) {
+    if (bc.day_trip_id !== undefined && bc.day_trip_id !== null) {
       requireNonEmptyIdTs(bc.day_trip_id, "backup.day_trip_id");
       if (dtToLeg.get(bc.day_trip_id) !== bc.leg_id) {
         throw new ExecutionDomainErrorTs(

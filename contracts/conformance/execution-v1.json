@@ -8048,6 +8048,992 @@
           }
         ]
       }
+    },
+    {
+      "name": "ripple_empty_scope_day_trip_id_rejected_cross_scope",
+      "context": {
+        "trip_id": "t-rip-emptydt",
+        "plan_id": "p-rip-emptydt",
+        "trip_currency": "JPY",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-nara": 1
+          },
+          "booking_revisions": {},
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-osa",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "iana_timezone": "Asia/Tokyo",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": [
+              "dt-nara"
+            ]
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-nara",
+            "title": "Nara Park",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "10:00:00",
+            "duration_minutes": 60
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "anchor_item_id": "i-nara",
+        "delta_minutes": 15,
+        "scope_leg_id": "leg-osa",
+        "scope_day_index": 1,
+        "scope_day_trip_id": ""
+      },
+      "expected_preview_error_code": "CROSS_SCOPE_REFERENCE"
+    },
+    {
+      "name": "ripple_relative_day_existing_overnight_reduced_minus_30m_no_overflow",
+      "context": {
+        "trip_id": "t-rel-ov",
+        "plan_id": "p-rel-ov",
+        "trip_currency": "USD",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-rel-ov": 1
+          },
+          "booking_revisions": {},
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-nyc",
+            "city_code": "NYC",
+            "country_code": "US",
+            "iana_timezone": "America/New_York",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": []
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-rel-ov",
+            "title": "Existing Overnight Relative Activity",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "23:30:15",
+            "duration_minutes": 60
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "anchor_item_id": "i-rel-ov",
+        "delta_minutes": -30,
+        "scope_leg_id": "leg-nyc",
+        "scope_day_index": 1
+      },
+      "apply_override": null,
+      "expected_preview": {
+        "blocking_reason_codes": [],
+        "can_apply": true,
+        "diagnostics": [],
+        "is_noop": false,
+        "operation": "RIPPLE_SHIFT",
+        "plan_id": "p-rel-ov",
+        "preview_input_hash": "4326d9c0a8b074f8d20ea589dfec9e6942618edd1220dd6c8156c36e43f75ded",
+        "proposed_effects": [],
+        "protected_item_ids": [],
+        "resulting_conflicts": {
+          "diagnostics": [
+            {
+              "affected_item_ids": [
+                "i-rel-ov"
+              ],
+              "code": "RELATIVE_DAY_UNMATERIALIZED",
+              "detail_key": "relative_no_utc:i-rel-ov",
+              "details": {
+                "day_index": 1
+              }
+            }
+          ],
+          "dismissed_warnings": [],
+          "ordered_item_ids": [
+            "i-rel-ov"
+          ],
+          "red_errors": [],
+          "rule_set_version": "execution-rules/v1",
+          "tzdb_version": "iana-2026f",
+          "yellow_warnings": []
+        },
+        "rule_set_version": "execution-rules/v1",
+        "shifted_items": [
+          {
+            "action_applied": "SHIFT",
+            "item_id": "i-rel-ov",
+            "new_duration_minutes": 60,
+            "new_local_date": null,
+            "new_local_time": "23:00:15",
+            "original_duration_minutes": 60,
+            "original_local_date": null,
+            "original_local_time": "23:30:15"
+          }
+        ],
+        "source_revisions": {
+          "availability_revision": "avail-v1",
+          "booking_revisions": {},
+          "item_revisions": {
+            "i-rel-ov": 1
+          },
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "travel_estimates_revision": "travel-v1",
+          "trip_version": 1
+        },
+        "trip_id": "t-rel-ov",
+        "tzdb_version": "iana-2026f",
+        "unresolved_dst_item_ids": []
+      },
+      "expected_apply": {
+        "preview_input_hash": "4326d9c0a8b074f8d20ea589dfec9e6942618edd1220dd6c8156c36e43f75ded",
+        "proposed_effects": [],
+        "updated_items": [
+          {
+            "ambiguous_policy": "REJECT",
+            "booking_id": null,
+            "check_in_buffer_minutes": 0,
+            "child_place_ids": [],
+            "day_index": 1,
+            "day_trip_id": null,
+            "duration_minutes": 60,
+            "end_utc": null,
+            "execution_status": "PLANNED",
+            "fixity": "FLEXIBLE",
+            "fold": null,
+            "iana_timezone": "America/New_York",
+            "incoming_transport_mode": null,
+            "indoor_suitable": null,
+            "is_meal": false,
+            "is_must_go": false,
+            "item_id": "i-rel-ov",
+            "kind": "FREE_REST",
+            "leg_id": "leg-nyc",
+            "local_date": null,
+            "local_time": "23:00:15",
+            "location": null,
+            "meals_included": false,
+            "min_duration_minutes": null,
+            "nonexistent_policy": "REJECT",
+            "offset_at_confirmation_seconds": null,
+            "original_local_date": null,
+            "original_local_time": null,
+            "place_id": null,
+            "schedule_status": "SCHEDULED",
+            "start_utc": null,
+            "time_basis": "RELATIVE_DAY",
+            "title": "Existing Overnight Relative Activity",
+            "tzdb_version": null,
+            "version": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "ripple_relative_day_same_day_newly_15s_past_midnight_overflow_blocked",
+      "context": {
+        "trip_id": "t-rel-rep",
+        "plan_id": "p-rel-rep",
+        "trip_currency": "USD",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-rel-end": 1
+          },
+          "booking_revisions": {},
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-nyc",
+            "city_code": "NYC",
+            "country_code": "US",
+            "iana_timezone": "America/New_York",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": []
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-rel-end",
+            "title": "Representable Late Start With Seconds",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "22:30:15",
+            "duration_minutes": 60
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "anchor_item_id": "i-rel-end",
+        "delta_minutes": 30,
+        "scope_leg_id": "leg-nyc",
+        "scope_day_index": 1
+      },
+      "apply_override": null,
+      "expected_preview": {
+        "blocking_reason_codes": [
+          "RED_CONFLICTS_REQUIRE_DECISION"
+        ],
+        "can_apply": false,
+        "diagnostics": [],
+        "is_noop": false,
+        "operation": "RIPPLE_SHIFT",
+        "plan_id": "p-rel-rep",
+        "preview_input_hash": "7d6d40bcef916a6f3c5d4d8ea0c3d83693b78acd5f43357c2cbc1731d4d2be82",
+        "proposed_effects": [],
+        "protected_item_ids": [],
+        "resulting_conflicts": {
+          "diagnostics": [
+            {
+              "affected_item_ids": [
+                "i-rel-end"
+              ],
+              "code": "RELATIVE_DAY_UNMATERIALIZED",
+              "detail_key": "relative_no_utc:i-rel-end",
+              "details": {
+                "day_index": 1
+              }
+            }
+          ],
+          "dismissed_warnings": [],
+          "ordered_item_ids": [
+            "i-rel-end"
+          ],
+          "red_errors": [
+            {
+              "affected_item_ids": [
+                "i-rel-end"
+              ],
+              "code": "DAY_BOUNDARY_OVERFLOW",
+              "details": {
+                "day_index": 1,
+                "new_end_minute": 1440,
+                "new_start_minute": 1380,
+                "requested_delta_minutes": 30,
+                "unrepresentable_relative_start": false
+              },
+              "dismissible": false,
+              "finding_fingerprint": "16b28aebd331b114534657fd74fbab77f2fba31afc2f80a6f4c5a93cea4a7498",
+              "input_revision_hash": "8bffe446df564964bf835943988c0e75d5a374c6c875dc03f18b5812e5af57bd",
+              "severity": "RED"
+            }
+          ],
+          "rule_set_version": "execution-rules/v1",
+          "tzdb_version": "iana-2026f",
+          "yellow_warnings": []
+        },
+        "rule_set_version": "execution-rules/v1",
+        "shifted_items": [
+          {
+            "action_applied": "SHIFT",
+            "item_id": "i-rel-end",
+            "new_duration_minutes": 60,
+            "new_local_date": null,
+            "new_local_time": "23:00:15",
+            "original_duration_minutes": 60,
+            "original_local_date": null,
+            "original_local_time": "22:30:15"
+          }
+        ],
+        "source_revisions": {
+          "availability_revision": "avail-v1",
+          "booking_revisions": {},
+          "item_revisions": {
+            "i-rel-end": 1
+          },
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "travel_estimates_revision": "travel-v1",
+          "trip_version": 1
+        },
+        "trip_id": "t-rel-rep",
+        "tzdb_version": "iana-2026f",
+        "unresolved_dst_item_ids": []
+      },
+      "expected_apply": {
+        "expected_error_code": "DECISION_REQUIRED"
+      }
+    },
+    {
+      "name": "ripple_relative_day_same_day_exact_midnight_end_no_overflow",
+      "context": {
+        "trip_id": "t-rel-mid",
+        "plan_id": "p-rel-mid",
+        "trip_currency": "USD",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-rel-mid": 1
+          },
+          "booking_revisions": {},
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-nyc",
+            "city_code": "NYC",
+            "country_code": "US",
+            "iana_timezone": "America/New_York",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": []
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-rel-mid",
+            "title": "Ends Exactly At Midnight",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "22:30:00",
+            "duration_minutes": 60
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "anchor_item_id": "i-rel-mid",
+        "delta_minutes": 30,
+        "scope_leg_id": "leg-nyc",
+        "scope_day_index": 1
+      },
+      "apply_override": null,
+      "expected_preview": {
+        "blocking_reason_codes": [],
+        "can_apply": true,
+        "diagnostics": [],
+        "is_noop": false,
+        "operation": "RIPPLE_SHIFT",
+        "plan_id": "p-rel-mid",
+        "preview_input_hash": "d861d9936f5a57760163b6fe03784347d49c4817e787afd5e7e6ec364a5d78fd",
+        "proposed_effects": [],
+        "protected_item_ids": [],
+        "resulting_conflicts": {
+          "diagnostics": [
+            {
+              "affected_item_ids": [
+                "i-rel-mid"
+              ],
+              "code": "RELATIVE_DAY_UNMATERIALIZED",
+              "detail_key": "relative_no_utc:i-rel-mid",
+              "details": {
+                "day_index": 1
+              }
+            }
+          ],
+          "dismissed_warnings": [],
+          "ordered_item_ids": [
+            "i-rel-mid"
+          ],
+          "red_errors": [],
+          "rule_set_version": "execution-rules/v1",
+          "tzdb_version": "iana-2026f",
+          "yellow_warnings": []
+        },
+        "rule_set_version": "execution-rules/v1",
+        "shifted_items": [
+          {
+            "action_applied": "SHIFT",
+            "item_id": "i-rel-mid",
+            "new_duration_minutes": 60,
+            "new_local_date": null,
+            "new_local_time": "23:00:00",
+            "original_duration_minutes": 60,
+            "original_local_date": null,
+            "original_local_time": "22:30:00"
+          }
+        ],
+        "source_revisions": {
+          "availability_revision": "avail-v1",
+          "booking_revisions": {},
+          "item_revisions": {
+            "i-rel-mid": 1
+          },
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "travel_estimates_revision": "travel-v1",
+          "trip_version": 1
+        },
+        "trip_id": "t-rel-mid",
+        "tzdb_version": "iana-2026f",
+        "unresolved_dst_item_ids": []
+      },
+      "expected_apply": {
+        "preview_input_hash": "d861d9936f5a57760163b6fe03784347d49c4817e787afd5e7e6ec364a5d78fd",
+        "proposed_effects": [],
+        "updated_items": [
+          {
+            "ambiguous_policy": "REJECT",
+            "booking_id": null,
+            "check_in_buffer_minutes": 0,
+            "child_place_ids": [],
+            "day_index": 1,
+            "day_trip_id": null,
+            "duration_minutes": 60,
+            "end_utc": null,
+            "execution_status": "PLANNED",
+            "fixity": "FLEXIBLE",
+            "fold": null,
+            "iana_timezone": "America/New_York",
+            "incoming_transport_mode": null,
+            "indoor_suitable": null,
+            "is_meal": false,
+            "is_must_go": false,
+            "item_id": "i-rel-mid",
+            "kind": "FREE_REST",
+            "leg_id": "leg-nyc",
+            "local_date": null,
+            "local_time": "23:00:00",
+            "location": null,
+            "meals_included": false,
+            "min_duration_minutes": null,
+            "nonexistent_policy": "REJECT",
+            "offset_at_confirmation_seconds": null,
+            "original_local_date": null,
+            "original_local_time": null,
+            "place_id": null,
+            "schedule_status": "SCHEDULED",
+            "start_utc": null,
+            "time_basis": "RELATIVE_DAY",
+            "title": "Ends Exactly At Midnight",
+            "tzdb_version": null,
+            "version": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "ripple_relative_day_anchor_seconds_eligibility_before_equal_after",
+      "context": {
+        "trip_id": "t-rel-sec",
+        "plan_id": "p-rel-sec",
+        "trip_currency": "USD",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-after": 1,
+            "i-anchor": 1,
+            "i-before": 1,
+            "i-equal": 1
+          },
+          "booking_revisions": {},
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-nyc",
+            "city_code": "NYC",
+            "country_code": "US",
+            "iana_timezone": "America/New_York",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": []
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-after",
+            "title": "After Anchor Same Minute",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "10:00:55",
+            "duration_minutes": 15
+          },
+          {
+            "item_id": "i-anchor",
+            "title": "Anchor At 10:00:45",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "10:00:45",
+            "duration_minutes": 15
+          },
+          {
+            "item_id": "i-before",
+            "title": "Earlier Same Minute 10:00:05",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "10:00:05",
+            "duration_minutes": 15
+          },
+          {
+            "item_id": "i-equal",
+            "title": "Equal Anchor Time 10:00:45",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "10:00:45",
+            "duration_minutes": 15
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "anchor_item_id": "i-anchor",
+        "delta_minutes": 10,
+        "scope_leg_id": "leg-nyc",
+        "scope_day_index": 1
+      },
+      "apply_override": null,
+      "expected_preview": {
+        "blocking_reason_codes": [],
+        "can_apply": true,
+        "diagnostics": [],
+        "is_noop": false,
+        "operation": "RIPPLE_SHIFT",
+        "plan_id": "p-rel-sec",
+        "preview_input_hash": "a7078dc73a305481461a90acbba10c04cad6477cede6ae47393339cdf6ae55b5",
+        "proposed_effects": [],
+        "protected_item_ids": [],
+        "resulting_conflicts": {
+          "diagnostics": [
+            {
+              "affected_item_ids": [
+                "i-after"
+              ],
+              "code": "RELATIVE_DAY_UNMATERIALIZED",
+              "detail_key": "relative_no_utc:i-after",
+              "details": {
+                "day_index": 1
+              }
+            },
+            {
+              "affected_item_ids": [
+                "i-anchor"
+              ],
+              "code": "RELATIVE_DAY_UNMATERIALIZED",
+              "detail_key": "relative_no_utc:i-anchor",
+              "details": {
+                "day_index": 1
+              }
+            },
+            {
+              "affected_item_ids": [
+                "i-before"
+              ],
+              "code": "RELATIVE_DAY_UNMATERIALIZED",
+              "detail_key": "relative_no_utc:i-before",
+              "details": {
+                "day_index": 1
+              }
+            },
+            {
+              "affected_item_ids": [
+                "i-equal"
+              ],
+              "code": "RELATIVE_DAY_UNMATERIALIZED",
+              "detail_key": "relative_no_utc:i-equal",
+              "details": {
+                "day_index": 1
+              }
+            }
+          ],
+          "dismissed_warnings": [],
+          "ordered_item_ids": [
+            "i-before",
+            "i-anchor",
+            "i-equal",
+            "i-after"
+          ],
+          "red_errors": [],
+          "rule_set_version": "execution-rules/v1",
+          "tzdb_version": "iana-2026f",
+          "yellow_warnings": []
+        },
+        "rule_set_version": "execution-rules/v1",
+        "shifted_items": [
+          {
+            "action_applied": "SHIFT",
+            "item_id": "i-after",
+            "new_duration_minutes": 15,
+            "new_local_date": null,
+            "new_local_time": "10:10:55",
+            "original_duration_minutes": 15,
+            "original_local_date": null,
+            "original_local_time": "10:00:55"
+          },
+          {
+            "action_applied": "SHIFT",
+            "item_id": "i-anchor",
+            "new_duration_minutes": 15,
+            "new_local_date": null,
+            "new_local_time": "10:10:45",
+            "original_duration_minutes": 15,
+            "original_local_date": null,
+            "original_local_time": "10:00:45"
+          },
+          {
+            "action_applied": "SHIFT",
+            "item_id": "i-equal",
+            "new_duration_minutes": 15,
+            "new_local_date": null,
+            "new_local_time": "10:10:45",
+            "original_duration_minutes": 15,
+            "original_local_date": null,
+            "original_local_time": "10:00:45"
+          }
+        ],
+        "source_revisions": {
+          "availability_revision": "avail-v1",
+          "booking_revisions": {},
+          "item_revisions": {
+            "i-after": 1,
+            "i-anchor": 1,
+            "i-before": 1,
+            "i-equal": 1
+          },
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "travel_estimates_revision": "travel-v1",
+          "trip_version": 1
+        },
+        "trip_id": "t-rel-sec",
+        "tzdb_version": "iana-2026f",
+        "unresolved_dst_item_ids": []
+      },
+      "expected_apply": {
+        "preview_input_hash": "a7078dc73a305481461a90acbba10c04cad6477cede6ae47393339cdf6ae55b5",
+        "proposed_effects": [],
+        "updated_items": [
+          {
+            "ambiguous_policy": "REJECT",
+            "booking_id": null,
+            "check_in_buffer_minutes": 0,
+            "child_place_ids": [],
+            "day_index": 1,
+            "day_trip_id": null,
+            "duration_minutes": 15,
+            "end_utc": null,
+            "execution_status": "PLANNED",
+            "fixity": "FLEXIBLE",
+            "fold": null,
+            "iana_timezone": "America/New_York",
+            "incoming_transport_mode": null,
+            "indoor_suitable": null,
+            "is_meal": false,
+            "is_must_go": false,
+            "item_id": "i-after",
+            "kind": "FREE_REST",
+            "leg_id": "leg-nyc",
+            "local_date": null,
+            "local_time": "10:10:55",
+            "location": null,
+            "meals_included": false,
+            "min_duration_minutes": null,
+            "nonexistent_policy": "REJECT",
+            "offset_at_confirmation_seconds": null,
+            "original_local_date": null,
+            "original_local_time": null,
+            "place_id": null,
+            "schedule_status": "SCHEDULED",
+            "start_utc": null,
+            "time_basis": "RELATIVE_DAY",
+            "title": "After Anchor Same Minute",
+            "tzdb_version": null,
+            "version": 1
+          },
+          {
+            "ambiguous_policy": "REJECT",
+            "booking_id": null,
+            "check_in_buffer_minutes": 0,
+            "child_place_ids": [],
+            "day_index": 1,
+            "day_trip_id": null,
+            "duration_minutes": 15,
+            "end_utc": null,
+            "execution_status": "PLANNED",
+            "fixity": "FLEXIBLE",
+            "fold": null,
+            "iana_timezone": "America/New_York",
+            "incoming_transport_mode": null,
+            "indoor_suitable": null,
+            "is_meal": false,
+            "is_must_go": false,
+            "item_id": "i-anchor",
+            "kind": "FREE_REST",
+            "leg_id": "leg-nyc",
+            "local_date": null,
+            "local_time": "10:10:45",
+            "location": null,
+            "meals_included": false,
+            "min_duration_minutes": null,
+            "nonexistent_policy": "REJECT",
+            "offset_at_confirmation_seconds": null,
+            "original_local_date": null,
+            "original_local_time": null,
+            "place_id": null,
+            "schedule_status": "SCHEDULED",
+            "start_utc": null,
+            "time_basis": "RELATIVE_DAY",
+            "title": "Anchor At 10:00:45",
+            "tzdb_version": null,
+            "version": 1
+          },
+          {
+            "ambiguous_policy": "REJECT",
+            "booking_id": null,
+            "check_in_buffer_minutes": 0,
+            "child_place_ids": [],
+            "day_index": 1,
+            "day_trip_id": null,
+            "duration_minutes": 15,
+            "end_utc": null,
+            "execution_status": "PLANNED",
+            "fixity": "FLEXIBLE",
+            "fold": null,
+            "iana_timezone": "America/New_York",
+            "incoming_transport_mode": null,
+            "indoor_suitable": null,
+            "is_meal": false,
+            "is_must_go": false,
+            "item_id": "i-before",
+            "kind": "FREE_REST",
+            "leg_id": "leg-nyc",
+            "local_date": null,
+            "local_time": "10:00:05",
+            "location": null,
+            "meals_included": false,
+            "min_duration_minutes": null,
+            "nonexistent_policy": "REJECT",
+            "offset_at_confirmation_seconds": null,
+            "original_local_date": null,
+            "original_local_time": null,
+            "place_id": null,
+            "schedule_status": "SCHEDULED",
+            "start_utc": null,
+            "time_basis": "RELATIVE_DAY",
+            "title": "Earlier Same Minute 10:00:05",
+            "tzdb_version": null,
+            "version": 1
+          },
+          {
+            "ambiguous_policy": "REJECT",
+            "booking_id": null,
+            "check_in_buffer_minutes": 0,
+            "child_place_ids": [],
+            "day_index": 1,
+            "day_trip_id": null,
+            "duration_minutes": 15,
+            "end_utc": null,
+            "execution_status": "PLANNED",
+            "fixity": "FLEXIBLE",
+            "fold": null,
+            "iana_timezone": "America/New_York",
+            "incoming_transport_mode": null,
+            "indoor_suitable": null,
+            "is_meal": false,
+            "is_must_go": false,
+            "item_id": "i-equal",
+            "kind": "FREE_REST",
+            "leg_id": "leg-nyc",
+            "local_date": null,
+            "local_time": "10:10:45",
+            "location": null,
+            "meals_included": false,
+            "min_duration_minutes": null,
+            "nonexistent_policy": "REJECT",
+            "offset_at_confirmation_seconds": null,
+            "original_local_date": null,
+            "original_local_time": null,
+            "place_id": null,
+            "schedule_status": "SCHEDULED",
+            "start_utc": null,
+            "time_basis": "RELATIVE_DAY",
+            "title": "Equal Anchor Time 10:00:45",
+            "tzdb_version": null,
+            "version": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "ripple_relative_day_decision_against_earlier_same_minute_item_rejected",
+      "context": {
+        "trip_id": "t-rel-sec",
+        "plan_id": "p-rel-sec",
+        "trip_currency": "USD",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-after": 1,
+            "i-anchor": 1,
+            "i-before": 1,
+            "i-equal": 1
+          },
+          "booking_revisions": {},
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-nyc",
+            "city_code": "NYC",
+            "country_code": "US",
+            "iana_timezone": "America/New_York",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": []
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-after",
+            "title": "After Anchor Same Minute",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "10:00:55",
+            "duration_minutes": 15
+          },
+          {
+            "item_id": "i-anchor",
+            "title": "Anchor At 10:00:45",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "10:00:45",
+            "duration_minutes": 15
+          },
+          {
+            "item_id": "i-before",
+            "title": "Earlier Same Minute 10:00:05",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "10:00:05",
+            "duration_minutes": 15
+          },
+          {
+            "item_id": "i-equal",
+            "title": "Equal Anchor Time 10:00:45",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "10:00:45",
+            "duration_minutes": 15
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "anchor_item_id": "i-anchor",
+        "delta_minutes": 10,
+        "scope_leg_id": "leg-nyc",
+        "scope_day_index": 1,
+        "decisions": {
+          "item_actions": {
+            "i-before": {
+              "action": "SKIP_TO_BACKUP",
+              "return_to_backup": false
+            }
+          }
+        }
+      },
+      "expected_preview_error_code": "PROTECTED_ITEM_MUTATION_FORBIDDEN"
     }
   ],
   "disruption_recovery_vectors": [
@@ -10383,6 +11369,17 @@
                 "end_minute": 1080
               }
             ]
+          },
+          {
+            "place_id": "pl-castle",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1080
+              }
+            ]
           }
         ],
         "backup_candidates": [
@@ -10424,6 +11421,1862 @@
         "disrupted_item_id": "i-base-osa"
       },
       "expected_preview_error_code": "CROSS_SCOPE_REFERENCE"
+    },
+    {
+      "name": "disruption_empty_scope_day_trip_id_rejected_cross_scope",
+      "context": {
+        "trip_id": "t-dis1",
+        "plan_id": "p-dis1",
+        "trip_currency": "JPY",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-base-osa": 1,
+            "i-closed": 1,
+            "i-done-nara": 1,
+            "i-must": 1
+          },
+          "booking_revisions": {
+            "bk-train": 1
+          },
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-osa",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "iana_timezone": "Asia/Tokyo",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": [
+              "dt-nara"
+            ]
+          }
+        ],
+        "bookings": [
+          {
+            "booking_id": "bk-train",
+            "title": "Return Express",
+            "is_hard_booking": true,
+            "target_kind": "LEG",
+            "target_id": "leg-osa",
+            "status": "ACTIVE",
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "17:00:00",
+            "check_in_buffer_minutes": 15
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-done-nara",
+            "title": "Nara Station Arrival",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "execution_status": "DONE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "09:00:00",
+            "duration_minutes": 30,
+            "place_id": "pl-nara-st",
+            "location": {
+              "lat": "34.6810",
+              "lon": "135.8190"
+            }
+          },
+          {
+            "item_id": "i-closed",
+            "title": "Kasuga Garden",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "11:00:00",
+            "duration_minutes": 60,
+            "place_id": "pl-garden",
+            "indoor_suitable": false,
+            "location": {
+              "lat": "34.6815",
+              "lon": "135.8480"
+            }
+          },
+          {
+            "item_id": "i-must",
+            "title": "Todai-ji Temple",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "13:00:00",
+            "duration_minutes": 90,
+            "place_id": "pl-todaiji",
+            "is_must_go": true,
+            "indoor_suitable": true,
+            "location": {
+              "lat": "34.6890",
+              "lon": "135.8398"
+            }
+          },
+          {
+            "item_id": "i-base-osa",
+            "title": "Osaka Castle",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": null,
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "15:00:00",
+            "duration_minutes": 60,
+            "place_id": "pl-castle"
+          }
+        ],
+        "place_availabilities": [
+          {
+            "place_id": "pl-nara-st",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 360,
+                "end_minute": 1380
+              }
+            ]
+          },
+          {
+            "place_id": "pl-garden",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1020
+              }
+            ]
+          },
+          {
+            "place_id": "pl-todaiji",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 480,
+                "end_minute": 1050
+              }
+            ]
+          },
+          {
+            "place_id": "pl-nara-museum",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1080
+              }
+            ]
+          },
+          {
+            "place_id": "pl-castle",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1080
+              }
+            ]
+          }
+        ],
+        "backup_candidates": [
+          {
+            "place_id": "pl-osaka-mall",
+            "title": "Osaka Indoor Mall",
+            "leg_id": "leg-osa",
+            "day_trip_id": null,
+            "location": {
+              "lat": "34.7025",
+              "lon": "135.4959"
+            },
+            "indoor_suitable": true,
+            "is_must_go": false
+          },
+          {
+            "place_id": "pl-nara-museum",
+            "title": "Nara National Museum",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "location": {
+              "lat": "34.6837",
+              "lon": "135.8364"
+            },
+            "indoor_suitable": true,
+            "is_must_go": true
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "trigger": "DELAY",
+        "scope_leg_id": "leg-osa",
+        "scope_day_index": 1,
+        "scope_day_trip_id": "",
+        "resume_after_utc": "2026-05-10T01:30:00Z",
+        "delay_minutes": 10
+      },
+      "expected_preview_error_code": "CROSS_SCOPE_REFERENCE"
+    },
+    {
+      "name": "disruption_null_scope_day_trip_id_valid_wide_scope",
+      "context": {
+        "trip_id": "t-dis1",
+        "plan_id": "p-dis1",
+        "trip_currency": "JPY",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-base-osa": 1,
+            "i-closed": 1,
+            "i-done-nara": 1,
+            "i-must": 1
+          },
+          "booking_revisions": {
+            "bk-train": 1
+          },
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-osa",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "iana_timezone": "Asia/Tokyo",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": [
+              "dt-nara"
+            ]
+          }
+        ],
+        "bookings": [
+          {
+            "booking_id": "bk-train",
+            "title": "Return Express",
+            "is_hard_booking": true,
+            "target_kind": "LEG",
+            "target_id": "leg-osa",
+            "status": "ACTIVE",
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "17:00:00",
+            "check_in_buffer_minutes": 15
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-done-nara",
+            "title": "Nara Station Arrival",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "execution_status": "DONE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "09:00:00",
+            "duration_minutes": 30,
+            "place_id": "pl-nara-st",
+            "location": {
+              "lat": "34.6810",
+              "lon": "135.8190"
+            }
+          },
+          {
+            "item_id": "i-closed",
+            "title": "Kasuga Garden",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "11:00:00",
+            "duration_minutes": 60,
+            "place_id": "pl-garden",
+            "indoor_suitable": false,
+            "location": {
+              "lat": "34.6815",
+              "lon": "135.8480"
+            }
+          },
+          {
+            "item_id": "i-must",
+            "title": "Todai-ji Temple",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "13:00:00",
+            "duration_minutes": 90,
+            "place_id": "pl-todaiji",
+            "is_must_go": true,
+            "indoor_suitable": true,
+            "location": {
+              "lat": "34.6890",
+              "lon": "135.8398"
+            }
+          },
+          {
+            "item_id": "i-base-osa",
+            "title": "Osaka Castle",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": null,
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "15:00:00",
+            "duration_minutes": 60,
+            "place_id": "pl-castle"
+          }
+        ],
+        "place_availabilities": [
+          {
+            "place_id": "pl-nara-st",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 360,
+                "end_minute": 1380
+              }
+            ]
+          },
+          {
+            "place_id": "pl-garden",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1020
+              }
+            ]
+          },
+          {
+            "place_id": "pl-todaiji",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 480,
+                "end_minute": 1050
+              }
+            ]
+          },
+          {
+            "place_id": "pl-nara-museum",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1080
+              }
+            ]
+          },
+          {
+            "place_id": "pl-castle",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1080
+              }
+            ]
+          }
+        ],
+        "backup_candidates": [
+          {
+            "place_id": "pl-osaka-mall",
+            "title": "Osaka Indoor Mall",
+            "leg_id": "leg-osa",
+            "day_trip_id": null,
+            "location": {
+              "lat": "34.7025",
+              "lon": "135.4959"
+            },
+            "indoor_suitable": true,
+            "is_must_go": false
+          },
+          {
+            "place_id": "pl-nara-museum",
+            "title": "Nara National Museum",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "location": {
+              "lat": "34.6837",
+              "lon": "135.8364"
+            },
+            "indoor_suitable": true,
+            "is_must_go": true
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "trigger": "DELAY",
+        "scope_leg_id": "leg-osa",
+        "scope_day_index": 1,
+        "scope_day_trip_id": null,
+        "resume_after_utc": "2026-05-10T01:30:00Z",
+        "delay_minutes": 10
+      },
+      "expected_preview": {
+        "backup_anchor_item_id": "i-done-nara",
+        "backup_anchor_source": "LAST_COMPLETED_ITEM",
+        "backup_rankings": [
+          {
+            "day_trip_id": null,
+            "distance_meters": 29637,
+            "indoor_suitable": true,
+            "is_must_go": false,
+            "leg_id": "leg-osa",
+            "place_id": "pl-osaka-mall",
+            "scope_match": true,
+            "title": "Osaka Indoor Mall"
+          },
+          {
+            "day_trip_id": "dt-nara",
+            "distance_meters": 1619,
+            "indoor_suitable": true,
+            "is_must_go": true,
+            "leg_id": "leg-osa",
+            "place_id": "pl-nara-museum",
+            "scope_match": false,
+            "title": "Nara National Museum"
+          }
+        ],
+        "blocking_reason_codes": [],
+        "can_apply": true,
+        "diagnostics": [],
+        "impacted_item_ids": [],
+        "operation": "DISRUPTION_RECOVERY",
+        "plan_id": "p-dis1",
+        "preview_input_hash": "de947969880192b19b6bee71a081d16117669a628981218d4d97edc60555626b",
+        "prioritized_must_go_item_ids": [
+          "i-must"
+        ],
+        "proposed_effects": [],
+        "protected_item_ids": [
+          "i-done-nara"
+        ],
+        "resulting_conflicts": {
+          "diagnostics": [
+            {
+              "affected_item_ids": [
+                "i-closed",
+                "i-must"
+              ],
+              "code": "MISSING_TRAVEL_ESTIMATE",
+              "detail_key": "missing_travel:i-closed:i-must:PUBLIC_TRANSIT",
+              "details": {
+                "mode": "PUBLIC_TRANSIT"
+              }
+            },
+            {
+              "affected_item_ids": [
+                "i-done-nara",
+                "i-closed"
+              ],
+              "code": "MISSING_TRAVEL_ESTIMATE",
+              "detail_key": "missing_travel:i-done-nara:i-closed:PUBLIC_TRANSIT",
+              "details": {
+                "mode": "PUBLIC_TRANSIT"
+              }
+            },
+            {
+              "affected_item_ids": [
+                "i-must",
+                "i-base-osa"
+              ],
+              "code": "MISSING_TRAVEL_ESTIMATE",
+              "detail_key": "missing_travel:i-must:i-base-osa:PUBLIC_TRANSIT",
+              "details": {
+                "mode": "PUBLIC_TRANSIT"
+              }
+            }
+          ],
+          "dismissed_warnings": [],
+          "ordered_item_ids": [
+            "i-done-nara",
+            "i-closed",
+            "i-must",
+            "i-base-osa"
+          ],
+          "red_errors": [],
+          "rule_set_version": "execution-rules/v1",
+          "tzdb_version": "iana-2026f",
+          "yellow_warnings": [
+            {
+              "affected_item_ids": [
+                "i-done-nara",
+                "i-closed",
+                "i-must"
+              ],
+              "code": "ROUTE_BACKTRACKING",
+              "details": {
+                "distance_ab_meters": 2652,
+                "distance_ac_meters": 2100,
+                "distance_bc_meters": 1121,
+                "local_date": "2026-05-10",
+                "source": "GEOMETRY"
+              },
+              "dismissible": true,
+              "finding_fingerprint": "ef6ba5624d3134da4095bf5eaeeb85053e80250e53dcf5baa9eb258f5c6bafe0",
+              "input_revision_hash": "c5dad81243f15a9f958916226f89c47a90f57f3d6e328608f28c180165bbfd21",
+              "severity": "YELLOW"
+            }
+          ]
+        },
+        "rule_set_version": "execution-rules/v1",
+        "source_revisions": {
+          "availability_revision": "avail-v1",
+          "booking_revisions": {
+            "bk-train": 1
+          },
+          "item_revisions": {
+            "i-base-osa": 1,
+            "i-closed": 1,
+            "i-done-nara": 1,
+            "i-must": 1
+          },
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "travel_estimates_revision": "travel-v1",
+          "trip_version": 1
+        },
+        "suggestions": [
+          {
+            "item_id": "i-must",
+            "reason_code": "FEASIBLE_MUST_GO_PRIORITY",
+            "recommended_action": "KEEP",
+            "suggested_backup_place_id": null
+          }
+        ],
+        "trigger": "DELAY",
+        "trip_id": "t-dis1",
+        "tzdb_version": "iana-2026f",
+        "unresolved_dst_item_ids": []
+      },
+      "expected_apply": {
+        "preview_input_hash": "de947969880192b19b6bee71a081d16117669a628981218d4d97edc60555626b",
+        "proposed_effects": [],
+        "updated_items": [
+          {
+            "ambiguous_policy": "REJECT",
+            "booking_id": null,
+            "check_in_buffer_minutes": 0,
+            "child_place_ids": [],
+            "day_index": 1,
+            "day_trip_id": "dt-nara",
+            "duration_minutes": 30,
+            "end_utc": null,
+            "execution_status": "DONE",
+            "fixity": "FLEXIBLE",
+            "fold": null,
+            "iana_timezone": "Asia/Tokyo",
+            "incoming_transport_mode": null,
+            "indoor_suitable": null,
+            "is_meal": false,
+            "is_must_go": false,
+            "item_id": "i-done-nara",
+            "kind": "SINGLE_PLACE",
+            "leg_id": "leg-osa",
+            "local_date": "2026-05-10",
+            "local_time": "09:00:00",
+            "location": {
+              "lat": "34.6810",
+              "lon": "135.8190"
+            },
+            "meals_included": false,
+            "min_duration_minutes": null,
+            "nonexistent_policy": "REJECT",
+            "offset_at_confirmation_seconds": null,
+            "original_local_date": null,
+            "original_local_time": null,
+            "place_id": "pl-nara-st",
+            "schedule_status": "SCHEDULED",
+            "start_utc": null,
+            "time_basis": "FIXED_LOCAL",
+            "title": "Nara Station Arrival",
+            "tzdb_version": null,
+            "version": 1
+          },
+          {
+            "ambiguous_policy": "REJECT",
+            "booking_id": null,
+            "check_in_buffer_minutes": 0,
+            "child_place_ids": [],
+            "day_index": 1,
+            "day_trip_id": "dt-nara",
+            "duration_minutes": 60,
+            "end_utc": null,
+            "execution_status": "PLANNED",
+            "fixity": "FLEXIBLE",
+            "fold": 0,
+            "iana_timezone": "Asia/Tokyo",
+            "incoming_transport_mode": null,
+            "indoor_suitable": false,
+            "is_meal": false,
+            "is_must_go": false,
+            "item_id": "i-closed",
+            "kind": "SINGLE_PLACE",
+            "leg_id": "leg-osa",
+            "local_date": "2026-05-10",
+            "local_time": "11:10:00",
+            "location": {
+              "lat": "34.6815",
+              "lon": "135.8480"
+            },
+            "meals_included": false,
+            "min_duration_minutes": null,
+            "nonexistent_policy": "REJECT",
+            "offset_at_confirmation_seconds": 32400,
+            "original_local_date": null,
+            "original_local_time": null,
+            "place_id": "pl-garden",
+            "schedule_status": "SCHEDULED",
+            "start_utc": null,
+            "time_basis": "FIXED_LOCAL",
+            "title": "Kasuga Garden",
+            "tzdb_version": "iana-2026f",
+            "version": 1
+          },
+          {
+            "ambiguous_policy": "REJECT",
+            "booking_id": null,
+            "check_in_buffer_minutes": 0,
+            "child_place_ids": [],
+            "day_index": 1,
+            "day_trip_id": "dt-nara",
+            "duration_minutes": 90,
+            "end_utc": null,
+            "execution_status": "PLANNED",
+            "fixity": "FLEXIBLE",
+            "fold": 0,
+            "iana_timezone": "Asia/Tokyo",
+            "incoming_transport_mode": null,
+            "indoor_suitable": true,
+            "is_meal": false,
+            "is_must_go": true,
+            "item_id": "i-must",
+            "kind": "SINGLE_PLACE",
+            "leg_id": "leg-osa",
+            "local_date": "2026-05-10",
+            "local_time": "13:10:00",
+            "location": {
+              "lat": "34.6890",
+              "lon": "135.8398"
+            },
+            "meals_included": false,
+            "min_duration_minutes": null,
+            "nonexistent_policy": "REJECT",
+            "offset_at_confirmation_seconds": 32400,
+            "original_local_date": null,
+            "original_local_time": null,
+            "place_id": "pl-todaiji",
+            "schedule_status": "SCHEDULED",
+            "start_utc": null,
+            "time_basis": "FIXED_LOCAL",
+            "title": "Todai-ji Temple",
+            "tzdb_version": "iana-2026f",
+            "version": 1
+          },
+          {
+            "ambiguous_policy": "REJECT",
+            "booking_id": null,
+            "check_in_buffer_minutes": 0,
+            "child_place_ids": [],
+            "day_index": 1,
+            "day_trip_id": null,
+            "duration_minutes": 60,
+            "end_utc": null,
+            "execution_status": "PLANNED",
+            "fixity": "FLEXIBLE",
+            "fold": 0,
+            "iana_timezone": "Asia/Tokyo",
+            "incoming_transport_mode": null,
+            "indoor_suitable": null,
+            "is_meal": false,
+            "is_must_go": false,
+            "item_id": "i-base-osa",
+            "kind": "SINGLE_PLACE",
+            "leg_id": "leg-osa",
+            "local_date": "2026-05-10",
+            "local_time": "15:10:00",
+            "location": null,
+            "meals_included": false,
+            "min_duration_minutes": null,
+            "nonexistent_policy": "REJECT",
+            "offset_at_confirmation_seconds": 32400,
+            "original_local_date": null,
+            "original_local_time": null,
+            "place_id": "pl-castle",
+            "schedule_status": "SCHEDULED",
+            "start_utc": null,
+            "time_basis": "FIXED_LOCAL",
+            "title": "Osaka Castle",
+            "tzdb_version": "iana-2026f",
+            "version": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "disruption_empty_disrupted_item_id_delay_rejected_cross_scope",
+      "context": {
+        "trip_id": "t-dis1",
+        "plan_id": "p-dis1",
+        "trip_currency": "JPY",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-base-osa": 1,
+            "i-closed": 1,
+            "i-done-nara": 1,
+            "i-must": 1
+          },
+          "booking_revisions": {
+            "bk-train": 1
+          },
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-osa",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "iana_timezone": "Asia/Tokyo",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": [
+              "dt-nara"
+            ]
+          }
+        ],
+        "bookings": [
+          {
+            "booking_id": "bk-train",
+            "title": "Return Express",
+            "is_hard_booking": true,
+            "target_kind": "LEG",
+            "target_id": "leg-osa",
+            "status": "ACTIVE",
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "17:00:00",
+            "check_in_buffer_minutes": 15
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-done-nara",
+            "title": "Nara Station Arrival",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "execution_status": "DONE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "09:00:00",
+            "duration_minutes": 30,
+            "place_id": "pl-nara-st",
+            "location": {
+              "lat": "34.6810",
+              "lon": "135.8190"
+            }
+          },
+          {
+            "item_id": "i-closed",
+            "title": "Kasuga Garden",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "11:00:00",
+            "duration_minutes": 60,
+            "place_id": "pl-garden",
+            "indoor_suitable": false,
+            "location": {
+              "lat": "34.6815",
+              "lon": "135.8480"
+            }
+          },
+          {
+            "item_id": "i-must",
+            "title": "Todai-ji Temple",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "13:00:00",
+            "duration_minutes": 90,
+            "place_id": "pl-todaiji",
+            "is_must_go": true,
+            "indoor_suitable": true,
+            "location": {
+              "lat": "34.6890",
+              "lon": "135.8398"
+            }
+          },
+          {
+            "item_id": "i-base-osa",
+            "title": "Osaka Castle",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": null,
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "15:00:00",
+            "duration_minutes": 60,
+            "place_id": "pl-castle"
+          }
+        ],
+        "place_availabilities": [
+          {
+            "place_id": "pl-nara-st",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 360,
+                "end_minute": 1380
+              }
+            ]
+          },
+          {
+            "place_id": "pl-garden",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1020
+              }
+            ]
+          },
+          {
+            "place_id": "pl-todaiji",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 480,
+                "end_minute": 1050
+              }
+            ]
+          },
+          {
+            "place_id": "pl-nara-museum",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1080
+              }
+            ]
+          },
+          {
+            "place_id": "pl-castle",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1080
+              }
+            ]
+          }
+        ],
+        "backup_candidates": [
+          {
+            "place_id": "pl-osaka-mall",
+            "title": "Osaka Indoor Mall",
+            "leg_id": "leg-osa",
+            "day_trip_id": null,
+            "location": {
+              "lat": "34.7025",
+              "lon": "135.4959"
+            },
+            "indoor_suitable": true,
+            "is_must_go": false
+          },
+          {
+            "place_id": "pl-nara-museum",
+            "title": "Nara National Museum",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "location": {
+              "lat": "34.6837",
+              "lon": "135.8364"
+            },
+            "indoor_suitable": true,
+            "is_must_go": true
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "trigger": "DELAY",
+        "scope_leg_id": "leg-osa",
+        "scope_day_index": 1,
+        "scope_day_trip_id": "dt-nara",
+        "resume_after_utc": "2026-05-10T01:30:00Z",
+        "delay_minutes": 10,
+        "disrupted_item_id": ""
+      },
+      "expected_preview_error_code": "CROSS_SCOPE_REFERENCE"
+    },
+    {
+      "name": "disruption_empty_disrupted_item_id_place_closed_rejected_cross_scope",
+      "context": {
+        "trip_id": "t-dis1",
+        "plan_id": "p-dis1",
+        "trip_currency": "JPY",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-base-osa": 1,
+            "i-closed": 1,
+            "i-done-nara": 1,
+            "i-must": 1
+          },
+          "booking_revisions": {
+            "bk-train": 1
+          },
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-osa",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "iana_timezone": "Asia/Tokyo",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": [
+              "dt-nara"
+            ]
+          }
+        ],
+        "bookings": [
+          {
+            "booking_id": "bk-train",
+            "title": "Return Express",
+            "is_hard_booking": true,
+            "target_kind": "LEG",
+            "target_id": "leg-osa",
+            "status": "ACTIVE",
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "17:00:00",
+            "check_in_buffer_minutes": 15
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-done-nara",
+            "title": "Nara Station Arrival",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "execution_status": "DONE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "09:00:00",
+            "duration_minutes": 30,
+            "place_id": "pl-nara-st",
+            "location": {
+              "lat": "34.6810",
+              "lon": "135.8190"
+            }
+          },
+          {
+            "item_id": "i-closed",
+            "title": "Kasuga Garden",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "11:00:00",
+            "duration_minutes": 60,
+            "place_id": "pl-garden",
+            "indoor_suitable": false,
+            "location": {
+              "lat": "34.6815",
+              "lon": "135.8480"
+            }
+          },
+          {
+            "item_id": "i-must",
+            "title": "Todai-ji Temple",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "13:00:00",
+            "duration_minutes": 90,
+            "place_id": "pl-todaiji",
+            "is_must_go": true,
+            "indoor_suitable": true,
+            "location": {
+              "lat": "34.6890",
+              "lon": "135.8398"
+            }
+          },
+          {
+            "item_id": "i-base-osa",
+            "title": "Osaka Castle",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": null,
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "15:00:00",
+            "duration_minutes": 60,
+            "place_id": "pl-castle"
+          }
+        ],
+        "place_availabilities": [
+          {
+            "place_id": "pl-nara-st",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 360,
+                "end_minute": 1380
+              }
+            ]
+          },
+          {
+            "place_id": "pl-garden",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1020
+              }
+            ]
+          },
+          {
+            "place_id": "pl-todaiji",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 480,
+                "end_minute": 1050
+              }
+            ]
+          },
+          {
+            "place_id": "pl-nara-museum",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1080
+              }
+            ]
+          },
+          {
+            "place_id": "pl-castle",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1080
+              }
+            ]
+          }
+        ],
+        "backup_candidates": [
+          {
+            "place_id": "pl-osaka-mall",
+            "title": "Osaka Indoor Mall",
+            "leg_id": "leg-osa",
+            "day_trip_id": null,
+            "location": {
+              "lat": "34.7025",
+              "lon": "135.4959"
+            },
+            "indoor_suitable": true,
+            "is_must_go": false
+          },
+          {
+            "place_id": "pl-nara-museum",
+            "title": "Nara National Museum",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "location": {
+              "lat": "34.6837",
+              "lon": "135.8364"
+            },
+            "indoor_suitable": true,
+            "is_must_go": true
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "trigger": "PLACE_CLOSED",
+        "scope_leg_id": "leg-osa",
+        "scope_day_index": 1,
+        "scope_day_trip_id": "dt-nara",
+        "resume_after_utc": "2026-05-10T01:30:00Z",
+        "disrupted_item_id": ""
+      },
+      "expected_preview_error_code": "CROSS_SCOPE_REFERENCE"
+    },
+    {
+      "name": "disruption_null_disrupted_item_id_place_closed_rejected_invalid_trigger",
+      "context": {
+        "trip_id": "t-dis1",
+        "plan_id": "p-dis1",
+        "trip_currency": "JPY",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-base-osa": 1,
+            "i-closed": 1,
+            "i-done-nara": 1,
+            "i-must": 1
+          },
+          "booking_revisions": {
+            "bk-train": 1
+          },
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-osa",
+            "city_code": "TYO",
+            "country_code": "JP",
+            "iana_timezone": "Asia/Tokyo",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": [
+              "dt-nara"
+            ]
+          }
+        ],
+        "bookings": [
+          {
+            "booking_id": "bk-train",
+            "title": "Return Express",
+            "is_hard_booking": true,
+            "target_kind": "LEG",
+            "target_id": "leg-osa",
+            "status": "ACTIVE",
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "17:00:00",
+            "check_in_buffer_minutes": 15
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-done-nara",
+            "title": "Nara Station Arrival",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "execution_status": "DONE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "09:00:00",
+            "duration_minutes": 30,
+            "place_id": "pl-nara-st",
+            "location": {
+              "lat": "34.6810",
+              "lon": "135.8190"
+            }
+          },
+          {
+            "item_id": "i-closed",
+            "title": "Kasuga Garden",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "11:00:00",
+            "duration_minutes": 60,
+            "place_id": "pl-garden",
+            "indoor_suitable": false,
+            "location": {
+              "lat": "34.6815",
+              "lon": "135.8480"
+            }
+          },
+          {
+            "item_id": "i-must",
+            "title": "Todai-ji Temple",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "13:00:00",
+            "duration_minutes": 90,
+            "place_id": "pl-todaiji",
+            "is_must_go": true,
+            "indoor_suitable": true,
+            "location": {
+              "lat": "34.6890",
+              "lon": "135.8398"
+            }
+          },
+          {
+            "item_id": "i-base-osa",
+            "title": "Osaka Castle",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-osa",
+            "day_trip_id": null,
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Tokyo",
+            "local_date": "2026-05-10",
+            "local_time": "15:00:00",
+            "duration_minutes": 60,
+            "place_id": "pl-castle"
+          }
+        ],
+        "place_availabilities": [
+          {
+            "place_id": "pl-nara-st",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 360,
+                "end_minute": 1380
+              }
+            ]
+          },
+          {
+            "place_id": "pl-garden",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1020
+              }
+            ]
+          },
+          {
+            "place_id": "pl-todaiji",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 480,
+                "end_minute": 1050
+              }
+            ]
+          },
+          {
+            "place_id": "pl-nara-museum",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1080
+              }
+            ]
+          },
+          {
+            "place_id": "pl-castle",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 540,
+                "end_minute": 1080
+              }
+            ]
+          }
+        ],
+        "backup_candidates": [
+          {
+            "place_id": "pl-osaka-mall",
+            "title": "Osaka Indoor Mall",
+            "leg_id": "leg-osa",
+            "day_trip_id": null,
+            "location": {
+              "lat": "34.7025",
+              "lon": "135.4959"
+            },
+            "indoor_suitable": true,
+            "is_must_go": false
+          },
+          {
+            "place_id": "pl-nara-museum",
+            "title": "Nara National Museum",
+            "leg_id": "leg-osa",
+            "day_trip_id": "dt-nara",
+            "location": {
+              "lat": "34.6837",
+              "lon": "135.8364"
+            },
+            "indoor_suitable": true,
+            "is_must_go": true
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "trigger": "PLACE_CLOSED",
+        "scope_leg_id": "leg-osa",
+        "scope_day_index": 1,
+        "scope_day_trip_id": "dt-nara",
+        "resume_after_utc": "2026-05-10T01:30:00Z",
+        "disrupted_item_id": null
+      },
+      "expected_preview_error_code": "INVALID_DISRUPTION_TRIGGER"
+    },
+    {
+      "name": "disruption_delay_unrepresentable_relative_day_backup_swap_blocked",
+      "context": {
+        "trip_id": "t-rel-pos",
+        "plan_id": "p-rel-pos",
+        "trip_currency": "USD",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-rel-late": 1
+          },
+          "booking_revisions": {},
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-nyc",
+            "city_code": "NYC",
+            "country_code": "US",
+            "iana_timezone": "America/New_York",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": []
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-rel-late",
+            "title": "Late Relative Visit",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "23:30:00",
+            "duration_minutes": 20,
+            "place_id": "pl-late"
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        },
+        "backup_candidates": [
+          {
+            "place_id": "pl-b-rel",
+            "title": "Late Indoor Lounge",
+            "leg_id": "leg-nyc",
+            "indoor_suitable": true,
+            "is_must_go": false
+          }
+        ]
+      },
+      "request": {
+        "trigger": "DELAY",
+        "scope_leg_id": "leg-nyc",
+        "scope_day_index": 1,
+        "resume_after_utc": "2026-05-10T00:00:00Z",
+        "delay_minutes": 60,
+        "decisions": {
+          "item_actions": {
+            "i-rel-late": {
+              "action": "SWAP_WITH_BACKUP",
+              "backup_place_id": "pl-b-rel",
+              "return_to_backup": true
+            }
+          }
+        }
+      },
+      "expected_preview": {
+        "backup_anchor_item_id": null,
+        "backup_anchor_source": "UNAVAILABLE",
+        "backup_rankings": [
+          {
+            "day_trip_id": null,
+            "distance_meters": null,
+            "indoor_suitable": true,
+            "is_must_go": false,
+            "leg_id": "leg-nyc",
+            "place_id": "pl-b-rel",
+            "scope_match": true,
+            "title": "Late Indoor Lounge"
+          }
+        ],
+        "blocking_reason_codes": [
+          "RED_CONFLICTS_REQUIRE_DECISION",
+          "UNREPRESENTABLE_RELATIVE_DAY_START"
+        ],
+        "can_apply": false,
+        "diagnostics": [
+          {
+            "affected_item_ids": [],
+            "code": "BACKUP_ANCHOR_UNAVAILABLE",
+            "detail_key": "backup_anchor_unavailable:leg-nyc:1",
+            "details": {
+              "day_index": 1,
+              "leg_id": "leg-nyc",
+              "scope_day_trip_id": null
+            }
+          },
+          {
+            "affected_item_ids": [
+              "i-rel-late"
+            ],
+            "code": "UNREPRESENTABLE_RELATIVE_DAY_START",
+            "detail_key": "rel_overflow:i-rel-late:1",
+            "details": {
+              "day_index": 1,
+              "item_id": "i-rel-late",
+              "requested_delta_minutes": 60
+            }
+          }
+        ],
+        "impacted_item_ids": [
+          "i-rel-late"
+        ],
+        "operation": "DISRUPTION_RECOVERY",
+        "plan_id": "p-rel-pos",
+        "preview_input_hash": "fcb59e528e4263897591a6306e6d2df86e8ae2496fcf7c93b2dab7d83dcdfdb9",
+        "prioritized_must_go_item_ids": [],
+        "proposed_effects": [
+          {
+            "details": {
+              "day_trip_id": null,
+              "item_id": "i-rel-late",
+              "leg_id": "leg-nyc",
+              "place_id": "pl-late"
+            },
+            "effect_type": "BACKUP_RETURN",
+            "reason_code": "DISRUPTION_DELAY_REPLACED",
+            "target_id": "pl-late"
+          },
+          {
+            "details": {
+              "previous_place_id": "pl-late",
+              "replacement_place_id": "pl-b-rel",
+              "replacement_title": "Late Indoor Lounge",
+              "return_previous_to_backup": true
+            },
+            "effect_type": "BACKUP_SWAP",
+            "reason_code": "DISRUPTION_DELAY_SWAPPED",
+            "target_id": "i-rel-late"
+          }
+        ],
+        "protected_item_ids": [],
+        "resulting_conflicts": {
+          "diagnostics": [
+            {
+              "affected_item_ids": [
+                "i-rel-late"
+              ],
+              "code": "RELATIVE_DAY_UNMATERIALIZED",
+              "detail_key": "relative_no_utc:i-rel-late",
+              "details": {
+                "day_index": 1
+              }
+            }
+          ],
+          "dismissed_warnings": [],
+          "ordered_item_ids": [
+            "i-rel-late"
+          ],
+          "red_errors": [
+            {
+              "affected_item_ids": [
+                "i-rel-late"
+              ],
+              "code": "DAY_BOUNDARY_OVERFLOW",
+              "details": {
+                "day_index": 1,
+                "new_end_minute": 1490,
+                "new_start_minute": 1470,
+                "requested_delta_minutes": 60,
+                "unrepresentable_relative_start": true
+              },
+              "dismissible": false,
+              "finding_fingerprint": "2cd945369d14c641e472756fae11a470e243b81cbe2015dfb0c86a403a690e9d",
+              "input_revision_hash": "9e3d3419336771f39c6a9ffffe7e038b066cc72a89fd69e67eba3b95dc6789fc",
+              "severity": "RED"
+            }
+          ],
+          "rule_set_version": "execution-rules/v1",
+          "tzdb_version": "iana-2026f",
+          "yellow_warnings": []
+        },
+        "rule_set_version": "execution-rules/v1",
+        "source_revisions": {
+          "availability_revision": "avail-v1",
+          "booking_revisions": {},
+          "item_revisions": {
+            "i-rel-late": 1
+          },
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "travel_estimates_revision": "travel-v1",
+          "trip_version": 1
+        },
+        "suggestions": [
+          {
+            "item_id": "i-rel-late",
+            "reason_code": "FLEXIBLE_CONFLICT_CLEARANCE",
+            "recommended_action": "SKIP_TO_BACKUP",
+            "suggested_backup_place_id": null
+          }
+        ],
+        "trigger": "DELAY",
+        "trip_id": "t-rel-pos",
+        "tzdb_version": "iana-2026f",
+        "unresolved_dst_item_ids": []
+      },
+      "expected_apply": {
+        "expected_error_code": "DECISION_REQUIRED"
+      }
+    },
+    {
+      "name": "disruption_delay_unrepresentable_relative_day_resolved_by_defer_to_day",
+      "context": {
+        "trip_id": "t-rel-pos",
+        "plan_id": "p-rel-pos",
+        "trip_currency": "USD",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-rel-late": 1
+          },
+          "booking_revisions": {},
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-nyc",
+            "city_code": "NYC",
+            "country_code": "US",
+            "iana_timezone": "America/New_York",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": []
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-rel-late",
+            "title": "Late Relative Visit",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-nyc",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "America/New_York",
+            "local_time": "23:30:00",
+            "duration_minutes": 20,
+            "place_id": "pl-late"
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        },
+        "backup_candidates": [
+          {
+            "place_id": "pl-b-rel",
+            "title": "Late Indoor Lounge",
+            "leg_id": "leg-nyc",
+            "indoor_suitable": true,
+            "is_must_go": false
+          }
+        ]
+      },
+      "request": {
+        "trigger": "DELAY",
+        "scope_leg_id": "leg-nyc",
+        "scope_day_index": 1,
+        "resume_after_utc": "2026-05-10T00:00:00Z",
+        "delay_minutes": 60,
+        "decisions": {
+          "item_actions": {
+            "i-rel-late": {
+              "action": "DEFER_TO_DAY",
+              "target_day_index": 2
+            }
+          }
+        }
+      },
+      "expected_preview": {
+        "backup_anchor_item_id": null,
+        "backup_anchor_source": "UNAVAILABLE",
+        "backup_rankings": [
+          {
+            "day_trip_id": null,
+            "distance_meters": null,
+            "indoor_suitable": true,
+            "is_must_go": false,
+            "leg_id": "leg-nyc",
+            "place_id": "pl-b-rel",
+            "scope_match": true,
+            "title": "Late Indoor Lounge"
+          }
+        ],
+        "blocking_reason_codes": [],
+        "can_apply": true,
+        "diagnostics": [
+          {
+            "affected_item_ids": [],
+            "code": "BACKUP_ANCHOR_UNAVAILABLE",
+            "detail_key": "backup_anchor_unavailable:leg-nyc:1",
+            "details": {
+              "day_index": 1,
+              "leg_id": "leg-nyc",
+              "scope_day_trip_id": null
+            }
+          }
+        ],
+        "impacted_item_ids": [],
+        "operation": "DISRUPTION_RECOVERY",
+        "plan_id": "p-rel-pos",
+        "preview_input_hash": "c3c30840fecdabb0da43dc45da9fa902bfd8bbba745e90b8bfc0d0112339d5db",
+        "prioritized_must_go_item_ids": [],
+        "proposed_effects": [
+          {
+            "details": {
+              "from_day_index": 1,
+              "leg_id": "leg-nyc",
+              "target_day_index": 2
+            },
+            "effect_type": "DEFER_TO_DAY",
+            "reason_code": "DISRUPTION_DELAY_DEFERRED",
+            "target_id": "i-rel-late"
+          }
+        ],
+        "protected_item_ids": [],
+        "resulting_conflicts": {
+          "diagnostics": [],
+          "dismissed_warnings": [],
+          "ordered_item_ids": [],
+          "red_errors": [],
+          "rule_set_version": "execution-rules/v1",
+          "tzdb_version": "iana-2026f",
+          "yellow_warnings": []
+        },
+        "rule_set_version": "execution-rules/v1",
+        "source_revisions": {
+          "availability_revision": "avail-v1",
+          "booking_revisions": {},
+          "item_revisions": {
+            "i-rel-late": 1
+          },
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "travel_estimates_revision": "travel-v1",
+          "trip_version": 1
+        },
+        "suggestions": [],
+        "trigger": "DELAY",
+        "trip_id": "t-rel-pos",
+        "tzdb_version": "iana-2026f",
+        "unresolved_dst_item_ids": []
+      },
+      "expected_apply": {
+        "preview_input_hash": "c3c30840fecdabb0da43dc45da9fa902bfd8bbba745e90b8bfc0d0112339d5db",
+        "proposed_effects": [
+          {
+            "details": {
+              "from_day_index": 1,
+              "leg_id": "leg-nyc",
+              "target_day_index": 2
+            },
+            "effect_type": "DEFER_TO_DAY",
+            "reason_code": "DISRUPTION_DELAY_DEFERRED",
+            "target_id": "i-rel-late"
+          }
+        ],
+        "updated_items": [
+          {
+            "ambiguous_policy": "REJECT",
+            "booking_id": null,
+            "check_in_buffer_minutes": 0,
+            "child_place_ids": [],
+            "day_index": 2,
+            "day_trip_id": null,
+            "duration_minutes": 20,
+            "end_utc": null,
+            "execution_status": "PLANNED",
+            "fixity": "FLEXIBLE",
+            "fold": null,
+            "iana_timezone": "America/New_York",
+            "incoming_transport_mode": null,
+            "indoor_suitable": null,
+            "is_meal": false,
+            "is_must_go": false,
+            "item_id": "i-rel-late",
+            "kind": "SINGLE_PLACE",
+            "leg_id": "leg-nyc",
+            "local_date": null,
+            "local_time": "23:30:00",
+            "location": null,
+            "meals_included": false,
+            "min_duration_minutes": null,
+            "nonexistent_policy": "REJECT",
+            "offset_at_confirmation_seconds": null,
+            "original_local_date": null,
+            "original_local_time": null,
+            "place_id": "pl-late",
+            "schedule_status": "UNSCHEDULED",
+            "start_utc": null,
+            "time_basis": "RELATIVE_DAY",
+            "title": "Late Relative Visit",
+            "tzdb_version": null,
+            "version": 1
+          }
+        ]
+      }
     }
   ],
   "transport_switch_vectors": [
@@ -12547,6 +15400,372 @@
             "version": 1
           }
         ]
+      }
+    },
+    {
+      "name": "transport_empty_inter_leg_booking_id_rejected_cross_scope",
+      "context": {
+        "trip_id": "trip-ac062",
+        "plan_id": "plan-ac062",
+        "trip_currency": "VND",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-flight": 1,
+            "i-hotel": 1
+          },
+          "booking_revisions": {
+            "bk-flight": 1
+          },
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-sgn",
+            "city_code": "NYC",
+            "country_code": "US",
+            "iana_timezone": "Asia/Ho_Chi_Minh",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": []
+          }
+        ],
+        "bookings": [
+          {
+            "booking_id": "bk-flight",
+            "title": "VN240 SGN-HAN",
+            "is_hard_booking": true,
+            "target_kind": "LEG",
+            "target_id": "leg-sgn",
+            "status": "ACTIVE",
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Ho_Chi_Minh",
+            "local_date": "2026-05-10",
+            "local_time": "12:00:00",
+            "check_in_buffer_minutes": 30
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-hotel",
+            "title": "Hotel Checkout",
+            "kind": "SINGLE_PLACE",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-sgn",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Ho_Chi_Minh",
+            "local_date": "2026-05-10",
+            "local_time": "10:00:00",
+            "duration_minutes": 60,
+            "place_id": "pl-hotel"
+          },
+          {
+            "item_id": "i-flight",
+            "title": "Airport Boarding",
+            "kind": "SINGLE_PLACE",
+            "fixity": "HARD_BOOKING",
+            "leg_id": "leg-sgn",
+            "day_index": 1,
+            "time_basis": "FIXED_LOCAL",
+            "iana_timezone": "Asia/Ho_Chi_Minh",
+            "local_date": "2026-05-10",
+            "local_time": "12:00:00",
+            "duration_minutes": 90,
+            "place_id": "pl-sgn",
+            "booking_id": "bk-flight",
+            "check_in_buffer_minutes": 30,
+            "incoming_transport_mode": "TAXI"
+          }
+        ],
+        "place_availabilities": [
+          {
+            "place_id": "pl-hotel",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 0,
+                "end_minute": 1440
+              }
+            ]
+          },
+          {
+            "place_id": "pl-sgn",
+            "local_date": "2026-05-10",
+            "status": "KNOWN_OPEN",
+            "opening_windows": [
+              {
+                "start_minute": 0,
+                "end_minute": 1440
+              }
+            ]
+          }
+        ],
+        "travel_estimates": [
+          {
+            "from_item_id": "i-hotel",
+            "to_item_id": "i-flight",
+            "mode": "TAXI",
+            "duration_minutes": 15,
+            "cost_minor": "150000",
+            "cost_currency": "VND"
+          },
+          {
+            "from_item_id": "i-hotel",
+            "to_item_id": "i-flight",
+            "mode": "BUS",
+            "duration_minutes": 40,
+            "cost_minor": "20000",
+            "cost_currency": "VND"
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "from_item_id": "i-hotel",
+        "to_item_id": "i-flight",
+        "planned_mode": "TAXI",
+        "new_mode": "BUS",
+        "new_duration_minutes": 25,
+        "inter_leg_booking_id": ""
+      },
+      "expected_preview_error_code": "CROSS_SCOPE_REFERENCE"
+    },
+    {
+      "name": "transport_combined_ripple_unrepresentable_relative_day_blocks_confirm_keep_needs_review",
+      "context": {
+        "trip_id": "t-trn-rel",
+        "plan_id": "p-trn-rel",
+        "trip_currency": "VND",
+        "tzdb_version": "iana-2026f",
+        "source_revisions": {
+          "trip_version": 1,
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "item_revisions": {
+            "i-a": 1,
+            "i-b": 1
+          },
+          "booking_revisions": {},
+          "availability_revision": "avail-v1",
+          "travel_estimates_revision": "travel-v1"
+        },
+        "legs": [
+          {
+            "leg_id": "leg-sgn",
+            "city_code": "NYC",
+            "country_code": "US",
+            "iana_timezone": "Asia/Ho_Chi_Minh",
+            "start_day": 1,
+            "end_day": 5,
+            "default_transport_mode": "PUBLIC_TRANSIT",
+            "day_trip_ids": []
+          }
+        ],
+        "items": [
+          {
+            "item_id": "i-a",
+            "title": "Evening Walk",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-sgn",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "Asia/Ho_Chi_Minh",
+            "local_time": "22:20:00",
+            "duration_minutes": 60
+          },
+          {
+            "item_id": "i-b",
+            "title": "Late Tea Stop",
+            "kind": "FREE_REST",
+            "fixity": "FLEXIBLE",
+            "leg_id": "leg-sgn",
+            "day_index": 1,
+            "time_basis": "RELATIVE_DAY",
+            "iana_timezone": "Asia/Ho_Chi_Minh",
+            "local_time": "23:55:00",
+            "duration_minutes": 30,
+            "incoming_transport_mode": "TAXI"
+          }
+        ],
+        "travel_estimates": [
+          {
+            "from_item_id": "i-a",
+            "to_item_id": "i-b",
+            "mode": "TAXI",
+            "duration_minutes": 15,
+            "cost_minor": "150000",
+            "cost_currency": "VND"
+          }
+        ],
+        "warning_settings": {
+          "missing_meal_enabled": false
+        }
+      },
+      "request": {
+        "from_item_id": "i-a",
+        "to_item_id": "i-b",
+        "planned_mode": "TAXI",
+        "new_mode": "BUS",
+        "new_duration_minutes": 40,
+        "new_cost_minor": "20000",
+        "new_cost_currency": "VND",
+        "apply_ripple_shift": true,
+        "confirm_keep_needs_review": true
+      },
+      "expected_preview": {
+        "blocking_reason_codes": [
+          "UNREPRESENTABLE_RELATIVE_DAY_START"
+        ],
+        "can_apply": false,
+        "combined_ripple_eligible": true,
+        "cost_delta_vs_planned_minor_str": "-130000",
+        "cost_delta_vs_realtime_quote_minor_str": null,
+        "diagnostics": [
+          {
+            "affected_item_ids": [
+              "i-b"
+            ],
+            "code": "UNREPRESENTABLE_RELATIVE_DAY_START",
+            "detail_key": "rel_overflow:i-b:1",
+            "details": {
+              "day_index": 1,
+              "item_id": "i-b",
+              "requested_delta_minutes": 25
+            }
+          }
+        ],
+        "duration_delta_minutes": 25,
+        "from_item_id": "i-a",
+        "new_cost_trip_minor_str": "20000",
+        "new_duration_minutes": 40,
+        "new_mode": "BUS",
+        "operation": "TRANSPORT_SWITCH",
+        "plan_id": "p-trn-rel",
+        "planned_cost_trip_minor_str": "150000",
+        "planned_duration_minutes": 15,
+        "planned_mode": "TAXI",
+        "preview_input_hash": "bdb1b49cab475c17182fe3e20892d658d6cedce7a5ef2af95c567c9cb3dcf386",
+        "proposed_effects": [
+          {
+            "details": {
+              "cost_delta_vs_planned_minor_str": "-130000",
+              "cost_delta_vs_realtime_quote_minor_str": null,
+              "currency": "VND",
+              "new_cost_minor_str": "20000"
+            },
+            "effect_type": "BUDGET_COST_IMPACT",
+            "reason_code": "TRANSPORT_SWITCH_COST_DELTA",
+            "target_id": "i-a->i-b"
+          },
+          {
+            "details": {
+              "conflict_codes": [
+                "DAY_BOUNDARY_OVERFLOW"
+              ],
+              "item_id": "i-b"
+            },
+            "effect_type": "NEEDS_REVIEW_FLAG",
+            "reason_code": "TRANSPORT_SWITCH_KEEP_NEEDS_REVIEW",
+            "target_id": "i-b"
+          },
+          {
+            "details": {
+              "from_item_id": "i-a",
+              "new_duration_minutes": 40,
+              "new_mode": "BUS",
+              "planned_mode": "TAXI",
+              "to_item_id": "i-b"
+            },
+            "effect_type": "SEGMENT_TRANSPORT_UPDATE",
+            "reason_code": "LIVE_TRANSPORT_SWITCH",
+            "target_id": "i-a->i-b"
+          }
+        ],
+        "realtime_quote_trip_minor_str": null,
+        "requires_hard_booking_detach_confirmation": false,
+        "resulting_conflicts": {
+          "diagnostics": [
+            {
+              "affected_item_ids": [
+                "i-a"
+              ],
+              "code": "RELATIVE_DAY_UNMATERIALIZED",
+              "detail_key": "relative_no_utc:i-a",
+              "details": {
+                "day_index": 1
+              }
+            },
+            {
+              "affected_item_ids": [
+                "i-b"
+              ],
+              "code": "RELATIVE_DAY_UNMATERIALIZED",
+              "detail_key": "relative_no_utc:i-b",
+              "details": {
+                "day_index": 1
+              }
+            }
+          ],
+          "dismissed_warnings": [],
+          "ordered_item_ids": [
+            "i-a",
+            "i-b"
+          ],
+          "red_errors": [
+            {
+              "affected_item_ids": [
+                "i-b"
+              ],
+              "code": "DAY_BOUNDARY_OVERFLOW",
+              "details": {
+                "day_index": 1,
+                "new_end_minute": 1490,
+                "new_start_minute": 1460,
+                "requested_delta_minutes": 25,
+                "unrepresentable_relative_start": true
+              },
+              "dismissible": false,
+              "finding_fingerprint": "43bd6ae490fb0ecaa83a1ef21a6223559165892bc8edd370c2cfd43e30497c42",
+              "input_revision_hash": "06c33bafc79265d6ab04b0e48d2029a3eeb9872be37ac809f3958eface47c3f5",
+              "severity": "RED"
+            }
+          ],
+          "rule_set_version": "execution-rules/v1",
+          "tzdb_version": "iana-2026f",
+          "yellow_warnings": []
+        },
+        "rule_set_version": "execution-rules/v1",
+        "shifted_items": [],
+        "source_revisions": {
+          "availability_revision": "avail-v1",
+          "booking_revisions": {},
+          "item_revisions": {
+            "i-a": 1,
+            "i-b": 1
+          },
+          "plan_revision": 1,
+          "settings_revision": 1,
+          "travel_estimates_revision": "travel-v1",
+          "trip_version": 1
+        },
+        "to_item_id": "i-b",
+        "trip_currency": "VND",
+        "trip_id": "t-trn-rel",
+        "tzdb_version": "iana-2026f",
+        "unresolved_dst_item_ids": []
+      },
+      "expected_apply": {
+        "expected_error_code": "DECISION_REQUIRED"
       }
     }
   ],

@@ -568,7 +568,7 @@ function captureErrorCode(fn: () => unknown): string {
 describe("R1.2-B1 Stage C — Shared execution-v1.json full cross-language parity", () => {
   const rawDoc = JSON.parse(fs.readFileSync(CONFORMANCE_PATH, "utf-8")) as Record<string, unknown>;
 
-  it("loads execution-v1.json with exact expected sections and evaluates all 111 vectors without skips", () => {
+  it("loads execution-v1.json with exact expected sections and evaluates all 126 vectors without skips", () => {
     const actualKeys = new Set(Object.keys(rawDoc));
     expect(actualKeys).toEqual(EXPECTED_TOP_KEYS);
     expect(rawDoc.fixture_version).toBe("execution-conformance/v1");
@@ -717,7 +717,7 @@ describe("R1.2-B1 Stage C — Shared execution-v1.json full cross-language parit
         updated_items?: Array<Record<string, unknown> & { readonly item_id: string }>;
       };
     }>;
-    expect(ripVecs.length).toBeGreaterThanOrEqual(18);
+    expect(ripVecs.length).toBeGreaterThanOrEqual(28);
     for (const v of ripVecs) {
       const clonedCtx = deepCloneJson(v.context);
       const clonedReq = deepCloneJson(v.request);
@@ -780,7 +780,7 @@ describe("R1.2-B1 Stage C — Shared execution-v1.json full cross-language parit
         updated_items?: Array<Record<string, unknown> & { readonly item_id: string }>;
       };
     }>;
-    expect(disVecs.length).toBeGreaterThanOrEqual(7);
+    expect(disVecs.length).toBeGreaterThanOrEqual(14);
     for (const v of disVecs) {
       const clonedCtx = deepCloneJson(v.context);
       if (v.expected_preview_error_code) {
@@ -834,7 +834,7 @@ describe("R1.2-B1 Stage C — Shared execution-v1.json full cross-language parit
         updated_items?: Array<Record<string, unknown> & { readonly item_id: string }>;
       };
     }>;
-    expect(trnVecs.length).toBeGreaterThanOrEqual(9);
+    expect(trnVecs.length).toBeGreaterThanOrEqual(11);
     for (const v of trnVecs) {
       const clonedCtx = deepCloneJson(v.context);
       if (v.expected_preview_error_code) {
@@ -922,7 +922,7 @@ describe("R1.2-B1 Stage C — Shared execution-v1.json full cross-language parit
       .filter((val) => Array.isArray(val))
       .reduce((acc, arr) => acc + (arr as unknown[]).length, 0);
     expect(executed).toBe(expectedTotal);
-    expect(executed).toBe(111);
+    expect(executed).toBe(126);
   });
 
   it("enforces F1 (DST fold whole-visit), F2 (no relative-day clamping + seconds), and F3 (Day-Trip scope) invariants", () => {
@@ -1002,6 +1002,155 @@ describe("R1.2-B1 Stage C — Shared execution-v1.json full cross-language parit
       "CROSS_SCOPE_REFERENCE"
     );
     expect(f3Snap).toEqual(f3Vec.context);
+  });
+
+  it("enforces F4 (empty vs null/omitted IDs), F5 (existing overnight), F6 (seconds anchor), and F7 (relative transport/swap) invariants", () => {
+    const ripVecs = rawDoc.ripple_shift_vectors as Array<{
+      name: string;
+      context: ExecutionScheduleContextDto;
+      request: RippleShiftRequestDto;
+    }>;
+    const disVecs = rawDoc.disruption_recovery_vectors as Array<{
+      name: string;
+      context: ExecutionScheduleContextDto;
+      request: DisruptionRecoveryRequestDto;
+    }>;
+    const trnVecs = rawDoc.transport_switch_vectors as Array<{
+      name: string;
+      context: ExecutionScheduleContextDto;
+      request: TransportSwitchRequestDto;
+    }>;
+
+    // F4: empty string scope_day_trip_id rejected (never widened), omitted/null widens, valid dt-nara isolates
+    const f4EmptyVec = disVecs.find(
+      (v) => v.name === "disruption_empty_scope_day_trip_id_rejected_cross_scope"
+    )!;
+    const f4Snap = deepCloneJson(f4EmptyVec.context);
+    expect(captureErrorCode(() => previewDisruptionRecoveryTs(f4Snap, f4EmptyVec.request))).toBe(
+      "CROSS_SCOPE_REFERENCE"
+    );
+    expect(f4Snap).toEqual(f4EmptyVec.context);
+
+    // Omitted scope_day_trip_id key intentionally widens scope to include base-leg item
+    const f4OmittedReq: DisruptionRecoveryRequestDto = {
+      trigger: "DELAY",
+      scope_leg_id: "leg-osa",
+      scope_day_index: 1,
+      resume_after_utc: "2026-05-10T01:30:00Z",
+      delay_minutes: 10,
+    };
+    const f4OmittedPrev = previewDisruptionRecoveryTs(f4EmptyVec.context, f4OmittedReq);
+    expect(f4OmittedPrev.can_apply).toBe(true);
+    const f4OmittedApplied = applyDisruptionRecoveryTs(
+      f4EmptyVec.context,
+      f4OmittedReq,
+      f4OmittedPrev
+    );
+    expect(
+      f4OmittedApplied.updated_context.items.find((it) => it.item_id === "i-base-osa")!.local_time
+    ).toBe("15:10:00");
+
+    // Valid Day-Trip scope leaves base-leg item untouched at 15:00:00
+    const f4DtReq: DisruptionRecoveryRequestDto = {
+      ...f4OmittedReq,
+      scope_day_trip_id: "dt-nara",
+    };
+    const f4DtPrev = previewDisruptionRecoveryTs(f4EmptyVec.context, f4DtReq);
+    const f4DtApplied = applyDisruptionRecoveryTs(f4EmptyVec.context, f4DtReq, f4DtPrev);
+    expect(
+      f4DtApplied.updated_context.items.find((it) => it.item_id === "i-base-osa")!.local_time
+    ).toBe("15:00:00");
+
+    // Empty disrupted_item_id -> CROSS_SCOPE_REFERENCE; omitted/null -> INVALID_DISRUPTION_TRIGGER
+    expect(
+      captureErrorCode(() =>
+        previewDisruptionRecoveryTs(f4EmptyVec.context, {
+          trigger: "PLACE_CLOSED",
+          scope_leg_id: "leg-osa",
+          scope_day_index: 1,
+          scope_day_trip_id: "dt-nara",
+          resume_after_utc: "2026-05-10T01:30:00Z",
+          disrupted_item_id: "",
+        })
+      )
+    ).toBe("CROSS_SCOPE_REFERENCE");
+    expect(
+      captureErrorCode(() =>
+        previewDisruptionRecoveryTs(f4EmptyVec.context, {
+          trigger: "PLACE_CLOSED",
+          scope_leg_id: "leg-osa",
+          scope_day_index: 1,
+          scope_day_trip_id: "dt-nara",
+          resume_after_utc: "2026-05-10T01:30:00Z",
+        })
+      )
+    ).toBe("INVALID_DISRUPTION_TRIGGER");
+
+    // F5: Existing overnight RELATIVE_DAY shifted -30m produces no DAY_BOUNDARY_OVERFLOW; +30m still blocks
+    const f5OvVec = ripVecs.find(
+      (v) => v.name === "ripple_relative_day_existing_overnight_reduced_minus_30m_no_overflow"
+    )!;
+    const f5OvPrev = previewRippleShiftTs(f5OvVec.context, f5OvVec.request);
+    expect(f5OvPrev.can_apply).toBe(true);
+    expect(f5OvPrev.resulting_conflicts.red_errors).toEqual([]);
+    const f5OvApplied = applyRippleShiftTs(f5OvVec.context, f5OvVec.request, f5OvPrev);
+    const ovItem = f5OvApplied.updated_context.items[0]!;
+    expect(ovItem.local_time).toBe("23:00:15");
+    expect(ovItem.day_index).toBe(1);
+    expect(ovItem.start_utc ?? null).toBeNull();
+    expect(ovItem.end_utc ?? null).toBeNull();
+
+    const f5OvUnrep = previewRippleShiftTs(f5OvVec.context, {
+      anchor_item_id: "i-rel-ov",
+      delta_minutes: 30,
+      scope_leg_id: "leg-nyc",
+      scope_day_index: 1,
+    });
+    expect(f5OvUnrep.can_apply).toBe(false);
+    expect(f5OvUnrep.blocking_reason_codes).toContain("UNREPRESENTABLE_RELATIVE_DAY_START");
+
+    // F6: RELATIVE_DAY anchor eligibility and conflict ordering compare complete local seconds
+    const f6Vec = ripVecs.find(
+      (v) => v.name === "ripple_relative_day_anchor_seconds_eligibility_before_equal_after"
+    )!;
+    const f6Base = evaluateScheduleConflictsTs(f6Vec.context);
+    expect(f6Base.ordered_item_ids).toEqual(["i-before", "i-anchor", "i-equal", "i-after"]);
+    const f6Prev = previewRippleShiftTs(f6Vec.context, f6Vec.request);
+    expect(f6Prev.can_apply).toBe(true);
+    expect(f6Prev.shifted_items.map((s) => s.item_id)).toEqual(["i-after", "i-anchor", "i-equal"]);
+    const f6Applied = applyRippleShiftTs(f6Vec.context, f6Vec.request, f6Prev);
+    const byId = Object.fromEntries(
+      f6Applied.updated_context.items.map((it) => [it.item_id, it.local_time])
+    );
+    expect(byId).toEqual({
+      "i-before": "10:00:05",
+      "i-anchor": "10:10:45",
+      "i-equal": "10:10:45",
+      "i-after": "10:10:55",
+    });
+
+    // F7: Combined Transport Switch + Ripple on RELATIVE_DAY and delayed Backup swap fail closed
+    const f7TrnVec = trnVecs.find(
+      (v) =>
+        v.name ===
+        "transport_combined_ripple_unrepresentable_relative_day_blocks_confirm_keep_needs_review"
+    )!;
+    const f7TrnPrev = previewTransportSwitchTs(f7TrnVec.context, f7TrnVec.request);
+    expect(f7TrnPrev.can_apply).toBe(false);
+    expect(f7TrnPrev.blocking_reason_codes).toContain("UNREPRESENTABLE_RELATIVE_DAY_START");
+    expect(
+      captureErrorCode(() => applyTransportSwitchTs(f7TrnVec.context, f7TrnVec.request, f7TrnPrev))
+    ).toBe("DECISION_REQUIRED");
+
+    const f7DisVec = disVecs.find(
+      (v) => v.name === "disruption_delay_unrepresentable_relative_day_backup_swap_blocked"
+    )!;
+    const f7DisPrev = previewDisruptionRecoveryTs(f7DisVec.context, f7DisVec.request);
+    expect(f7DisPrev.can_apply).toBe(false);
+    expect(f7DisPrev.blocking_reason_codes).toContain("UNREPRESENTABLE_RELATIVE_DAY_START");
+    expect(
+      captureErrorCode(() => applyDisruptionRecoveryTs(f7DisVec.context, f7DisVec.request, f7DisPrev))
+    ).toBe("DECISION_REQUIRED");
   });
 
   it("enforces ASR-14 0 / 1 / 1,000 / 1,001 item bounds in TypeScript without truncation", () => {

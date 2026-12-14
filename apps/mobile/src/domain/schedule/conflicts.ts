@@ -54,6 +54,7 @@ export interface ResolvedExecutionItemTs {
   readonly end_utc_iso: string | null;
   readonly local_date: string | null;
   readonly local_start_minute: number | null;
+  readonly local_start_second: number | null;
   readonly local_end_minute: number | null;
   readonly end_local_date: string | null;
   readonly offset_seconds: number | null;
@@ -161,6 +162,7 @@ export function resolveExecutionItemTs(
       end_utc_iso: eParsed.utc_iso,
       local_date: sLocal.local_date,
       local_start_minute: startMin,
+      local_start_second: sLocal.hour * 3600 + sLocal.minute * 60 + sLocal.second,
       local_end_minute: endMin,
       end_local_date: eLocal.local_date,
       offset_seconds: offSec,
@@ -205,6 +207,7 @@ export function resolveExecutionItemTs(
       end_utc_iso: formatUtcIsoTs(eMs),
       local_date: cand.local_date,
       local_start_minute: startMin,
+      local_start_second: startParts.hour * 3600 + startParts.minute * 60 + startParts.second,
       local_end_minute: endMin,
       end_local_date: eLocal.local_date,
       offset_seconds: cand.offset_seconds,
@@ -214,7 +217,7 @@ export function resolveExecutionItemTs(
   }
 
   // RELATIVE_DAY: strictly NO fabricated UTC instants.
-  if (!item.local_time) {
+  if (item.local_time === undefined || item.local_time === null) {
     return {
       item,
       start_utc_ms: null,
@@ -223,6 +226,7 @@ export function resolveExecutionItemTs(
       end_utc_iso: null,
       local_date: null,
       local_start_minute: null,
+      local_start_second: null,
       local_end_minute: null,
       end_local_date: null,
       offset_seconds: null,
@@ -232,6 +236,7 @@ export function resolveExecutionItemTs(
   }
   const t = parseLocalTimeStrictTs(item.local_time, "item.local_time");
   const startMin = t.hour * 60 + t.minute;
+  const startSec = t.hour * 3600 + t.minute * 60 + t.second;
   return {
     item,
     start_utc_ms: null,
@@ -240,6 +245,7 @@ export function resolveExecutionItemTs(
     end_utc_iso: null,
     local_date: null,
     local_start_minute: startMin,
+    local_start_second: startSec,
     local_end_minute: startMin + item.duration_minutes,
     end_local_date: null,
     offset_seconds: null,
@@ -474,7 +480,7 @@ export function evaluateScheduleConflictsTs(
   const relativeOrdered = [...relativeItems].sort(
     (a, b) =>
       a.item.day_index - b.item.day_index ||
-      (a.local_start_minute ?? 99999) - (b.local_start_minute ?? 99999) ||
+      (a.local_start_second ?? 999999) - (b.local_start_second ?? 999999) ||
       cmpStr(a.item.item_id, b.item.item_id)
   );
   const orderedItemIds = [

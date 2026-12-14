@@ -1102,7 +1102,7 @@ def test_stage_c_shared_conformance_execution_v1_complete_parity() -> None:
 
     # 5. Ripple Shift vectors
     rip_vecs = doc["ripple_shift_vectors"]
-    assert len(rip_vecs) >= 18
+    assert len(rip_vecs) >= 28
     for v in rip_vecs:
         raw_ctx = deepcopy(v["context"])
         raw_req = deepcopy(v["request"])
@@ -1149,7 +1149,7 @@ def test_stage_c_shared_conformance_execution_v1_complete_parity() -> None:
 
     # 6. Disruption Recovery vectors
     dis_vecs = doc["disruption_recovery_vectors"]
-    assert len(dis_vecs) >= 7
+    assert len(dis_vecs) >= 14
     for v in dis_vecs:
         raw_ctx = deepcopy(v["context"])
         ctx = execution_context_from_dict(raw_ctx)
@@ -1184,7 +1184,7 @@ def test_stage_c_shared_conformance_execution_v1_complete_parity() -> None:
 
     # 7. Transport Switch vectors
     trn_vecs = doc["transport_switch_vectors"]
-    assert len(trn_vecs) >= 9
+    assert len(trn_vecs) >= 11
     for v in trn_vecs:
         raw_ctx = deepcopy(v["context"])
         ctx = execution_context_from_dict(raw_ctx)
@@ -1245,7 +1245,7 @@ def test_stage_c_shared_conformance_execution_v1_complete_parity() -> None:
         executed += 1
 
     expected_total = sum(len(v) for v in doc.values() if isinstance(v, list))
-    assert executed == expected_total == 111
+    assert executed == expected_total == 126
 
 
 def test_f1_f2_f3_review_regressions_exact_invariants() -> None:
@@ -1368,3 +1368,163 @@ def test_f1_f2_f3_review_regressions_exact_invariants() -> None:
         preview_disruption_recovery(f3_ctx, _parse_disruption_request(f3_vec["request"]))
     assert exc_f3.value.code == "CROSS_SCOPE_REFERENCE"
     assert f3_ctx.to_canonical_dict(tzdb_version=f3_ctx.tzdb_version) == f3_before
+
+
+def test_f4_f5_f6_f7_recheck_regressions_exact_invariants() -> None:
+    """Explicit regression assertions for independent re-review findings F4, F5, F6, and F7."""
+    from travel_partner.modules.itinerary.domain import (
+        DisruptionRecoveryRequest,
+        RippleShiftRequest,
+        apply_disruption_recovery,
+        apply_ripple_shift,
+        apply_transport_switch,
+        execution_context_from_dict,
+        preview_disruption_recovery,
+        preview_ripple_shift,
+        preview_transport_switch,
+    )
+
+    doc = _load_execution_conformance()
+
+    # F4: Empty optional IDs fail closed; null/omitted scope_day_trip_id intentionally widens scope
+    f4_empty_vec = next(
+        x
+        for x in doc["disruption_recovery_vectors"]
+        if x["name"] == "disruption_empty_scope_day_trip_id_rejected_cross_scope"
+    )
+    f4_ctx = execution_context_from_dict(f4_empty_vec["context"])
+    with pytest.raises(ExecutionDomainError) as exc_f4_empty:
+        preview_disruption_recovery(f4_ctx, _parse_disruption_request(f4_empty_vec["request"]))
+    assert exc_f4_empty.value.code == "CROSS_SCOPE_REFERENCE"
+
+    # Explicit None (omitted) widens scope to shift both Day-Trip and base-leg items
+    f4_wide_req = DisruptionRecoveryRequest(
+        trigger="DELAY",
+        scope_leg_id="leg-osa",
+        scope_day_index=1,
+        resume_after_utc="2026-05-10T01:30:00Z",
+        delay_minutes=10,
+    )
+    f4_wide_prev = preview_disruption_recovery(f4_ctx, f4_wide_req)
+    assert f4_wide_prev.can_apply is True
+    f4_wide_applied = apply_disruption_recovery(f4_ctx, f4_wide_req, f4_wide_prev)
+    base_after_wide = next(
+        it for it in f4_wide_applied.updated_context.items if it.item_id == "i-base-osa"
+    )
+    assert base_after_wide.local_time == "15:10:00"
+
+    # Valid scope_day_trip_id="dt-nara" isolates Day-Trip and leaves base-leg item untouched
+    f4_dt_req = replace(f4_wide_req, scope_day_trip_id="dt-nara")
+    f4_dt_prev = preview_disruption_recovery(f4_ctx, f4_dt_req)
+    assert f4_dt_prev.can_apply is True
+    f4_dt_applied = apply_disruption_recovery(f4_ctx, f4_dt_req, f4_dt_prev)
+    base_after_dt = next(
+        it for it in f4_dt_applied.updated_context.items if it.item_id == "i-base-osa"
+    )
+    assert base_after_dt.local_time == "15:00:00"
+
+    # F4: empty disrupted_item_id -> CROSS_SCOPE_REFERENCE; None -> INVALID_DISRUPTION_TRIGGER
+    with pytest.raises(ExecutionDomainError) as exc_f4_pc_empty:
+        preview_disruption_recovery(
+            f4_ctx,
+            DisruptionRecoveryRequest(
+                trigger="PLACE_CLOSED",
+                scope_leg_id="leg-osa",
+                scope_day_index=1,
+                scope_day_trip_id="dt-nara",
+                resume_after_utc="2026-05-10T01:30:00Z",
+                disrupted_item_id="",
+            ),
+        )
+    assert exc_f4_pc_empty.value.code == "CROSS_SCOPE_REFERENCE"
+
+    with pytest.raises(ExecutionDomainError) as exc_f4_pc_none:
+        preview_disruption_recovery(
+            f4_ctx,
+            DisruptionRecoveryRequest(
+                trigger="PLACE_CLOSED",
+                scope_leg_id="leg-osa",
+                scope_day_index=1,
+                scope_day_trip_id="dt-nara",
+                resume_after_utc="2026-05-10T01:30:00Z",
+            ),
+        )
+    assert exc_f4_pc_none.value.code == "INVALID_DISRUPTION_TRIGGER"
+
+    # F5: Existing overnight RELATIVE_DAY shifted -30m does NOT emit DAY_BOUNDARY_OVERFLOW,
+    # whereas +30m pushing start >= 24:00:00 still blocks unconditionally.
+    f5_ov_vec = next(
+        x
+        for x in doc["ripple_shift_vectors"]
+        if x["name"] == "ripple_relative_day_existing_overnight_reduced_minus_30m_no_overflow"
+    )
+    f5_ov_ctx = execution_context_from_dict(f5_ov_vec["context"])
+    f5_ov_req = _parse_ripple_request(f5_ov_vec["request"])
+    f5_ov_prev = preview_ripple_shift(f5_ov_ctx, f5_ov_req)
+    assert f5_ov_prev.can_apply is True
+    assert f5_ov_prev.resulting_conflicts.red_errors == ()
+    f5_ov_applied = apply_ripple_shift(f5_ov_ctx, f5_ov_req, f5_ov_prev)
+    ov_item = f5_ov_applied.updated_context.items[0]
+    assert ov_item.local_time == "23:00:15"
+    assert ov_item.day_index == 1
+    assert ov_item.start_utc is None
+    assert ov_item.end_utc is None
+
+    f5_ov_unrep_prev = preview_ripple_shift(
+        f5_ov_ctx,
+        RippleShiftRequest("i-rel-ov", 30, "leg-nyc", 1),
+    )
+    assert f5_ov_unrep_prev.can_apply is False
+    assert "UNREPRESENTABLE_RELATIVE_DAY_START" in f5_ov_unrep_prev.blocking_reason_codes
+
+    # F6: RELATIVE_DAY anchor eligibility and conflict ordering compare complete local seconds
+    f6_vec = next(
+        x
+        for x in doc["ripple_shift_vectors"]
+        if x["name"] == "ripple_relative_day_anchor_seconds_eligibility_before_equal_after"
+    )
+    f6_ctx = execution_context_from_dict(f6_vec["context"])
+    f6_baseline = evaluate_schedule_conflicts(f6_ctx)
+    assert f6_baseline.ordered_item_ids == ("i-before", "i-anchor", "i-equal", "i-after")
+    f6_req = _parse_ripple_request(f6_vec["request"])
+    f6_prev = preview_ripple_shift(f6_ctx, f6_req)
+    assert f6_prev.can_apply is True
+    assert [s.item_id for s in f6_prev.shifted_items] == ["i-after", "i-anchor", "i-equal"]
+    f6_applied = apply_ripple_shift(f6_ctx, f6_req, f6_prev)
+    by_id = {it.item_id: it.local_time for it in f6_applied.updated_context.items}
+    assert by_id == {
+        "i-before": "10:00:05",
+        "i-anchor": "10:10:45",
+        "i-equal": "10:10:45",
+        "i-after": "10:10:55",
+    }
+
+    # F7: Combined Transport Switch + Ripple on RELATIVE_DAY and delayed Backup swap
+    f7_trn_vec = next(
+        x
+        for x in doc["transport_switch_vectors"]
+        if x["name"]
+        == "transport_combined_ripple_unrepresentable_relative_day_blocks_confirm_keep_needs_review"
+    )
+    f7_trn_ctx = execution_context_from_dict(f7_trn_vec["context"])
+    f7_trn_req = _parse_transport_request(f7_trn_vec["request"])
+    f7_trn_prev = preview_transport_switch(f7_trn_ctx, f7_trn_req)
+    assert f7_trn_prev.can_apply is False
+    assert "UNREPRESENTABLE_RELATIVE_DAY_START" in f7_trn_prev.blocking_reason_codes
+    with pytest.raises(ExecutionDomainError) as exc_f7_trn:
+        apply_transport_switch(f7_trn_ctx, f7_trn_req, f7_trn_prev)
+    assert exc_f7_trn.value.code == "DECISION_REQUIRED"
+
+    f7_dis_vec = next(
+        x
+        for x in doc["disruption_recovery_vectors"]
+        if x["name"] == "disruption_delay_unrepresentable_relative_day_backup_swap_blocked"
+    )
+    f7_dis_ctx = execution_context_from_dict(f7_dis_vec["context"])
+    f7_dis_req = _parse_disruption_request(f7_dis_vec["request"])
+    f7_dis_prev = preview_disruption_recovery(f7_dis_ctx, f7_dis_req)
+    assert f7_dis_prev.can_apply is False
+    assert "UNREPRESENTABLE_RELATIVE_DAY_START" in f7_dis_prev.blocking_reason_codes
+    with pytest.raises(ExecutionDomainError) as exc_f7_dis:
+        apply_disruption_recovery(f7_dis_ctx, f7_dis_req, f7_dis_prev)
+    assert exc_f7_dis.value.code == "DECISION_REQUIRED"

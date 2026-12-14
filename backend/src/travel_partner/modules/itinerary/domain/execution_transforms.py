@@ -284,14 +284,17 @@ def _shift_relative_day_item(
         )
     orig_t, _ = parse_local_time_strict(item.local_time, "item.local_time")
     orig_start_sec = orig_t.hour * 3600 + orig_t.minute * 60 + orig_t.second
+    orig_end_sec = orig_start_sec + item.duration_minutes * 60
+    orig_ended_same_day = orig_end_sec <= 86400
     new_start_sec = orig_start_sec + delta_minutes * 60
     new_end_sec = new_start_sec + new_duration_minutes * 60
     new_start_min = orig_t.hour * 60 + orig_t.minute + delta_minutes
     new_end_min = new_start_min + new_duration_minutes
 
     unrepresentable_start = new_start_sec < 0 or new_start_sec >= 86400
+    newly_introduced_end_overflow = orig_ended_same_day and new_end_sec > 86400
     overflow_finding: ScheduleConflictFinding | None = None
-    if unrepresentable_start or new_end_sec > 86400:
+    if unrepresentable_start or newly_introduced_end_overflow:
         overflow_finding = make_conflict_finding(
             code="DAY_BOUNDARY_OVERFLOW",
             severity="RED",
@@ -582,8 +585,8 @@ def _compute_ripple_state(
     def _is_after_or_at_anchor(res: ResolvedExecutionItem) -> bool:
         if anchor_res.start_utc is not None and res.start_utc is not None:
             return res.start_utc >= anchor_res.start_utc
-        if anchor_res.local_start_minute is not None and res.local_start_minute is not None:
-            return res.local_start_minute >= anchor_res.local_start_minute
+        if anchor_res.local_start_second is not None and res.local_start_second is not None:
+            return res.local_start_second >= anchor_res.local_start_second
         return False
 
     eligible_ids: set[str] = set()
