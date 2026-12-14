@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, timezone
 from typing import Any, Literal, cast, overload
 from uuid import UUID
 
@@ -1168,14 +1168,23 @@ class DayTripReturnWindowViolation:
     cutoff_utc: datetime | None = None
 
 
+CutoffUnresolvedReason = Literal[
+    "AMBIGUOUS_LOCAL_TIME",
+    "NONEXISTENT_LOCAL_TIME",
+    "UNRESOLVED_TZDB_DRIFT",
+]
+
+_MAX_DST_GAP_SHIFT = timedelta(hours=2)
+
+
 @dataclass(frozen=True, slots=True)
 class DayTripCutoffUnresolved:
-    """Fail-closed record when a Day-Trip/outgoing-transit cutoff requires a DST decision."""
+    """Fail-closed record when a Day-Trip/outgoing-transit cutoff requires DST/TZDB review."""
 
     item_key: str
     day_trip_key: str
     source_item_id: str
-    dst_status: Literal["AMBIGUOUS_LOCAL_TIME", "NONEXISTENT_LOCAL_TIME"]
+    dst_status: CutoffUnresolvedReason
     cutoff_minute: int
     cutoff_hhmm: str
     leg_timezone: str
@@ -1273,6 +1282,47 @@ def compute_local_window_seconds(
     return start_min_fallback * 60, end_min_fallback * 60
 
 
+def _parse_self_consistent_materialized_event(
+    ev: StoredMaterializedEvent,
+) -> tuple[date, time, datetime, int] | None:
+    """Validate wall-clock/offset/UTC/policy self-consistency of a StoredMaterializedEvent."""
+    if (
+        ev.local_date is None
+        or ev.local_time is None
+        or ev.utc_instant is None
+        or ev.offset_at_confirmation_seconds is None
+        or isinstance(ev.offset_at_confirmation_seconds, bool)
+    ):
+        return None
+    if ev.disambiguation is not None and ev.nonexistent_policy is not None:
+        return None
+    if ev.disambiguation == "REJECT" or ev.nonexistent_policy == "REJECT":
+        return None
+    if ev.fold is not None and ev.fold not in (0, 1):
+        return None
+    if ev.disambiguation == "EARLIER" and ev.fold not in (None, 0):
+        return None
+    if ev.disambiguation == "LATER" and ev.fold not in (None, 1):
+        return None
+    if ev.nonexistent_policy is not None and ev.fold not in (None, 0):
+        return None
+    offset_sec = ev.offset_at_confirmation_seconds
+    if not (-64800 <= offset_sec <= 64800):
+        return None
+    try:
+        ev_date = parse_iso_date_strict(ev.local_date, "local_date")
+        ev_time, _ = parse_local_time_strict(ev.local_time, "local_time")
+        ev_utc, _ = parse_utc_instant_strict(ev.utc_instant, "utc_instant")
+    except ExecutionDomainError:
+        return None
+    expected_utc = datetime.combine(
+        ev_date, ev_time, tzinfo=timezone(timedelta(seconds=offset_sec))
+    ).astimezone(UTC)
+    if expected_utc != ev_utc:
+        return None
+    return ev_date, ev_time, ev_utc, offset_sec
+
+
 def _resolve_single_cutoff_source_utc(
     *,
     source_item_id: str,
@@ -1283,14 +1333,18 @@ def _resolve_single_cutoff_source_utc(
     leg_timezone: str,
     persisted_event: StoredMaterializedEvent | None,
     tz_provider: TzProvider,
-) -> tuple[datetime | None, Literal["AMBIGUOUS_LOCAL_TIME", "NONEXISTENT_LOCAL_TIME"] | None]:
-    """Resolve one cutoff source using confirmed persisted provenance or fail closed on DST.
+) -> tuple[datetime | None, CutoffUnresolvedReason | None]:
+    """Resolve one cutoff source using confirmed persisted provenance or fail closed on DST/TZDB.
 
     Never silently guesses `LATER`, `EARLIER`, `NEXT_VALID`, or `SHIFT_FORWARD` when a local
-    cutoff falls inside a DST fold or gap without a validated, non-stale persisted resolution.
+    cutoff falls inside a DST fold or gap without a validated, non-stale persisted resolution,
+    and preserves validated `FIXED_INSTANT` UTC authority across TZDB updates (including gap-
+    resolved departures whose raw wall time later becomes unambiguous), failing closed whenever
+    drifted `FIXED_INSTANT` provenance cannot safely establish the bound.
     """
     hh, mm = divmod(cutoff_minute, 60)
     raw_time = time(hh, mm, 0)
+    raw_naive = datetime.combine(reference_date, raw_time)
     probe = probe_local_time(reference_date, raw_time, leg_timezone, tz_provider=tz_provider)
 
     ev = persisted_event
@@ -1299,100 +1353,101 @@ def _resolve_single_cutoff_source_utc(
         and ev.time_basis == expected_basis
         and ev.day_index in (None, expected_day_index)
         and ev.iana_timezone == leg_timezone
-        and ev.utc_instant is not None
-        and ev.offset_at_confirmation_seconds is not None
     )
+    parsed_ev = (
+        _parse_self_consistent_materialized_event(ev) if ev_common_ok and ev is not None else None
+    )
+
+    if (
+        expected_basis == "FIXED_INSTANT"
+        and ev is not None
+        and ev.tzdb_version != tz_provider.tzdb_version
+    ):
+        if parsed_ev is not None:
+            ev_date, ev_time, ev_utc, _ = parsed_ev
+            ev_naive = datetime.combine(ev_date, ev_time)
+            delta = ev_naive - raw_naive
+            if (ev.nonexistent_policy is None and delta == timedelta(0)) or (
+                ev.nonexistent_policy in ("NEXT_VALID", "SHIFT_FORWARD")
+                and timedelta(0) <= delta <= _MAX_DST_GAP_SHIFT
+            ):
+                return ev_utc, None
+        drift_reason: CutoffUnresolvedReason = (
+            probe.status if probe.status != "UNAMBIGUOUS" else "UNRESOLVED_TZDB_DRIFT"
+        )
+        return None, drift_reason
 
     if probe.status == "UNAMBIGUOUS":
         cand = probe.candidates[0]
         if (
             expected_basis == "FIXED_INSTANT"
-            and ev_common_ok
             and ev is not None
-            and ev.utc_instant is not None
+            and ev.tzdb_version == tz_provider.tzdb_version
             and ev.local_date == reference_date.isoformat()
             and ev.local_time == raw_time.isoformat()
+            and ev.iana_timezone == leg_timezone
+            and ev.day_index in (None, expected_day_index)
+            and (
+                parsed_ev is None
+                or parsed_ev[2] != cand.utc_instant
+                or parsed_ev[3] != cand.offset_seconds
+            )
         ):
-            if ev.tzdb_version == tz_provider.tzdb_version:
-                if (
-                    ev.utc_instant == format_utc_iso(cand.utc_instant)
-                    and ev.offset_at_confirmation_seconds == cand.offset_seconds
-                ):
-                    return cand.utc_instant, None
-            else:
-                try:
-                    return parse_utc_instant_strict(ev.utc_instant, "utc_instant")[0], None
-                except ExecutionDomainError:
-                    pass
+            return None, "UNRESOLVED_TZDB_DRIFT"
         return cand.utc_instant, None
 
     if probe.status == "AMBIGUOUS_LOCAL_TIME":
         if (
             ev_common_ok
             and ev is not None
-            and ev.utc_instant is not None
-            and ev.local_date == reference_date.isoformat()
-            and ev.local_time == raw_time.isoformat()
+            and parsed_ev is not None
+            and ev.tzdb_version == tz_provider.tzdb_version
+            and ev.nonexistent_policy is None
+            and parsed_ev[0] == reference_date
+            and parsed_ev[1] == raw_time
             and len(probe.candidates) == 2
         ):
+            _, _, ev_utc, ev_offset = parsed_ev
             earlier, later = probe.candidates[0], probe.candidates[1]
-            if ev.tzdb_version == tz_provider.tzdb_version:
-                if (
-                    ev.disambiguation in (None, "EARLIER")
-                    and ev.fold in (None, earlier.fold)
-                    and ev.offset_at_confirmation_seconds == earlier.offset_seconds
-                    and ev.utc_instant == format_utc_iso(earlier.utc_instant)
-                ):
-                    return earlier.utc_instant, None
-                if (
-                    ev.disambiguation in (None, "LATER")
-                    and ev.fold in (None, later.fold)
-                    and ev.offset_at_confirmation_seconds == later.offset_seconds
-                    and ev.utc_instant == format_utc_iso(later.utc_instant)
-                ):
-                    return later.utc_instant, None
-            elif expected_basis == "FIXED_INSTANT":
-                try:
-                    return parse_utc_instant_strict(ev.utc_instant, "utc_instant")[0], None
-                except ExecutionDomainError:
-                    pass
+            if (
+                ev.disambiguation in (None, "EARLIER")
+                and ev.fold in (None, earlier.fold)
+                and ev_offset == earlier.offset_seconds
+                and ev_utc == earlier.utc_instant
+            ):
+                return earlier.utc_instant, None
+            if (
+                ev.disambiguation in (None, "LATER")
+                and ev.fold in (None, later.fold)
+                and ev_offset == later.offset_seconds
+                and ev_utc == later.utc_instant
+            ):
+                return later.utc_instant, None
         return None, "AMBIGUOUS_LOCAL_TIME"
 
     # NONEXISTENT_LOCAL_TIME (spring-forward gap)
-    if ev_common_ok and ev is not None and ev.utc_instant is not None:
-        if ev.nonexistent_policy in ("NEXT_VALID", "SHIFT_FORWARD"):
-            gap_cand = (
-                probe.next_valid_after_gap
-                if ev.nonexistent_policy == "NEXT_VALID"
-                else probe.shifted_after_gap
-            )
-            if gap_cand is not None:
-                if ev.tzdb_version == tz_provider.tzdb_version:
-                    if (
-                        ev.local_date == gap_cand.local_date.isoformat()
-                        and ev.local_time == gap_cand.local_time.isoformat()
-                        and ev.offset_at_confirmation_seconds == gap_cand.offset_seconds
-                        and ev.fold in (None, gap_cand.fold)
-                        and ev.utc_instant == format_utc_iso(gap_cand.utc_instant)
-                    ):
-                        return gap_cand.utc_instant, None
-                elif expected_basis == "FIXED_INSTANT" and ev.local_date == (
-                    gap_cand.local_date.isoformat()
-                ):
-                    try:
-                        return parse_utc_instant_strict(ev.utc_instant, "utc_instant")[0], None
-                    except ExecutionDomainError:
-                        pass
-        elif (
-            expected_basis == "FIXED_INSTANT"
-            and ev.tzdb_version != tz_provider.tzdb_version
-            and ev.local_date == reference_date.isoformat()
-            and ev.local_time == raw_time.isoformat()
+    if (
+        ev_common_ok
+        and ev is not None
+        and parsed_ev is not None
+        and ev.tzdb_version == tz_provider.tzdb_version
+        and ev.nonexistent_policy in ("NEXT_VALID", "SHIFT_FORWARD")
+    ):
+        ev_date, ev_time, ev_utc, ev_offset = parsed_ev
+        gap_cand = (
+            probe.next_valid_after_gap
+            if ev.nonexistent_policy == "NEXT_VALID"
+            else probe.shifted_after_gap
+        )
+        if (
+            gap_cand is not None
+            and ev_date == gap_cand.local_date
+            and ev_time == gap_cand.local_time
+            and ev_offset == gap_cand.offset_seconds
+            and ev.fold in (None, gap_cand.fold)
+            and ev_utc == gap_cand.utc_instant
         ):
-            try:
-                return parse_utc_instant_strict(ev.utc_instant, "utc_instant")[0], None
-            except ExecutionDomainError:
-                pass
+            return gap_cand.utc_instant, None
     return None, "NONEXISTENT_LOCAL_TIME"
 
 
@@ -1446,11 +1501,14 @@ def resolve_day_trip_cutoffs_utc(
                 )
             )
         else:
+            local_cut = cut_utc.astimezone(tz_provider.get_tzinfo(leg_timezone))
+            eff_cut_min = local_cut.hour * 60 + local_cut.minute
+            eff_hhmm = f"{local_cut.hour:02d}:{local_cut.minute:02d}"
             resolved_list.append(
                 ResolvedDayTripCutoff(
                     source_item_id=src_id,
-                    cutoff_minute=cut_min,
-                    cutoff_hhmm=hhmm,
+                    cutoff_minute=eff_cut_min,
+                    cutoff_hhmm=eff_hhmm,
                     cutoff_utc=cut_utc,
                     leg_timezone=leg_timezone,
                 )
