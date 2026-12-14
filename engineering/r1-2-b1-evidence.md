@@ -2,7 +2,7 @@
 
 - **Prepared:** `2026-12-11` (`Asia/Bangkok`, `+07:00`); **Updated after independent review (`F1`–`F3`) and re-review (`F4`–`F7`):** `2026-12-14` (`Asia/Bangkok`, `+07:00`)
 - **Batch Scope:** `R1.2-B1` — Pure Python execution/conflict/Ripple Shift/Disruption Recovery/Live Transport Switch domain, Hermes-safe TypeScript mirrors, effective trip-state parity, shared `execution-v1.json` conformance fixtures, seeded property tests, and architecture/Hermes runtime boundary proofs.
-- **Review Status:** **READY FOR INDEPENDENT RE-REVIEW** (`F1`–`F3` and `F4`–`F7` review findings fixed and regression-tested across Python and TypeScript; not self-accepted; acceptance authority remains with the independent Architect/Reviewer against [r1-2-b1-acceptance-checklist.md](r1-2-b1-acceptance-checklist.md)).
+- **Review Status:** **ACCEPTED LOCALLY at `6e5eede` by independent Architect/Reviewer on 2026-12-14.** F1–F7 are closed. See the [independent review](r1-2-b1-review-2026-12-14.md) and [acceptance checklist](r1-2-b1-acceptance-checklist.md). The implementer's results below retain their original provenance. The reviewer also records the existing R1.1 act-warning follow-up and a successful unchanged full rerun.
 
 ---
 
@@ -159,5 +159,5 @@ Because B1 introduces no mobile UI imports of `@/domain/schedule` (deferred to B
 ---
 
 ## 8. Remaining Gates
-1. Independent Architect/Reviewer re-review and acceptance decision for `R1.2-B1` (`05c6435..HEAD`, specifically verifying closure of `F4`–`F7` in `4a3ca85` and this evidence update).
-2. `R1.2-B2` remains unstarted pending B1 acceptance and explicit assignment.
+1. B1 independent acceptance is complete at `6e5eede`. The [review record](r1-2-b1-review-2026-12-14.md) retains verification limits and the nonblocking existing UI-test reliability follow-up T1.
+2. `R1.2-B2` is now assigned to Gemini through the separate [bounded assignment](r1-2-b2-implementation-prompt.md) and is in progress per owner report. Independent B2 review remains pending. B1 acceptance itself does not activate runtime features or accept later batches.
