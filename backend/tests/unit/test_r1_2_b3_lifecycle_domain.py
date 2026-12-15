@@ -49,7 +49,7 @@ from travel_partner.modules.trips.domain.lifecycle import (
 def _make_trip(
     *,
     status: TripStatus = TripStatus.PLANNING,
-    previous_status: str | None = None,
+    previous_status: TripStatus | None = None,
     start_at_utc: datetime | None = datetime(2026, 8, 10, 0, 0, 0, tzinfo=UTC),
     end_at_utc: datetime | None = datetime(2026, 8, 15, 23, 59, 59, tzinfo=UTC),
     start_timezone: str | None = "Asia/Bangkok",
@@ -326,12 +326,14 @@ def test_b3_manual_activation_exact_24h_boundary_and_state_matrix() -> None:
     with pytest.raises(AppError) as exc_early:
         validate_manual_activate(trip, now=start - timedelta(hours=24, seconds=1))
     assert exc_early.value.code == ErrorCode.VALIDATION_ERROR
+    assert exc_early.value.extensions is not None
     assert "ACTIVATION_WINDOW_NOT_OPEN" in exc_early.value.extensions["blocking_reasons"]
 
     # Elapsed end (now == end or now > end) cannot be activated
     for bad_now in (end, end + timedelta(seconds=1)):
         with pytest.raises(AppError) as exc_elapsed:
             validate_manual_activate(trip, now=bad_now)
+        assert exc_elapsed.value.extensions is not None
         assert "TRIP_END_ALREADY_ELAPSED" in exc_elapsed.value.extensions["blocking_reasons"]
 
     # Missing dates or timezones rejected
@@ -344,6 +346,7 @@ def test_b3_manual_activation_exact_24h_boundary_and_state_matrix() -> None:
         incomplete = _make_trip(status=TripStatus.PLANNING, **missing_kw)  # type: ignore[arg-type]
         with pytest.raises(AppError) as exc_miss:
             validate_manual_activate(incomplete, now=start)
+        assert exc_miss.value.extensions is not None
         assert "TRIP_DATES_REQUIRED_FOR_ACTIVATION" in exc_miss.value.extensions["blocking_reasons"]
 
     # Non-PLANNING states (including terminal states) never reactivate
@@ -357,6 +360,7 @@ def test_b3_manual_activation_exact_24h_boundary_and_state_matrix() -> None:
         t = _make_trip(status=st, start_at_utc=start, end_at_utc=end)
         with pytest.raises(AppError) as exc_st:
             validate_manual_activate(t, now=start)
+        assert exc_st.value.extensions is not None
         assert "INVALID_STATE_TRANSITION" in exc_st.value.extensions["blocking_reasons"]
 
 
@@ -393,12 +397,12 @@ def test_b3_complete_cancel_archive_and_explicit_restore_matrix() -> None:
 
     # ARCHIVE restore: exact previous_status or fail-closed
     assert validate_trip_restore(
-        _make_trip(status=TripStatus.ARCHIVED, previous_status="COMPLETED"),
+        _make_trip(status=TripStatus.ARCHIVED, previous_status=TripStatus.COMPLETED),
         restore_kind="ARCHIVE",
         now=now,
     ) == (TripStatus.COMPLETED, None)
     assert validate_trip_restore(
-        _make_trip(status=TripStatus.ARCHIVED, previous_status="CANCELLED"),
+        _make_trip(status=TripStatus.ARCHIVED, previous_status=TripStatus.CANCELLED),
         restore_kind="ARCHIVE",
         now=now,
     ) == (TripStatus.CANCELLED, None)
@@ -408,6 +412,7 @@ def test_b3_complete_cancel_archive_and_explicit_restore_matrix() -> None:
             restore_kind="ARCHIVE",
             now=now,
         )
+    assert exc_null_prev.value.extensions is not None
     assert "MISSING_ARCHIVE_PREVIOUS_STATUS" in exc_null_prev.value.extensions["blocking_reasons"]
 
     with pytest.raises(AppError) as exc_mismatch:
@@ -416,6 +421,7 @@ def test_b3_complete_cancel_archive_and_explicit_restore_matrix() -> None:
             restore_kind="ARCHIVE",
             now=now,
         )
+    assert exc_mismatch.value.extensions is not None
     assert "RESTORE_KIND_MISMATCH" in exc_mismatch.value.extensions["blocking_reasons"]
 
     # TRASH restore: strictly before deleted_at + 30 days
@@ -432,14 +438,16 @@ def test_b3_complete_cancel_archive_and_explicit_restore_matrix() -> None:
     ):
         with pytest.raises(AppError) as exc_exp:
             validate_trip_restore(trashed, restore_kind="TRASH", now=expired_now)
+        assert exc_exp.value.extensions is not None
         assert "TRASH_RETENTION_WINDOW_EXPIRED" in exc_exp.value.extensions["blocking_reasons"]
 
     with pytest.raises(AppError) as exc_not_del:
         validate_trip_restore(
-            _make_trip(status=TripStatus.ARCHIVED, previous_status="COMPLETED"),
+            _make_trip(status=TripStatus.ARCHIVED, previous_status=TripStatus.COMPLETED),
             restore_kind="TRASH",
             now=now,
         )
+    assert exc_not_del.value.extensions is not None
     assert "RESTORE_KIND_MISMATCH" in exc_not_del.value.extensions["blocking_reasons"]
 
 
@@ -514,7 +522,7 @@ def test_b3_active_boundaries_exact_seconds_parked_needs_review_and_exceptions()
                 from_location_code="BKK",
                 to_location_code="HND",
                 leg_key="leg-tokyo",
-                status="BOOKED",
+                status="SPECIFIED",
                 options=(),
                 selected_option_id=None,
                 departure_day=1,
@@ -675,7 +683,7 @@ def test_b3_active_boundaries_exact_seconds_parked_needs_review_and_exceptions()
         check_out_local_date=date(2026, 8, 15),
         check_out_local_time=time(11, 0, 0),
         iana_timezone="Asia/Tokyo",
-        occupants=(),
+        occupants=1,
         estimated_minor=None,
         notes="",
         version=1,
@@ -714,7 +722,7 @@ def test_b3_active_boundaries_exact_seconds_parked_needs_review_and_exceptions()
         check_out_local_date=date(2026, 8, 15),
         check_out_local_time=time(13, 0, 0),
         iana_timezone="Asia/Tokyo",
-        occupants=(),
+        occupants=1,
         estimated_minor=None,
         notes="",
         version=1,
@@ -802,7 +810,7 @@ def test_b3_active_boundaries_exact_seconds_parked_needs_review_and_exceptions()
                 owner_account_id=trip.owner_account_id,
                 item_key="si-1",
                 title="Shinkansen",
-                kind="TRANSIT",
+                kind="SINGLE_PLACE",
                 fixity="HARD_BOOKING",
                 plan_status="SCHEDULED",
                 execution_status="PLANNED",

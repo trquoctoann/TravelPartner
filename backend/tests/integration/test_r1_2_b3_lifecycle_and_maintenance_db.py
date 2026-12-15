@@ -17,8 +17,8 @@ from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 
 from tests.integration.conftest import run_alembic_cli
+from tests.integration.test_db_uow_and_migrations import _compare_xid8
 from tests.integration.test_r1_1_explore_plan_budget_db import _post_cmd
-from tests.integration.test_r1_2_b0_roles_migration_and_sql_db import _compare_xid8
 from tests.integration.test_r1_2_b2_migration_rls_and_authority_db import _cleanup_b2_and_all
 from tests.integration.test_trips_and_sync_db import (
     _bootstrap_user,
@@ -407,7 +407,8 @@ async def test_b3_migration_0010_reversibility_privilege_boundary_and_spoofed_co
             for sig, owner, is_secdef, proconfig in fn_rows:
                 assert owner == "tp_migrator", sig
                 assert is_secdef is True, sig
-                assert "search_path=pg_catalog, public" in list(proconfig or ()), sig
+                assert isinstance(proconfig, list)
+                assert "search_path=pg_catalog, public" in proconfig, sig
 
         # 4. tp_app denied (42501) on tzdb_audit_checkpoints AND all 5 worker functions!
         async with app_engine.connect() as conn:
@@ -1394,14 +1395,13 @@ async def test_b3_lifecycle_generations_races_outage_bkk_tyo_and_catchup_db(
                     await w_rt.run_cycle()
 
                 async with mig_engine.connect() as conn:
-                    statuses = dict(
-                        (
-                            await conn.execute(
-                                text("SELECT id, status FROM public.trips WHERE id = ANY(:ids)"),
-                                {"ids": [*outage_trips, trip_bkk, unrelated_tid]},
-                            )
-                        ).all()
-                    )
+                    status_rows = (
+                        await conn.execute(
+                            text("SELECT id, status FROM public.trips WHERE id = ANY(:ids)"),
+                            {"ids": [*outage_trips, trip_bkk, unrelated_tid]},
+                        )
+                    ).all()
+                    statuses: dict[UUID, str] = {r[0]: str(r[1]) for r in status_rows}
                     for tid_o in outage_trips:
                         assert statuses[tid_o] == "COMPLETED"
                     assert statuses[trip_bkk] == "COMPLETED"
@@ -2098,6 +2098,7 @@ async def test_b3_enabled_schedules_maintenance_deferred_holds_and_rollback_db(
                 )
             ).one()
             assert p0_rev == 1
+            assert isinstance(p0_mat, list)
             assert all(ev["tzdb_version"] == "2026a" for ev in p0_mat)
 
             tz_outbox = (
