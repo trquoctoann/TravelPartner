@@ -51,6 +51,10 @@ import { RealSqliteBridgeAdapter } from "./helpers/realSqliteAdapter";
 
 const NOW_ISO = "2026-06-01T00:00:00Z";
 
+// Multi-process real SQLite + real Python backend round trips can exceed Jest's 5s default under
+// parallel CI worker contention (`pnpm test`).
+jest.setTimeout(30_000);
+
 function makeSimulatedClockPort(params: {
   readonly initialWallClockMs: number;
   readonly initialMonotonicMs: number;
