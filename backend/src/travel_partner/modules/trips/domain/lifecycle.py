@@ -620,6 +620,7 @@ class TripBoundariesImpact:
     out_of_range_schedule_item_ids: tuple[str, ...]
     affected_materialized_event_ids: tuple[str, ...]
     requires_hard_booking_confirmation: bool
+    requires_schedule_item_decision: bool
     lifecycle_effect: LifecycleEffectKind
     preview_input_hash: str
 
@@ -645,6 +646,7 @@ class TripBoundariesImpact:
             "out_of_range_schedule_item_ids": list(self.out_of_range_schedule_item_ids),
             "affected_materialized_event_ids": list(self.affected_materialized_event_ids),
             "requires_hard_booking_confirmation": self.requires_hard_booking_confirmation,
+            "requires_schedule_item_decision": self.requires_schedule_item_decision,
             "lifecycle_effect": self.lifecycle_effect,
             "preview_input_hash": self.preview_input_hash,
         }
@@ -899,7 +901,10 @@ def compute_boundaries_impact(
     protected_hb_ids: set[str] = set()
     out_of_range_hb_ids: set[str] = set()
     out_of_range_item_ids: set[str] = set()
+    ordinary_out_of_range_item_ids: set[str] = set()
     affected_mat_ids: set[str] = set()
+    ordinary_affected_mat_ids: set[str] = set()
+    hb_event_ids: set[str] = set()
 
     if trip.status == TripStatus.ACTIVE:
         if prop_bounds.start_at_utc != cur_bounds.start_at_utc or (
@@ -950,20 +955,22 @@ def compute_boundaries_impact(
     )
 
     # 1. Evaluate EVERY non-cancelled HardBooking (including parked/detached NEEDS_REVIEW).
+    #    Execution-only SKIPPED/DONE on linked schedule_items NEVER exempts an ACTIVE future
+    #    HardBooking; only booking cancellation, rescheduling in-range, past completion, or
+    #    settled final-leg morning checkout lifts the shortening block (B3-F2).
     covered_item_ids: set[UUID] = set()
     for bk in sorted(active_bookings, key=lambda b: (b.booking_key, str(b.id))):
         if not bk.is_hard_booking:
             continue
+        hb_event_ids.add(bk.booking_key)
         linked_sis = list(items_by_booking_uuid.get(bk.id, ()))
         for si in items_by_booking_key.get(bk.booking_key, ()):
             if all(existing.id != si.id for existing in linked_sis):
                 linked_sis.append(si)
         for si in linked_sis:
             covered_item_ids.add(si.id)
-
-        # Skip only when every linked schedule item is explicitly DONE or SKIPPED.
-        if linked_sis and all(si.execution_status in {"DONE", "SKIPPED"} for si in linked_sis):
-            continue
+            hb_event_ids.add(si.item_key)
+            hb_event_ids.add(str(si.id))
 
         linked_lgs = lodgings_by_booking_uuid.get(bk.id, [])
         hb_start, hb_end = _resolve_booking_utc_span(
@@ -1047,10 +1054,19 @@ def compute_boundaries_impact(
             for si in linked_sis:
                 out_of_range_item_ids.add(str(si.id))
 
-    # 2. Evaluate unlinked HARD_BOOKING schedule_items (including parked/detached NEEDS_REVIEW).
+    # 2. Evaluate unlinked HARD_BOOKING and ordinary schedule_items.
+    #    - Unlinked HARD_BOOKING items are NEVER exempted by SKIPPED/DONE execution status (B3-F2).
+    #    - Ordinary (FLEXIBLE / PINNED) items already parked in NEEDS_REVIEW with day_index=None
+    #      are not re-flagged; past completed history (DONE with si_end <= now_utc) is preserved.
     for si in sorted(active_items, key=lambda s: (s.item_key, str(s.id))):
-        if si.id in covered_item_ids or si.execution_status in {"DONE", "SKIPPED"}:
+        if si.id in covered_item_ids:
             continue
+        if si.fixity == "HARD_BOOKING":
+            hb_event_ids.add(si.item_key)
+            hb_event_ids.add(str(si.id))
+        elif si.plan_status == "NEEDS_REVIEW" and si.day_index is None:
+            continue
+
         si_start: datetime | None = None
         si_end: datetime | None = None
         if si.start_utc is not None:
@@ -1072,6 +1088,14 @@ def compute_boundaries_impact(
                 tz_provider=tz_provider,
             )
             si_end = si_start + timedelta(minutes=max(0, si.duration_minutes))
+        elif si.item_key in mat_by_id and mat_by_id[si.item_key].utc_instant is not None:
+            ev = mat_by_id[si.item_key]
+            ev_utc = ev.utc_instant
+            if ev_utc is not None:
+                si_start = datetime.fromisoformat(ev_utc.replace("Z", "+00:00")).astimezone(UTC)
+                si_end = si_start + timedelta(
+                    minutes=max(0, ev.duration_minutes or si.duration_minutes)
+                )
         elif si.day_index is not None and prop_bounds.start_at_utc is not None:
             si_tz = si.iana_timezone or default_tz
             start_local_date = prop_bounds.start_at_utc.astimezone(
@@ -1087,6 +1111,14 @@ def compute_boundaries_impact(
                 else max(0, (si.end_minute or start_min) - start_min)
             )
             si_end = si_start + timedelta(minutes=dur_m)
+
+        if (
+            si.fixity != "HARD_BOOKING"
+            and si.execution_status == "DONE"
+            and si_end is not None
+            and si_end <= now_utc
+        ):
+            continue
 
         unplaced_si_blocks = (
             is_active_shortening
@@ -1118,8 +1150,11 @@ def compute_boundaries_impact(
                 out_of_range_item_ids.add(str(si.id))
         elif exceeds_end or precedes_start:
             out_of_range_item_ids.add(str(si.id))
+            ordinary_out_of_range_item_ids.add(str(si.id))
 
     # 3. Evaluate unlinked TripLodgings anchored to legs when shortening or shifting boundaries.
+    #    TripLodging has no NEEDS_REVIEW state, so out-of-range unlinked lodgings block fail-closed.
+    lodging_out_of_range = False
     for lg in sorted(active_lodgings, key=lambda x: (x.leg_key, str(x.id))):
         if lg.booking_id is not None:
             continue
@@ -1131,12 +1166,20 @@ def compute_boundaries_impact(
             proposed_end_timezone=prop_bounds.end_timezone,
             tz_provider=tz_provider,
         )
-        if (
+        lg_precedes_start = (
+            prop_bounds.start_at_utc is not None and ci_utc < prop_bounds.start_at_utc
+        )
+        lg_exceeds_end = (
             prop_bounds.end_at_utc is not None
             and not final_ok
             and (ci_utc > prop_bounds.end_at_utc or co_utc > prop_bounds.end_at_utc)
-        ):
+        )
+        if lg_precedes_start or lg_exceeds_end:
             out_of_range_item_ids.add(f"lodging:{lg.id}")
+            lodging_out_of_range = True
+
+    if lodging_out_of_range:
+        blocking_reasons.append("LODGING_OUTSIDE_TRIP_BOUNDARIES")
 
     # 4. Evaluate materialized_events affected by boundary shifts.
     if plan is not None:
@@ -1151,6 +1194,8 @@ def compute_boundaries_impact(
             )
             if out_start or out_end:
                 affected_mat_ids.add(ev.item_id)
+                if not ev.is_hard_booking and ev.item_id not in hb_event_ids:
+                    ordinary_affected_mat_ids.add(ev.item_id)
 
     if protected_hb_ids:
         blocking_reasons.append("ACTIVE_TRIP_END_SHORTEN_BLOCKED_BY_HARD_BOOKING")
@@ -1162,6 +1207,9 @@ def compute_boundaries_impact(
     affected_mat_tuple = tuple(sorted(affected_mat_ids))
     can_apply = len(blocking_tuple) == 0
     requires_hb_confirm = can_apply and len(out_hb_tuple) > 0
+    requires_schedule_decision = can_apply and bool(
+        ordinary_out_of_range_item_ids or ordinary_affected_mat_ids
+    )
     lifecycle_effect = _compute_lifecycle_effect(
         status=trip.status,
         proposed_start_utc=prop_bounds.start_at_utc,
@@ -1179,7 +1227,12 @@ def compute_boundaries_impact(
         "current_boundaries": cur_bounds.to_dict(),
         "current_status": trip.status.value,
         "item_revisions": [
-            {"id": str(s.id), "status": s.execution_status, "version": s.version}
+            {
+                "id": str(s.id),
+                "plan_status": s.plan_status,
+                "status": s.execution_status,
+                "version": s.version,
+            }
             for s in sorted(active_items, key=lambda x: str(x.id))
         ],
         "lodging_revisions": [
@@ -1191,6 +1244,7 @@ def compute_boundaries_impact(
         "plan_revision": plan.plan_revision if plan is not None else None,
         "proposed_boundaries": prop_bounds.to_dict(),
         "protected_hard_booking_ids": list(protected_tuple),
+        "requires_schedule_item_decision": requires_schedule_decision,
         "rule_set_version": rule_set_version,
         "trip_id": str(trip.id),
         "trip_version": trip.version,
@@ -1213,6 +1267,7 @@ def compute_boundaries_impact(
         out_of_range_schedule_item_ids=out_item_tuple,
         affected_materialized_event_ids=affected_mat_tuple,
         requires_hard_booking_confirmation=requires_hb_confirm,
+        requires_schedule_item_decision=requires_schedule_decision,
         lifecycle_effect=lifecycle_effect,
         preview_input_hash=preview_hash,
     )

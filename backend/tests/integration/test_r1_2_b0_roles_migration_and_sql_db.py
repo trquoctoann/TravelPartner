@@ -712,7 +712,7 @@ async def test_b0_db02_db03_migration_0008_populated_reversibility_and_fail_clos
             )
             assert await conn.scalar(text("SELECT to_regclass('public.job_schedules')")) is not None
 
-        # Upgrade to current head (20261214_0010) and verify zero autogenerate / manifest drift.
+        # Upgrade to current head (20261215_0011) and verify zero autogenerate / manifest drift.
         head_up = run_alembic_cli(migrator_db_url, "upgrade", "head")
         assert head_up.returncode == 0, head_up.stderr
 
@@ -723,9 +723,9 @@ async def test_b0_db02_db03_migration_0008_populated_reversibility_and_fail_clos
         heads = ScriptDirectory.from_config(
             AlembicConfig(str(BACKEND_ROOT / "alembic.ini"))
         ).get_heads()
-        assert heads == ["20261214_0010"]
-        assert "20261214_0010" in manifest.compatible_revisions
-        assert manifest.minimum_revision == "20261214_0010"
+        assert heads == ["20261215_0011"]
+        assert "20261215_0011" in manifest.compatible_revisions
+        assert manifest.minimum_revision == "20261215_0011"
 
         sync_engine = create_engine(migrator_db_url, echo=False)
         try:

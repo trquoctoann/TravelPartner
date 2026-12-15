@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
@@ -862,3 +863,308 @@ def test_b3_active_boundaries_exact_seconds_parked_needs_review_and_exceptions()
     assert cancel_imp.confirmed_bookings_total_minor == 14000
     assert cancel_imp.active_schedule_item_count == 1
     assert len(cancel_imp.preview_input_hash) == 64
+
+
+def test_b3_f2_skipped_or_done_execution_status_never_bypasses_future_hard_booking_guard() -> None:
+    """B3-F2 regression: execution-only SKIPPED/DONE must never lift ACTIVE shortening guard."""
+    now = datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)
+    orig_start = datetime(2026, 12, 15, 0, 0, 0, tzinfo=UTC)
+    orig_end = datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC)
+    shortened_end = datetime(2026, 12, 17, 12, 0, 0, tzinfo=UTC)
+    trip = _make_trip(status=TripStatus.ACTIVE, start_at_utc=orig_start, end_at_utc=orig_end)
+    plan = _make_plan(trip)
+
+    future_hb = _make_booking(
+        trip,
+        plan.id,
+        booking_key="bk-future-hb",
+        title="TeamLab Future Ticket",
+        scheduled_day=4,
+        start_utc=datetime(2026, 12, 18, 1, 0, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 12, 18, 2, 0, 0, tzinfo=UTC),
+        local_date=date(2026, 12, 18),
+        local_time=time(10, 0, 0),
+        duration_minutes=60,
+        now=now,
+    )
+    for exec_status in ("SKIPPED", "DONE"):
+        linked_si = StoredScheduleItem(
+            id=uuid4(),
+            trip_id=trip.id,
+            plan_id=plan.id,
+            scope_id=trip.scope_id,
+            owner_account_id=trip.owner_account_id,
+            item_key="si-future-hb",
+            title="TeamLab Future Ticket",
+            kind="SINGLE_PLACE",
+            fixity="HARD_BOOKING",
+            plan_status="SCHEDULED",
+            execution_status=exec_status,
+            leg_key="leg-tokyo",
+            day_trip_key=None,
+            day_index=4,
+            start_minute=600,
+            end_minute=660,
+            time_basis="FIXED_INSTANT",
+            start_utc=future_hb.start_utc,
+            end_utc=future_hb.end_utc,
+            local_date=future_hb.local_date,
+            local_time=future_hb.local_time,
+            iana_timezone="Asia/Tokyo",
+            offset_seconds=32400,
+            fold=0,
+            ambiguous_policy=None,
+            nonexistent_policy=None,
+            tzdb_version="2026a",
+            duration_minutes=60,
+            booking_id=future_hb.id,
+            booking_key=future_hb.booking_key,
+            place_id=None,
+            legacy_place_key=None,
+            is_must_go=False,
+            indoor_suitable=True,
+            segment_transport=None,
+            participants=(),
+            notes="",
+            sort_order=0,
+            child_place_ids=(),
+            meals_included=(),
+            is_meal=False,
+            dismissed_warnings=(),
+            version=2,
+            deleted_at=None,
+            created_at=now,
+            updated_at=now,
+        )
+        imp = compute_boundaries_impact(
+            trip=trip,
+            plan=plan,
+            bookings=(future_hb,),
+            schedule_items=(linked_si,),
+            lodgings=(),
+            new_start_at_utc=orig_start,
+            new_end_at_utc=shortened_end,
+            new_start_timezone=trip.start_timezone,
+            new_end_timezone=trip.end_timezone,
+            now=now,
+        )
+        assert not imp.can_apply
+        assert "ACTIVE_TRIP_END_SHORTEN_BLOCKED_BY_HARD_BOOKING" in imp.blocking_reasons
+        assert str(future_hb.id) in imp.protected_hard_booking_ids
+
+        # Unlinked HARD_BOOKING schedule_item in the future must also stay protected!
+        unlinked_hb_si = replace(linked_si, booking_id=None, booking_key=None)
+        imp_unlinked = compute_boundaries_impact(
+            trip=trip,
+            plan=plan,
+            bookings=(),
+            schedule_items=(unlinked_hb_si,),
+            lodgings=(),
+            new_start_at_utc=orig_start,
+            new_end_at_utc=shortened_end,
+            new_start_timezone=trip.start_timezone,
+            new_end_timezone=trip.end_timezone,
+            now=now,
+        )
+        assert not imp_unlinked.can_apply
+        assert "ACTIVE_TRIP_END_SHORTEN_BLOCKED_BY_HARD_BOOKING" in imp_unlinked.blocking_reasons
+        assert unlinked_hb_si.item_key in imp_unlinked.protected_hard_booking_ids
+
+    # Legitimate control 1: CANCELLED booking allows shortening
+    cancelled_hb = replace(future_hb, status="CANCELLED")
+    imp_cancelled = compute_boundaries_impact(
+        trip=trip,
+        plan=plan,
+        bookings=(cancelled_hb,),
+        schedule_items=(),
+        lodgings=(),
+        new_start_at_utc=orig_start,
+        new_end_at_utc=shortened_end,
+        new_start_timezone=trip.start_timezone,
+        new_end_timezone=trip.end_timezone,
+        now=now,
+    )
+    assert imp_cancelled.can_apply is True
+    assert imp_cancelled.protected_hard_booking_ids == ()
+
+    # Legitimate control 2: Completed past booking (end <= now) allows shortening
+    past_hb = replace(
+        future_hb,
+        start_utc=datetime(2026, 12, 16, 1, 0, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 12, 16, 2, 0, 0, tzinfo=UTC),
+        local_date=date(2026, 12, 16),
+    )
+    imp_past = compute_boundaries_impact(
+        trip=trip,
+        plan=plan,
+        bookings=(past_hb,),
+        schedule_items=(),
+        lodgings=(),
+        new_start_at_utc=orig_start,
+        new_end_at_utc=shortened_end,
+        new_start_timezone=trip.start_timezone,
+        new_end_timezone=trip.end_timezone,
+        now=now,
+    )
+    assert imp_past.can_apply is True
+
+
+def test_b3_f3_ordinary_schedule_item_decision_and_unlinked_lodging_guard() -> None:
+    """B3-F3 regression: ordinary items require decision; unlinked lodgings block fail-closed."""
+    now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC)
+    orig_start = datetime(2026, 12, 15, 0, 0, 0, tzinfo=UTC)
+    orig_end = datetime(2026, 12, 18, 12, 0, 0, tzinfo=UTC)
+    new_start = datetime(2026, 12, 16, 7, 0, 0, tzinfo=UTC)
+    trip = _make_trip(status=TripStatus.PLANNING, start_at_utc=orig_start, end_at_utc=orig_end)
+    plan = _make_plan(trip)
+
+    flex_si = StoredScheduleItem(
+        id=uuid4(),
+        trip_id=trip.id,
+        plan_id=plan.id,
+        scope_id=trip.scope_id,
+        owner_account_id=trip.owner_account_id,
+        item_key="dated-flex",
+        title="Arrival Rest",
+        kind="FREE_REST",
+        fixity="FLEXIBLE",
+        plan_status="SCHEDULED",
+        execution_status="PLANNED",
+        leg_key="leg-tokyo",
+        day_trip_key=None,
+        day_index=1,
+        start_minute=990,
+        end_minute=1050,
+        time_basis="FIXED_LOCAL",
+        start_utc=datetime(2026, 12, 15, 7, 30, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 12, 15, 8, 30, 0, tzinfo=UTC),
+        local_date=date(2026, 12, 15),
+        local_time=time(16, 30, 0),
+        iana_timezone="Asia/Tokyo",
+        offset_seconds=32400,
+        fold=0,
+        ambiguous_policy="EARLIER",
+        nonexistent_policy="NEXT_VALID",
+        tzdb_version="2026a",
+        duration_minutes=60,
+        booking_id=None,
+        booking_key=None,
+        place_id=None,
+        legacy_place_key=None,
+        is_must_go=False,
+        indoor_suitable=True,
+        segment_transport=None,
+        participants=(),
+        notes="",
+        sort_order=0,
+        child_place_ids=(),
+        meals_included=(),
+        is_meal=False,
+        dismissed_warnings=(),
+        version=1,
+        deleted_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    imp = compute_boundaries_impact(
+        trip=trip,
+        plan=plan,
+        bookings=(),
+        schedule_items=(flex_si,),
+        lodgings=(),
+        new_start_at_utc=new_start,
+        new_end_at_utc=orig_end,
+        new_start_timezone=trip.start_timezone,
+        new_end_timezone=trip.end_timezone,
+        now=now,
+    )
+    assert imp.can_apply is True
+    assert imp.requires_hard_booking_confirmation is False
+    assert imp.requires_schedule_item_decision is True
+    assert str(flex_si.id) in imp.out_of_range_schedule_item_ids
+
+    # Once already parked into NEEDS_REVIEW with day_index=None, it is not re-flagged!
+    parked_flex = replace(flex_si, plan_status="NEEDS_REVIEW", day_index=None, version=2)
+    imp_after = compute_boundaries_impact(
+        trip=trip,
+        plan=plan,
+        bookings=(),
+        schedule_items=(parked_flex,),
+        lodgings=(),
+        new_start_at_utc=new_start,
+        new_end_at_utc=orig_end,
+        new_start_timezone=trip.start_timezone,
+        new_end_timezone=trip.end_timezone,
+        now=now,
+    )
+    assert imp_after.requires_schedule_item_decision is False
+    assert imp_after.out_of_range_schedule_item_ids == ()
+    assert imp_after.preview_input_hash != imp.preview_input_hash
+
+    # Unlinked out-of-range TripLodging blocks fail-closed with LODGING_OUTSIDE_TRIP_BOUNDARIES
+    unlinked_lg = StoredTripLodging(
+        id=uuid4(),
+        trip_id=trip.id,
+        plan_id=plan.id,
+        scope_id=trip.scope_id,
+        owner_account_id=trip.owner_account_id,
+        leg_key="leg-tokyo",
+        name="Unlinked Ryokan",
+        address="Shinjuku",
+        latitude=None,
+        longitude=None,
+        check_in_local_date=date(2026, 12, 15),
+        check_in_local_time=time(15, 0, 0),
+        check_out_local_date=date(2026, 12, 17),
+        check_out_local_time=time(11, 0, 0),
+        iana_timezone="Asia/Tokyo",
+        occupants=1,
+        estimated_minor=None,
+        booking_id=None,
+        notes="",
+        version=1,
+        deleted_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    imp_lg = compute_boundaries_impact(
+        trip=trip,
+        plan=plan,
+        bookings=(),
+        schedule_items=(),
+        lodgings=(unlinked_lg,),
+        new_start_at_utc=new_start,
+        new_end_at_utc=orig_end,
+        new_start_timezone=trip.start_timezone,
+        new_end_timezone=trip.end_timezone,
+        now=now,
+    )
+    assert imp_lg.can_apply is False
+    assert "LODGING_OUTSIDE_TRIP_BOUNDARIES" in imp_lg.blocking_reasons
+    assert f"lodging:{unlinked_lg.id}" in imp_lg.out_of_range_schedule_item_ids
+
+    # Codec validation for out_of_range_schedule_decision
+    eid = uuid4()
+    h64 = "c" * 64
+    ok_cmd = validate_and_canonicalize_b3_command(
+        command_type=SyncCommandType.TRIP_UPDATE_BOUNDARIES,
+        entity_id=eid,
+        base_version=2,
+        raw_payload={
+            "start_at_utc": "2026-12-16T07:00:00Z",
+            "preview_input_hash": h64,
+            "out_of_range_schedule_decision": "PARK_NEEDS_REVIEW",
+        },
+    )
+    assert ok_cmd["out_of_range_schedule_decision"] == "PARK_NEEDS_REVIEW"
+    with pytest.raises(AppError):
+        validate_and_canonicalize_b3_command(
+            command_type=SyncCommandType.TRIP_UPDATE_BOUNDARIES,
+            entity_id=eid,
+            base_version=2,
+            raw_payload={
+                "start_at_utc": "2026-12-16T07:00:00Z",
+                "preview_input_hash": h64,
+                "out_of_range_schedule_decision": "DELETE_ALL",
+            },
+        )

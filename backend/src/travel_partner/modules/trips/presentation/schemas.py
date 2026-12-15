@@ -246,6 +246,7 @@ class TripBoundariesPreviewResponse(BaseModel):
     out_of_range_schedule_item_ids: list[str]
     affected_materialized_event_ids: list[str]
     requires_hard_booking_confirmation: bool
+    requires_schedule_item_decision: bool
     lifecycle_effect: Literal[
         "NONE",
         "SCHEDULE_ACTIVE",

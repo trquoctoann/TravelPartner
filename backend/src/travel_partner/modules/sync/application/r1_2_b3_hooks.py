@@ -227,6 +227,14 @@ async def schedule_future_restored_trip_reminders(
         for bk in bookings:
             if bk.deleted_at is not None or bk.status != "ACTIVE":
                 continue
+            # Clear any stale pending intents for this booking before emitting the restored
+            # generation in the disjoint `local_hook_restore` channel keyed by monotonic
+            # `trip.version`, so ordinary child-version updates in `local_hook` can never
+            # collide with historical restored-reminder dedup keys (B3-F1).
+            await domain_uow.cancel_pending_outbox(
+                aggregate_type="booking",
+                aggregate_id=str(bk.id),
+            )
             milestones: list[tuple[str, datetime]] = []
             if bk.free_cancellation_deadline_utc is not None:
                 milestones.append(("free_cancel_deadline", bk.free_cancellation_deadline_utc))
@@ -236,13 +244,13 @@ async def schedule_future_restored_trip_reminders(
                 if not is_future_milestone(m_dt, now=now_utc):
                     continue
                 dedup_key = build_notification_dedup_key(
-                    channel="local_hook",
+                    channel="local_hook_restore",
                     recipient_account_id=str(trip.owner_account_id),
                     source_entity_type="booking",
                     source_entity_id=str(bk.id),
                     milestone_kind=kind,
                     occurrence_utc=m_dt,
-                    schedule_generation=bk.version + trip.version,
+                    schedule_generation=trip.version,
                 )
                 await domain_uow.enqueue_outbox(
                     OutboxMessageInput(
@@ -252,10 +260,13 @@ async def schedule_future_restored_trip_reminders(
                         dedup_key=dedup_key,
                         payload={
                             "booking_id": str(bk.id),
+                            "generation_authority": "trip_restore_version",
                             "milestone_kind": kind,
                             "occurrence_utc": format_utc_iso(m_dt),
-                            "schedule_generation": bk.version + trip.version,
+                            "schedule_generation": trip.version,
+                            "source_version": bk.version,
                             "trip_id": str(trip.id),
+                            "trip_version": trip.version,
                         },
                         available_at=now_utc,
                         request_id=request_id,
@@ -273,17 +284,21 @@ async def schedule_future_restored_trip_reminders(
             or cl.due_date is None
         ):
             continue
+        await domain_uow.cancel_pending_outbox(
+            aggregate_type="checklist_item",
+            aggregate_id=str(cl.id),
+        )
         m_dt = checklist_due_milestone_utc(cl.due_date)
         if not is_future_milestone(m_dt, now=now_utc):
             continue
         dedup_key = build_notification_dedup_key(
-            channel="local_hook",
+            channel="local_hook_restore",
             recipient_account_id=str(trip.owner_account_id),
             source_entity_type="checklist_item",
             source_entity_id=str(cl.id),
             milestone_kind="due_date",
             occurrence_utc=m_dt,
-            schedule_generation=cl.version + trip.version,
+            schedule_generation=trip.version,
         )
         await domain_uow.enqueue_outbox(
             OutboxMessageInput(
@@ -293,10 +308,13 @@ async def schedule_future_restored_trip_reminders(
                 dedup_key=dedup_key,
                 payload={
                     "checklist_item_id": str(cl.id),
+                    "generation_authority": "trip_restore_version",
                     "milestone_kind": "due_date",
                     "occurrence_utc": format_utc_iso(m_dt),
-                    "schedule_generation": cl.version + trip.version,
+                    "schedule_generation": trip.version,
+                    "source_version": cl.version,
                     "trip_id": str(trip.id),
+                    "trip_version": trip.version,
                 },
                 available_at=now_utc,
                 request_id=request_id,

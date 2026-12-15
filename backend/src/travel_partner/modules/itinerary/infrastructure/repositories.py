@@ -1801,6 +1801,7 @@ class SqlAlchemyItineraryRepository:
         updated_at: datetime,
         updated_needs_review: Sequence[StoredNeedsReviewEntry] | None = None,
         updated_leg_transport_settings: Mapping[str, dict[str, Any] | None] | None = None,
+        updated_materialized_events: Sequence[StoredMaterializedEvent] | None = None,
     ) -> StoredTripPlan:
         plan_row = (
             await self._session.scalars(select(TripPlanModel).where(TripPlanModel.id == plan_id))
@@ -1853,14 +1854,17 @@ class SqlAlchemyItineraryRepository:
                         updated_at=updated_at,
                     )
                 )
-        await self._session.execute(
-            update(TripPlanModel)
-            .where(TripPlanModel.id == plan_id)
-            .values(
-                plan_revision=new_plan_revision,
-                plan_revision_id=new_plan_revision_id,
-                updated_at=updated_at,
+        plan_values: dict[str, Any] = {
+            "plan_revision": new_plan_revision,
+            "plan_revision_id": new_plan_revision_id,
+            "updated_at": updated_at,
+        }
+        if updated_materialized_events is not None:
+            plan_values["materialized_events_json"] = materialized_events_to_json(
+                tuple(updated_materialized_events)
             )
+        await self._session.execute(
+            update(TripPlanModel).where(TripPlanModel.id == plan_id).values(**plan_values)
         )
         await self._session.flush()
         await self._sync_derived_plan_json_projections(plan_id=plan_id)

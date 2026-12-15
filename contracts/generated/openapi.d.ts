@@ -3142,6 +3142,8 @@ export type components = {
             protected_hard_booking_ids: string[];
             /** Requires Hard Booking Confirmation */
             requires_hard_booking_confirmation: boolean;
+            /** Requires Schedule Item Decision */
+            requires_schedule_item_decision: boolean;
             /** Rule Set Version */
             rule_set_version: string;
             /**

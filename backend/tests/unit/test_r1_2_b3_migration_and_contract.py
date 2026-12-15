@@ -18,18 +18,22 @@ BACKEND_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = BACKEND_ROOT.parent
 
 
-def test_migration_0010_chains_from_0009_and_matches_schema_manifest() -> None:
+def test_migration_0011_chains_from_0010_and_matches_schema_manifest() -> None:
     alembic_cfg = AlembicConfig(str(BACKEND_ROOT / "alembic.ini"))
     script_dir = ScriptDirectory.from_config(alembic_cfg)
-    assert script_dir.get_heads() == ["20261214_0010"]
+    assert script_dir.get_heads() == ["20261215_0011"]
 
-    rev = script_dir.get_revision("20261214_0010")
-    assert rev is not None
-    assert rev.down_revision == "20261214_0009"
+    rev10 = script_dir.get_revision("20261214_0010")
+    assert rev10 is not None
+    assert rev10.down_revision == "20261214_0009"
+
+    rev11 = script_dir.get_revision("20261215_0011")
+    assert rev11 is not None
+    assert rev11.down_revision == "20261214_0010"
 
     manifest = load_schema_manifest()
-    assert manifest.minimum_revision == "20261214_0010"
-    assert "20261214_0010" in manifest.compatible_revisions
+    assert manifest.minimum_revision == "20261215_0011"
+    assert "20261215_0011" in manifest.compatible_revisions
     assert len(WORKER_DB_FUNCTIONS) == 5
 
 
@@ -86,6 +90,37 @@ def test_migration_0010_offline_sql_preserves_candidate_1_five_function_boundary
     )
     assert down_proc.returncode == 0, down_proc.stderr
     assert "DROP TABLE tzdb_audit_checkpoints" in down_proc.stdout
+
+    up11_proc = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "20261214_0010:20261215_0011", "--sql"],
+        cwd=BACKEND_ROOT,
+        env=clean_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert up11_proc.returncode == 0, up11_proc.stderr
+    sql11 = up11_proc.stdout
+    assert "CREATE OR REPLACE FUNCTION public.worker_list_plans_for_tzdb_audit" in sql11
+    assert "FOR SHARE OF t;" in sql11
+    assert "FOR SHARE OF p;" in sql11
+    assert sql11.index("FOR SHARE OF t;") < sql11.index("FOR SHARE OF p;")
+    assert "ORDER BY cand.trip_id ASC" in sql11
+    assert "SET search_path = pg_catalog, public" in sql11
+    assert "GRANT EXECUTE ON FUNCTION public.worker_list_plans_for_tzdb_audit" in sql11
+
+    down11_proc = subprocess.run(
+        [sys.executable, "-m", "alembic", "downgrade", "20261215_0011:20261214_0010", "--sql"],
+        cwd=BACKEND_ROOT,
+        env=clean_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert down11_proc.returncode == 0, down11_proc.stderr
+    assert (
+        "CREATE OR REPLACE FUNCTION public.worker_list_plans_for_tzdb_audit" in down11_proc.stdout
+    )
 
 
 def test_sync_v3_contract_documents_all_b3_commands_and_previews() -> None:

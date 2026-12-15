@@ -27,6 +27,7 @@ from travel_partner.modules.sync.application.ports import (
     SyncUnitOfWork,
 )
 from travel_partner.modules.sync.application.r1_1_handlers import CommandExecutionContext
+from travel_partner.modules.sync.application.r1_2_b2_handlers import _reconcile_wishlist_assignments
 from travel_partner.modules.sync.application.r1_2_b3_hooks import (
     cancel_plan_tzdb_outbox,
     reconcile_trip_lifecycle_outbox,
@@ -294,7 +295,7 @@ async def build_trip_boundaries_preview(
     return impact, token, expires_at
 
 
-async def _park_out_of_range_hard_bookings_for_boundary_shift(
+async def _reconcile_out_of_range_entities_for_boundary_shift(
     domain_uow: SyncUnitOfWork,
     *,
     trip: Trip,
@@ -302,16 +303,38 @@ async def _park_out_of_range_hard_bookings_for_boundary_shift(
     bookings: list[StoredBooking],
     schedule_items: list[StoredScheduleItem],
     out_of_range_hb_ids: tuple[str, ...],
+    out_of_range_item_ids: tuple[str, ...],
+    affected_materialized_event_ids: tuple[str, ...],
+    confirm_hb: bool,
+    park_ordinary_items: bool,
     operation_id: str,
     now: datetime,
     affected: list[AffectedEntityAck],
-) -> None:
-    """Park confirmed out-of-range PLANNING HardBookings into NEEDS_REVIEW without shifting UTC."""
-    target_hb_set = set(out_of_range_hb_ids)
-    if not target_hb_set:
-        return
+) -> tuple[int, int]:
+    """Atomically reconcile confirmed out-of-range HardBookings, ordinary items, and projections.
 
-    updated_bks: list[StoredBooking] = []
+    - Confirmed out-of-range HardBookings park into NEEDS_REVIEW without modifying UTC instants
+      or HardBooking materialized_events provenance.
+    - Confirmed (`PARK_NEEDS_REVIEW`) out-of-range ordinary schedule items park into NEEDS_REVIEW
+      (`day_index=None`, `day_trip_key=None`) while preserving original temporal fields, creating
+      open NeedsReview entries, reconciling linked wishlist leg assignments, and removing stale
+      non-HardBooking materialized events from `trip_plans.materialized_events_json` (B3-F3).
+    """
+    target_hb_set = set(out_of_range_hb_ids) if confirm_hb else set()
+    target_item_id_set = set(out_of_range_item_ids) if park_ordinary_items else set()
+    affected_mat_set = set(affected_materialized_event_ids) if park_ordinary_items else set()
+    if not target_hb_set and not target_item_id_set and not affected_mat_set:
+        return 0, 0
+
+    hb_event_ids: set[str] = set()
+    for bk in bookings:
+        if bk.deleted_at is None and bk.status != "CANCELLED" and bk.is_hard_booking:
+            hb_event_ids.add(bk.booking_key)
+    for si in schedule_items:
+        if si.deleted_at is None and si.fixity == "HARD_BOOKING":
+            hb_event_ids.add(si.item_key)
+            hb_event_ids.add(str(si.id))
+
     parked_bk_ids: set[UUID] = set()
     parked_bk_keys: set[str] = set()
     for bk in bookings:
@@ -327,7 +350,6 @@ async def _park_out_of_range_hard_bookings_for_boundary_shift(
                     updated_at=now,
                 )
                 saved_bk = await domain_uow.itinerary.update_booking(parked_bk)
-                updated_bks.append(saved_bk)
                 bk_dto = saved_bk.to_sync_dto()
                 bk_ch = await domain_uow.sync.append_sync_change(
                     scope_id=trip.scope_id,
@@ -350,54 +372,128 @@ async def _park_out_of_range_hard_bookings_for_boundary_shift(
                         snapshot=bk_dto,
                     )
                 )
-                continue
-        updated_bks.append(bk)
 
-    updated_sis: list[StoredScheduleItem] = []
+    nr_by_key: dict[str, StoredNeedsReviewEntry] = {nr.entry_key: nr for nr in plan.needs_review}
+    touched_wishlist_scopes: set[tuple[UUID, str]] = set()
+    parked_ordinary_items: list[StoredScheduleItem] = []
+    parked_ordinary_item_keys: set[str] = set()
+    parked_hb_si_ids: set[UUID] = set()
+
     for si in schedule_items:
-        is_target = si.deleted_at is None and (
+        if si.deleted_at is not None:
+            continue
+        is_hb_target = bool(target_hb_set) and (
             si.item_key in target_hb_set
             or (si.booking_id is not None and si.booking_id in parked_bk_ids)
             or (si.booking_key is not None and si.booking_key in parked_bk_keys)
         )
-        if is_target and (si.plan_status != "NEEDS_REVIEW" or si.day_index is not None):
-            parked_si = replace(
-                si,
-                plan_status="NEEDS_REVIEW",
-                day_index=None,
-                day_trip_key=None,
-                version=si.version + 1,
-                updated_at=now,
-            )
-            saved_si = await domain_uow.itinerary.update_schedule_item(parked_si)
-            updated_sis.append(saved_si)
-            si_dto = saved_si.to_sync_dto()
-            si_ch = await domain_uow.sync.append_sync_change(
-                scope_id=trip.scope_id,
-                entity_type="schedule_item",
-                entity_id=saved_si.id,
-                change_type=SyncChangeType.UPSERT.value,
-                entity_version=saved_si.version,
-                origin_operation_id=operation_id,
-                payload_json=si_dto,
-                occurred_at=now,
-            )
-            affected.append(
-                AffectedEntityAck(
+        if is_hb_target:
+            parked_hb_si_ids.add(si.id)
+            if si.plan_status != "NEEDS_REVIEW" or si.day_index is not None:
+                parked_si = replace(
+                    si,
+                    plan_status="NEEDS_REVIEW",
+                    day_index=None,
+                    day_trip_key=None,
+                    version=si.version + 1,
+                    updated_at=now,
+                )
+                saved_si = await domain_uow.itinerary.update_schedule_item(parked_si)
+                if saved_si.place_id is not None and saved_si.leg_key is not None:
+                    touched_wishlist_scopes.add((saved_si.place_id, saved_si.leg_key))
+                si_dto = saved_si.to_sync_dto()
+                si_ch = await domain_uow.sync.append_sync_change(
+                    scope_id=trip.scope_id,
                     entity_type="schedule_item",
                     entity_id=saved_si.id,
-                    scope_id=trip.scope_id,
-                    committed_version=saved_si.version,
-                    change_seq=si_ch.change_seq,
-                    deleted_at=None,
-                    snapshot=si_dto,
+                    change_type=SyncChangeType.UPSERT.value,
+                    entity_version=saved_si.version,
+                    origin_operation_id=operation_id,
+                    payload_json=si_dto,
+                    occurred_at=now,
                 )
-            )
+                affected.append(
+                    AffectedEntityAck(
+                        entity_type="schedule_item",
+                        entity_id=saved_si.id,
+                        scope_id=trip.scope_id,
+                        committed_version=saved_si.version,
+                        change_seq=si_ch.change_seq,
+                        deleted_at=None,
+                        snapshot=si_dto,
+                    )
+                )
             continue
-        updated_sis.append(si)
 
-    # Record NeedsReview entries and bump trip_plan revision with refreshed v2 projections.
-    nr_by_key: dict[str, StoredNeedsReviewEntry] = {nr.entry_key: nr for nr in plan.needs_review}
+        is_ordinary_target = (
+            park_ordinary_items
+            and si.fixity != "HARD_BOOKING"
+            and si.id not in parked_hb_si_ids
+            and (str(si.id) in target_item_id_set or si.item_key in affected_mat_set)
+        )
+        if is_ordinary_target:
+            parked_ordinary_item_keys.add(si.item_key)
+            if si.plan_status != "NEEDS_REVIEW" or si.day_index is not None:
+                parked_si = replace(
+                    si,
+                    plan_status="NEEDS_REVIEW",
+                    day_index=None,
+                    day_trip_key=None,
+                    version=si.version + 1,
+                    updated_at=now,
+                )
+                saved_si = await domain_uow.itinerary.update_schedule_item(parked_si)
+                parked_ordinary_items.append(saved_si)
+                if saved_si.place_id is not None and saved_si.leg_key is not None:
+                    touched_wishlist_scopes.add((saved_si.place_id, saved_si.leg_key))
+                si_dto = saved_si.to_sync_dto()
+                si_ch = await domain_uow.sync.append_sync_change(
+                    scope_id=trip.scope_id,
+                    entity_type="schedule_item",
+                    entity_id=saved_si.id,
+                    change_type=SyncChangeType.UPSERT.value,
+                    entity_version=saved_si.version,
+                    origin_operation_id=operation_id,
+                    payload_json=si_dto,
+                    occurred_at=now,
+                )
+                affected.append(
+                    AffectedEntityAck(
+                        entity_type="schedule_item",
+                        entity_id=saved_si.id,
+                        scope_id=trip.scope_id,
+                        committed_version=saved_si.version,
+                        change_seq=si_ch.change_seq,
+                        deleted_at=None,
+                        snapshot=si_dto,
+                    )
+                )
+                ek_si = f"bnd-si-{saved_si.id}"[:96]
+                prev_si = nr_by_key.get(ek_si)
+                nr_by_key[ek_si] = StoredNeedsReviewEntry(
+                    id=prev_si.id if prev_si is not None else uuid4(),
+                    plan_id=plan.id,
+                    entry_key=ek_si,
+                    source_kind="SCHEDULE_ITEM",
+                    source_id=saved_si.item_key[:96],
+                    reason="SCHEDULE_ITEM_OUTSIDE_TRIP_BOUNDARIES",
+                    original_target_id=str(saved_si.id)[:96],
+                    resolution_status="OPEN",
+                    resolved_at=None,
+                )
+
+    if touched_wishlist_scopes:
+        await _reconcile_wishlist_assignments(
+            domain_uow,
+            trip=trip,
+            plan_id=plan.id,
+            touched_scopes=touched_wishlist_scopes,
+            backup_intent_scopes=set(),
+            operation_id=operation_id,
+            now=now,
+            affected=affected,
+        )
+
     for src_id in sorted(target_hb_set):
         ek = f"bnd-hb-{src_id}"[:96]
         prev = nr_by_key.get(ek)
@@ -413,6 +509,43 @@ async def _park_out_of_range_hard_bookings_for_boundary_shift(
             resolved_at=None,
         )
 
+    next_materialized_events = None
+    removed_mat_count = 0
+    if park_ordinary_items and plan.materialized_events:
+        stale_non_hb_ids: set[str] = set()
+        for ev in plan.materialized_events:
+            if ev.is_hard_booking or ev.item_id in hb_event_ids:
+                continue
+            if ev.item_id in affected_mat_set or ev.item_id in parked_ordinary_item_keys:
+                stale_non_hb_ids.add(ev.item_id)
+        if stale_non_hb_ids:
+            next_materialized_events = tuple(
+                ev for ev in plan.materialized_events if ev.item_id not in stale_non_hb_ids
+            )
+            removed_mat_count = len(plan.materialized_events) - len(next_materialized_events)
+            for ev_id in sorted(stale_non_hb_ids):
+                if ev_id in parked_ordinary_item_keys:
+                    continue
+                if ev_id.startswith("transit:"):
+                    mat_source_kind: Literal["TRANSIT", "DAY_TRIP", "SCHEDULE_ITEM"] = "TRANSIT"
+                elif ev_id.startswith("day_trip:"):
+                    mat_source_kind = "DAY_TRIP"
+                else:
+                    mat_source_kind = "SCHEDULE_ITEM"
+                ek_mat = f"bnd-mat-{ev_id}"[:96]
+                prev_mat = nr_by_key.get(ek_mat)
+                nr_by_key[ek_mat] = StoredNeedsReviewEntry(
+                    id=prev_mat.id if prev_mat is not None else uuid4(),
+                    plan_id=plan.id,
+                    entry_key=ek_mat,
+                    source_kind=mat_source_kind,
+                    source_id=ev_id[:96],
+                    reason="MATERIALIZED_EVENT_OUTSIDE_TRIP_BOUNDARIES",
+                    original_target_id=ev_id[:96],
+                    resolution_status="OPEN",
+                    resolved_at=None,
+                )
+
     next_rev = plan.plan_revision + 1
     saved_plan = await domain_uow.itinerary.refresh_plan_projections_and_bump_revision(
         plan_id=plan.id,
@@ -420,6 +553,7 @@ async def _park_out_of_range_hard_bookings_for_boundary_shift(
         new_plan_revision_id=f"{plan.id}-rev-{next_rev}",
         updated_at=now,
         updated_needs_review=tuple(sorted(nr_by_key.values(), key=lambda x: x.entry_key)),
+        updated_materialized_events=next_materialized_events,
     )
     await cancel_plan_tzdb_outbox(domain_uow, plan_id=saved_plan.id)
     plan_dto = saved_plan.to_sync_dto()
@@ -444,6 +578,7 @@ async def _park_out_of_range_hard_bookings_for_boundary_shift(
             snapshot=plan_dto,
         )
     )
+    return len(parked_ordinary_items), removed_mat_count
 
 
 async def _rehydrate_restored_trip_children(
@@ -1257,6 +1392,14 @@ async def execute_r1_2_b3_sync_command(
             )
 
         if not fresh_bnd.can_apply:
+            blocked_targets = sorted(
+                set(fresh_bnd.protected_hard_booking_ids)
+                | {
+                    item_id
+                    for item_id in fresh_bnd.out_of_range_schedule_item_ids
+                    if item_id.startswith("lodging:")
+                }
+            )
             raise AppError(
                 code=ErrorCode.VALIDATION_ERROR,
                 detail="Requested trip boundary update violates active trip or HardBooking rules.",
@@ -1273,7 +1416,7 @@ async def execute_r1_2_b3_sync_command(
                         preview_token=fresh_token,
                         expires_at_utc=fresh_exp,
                     ),
-                    "required_decisions": list(fresh_bnd.protected_hard_booking_ids),
+                    "required_decisions": blocked_targets,
                 },
             )
 
@@ -1299,6 +1442,36 @@ async def execute_r1_2_b3_sync_command(
                         expires_at_utc=fresh_exp,
                     ),
                     "required_decisions": list(fresh_bnd.out_of_range_hard_booking_ids),
+                },
+            )
+
+        schedule_decision = cast(str | None, canonical.get("out_of_range_schedule_decision"))
+        park_ordinary_items = schedule_decision == "PARK_NEEDS_REVIEW"
+        if fresh_bnd.requires_schedule_item_decision and not park_ordinary_items:
+            raise AppError(
+                code=ErrorCode.VALIDATION_ERROR,
+                detail=(
+                    "Proposed boundaries place scheduled items or materialized events outside "
+                    "the trip window; out_of_range_schedule_decision='PARK_NEEDS_REVIEW' is "
+                    "required to park them into Needs Review."
+                ),
+                validation_issues=(
+                    {
+                        "field": "body.payload.out_of_range_schedule_decision",
+                        "code": "value_error",
+                        "message": "out_of_range_schedule_decision must be 'PARK_NEEDS_REVIEW'.",
+                    },
+                ),
+                extensions={
+                    "blocking_reasons": ["SCHEDULE_IMPACT_DECISION_REQUIRED"],
+                    "impact_preview": fresh_bnd.to_serialized_dict(
+                        preview_token=fresh_token,
+                        expires_at_utc=fresh_exp,
+                    ),
+                    "required_decisions": sorted(
+                        set(fresh_bnd.out_of_range_schedule_item_ids)
+                        | set(fresh_bnd.affected_materialized_event_ids)
+                    ),
                 },
             )
 
@@ -1337,18 +1510,31 @@ async def execute_r1_2_b3_sync_command(
             )
         ]
 
-        if locked_plan is not None and fresh_bnd.out_of_range_hard_booking_ids and confirm_hb:
+        parked_ordinary_count = 0
+        removed_mat_count = 0
+        needs_plan_reconcile = locked_plan is not None and (
+            (bool(fresh_bnd.out_of_range_hard_booking_ids) and confirm_hb)
+            or (fresh_bnd.requires_schedule_item_decision and park_ordinary_items)
+        )
+        if locked_plan is not None and needs_plan_reconcile:
             cur_bookings = await domain_uow.itinerary.list_bookings_for_plan(plan_id=locked_plan.id)
             cur_items = await domain_uow.itinerary.list_schedule_items_for_plan(
                 plan_id=locked_plan.id
             )
-            await _park_out_of_range_hard_bookings_for_boundary_shift(
+            (
+                parked_ordinary_count,
+                removed_mat_count,
+            ) = await _reconcile_out_of_range_entities_for_boundary_shift(
                 domain_uow,
                 trip=updated_trip,
                 plan=locked_plan,
                 bookings=cur_bookings,
                 schedule_items=cur_items,
                 out_of_range_hb_ids=fresh_bnd.out_of_range_hard_booking_ids,
+                out_of_range_item_ids=fresh_bnd.out_of_range_schedule_item_ids,
+                affected_materialized_event_ids=fresh_bnd.affected_materialized_event_ids,
+                confirm_hb=confirm_hb,
+                park_ordinary_items=park_ordinary_items,
                 operation_id=operation_id,
                 now=now,
                 affected=bnd_affected,
@@ -1375,11 +1561,13 @@ async def execute_r1_2_b3_sync_command(
             operation_id=operation_id,
             metadata={
                 "affected_count": len(fresh_bnd.out_of_range_hard_booking_ids),
+                "affected_schedule_item_count": parked_ordinary_count,
                 "changed_fields": sorted(provided_fields),
                 "command_type": command_type.value,
                 "device_id": device_id,
                 "lifecycle_effect": fresh_bnd.lifecycle_effect,
                 "outcome": "updated",
+                "removed_materialized_event_count": removed_mat_count,
                 "rule_set_version": lifecycle_rule_set_version,
             },
         )

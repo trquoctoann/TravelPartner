@@ -14,6 +14,7 @@ from travel_partner.modules.accounts.application.ports import (
 from travel_partner.modules.itinerary.domain.records import (
     PlanSnapshotDiff,
     StoredBooking,
+    StoredMaterializedEvent,
     StoredNeedsReviewEntry,
     StoredScheduleItem,
     StoredTripLodging,
@@ -125,6 +126,7 @@ class ItineraryRepository(Protocol):
         updated_at: datetime,
         updated_needs_review: Sequence[StoredNeedsReviewEntry] | None = None,
         updated_leg_transport_settings: Mapping[str, dict[str, Any] | None] | None = None,
+        updated_materialized_events: Sequence[StoredMaterializedEvent] | None = None,
     ) -> StoredTripPlan: ...
 
 

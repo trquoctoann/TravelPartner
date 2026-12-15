@@ -1087,3 +1087,563 @@ async def test_b3_cancel_preview_stale_and_failure_rollback(
                 for m in store.r1_1.outbox_messages
             )
             assert isinstance(store, _InMemorySyncStore)
+
+
+@pytest.mark.asyncio
+async def test_b3_f1_trash_restore_reminder_namespace_never_collides_with_child_updates() -> None:
+    """B3-F1 regression: TRASH restore + child due-date round-trip + repeat restore."""
+    t0 = datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC)
+    clock = _MutableClock(t0)
+
+    with _running_ec_jwks() as (jwks, priv):
+        store, app = _build_full_app(clock, jwks)  # type: ignore[arg-type]
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            tok, _ = await _bootstrap_user(client, priv, jwks.issuer, sub="solo-b3-f1", now=t0)
+            trip_id, _plan_id, v_trip, _, leg_key = await _create_planning_trip_with_plan(
+                client,
+                tok,
+                now=t0,
+                start_at_utc=datetime(2026, 12, 18, 0, 0, 0, tzinfo=UTC),
+                end_at_utc=datetime(2026, 12, 23, 0, 0, 0, tzinfo=UTC),
+            )
+            assert v_trip == 2
+
+            # Create checklist v1 (due 2026-12-19) & booking v1 (future deadline + start)
+            cl_id = uuid4()
+            r_cl = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f1-cl-create",
+                command_type="checklist.item.create",
+                entity_id=cl_id,
+                now=t0,
+                payload={
+                    "trip_id": str(trip_id),
+                    "title": "Pack Passport",
+                    "phase": "DOCUMENTS",
+                    "due_date": "2026-12-19",
+                },
+            )
+            assert r_cl.status_code == 201, r_cl.text
+            v_cl = int(r_cl.json()["version"])
+            assert v_cl == 1
+
+            bk_id = uuid4()
+            r_bk = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f1-bk-create",
+                command_type="booking.upsert",
+                entity_id=bk_id,
+                now=t0,
+                payload={
+                    "trip_id": str(trip_id),
+                    "booking_key": "bk-f1-rail",
+                    "title": "Shinkansen Reserved",
+                    "target_kind": "LEG",
+                    "target_id": leg_key,
+                    "is_hard_booking": True,
+                    "scheduled_day": 2,
+                    "time_basis": "FIXED_INSTANT",
+                    "start_utc": "2026-12-20T01:00:00Z",
+                    "end_utc": "2026-12-20T03:00:00Z",
+                    "iana_timezone": "Asia/Tokyo",
+                    "free_cancellation_deadline_utc": "2026-12-19T01:00:00Z",
+                },
+            )
+            assert r_bk.status_code == 201, r_bk.text
+            v_bk = int(r_bk.json()["version"])
+            assert v_bk == 1
+
+            # Soft-delete (trip v3) -> TRASH restore (trip v4)
+            r_del = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f1-del-1",
+                command_type="trip.delete",
+                entity_id=trip_id,
+                base_version=v_trip,
+                now=t0,
+                payload={},
+            )
+            assert r_del.status_code == 200, r_del.text
+            v_trip = int(r_del.json()["version"])
+            assert v_trip == 3
+
+            r_res = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f1-res-1",
+                command_type="trip.restore",
+                entity_id=trip_id,
+                base_version=v_trip,
+                now=t0,
+                payload={"restore_kind": "TRASH"},
+            )
+            assert r_res.status_code == 200, r_res.text
+            v_trip = int(r_res.json()["version"])
+            assert v_trip == 4
+
+            # Restored reminders live in disjoint local_hook_restore channel keyed by trip.version!
+            cl_pending_after_restore = [
+                m
+                for m in store.r1_1.outbox_messages
+                if m["aggregate_id"] == str(cl_id)
+                and m["event_type"] == "reminder.checklist.scheduled"
+                and m["status"] == "PENDING"
+            ]
+            assert len(cl_pending_after_restore) == 1
+            assert "local_hook_restore:" in cl_pending_after_restore[0]["dedup_key"]
+            assert ":gen4" in cl_pending_after_restore[0]["dedup_key"]
+
+            # Exact reviewer repro: update due_date Dec 20 (v2), title edits (v3, v4),
+            # then return to original Dec 19 at checklist v5 (equals old cl.v1 + trip.v4 = 5)!
+            for op_suffix, patch in (
+                ("v2", {"due_date": "2026-12-20"}),
+                ("v3", {"title": "Pack Passport & Visa"}),
+                ("v4", {"title": "Pack Passport + Visa + Copies"}),
+                ("v5", {"due_date": "2026-12-19"}),
+            ):
+                r_upd = await _post_cmd(
+                    client,
+                    tok,
+                    op_id=f"op-f1-cl-{op_suffix}",
+                    command_type="checklist.item.update",
+                    entity_id=cl_id,
+                    base_version=v_cl,
+                    now=t0,
+                    payload=patch,
+                )
+                assert r_upd.status_code == 200, r_upd.text
+                v_cl = int(r_upd.json()["version"])
+            assert v_cl == 5
+
+            cl_pending_final = [
+                m
+                for m in store.r1_1.outbox_messages
+                if m["aggregate_id"] == str(cl_id)
+                and m["event_type"] == "reminder.checklist.scheduled"
+                and m["status"] == "PENDING"
+            ]
+            assert len(cl_pending_final) == 1
+            assert ":local_hook:" in cl_pending_final[0]["dedup_key"]
+            assert "2026-12-19T09:00:00Z:gen5" in cl_pending_final[0]["dedup_key"]
+
+            # Same round-trip proof for booking (v2 -> v3 -> v4 -> v5 returning to original times!)
+            for op_suffix, start_iso, dl_iso in (
+                ("v2", "2026-12-21T01:00:00Z", "2026-12-20T01:00:00Z"),
+                ("v3", "2026-12-21T02:00:00Z", "2026-12-20T02:00:00Z"),
+                ("v4", "2026-12-21T03:00:00Z", "2026-12-20T03:00:00Z"),
+                ("v5", "2026-12-20T01:00:00Z", "2026-12-19T01:00:00Z"),
+            ):
+                r_bku = await _post_cmd(
+                    client,
+                    tok,
+                    op_id=f"op-f1-bk-{op_suffix}",
+                    command_type="booking.upsert",
+                    entity_id=bk_id,
+                    base_version=v_bk,
+                    now=t0,
+                    payload={
+                        "trip_id": str(trip_id),
+                        "booking_key": "bk-f1-rail",
+                        "title": "Shinkansen Reserved",
+                        "target_kind": "LEG",
+                        "target_id": leg_key,
+                        "is_hard_booking": True,
+                        "scheduled_day": 2,
+                        "time_basis": "FIXED_INSTANT",
+                        "start_utc": start_iso,
+                        "end_utc": "2026-12-22T04:00:00Z",
+                        "iana_timezone": "Asia/Tokyo",
+                        "free_cancellation_deadline_utc": dl_iso,
+                    },
+                )
+                assert r_bku.status_code == 200, r_bku.text
+                v_bk = int(r_bku.json()["version"])
+            assert v_bk == 5
+
+            bk_pending_final = [
+                m
+                for m in store.r1_1.outbox_messages
+                if m["aggregate_id"] == str(bk_id)
+                and m["event_type"] == "reminder.booking.changed"
+                and m["status"] == "PENDING"
+            ]
+            assert len(bk_pending_final) == 2
+            assert all(":local_hook:" in m["dedup_key"] for m in bk_pending_final)
+            assert all(m["dedup_key"].endswith(":gen5") for m in bk_pending_final)
+
+            # Repeat delete -> restore without editing child: uses strictly monotonic trip.version=6
+            r_del2 = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f1-del-2",
+                command_type="trip.delete",
+                entity_id=trip_id,
+                base_version=v_trip,
+                now=t0,
+                payload={},
+            )
+            assert r_del2.status_code == 200
+            v_trip = int(r_del2.json()["version"])
+            r_res2 = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f1-res-2",
+                command_type="trip.restore",
+                entity_id=trip_id,
+                base_version=v_trip,
+                now=t0,
+                payload={"restore_kind": "TRASH"},
+            )
+            assert r_res2.status_code == 200
+            v_trip = int(r_res2.json()["version"])
+            assert v_trip == 6
+
+            cl_pending_repeat = [
+                m
+                for m in store.r1_1.outbox_messages
+                if m["aggregate_id"] == str(cl_id)
+                and m["event_type"] == "reminder.checklist.scheduled"
+                and m["status"] == "PENDING"
+            ]
+            assert len(cl_pending_repeat) == 1
+            assert "local_hook_restore:" in cl_pending_repeat[0]["dedup_key"]
+            assert cl_pending_repeat[0]["dedup_key"].endswith(":gen6")
+            assert leg_key
+
+
+@pytest.mark.asyncio
+async def test_b3_f2_skipping_hard_booking_item_does_not_bypass_active_shortening_guard() -> None:
+    """B3-F2 API regression: SKIPPED linked item keeps future ACTIVE HardBooking protected."""
+    t0 = datetime(2026, 12, 16, 10, 0, 0, tzinfo=UTC)
+    clock = _MutableClock(t0)
+
+    with _running_ec_jwks() as (jwks, priv):
+        store, app = _build_full_app(clock, jwks)  # type: ignore[arg-type]
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            tok, _ = await _bootstrap_user(client, priv, jwks.issuer, sub="solo-b3-f2", now=t0)
+            trip_id, _plan_id, v_trip, _, leg_key = await _create_planning_trip_with_plan(
+                client,
+                tok,
+                now=t0,
+                start_at_utc=datetime(2026, 12, 15, 0, 0, 0, tzinfo=UTC),
+                end_at_utc=datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC),
+            )
+            r_act = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f2-activate",
+                command_type="trip.activate",
+                entity_id=trip_id,
+                base_version=v_trip,
+                now=t0,
+                payload={},
+            )
+            assert r_act.status_code == 200, r_act.text
+            v_trip = int(r_act.json()["version"])
+
+            bk_id = uuid4()
+            r_bk = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f2-bk",
+                command_type="booking.upsert",
+                entity_id=bk_id,
+                now=t0,
+                payload={
+                    "trip_id": str(trip_id),
+                    "booking_key": "bk-future-18",
+                    "title": "TeamLab Borderless",
+                    "target_kind": "LEG",
+                    "target_id": leg_key,
+                    "is_hard_booking": True,
+                    "scheduled_day": 4,
+                    "time_basis": "FIXED_INSTANT",
+                    "start_utc": "2026-12-18T01:00:00Z",
+                    "end_utc": "2026-12-18T02:00:00Z",
+                    "iana_timezone": "Asia/Tokyo",
+                },
+            )
+            assert r_bk.status_code == 201, r_bk.text
+            v_bk = int(r_bk.json()["version"])
+            linked_si_ack = next(
+                a for a in r_bk.json()["affected_entities"] if a["entity_type"] == "schedule_item"
+            )
+            si_id = UUID(str(linked_si_ack["entity_id"]))
+            v_si = int(linked_si_ack["committed_version"])
+
+            # Mark linked HARD_BOOKING schedule item as SKIPPED (execution-only!)
+            r_skip = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f2-skip",
+                command_type="schedule.item.set_status",
+                entity_id=si_id,
+                base_version=v_si,
+                now=t0,
+                payload={"execution_status": "SKIPPED"},
+            )
+            assert r_skip.status_code == 200, r_skip.text
+
+            # Shortening ACTIVE trip end to Dec 17 MUST STILL BE BLOCKED!
+            r_prev = await client.post(
+                f"/api/v1/trips/{trip_id}/boundaries/preview",
+                json={"end_at_utc": "2026-12-17T12:00:00Z"},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_prev.status_code == 200, r_prev.text
+            bp = r_prev.json()
+            assert bp["can_apply"] is False
+            assert "ACTIVE_TRIP_END_SHORTEN_BLOCKED_BY_HARD_BOOKING" in bp["blocking_reasons"]
+            assert str(bk_id) in bp["protected_hard_booking_ids"]
+
+            r_apply_blocked = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f2-shorten-blocked",
+                command_type="trip.update_boundaries",
+                entity_id=trip_id,
+                base_version=v_trip,
+                now=t0,
+                payload={
+                    "end_at_utc": "2026-12-17T12:00:00Z",
+                    "rule_set_version": bp["rule_set_version"],
+                    "preview_input_hash": bp["preview_input_hash"],
+                    "preview_token": bp["preview_token"],
+                    "confirm_hard_booking_impact": True,
+                },
+            )
+            assert r_apply_blocked.status_code == 422, r_apply_blocked.text
+            assert store.trips[trip_id].end_at_utc == datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC)
+
+            # Explicit booking.cancel lifts the guard lawfully!
+            r_cancel_bk = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f2-bk-cancel",
+                command_type="booking.cancel",
+                entity_id=bk_id,
+                base_version=v_bk,
+                now=t0,
+                payload={"reason": "Plan shortened"},
+            )
+            assert r_cancel_bk.status_code == 200, r_cancel_bk.text
+            r_prev2 = await client.post(
+                f"/api/v1/trips/{trip_id}/boundaries/preview",
+                json={"end_at_utc": "2026-12-17T12:00:00Z"},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_prev2.status_code == 200, r_prev2.text
+            bp2 = r_prev2.json()
+            assert bp2["can_apply"] is True
+            assert bp2["protected_hard_booking_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_b3_f3_boundary_shift_reconciles_schedule_and_materialized() -> None:
+    """B3-F3 API regression: explicit decision + atomic parking + stale materialized cleanup."""
+    t0 = datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC)
+    clock = _MutableClock(t0)
+
+    with _running_ec_jwks() as (jwks, priv):
+        store, app = _build_full_app(clock, jwks)  # type: ignore[arg-type]
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            tok, _ = await _bootstrap_user(client, priv, jwks.issuer, sub="solo-b3-f3", now=t0)
+            trip_id, plan_id, v_trip, v_plan, leg_key = await _create_planning_trip_with_plan(
+                client,
+                tok,
+                now=t0,
+                start_at_utc=datetime(2026, 12, 15, 0, 0, 0, tzinfo=UTC),
+                end_at_utc=datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC),
+            )
+
+            # Create Day-1 ordinary FIXED_LOCAL item (out of range once start -> Dec 16 07:00Z)
+            flex_id = uuid4()
+            r_flex = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f3-flex",
+                command_type="schedule.item.create",
+                entity_id=flex_id,
+                now=t0,
+                payload={
+                    "trip_id": str(trip_id),
+                    "item_key": "dated-flex",
+                    "title": "Day 1 Arrival Rest",
+                    "kind": "FREE_REST",
+                    "fixity": "FLEXIBLE",
+                    "leg_key": leg_key,
+                    "day_index": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-15",
+                    "local_time": "16:30:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 60,
+                },
+            )
+            assert r_flex.status_code == 201, r_flex.text
+
+            # Create Day-3 ordinary item (stays IN RANGE!)
+            stay_id = uuid4()
+            r_stay = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f3-stay",
+                command_type="schedule.item.create",
+                entity_id=stay_id,
+                now=t0,
+                payload={
+                    "trip_id": str(trip_id),
+                    "item_key": "dated-stay",
+                    "title": "Day 3 Museum",
+                    "kind": "FREE_REST",
+                    "fixity": "FLEXIBLE",
+                    "leg_key": leg_key,
+                    "day_index": 3,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-17",
+                    "local_time": "11:00:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 90,
+                },
+            )
+            assert r_stay.status_code == 201, r_stay.text
+            stay_ver_before = int(r_stay.json()["version"])
+
+            # Materialize dates from 2026-12-15 so trip_plans.materialized_events is populated!
+            r_mat_prev = await client.post(
+                f"/api/v1/trips/{trip_id}/dates/materialize/preview",
+                json={"trip_start_date": "2026-12-15"},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_mat_prev.status_code == 200, r_mat_prev.text
+            mp = r_mat_prev.json()
+            cur_plan_rev = store.r1_1.plans[plan_id].plan_revision
+            r_mat_apply = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f3-materialize",
+                command_type="plan.dates.materialize",
+                entity_id=plan_id,
+                base_version=cur_plan_rev,
+                now=t0,
+                payload={
+                    "trip_start_date": "2026-12-15",
+                    "rule_set_version": mp["rule_set_version"],
+                    "preview_input_hash": mp["preview_input_hash"],
+                    "preview_token": mp["preview_token"],
+                    "resolutions": {},
+                },
+            )
+            assert r_mat_apply.status_code == 200, r_mat_apply.text
+            v_trip = store.trips[trip_id].version
+            assert any(
+                ev.item_id == "dated-flex" for ev in store.r1_1.plans[plan_id].materialized_events
+            )
+            assert any(
+                ev.item_id == "dated-stay" for ev in store.r1_1.plans[plan_id].materialized_events
+            )
+
+            # Preview moving start_at_utc forward to 2026-12-16T07:00:00Z
+            r_prev = await client.post(
+                f"/api/v1/trips/{trip_id}/boundaries/preview",
+                json={"start_at_utc": "2026-12-16T07:00:00Z"},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_prev.status_code == 200, r_prev.text
+            bp = r_prev.json()
+            assert bp["can_apply"] is True
+            assert bp["requires_schedule_item_decision"] is True
+            assert str(flex_id) in bp["out_of_range_schedule_item_ids"]
+            assert str(stay_id) not in bp["out_of_range_schedule_item_ids"]
+            assert "dated-flex" in bp["affected_materialized_event_ids"]
+            assert "dated-stay" not in bp["affected_materialized_event_ids"]
+
+            # 1. Apply WITHOUT out_of_range_schedule_decision -> 422 with ZERO DB writes!
+            r_no_dec = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f3-no-dec",
+                command_type="trip.update_boundaries",
+                entity_id=trip_id,
+                base_version=v_trip,
+                now=t0,
+                payload={
+                    "start_at_utc": "2026-12-16T07:00:00Z",
+                    "rule_set_version": bp["rule_set_version"],
+                    "preview_input_hash": bp["preview_input_hash"],
+                    "preview_token": bp["preview_token"],
+                },
+            )
+            assert r_no_dec.status_code == 422, r_no_dec.text
+            assert "SCHEDULE_IMPACT_DECISION_REQUIRED" in r_no_dec.json()["blocking_reasons"]
+            assert store.trips[trip_id].version == v_trip
+            assert store.r1_1.schedule_items[flex_id].plan_status == "SCHEDULED"
+
+            # 2. Apply WITH PARK_NEEDS_REVIEW -> atomic reconcile across items & plan
+            r_ok = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f3-apply-park",
+                command_type="trip.update_boundaries",
+                entity_id=trip_id,
+                base_version=v_trip,
+                now=t0,
+                payload={
+                    "start_at_utc": "2026-12-16T07:00:00Z",
+                    "rule_set_version": bp["rule_set_version"],
+                    "preview_input_hash": bp["preview_input_hash"],
+                    "preview_token": bp["preview_token"],
+                    "out_of_range_schedule_decision": "PARK_NEEDS_REVIEW",
+                },
+            )
+            assert r_ok.status_code == 200, r_ok.text
+            affected_types = {a["entity_type"] for a in r_ok.json()["affected_entities"]}
+            assert {"trip", "schedule_item", "trip_plan"}.issubset(affected_types)
+
+            parked_flex = store.r1_1.schedule_items[flex_id]
+            assert parked_flex.plan_status == "NEEDS_REVIEW"
+            assert parked_flex.day_index is None
+            assert parked_flex.time_basis == "FIXED_LOCAL"
+            assert str(parked_flex.local_date) == "2026-12-15"
+            assert parked_flex.start_utc == datetime(2026, 12, 15, 7, 30, 0, tzinfo=UTC)
+
+            # Unaffected Day-3 item stays SCHEDULED and untouched!
+            kept_stay = store.r1_1.schedule_items[stay_id]
+            assert kept_stay.plan_status == "SCHEDULED"
+            assert kept_stay.day_index == 3
+            assert kept_stay.version == stay_ver_before
+
+            # Plan projections updated: stale dated-flex removed from materialized_events,
+            # dated-stay retained, and open SCHEDULE_ITEM NeedsReviewEntry created!
+            updated_plan = store.r1_1.plans[plan_id]
+            mat_ids_after = {ev.item_id for ev in updated_plan.materialized_events}
+            assert "dated-flex" not in mat_ids_after
+            assert "dated-stay" in mat_ids_after
+            assert any(
+                nr.source_kind == "SCHEDULE_ITEM"
+                and nr.source_id == "dated-flex"
+                and nr.resolution_status == "OPEN"
+                for nr in updated_plan.needs_review
+            )
+            assert v_plan >= 1

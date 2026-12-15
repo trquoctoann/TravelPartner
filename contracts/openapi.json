@@ -4860,6 +4860,10 @@
             "title": "Requires Hard Booking Confirmation",
             "type": "boolean"
           },
+          "requires_schedule_item_decision": {
+            "title": "Requires Schedule Item Decision",
+            "type": "boolean"
+          },
           "rule_set_version": {
             "title": "Rule Set Version",
             "type": "string"
@@ -4889,6 +4893,7 @@
           "out_of_range_schedule_item_ids",
           "affected_materialized_event_ids",
           "requires_hard_booking_confirmation",
+          "requires_schedule_item_decision",
           "lifecycle_effect",
           "preview_input_hash",
           "preview_token",

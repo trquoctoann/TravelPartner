@@ -307,6 +307,7 @@ def validate_and_canonicalize_b3_command(
             "preview_input_hash",
             "preview_token",
             "confirm_hard_booking_impact",
+            "out_of_range_schedule_decision",
             "expected_versions",
         }
         _reject_extra_keys(raw_payload, allowed_keys, "body.payload")
@@ -332,6 +333,17 @@ def validate_and_canonicalize_b3_command(
             raw_payload.get("confirm_hard_booking_impact", False),
             "body.payload.confirm_hard_booking_impact",
         )
+        raw_sched_decision = raw_payload.get("out_of_range_schedule_decision")
+        if raw_sched_decision is not None and raw_sched_decision != "PARK_NEEDS_REVIEW":
+            raise _val_err(
+                "body.payload.out_of_range_schedule_decision",
+                "literal_error",
+                "out_of_range_schedule_decision must be 'PARK_NEEDS_REVIEW' when provided.",
+                blocking_reasons=["INVALID_SCHEDULE_IMPACT_DECISION"],
+            )
+        sched_decision: str | None = (
+            str(raw_sched_decision) if raw_sched_decision is not None else None
+        )
         exp_vers = _parse_expected_versions(
             raw_payload.get("expected_versions"), "body.payload.expected_versions"
         )
@@ -340,6 +352,7 @@ def validate_and_canonicalize_b3_command(
             "confirm_hard_booking_impact": confirm_hb,
             "entity_id": str(entity_id),
             "expected_versions": exp_vers,
+            "out_of_range_schedule_decision": sched_decision,
             "preview_input_hash": phash,
             "preview_token": ptoken,
             "provided_fields": sorted(provided_fields),

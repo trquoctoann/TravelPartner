@@ -31,6 +31,7 @@ from travel_partner.modules.itinerary.application.ports import (
 from travel_partner.modules.itinerary.domain.records import (
     PlanSnapshotDiff,
     StoredBooking,
+    StoredMaterializedEvent,
     StoredNeedsReviewEntry,
     StoredScheduleItem,
     StoredTripLodging,
@@ -830,6 +831,7 @@ class InMemoryItineraryRepo:
         updated_at: datetime,
         updated_needs_review: Sequence[StoredNeedsReviewEntry] | None = None,
         updated_leg_transport_settings: Mapping[str, dict[str, Any] | None] | None = None,
+        updated_materialized_events: Sequence[StoredMaterializedEvent] | None = None,
     ) -> StoredTripPlan:
         plan = self._plans[plan_id]
         next_nr = plan.needs_review
@@ -853,12 +855,18 @@ class InMemoryItineraryRepo:
                 else:
                     updated_legs.append(leg)
             next_legs = tuple(updated_legs)
+        next_mat = (
+            tuple(updated_materialized_events)
+            if updated_materialized_events is not None
+            else plan.materialized_events
+        )
         bumped = replace(
             plan,
             plan_revision=new_plan_revision,
             plan_revision_id=new_plan_revision_id,
             needs_review=next_nr,
             legs=next_legs,
+            materialized_events=next_mat,
             updated_at=updated_at,
         )
         hydrated = self._hydrate_plan(bumped)

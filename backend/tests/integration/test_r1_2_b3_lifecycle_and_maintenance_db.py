@@ -345,8 +345,12 @@ async def test_b3_migration_0010_reversibility_privilege_boundary_and_spoofed_co
             )
 
         for _cycle in range(2):
+            assert run_alembic_cli(migrator_db_url, "downgrade", "20261214_0010").returncode == 0
+            assert run_alembic_cli(migrator_db_url, "upgrade", "20261215_0011").returncode == 0
+
+        for _cycle in range(2):
             assert run_alembic_cli(migrator_db_url, "downgrade", "20261214_0009").returncode == 0
-            assert run_alembic_cli(migrator_db_url, "upgrade", "20261214_0010").returncode == 0
+            assert run_alembic_cli(migrator_db_url, "upgrade", "20261215_0011").returncode == 0
             # Re-populate checkpoint row between cycles so second downgrade is also populated.
             async with mig_engine.begin() as conn:
                 await conn.execute(
@@ -363,8 +367,8 @@ async def test_b3_migration_0010_reversibility_privilege_boundary_and_spoofed_co
         # 2. Zero alembic check & SQLAlchemy metadata drift + exact schema manifest alignment.
         assert run_alembic_cli(migrator_db_url, "check").returncode == 0
         manifest = load_schema_manifest()
-        assert manifest.minimum_revision == "20261214_0010"
-        assert "20261214_0010" in manifest.compatible_revisions
+        assert manifest.minimum_revision == "20261215_0011"
+        assert "20261215_0011" in manifest.compatible_revisions
 
         sync_eng = create_engine(migrator_db_url)
         try:
@@ -2322,6 +2326,1026 @@ async def test_b3_enabled_schedules_maintenance_deferred_holds_and_rollback_db(
         assert rc_deny == 2
         assert JOB_RETENTION_PURGE_OPERATIONAL in PRODUCTION_WORKER_JOB_TYPES
         assert JOB_TEMPORAL_TZDB_UPGRADE_AUDIT in PRODUCTION_WORKER_JOB_TYPES
+    finally:
+        await mig_engine.dispose()
+        await worker_engine.dispose()
+        await _cleanup_b3_and_all(migrator_db_url)
+
+
+@pytest.mark.asyncio
+async def test_b3_f1_f2_f3_real_pg17_remediation_regressions(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    """Real PG17 end-to-end regressions closing review findings B3-F1, B3-F2, and B3-F3."""
+    assert _run_alembic(migrator_db_url, "upgrade", "head").returncode == 0
+    await _cleanup_b3_and_all(migrator_db_url)
+
+    t0 = datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC)
+    clock = _SettableClock(t0)
+    mig_engine = create_async_db_engine(
+        migrator_db_url, pool_size=4, max_overflow=0, connect_timeout_seconds=3.0
+    )
+
+    try:
+        with _running_ec_jwks() as (jwks, priv):
+            settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                auth_enabled=True,
+                auth_issuer=jwks.issuer,
+                auth_audience=("authenticated",),
+                auth_jwks_url=jwks.jwks_url,
+                auth_algorithms=(AuthAlgorithm.ES256,),
+                booking_ref_encryption_key=_TEST_KEY_HEX,
+            )
+            app = create_app(settings, clock=clock)
+            sess_a = "pg-b3-fix-sess"
+
+            def _tok(ts: datetime) -> str:
+                return _sign_es256(
+                    priv,
+                    issuer=jwks.issuer,
+                    subject="pg-b3-fix-user",
+                    session_id=sess_a,
+                    iat=ts,
+                    exp=ts + timedelta(hours=2),
+                )
+
+            tok = _tok(t0)
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                await _bootstrap_user(
+                    client, token=tok, device_id="dev-b3-fix", display_name="Fix User"
+                )
+
+                # --- B3-F1: Real PG17 UNIQUE(dedup_key) round-trip after TRASH restore ---
+                f1_trip_id, _f1_plan_id, v_f1_trip, _, f1_leg = await _create_b3_planning_trip(
+                    client,
+                    tok,
+                    now=t0,
+                    prefix="f1pg",
+                    start_at_utc=datetime(2026, 12, 18, 0, 0, 0, tzinfo=UTC),
+                    end_at_utc=datetime(2026, 12, 23, 0, 0, 0, tzinfo=UTC),
+                )
+                cl_id = uuid4()
+                r_cl = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f1pg-cl-1",
+                    command_type="checklist.item.create",
+                    entity_id=cl_id,
+                    now=t0,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(f1_trip_id),
+                        "title": "Check Passport",
+                        "phase": "DOCUMENTS",
+                        "due_date": "2026-12-19",
+                    },
+                )
+                assert r_cl.status_code == 201, r_cl.text
+                v_cl = int(r_cl.json()["version"])
+
+                bk_f1_id = uuid4()
+                r_bk1 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f1pg-bk-1",
+                    command_type="booking.upsert",
+                    entity_id=bk_f1_id,
+                    now=t0,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(f1_trip_id),
+                        "booking_key": "bk-f1pg",
+                        "title": "Narita Express",
+                        "is_hard_booking": True,
+                        "target_kind": "LEG",
+                        "target_id": f1_leg,
+                        "scheduled_day": 2,
+                        "time_basis": "FIXED_INSTANT",
+                        "start_utc": "2026-12-20T01:00:00Z",
+                        "end_utc": "2026-12-20T02:30:00Z",
+                        "iana_timezone": "Asia/Tokyo",
+                        "free_cancellation_deadline_utc": "2026-12-19T01:00:00Z",
+                    },
+                )
+                assert r_bk1.status_code == 201, r_bk1.text
+                v_bk1 = int(r_bk1.json()["version"])
+
+                r_del1 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f1pg-del-1",
+                    command_type="trip.delete",
+                    entity_id=f1_trip_id,
+                    base_version=v_f1_trip,
+                    now=t0,
+                    protocol_version=3,
+                    payload={},
+                )
+                assert r_del1.status_code == 200, r_del1.text
+                v_f1_trip = int(r_del1.json()["version"])
+
+                r_res1 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f1pg-res-1",
+                    command_type="trip.restore",
+                    entity_id=f1_trip_id,
+                    base_version=v_f1_trip,
+                    now=t0,
+                    protocol_version=3,
+                    payload={"restore_kind": "TRASH"},
+                )
+                assert r_res1.status_code == 200, r_res1.text
+                v_f1_trip = int(r_res1.json()["version"])
+                assert v_f1_trip == 4
+
+                # Idempotent replay of trip.restore produces zero duplicate outbox rows!
+                r_res1_rep = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f1pg-res-1",
+                    command_type="trip.restore",
+                    entity_id=f1_trip_id,
+                    base_version=v_f1_trip - 1,
+                    now=t0,
+                    protocol_version=3,
+                    payload={"restore_kind": "TRASH"},
+                )
+                assert r_res1_rep.status_code == 200
+
+                # Exact reviewer repro: v2 Dec 20 -> v3 -> v4 -> v5 back to Dec 19!
+                for tag, patch in (
+                    ("v2", {"due_date": "2026-12-20"}),
+                    ("v3", {"title": "Check Passport + Visa"}),
+                    ("v4", {"title": "Check Passport + Visa + Copies"}),
+                    ("v5", {"due_date": "2026-12-19"}),
+                ):
+                    r_u = await _post_cmd(
+                        client,
+                        tok,
+                        op_id=f"f1pg-cl-{tag}",
+                        command_type="checklist.item.update",
+                        entity_id=cl_id,
+                        base_version=v_cl,
+                        now=t0,
+                        protocol_version=3,
+                        payload=patch,
+                    )
+                    assert r_u.status_code == 200, r_u.text
+                    v_cl = int(r_u.json()["version"])
+                assert v_cl == 5
+
+                for tag, s_iso, dl_iso in (
+                    ("v2", "2026-12-21T01:00:00Z", "2026-12-20T01:00:00Z"),
+                    ("v3", "2026-12-21T02:00:00Z", "2026-12-20T02:00:00Z"),
+                    ("v4", "2026-12-21T03:00:00Z", "2026-12-20T03:00:00Z"),
+                    ("v5", "2026-12-20T01:00:00Z", "2026-12-19T01:00:00Z"),
+                ):
+                    r_bu = await _post_cmd(
+                        client,
+                        tok,
+                        op_id=f"f1pg-bk-{tag}",
+                        command_type="booking.upsert",
+                        entity_id=bk_f1_id,
+                        base_version=v_bk1,
+                        now=t0,
+                        protocol_version=3,
+                        payload={
+                            "trip_id": str(f1_trip_id),
+                            "booking_key": "bk-f1pg",
+                            "title": "Narita Express",
+                            "is_hard_booking": True,
+                            "target_kind": "LEG",
+                            "target_id": f1_leg,
+                            "scheduled_day": 2,
+                            "time_basis": "FIXED_INSTANT",
+                            "start_utc": s_iso,
+                            "end_utc": "2026-12-22T02:30:00Z",
+                            "iana_timezone": "Asia/Tokyo",
+                            "free_cancellation_deadline_utc": dl_iso,
+                        },
+                    )
+                    assert r_bu.status_code == 200, r_bu.text
+                    v_bk1 = int(r_bu.json()["version"])
+                assert v_bk1 == 5
+
+                async with mig_engine.connect() as conn:
+                    cl_pending: list[str] = [
+                        str(r[0])
+                        for r in (
+                            await conn.execute(
+                                text(
+                                    "SELECT dedup_key FROM public.outbox_messages "
+                                    "WHERE aggregate_id = :aid AND status = 'PENDING' "
+                                    "  AND event_type = 'reminder.checklist.scheduled'"
+                                ),
+                                {"aid": str(cl_id)},
+                            )
+                        ).all()
+                    ]
+                    assert len(cl_pending) == 1
+                    assert ":local_hook:" in cl_pending[0]
+                    assert cl_pending[0].endswith("2026-12-19T09:00:00Z:gen5")
+
+                    bk_pending: list[str] = [
+                        str(r[0])
+                        for r in (
+                            await conn.execute(
+                                text(
+                                    "SELECT dedup_key FROM public.outbox_messages "
+                                    "WHERE aggregate_id = :aid AND status = 'PENDING' "
+                                    "  AND event_type = 'reminder.booking.changed'"
+                                ),
+                                {"aid": str(bk_f1_id)},
+                            )
+                        ).all()
+                    ]
+                    assert len(bk_pending) == 2
+                    assert all(":local_hook:" in dk and dk.endswith(":gen5") for dk in bk_pending)
+
+                # --- B3-F3: Real PG17 boundary shift + wishlist + materialized_events cleanup ---
+                f3_trip_id, f3_plan_id, v_f3_trip, _, f3_leg = await _create_b3_planning_trip(
+                    client,
+                    tok,
+                    now=t0,
+                    prefix="f3pg",
+                    start_at_utc=datetime(2026, 12, 15, 0, 0, 0, tzinfo=UTC),
+                    end_at_utc=datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC),
+                )
+                # Create manual place + wishlist item assigned to Day-1 flex item
+                place_id = uuid4()
+                r_pl = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f3pg-place",
+                    command_type="place.create_manual",
+                    entity_id=place_id,
+                    now=t0,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(f3_trip_id),
+                        "display_name": "Sensoji Temple",
+                        "city": "Tokyo",
+                        "country_code": "JP",
+                        "category": "attraction",
+                        "latitude": 35.7148,
+                        "longitude": 139.7967,
+                    },
+                )
+                assert r_pl.status_code == 201, r_pl.text
+                wl_id = uuid4()
+                r_wl = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f3pg-wl",
+                    command_type="wishlist.upsert",
+                    entity_id=wl_id,
+                    now=t0,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(f3_trip_id),
+                        "place_id": str(place_id),
+                        "priority": "MUST_GO",
+                        "leg_assignments": {f3_leg: "UNSCHEDULED"},
+                    },
+                )
+                assert r_wl.status_code == 201, r_wl.text
+
+                flex_id = uuid4()
+                r_flex = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f3pg-flex",
+                    command_type="schedule.item.create",
+                    entity_id=flex_id,
+                    now=t0,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(f3_trip_id),
+                        "item_key": "dated-flex",
+                        "title": "Sensoji Evening",
+                        "kind": "SINGLE_PLACE",
+                        "fixity": "FLEXIBLE",
+                        "leg_key": f3_leg,
+                        "day_index": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-15",
+                        "local_time": "16:30:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                        "place_id": str(place_id),
+                    },
+                )
+                assert r_flex.status_code == 201, r_flex.text
+
+                stay_id = uuid4()
+                r_stay = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f3pg-stay",
+                    command_type="schedule.item.create",
+                    entity_id=stay_id,
+                    now=t0,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(f3_trip_id),
+                        "item_key": "dated-stay",
+                        "title": "Day 3 Cafe",
+                        "kind": "FREE_REST",
+                        "fixity": "FLEXIBLE",
+                        "leg_key": f3_leg,
+                        "day_index": 3,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-17",
+                        "local_time": "11:00:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 60,
+                    },
+                )
+                assert r_stay.status_code == 201, r_stay.text
+                v_plan_f3 = next(
+                    a["committed_version"]
+                    for a in r_stay.json()["affected_entities"]
+                    if a["entity_type"] == "trip_plan"
+                )
+
+                r_mp = await client.post(
+                    f"/api/v1/trips/{f3_trip_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-12-15"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert r_mp.status_code == 200, r_mp.text
+                mp = r_mp.json()
+                r_ma = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f3pg-mat",
+                    command_type="plan.dates.materialize",
+                    entity_id=f3_plan_id,
+                    base_version=v_plan_f3,
+                    now=t0,
+                    protocol_version=3,
+                    payload={
+                        "trip_start_date": "2026-12-15",
+                        "rule_set_version": mp["rule_set_version"],
+                        "preview_input_hash": mp["preview_input_hash"],
+                        "preview_token": mp["preview_token"],
+                        "resolutions": {},
+                    },
+                )
+                assert r_ma.status_code == 200, r_ma.text
+                v_f3_trip = next(
+                    a["committed_version"]
+                    for a in r_ma.json()["affected_entities"]
+                    if a["entity_type"] == "trip"
+                )
+
+                r_bp = await client.post(
+                    f"/api/v1/trips/{f3_trip_id}/boundaries/preview",
+                    json={"start_at_utc": "2026-12-16T07:00:00Z"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert r_bp.status_code == 200, r_bp.text
+                bp = r_bp.json()
+                assert bp["requires_schedule_item_decision"] is True
+                assert str(flex_id) in bp["out_of_range_schedule_item_ids"]
+                assert "dated-flex" in bp["affected_materialized_event_ids"]
+
+                # Without decision -> 422 with zero PG writes!
+                r_fail = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f3pg-no-dec",
+                    command_type="trip.update_boundaries",
+                    entity_id=f3_trip_id,
+                    base_version=v_f3_trip,
+                    now=t0,
+                    protocol_version=3,
+                    payload={
+                        "start_at_utc": "2026-12-16T07:00:00Z",
+                        "rule_set_version": bp["rule_set_version"],
+                        "preview_input_hash": bp["preview_input_hash"],
+                        "preview_token": bp["preview_token"],
+                    },
+                )
+                assert r_fail.status_code == 422
+                assert "SCHEDULE_IMPACT_DECISION_REQUIRED" in r_fail.json()["blocking_reasons"]
+
+                # With PARK_NEEDS_REVIEW -> atomic reconcile across schedule_items, wishlist, plan!
+                r_ok = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f3pg-park",
+                    command_type="trip.update_boundaries",
+                    entity_id=f3_trip_id,
+                    base_version=v_f3_trip,
+                    now=t0,
+                    protocol_version=3,
+                    payload={
+                        "start_at_utc": "2026-12-16T07:00:00Z",
+                        "rule_set_version": bp["rule_set_version"],
+                        "preview_input_hash": bp["preview_input_hash"],
+                        "preview_token": bp["preview_token"],
+                        "out_of_range_schedule_decision": "PARK_NEEDS_REVIEW",
+                    },
+                )
+                assert r_ok.status_code == 200, r_ok.text
+                async with mig_engine.connect() as conn:
+                    flex_row = (
+                        await conn.execute(
+                            text(
+                                "SELECT plan_status, day_index, local_date::text "
+                                "FROM public.schedule_items WHERE id = :sid"
+                            ),
+                            {"sid": flex_id},
+                        )
+                    ).one()
+                    assert flex_row[0] == "NEEDS_REVIEW"
+                    assert flex_row[1] is None
+                    assert flex_row[2] == "2026-12-15"
+
+                    stay_row = (
+                        await conn.execute(
+                            text(
+                                "SELECT plan_status, day_index FROM public.schedule_items "
+                                "WHERE id = :sid"
+                            ),
+                            {"sid": stay_id},
+                        )
+                    ).one()
+                    assert stay_row[0] == "SCHEDULED"
+                    assert stay_row[1] == 3
+
+                    wl_leg_json = await conn.scalar(
+                        text(
+                            "SELECT leg_assignments_json FROM public.trip_wishlist_items "
+                            "WHERE id = :wid"
+                        ),
+                        {"wid": wl_id},
+                    )
+                    # B2 invariant: parked NEEDS_REVIEW visits remain tracked as SCHEDULED on
+                    # their leg until deleted/unscheduled/skipped by user resolution.
+                    assert wl_leg_json[f3_leg] == "SCHEDULED"
+
+                    mat_json = await conn.scalar(
+                        text(
+                            "SELECT materialized_events_json FROM public.trip_plans WHERE id = :pid"
+                        ),
+                        {"pid": f3_plan_id},
+                    )
+                    mat_ids = {ev["item_id"] for ev in mat_json}
+                    assert "dated-flex" not in mat_ids
+                    assert "dated-stay" in mat_ids
+
+                    nr_cnt = await conn.scalar(
+                        text(
+                            "SELECT count(*) FROM public.needs_review_entries "
+                            "WHERE plan_id = :pid AND source_kind = 'SCHEDULE_ITEM' "
+                            "  AND source_id = 'dated-flex' AND resolution_status = 'OPEN'"
+                        ),
+                        {"pid": f3_plan_id},
+                    )
+                    assert nr_cnt == 1
+
+                # --- B3-F2: Real PG17 SKIPPED linked HardBooking item still blocks shorten ---
+                t_active = datetime(2026, 12, 16, 10, 0, 0, tzinfo=UTC)
+                clock.set(t_active)
+                tok_act = _tok(t_active)
+                f2_trip_id, _, v_f2_trip, _, f2_leg = await _create_b3_planning_trip(
+                    client,
+                    tok_act,
+                    now=t_active,
+                    prefix="f2pg",
+                    start_at_utc=datetime(2026, 12, 15, 0, 0, 0, tzinfo=UTC),
+                    end_at_utc=datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC),
+                )
+                r_act = await _post_cmd(
+                    client,
+                    tok_act,
+                    op_id="f2pg-act",
+                    command_type="trip.activate",
+                    entity_id=f2_trip_id,
+                    base_version=v_f2_trip,
+                    now=t_active,
+                    protocol_version=3,
+                    payload={},
+                )
+                assert r_act.status_code == 200, r_act.text
+                v_f2_trip = int(r_act.json()["version"])
+
+                bk2_id = uuid4()
+                r_bk2 = await _post_cmd(
+                    client,
+                    tok_act,
+                    op_id="f2pg-bk",
+                    command_type="booking.upsert",
+                    entity_id=bk2_id,
+                    now=t_active,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(f2_trip_id),
+                        "booking_key": "bk-f2pg-18",
+                        "title": "TeamLab Future",
+                        "is_hard_booking": True,
+                        "target_kind": "LEG",
+                        "target_id": f2_leg,
+                        "scheduled_day": 4,
+                        "time_basis": "FIXED_INSTANT",
+                        "start_utc": "2026-12-18T01:00:00Z",
+                        "end_utc": "2026-12-18T02:00:00Z",
+                        "iana_timezone": "Asia/Tokyo",
+                    },
+                )
+                assert r_bk2.status_code == 201, r_bk2.text
+                v_bk2 = int(r_bk2.json()["version"])
+                si2_ack = next(
+                    a
+                    for a in r_bk2.json()["affected_entities"]
+                    if a["entity_type"] == "schedule_item"
+                )
+                r_skip = await _post_cmd(
+                    client,
+                    tok_act,
+                    op_id="f2pg-skip",
+                    command_type="schedule.item.set_status",
+                    entity_id=UUID(str(si2_ack["entity_id"])),
+                    base_version=int(si2_ack["committed_version"]),
+                    now=t_active,
+                    protocol_version=3,
+                    payload={"execution_status": "SKIPPED"},
+                )
+                assert r_skip.status_code == 200, r_skip.text
+
+                r_f2_prev = await client.post(
+                    f"/api/v1/trips/{f2_trip_id}/boundaries/preview",
+                    json={"end_at_utc": "2026-12-17T12:00:00Z"},
+                    headers={"Authorization": f"Bearer {tok_act}"},
+                )
+                assert r_f2_prev.status_code == 200, r_f2_prev.text
+                f2_bp = r_f2_prev.json()
+                assert f2_bp["can_apply"] is False
+                assert (
+                    "ACTIVE_TRIP_END_SHORTEN_BLOCKED_BY_HARD_BOOKING" in f2_bp["blocking_reasons"]
+                )
+                assert str(bk2_id) in f2_bp["protected_hard_booking_ids"]
+
+                r_f2_blocked = await _post_cmd(
+                    client,
+                    tok_act,
+                    op_id="f2pg-shorten-blocked",
+                    command_type="trip.update_boundaries",
+                    entity_id=f2_trip_id,
+                    base_version=v_f2_trip,
+                    now=t_active,
+                    protocol_version=3,
+                    payload={
+                        "end_at_utc": "2026-12-17T12:00:00Z",
+                        "rule_set_version": f2_bp["rule_set_version"],
+                        "preview_input_hash": f2_bp["preview_input_hash"],
+                        "preview_token": f2_bp["preview_token"],
+                        "confirm_hard_booking_impact": True,
+                    },
+                )
+                assert r_f2_blocked.status_code == 422
+
+                # Explicit booking.cancel lifts the guard lawfully!
+                r_cancel_bk2 = await _post_cmd(
+                    client,
+                    tok_act,
+                    op_id="f2pg-bk-cancel",
+                    command_type="booking.cancel",
+                    entity_id=bk2_id,
+                    base_version=v_bk2,
+                    now=t_active,
+                    protocol_version=3,
+                    payload={"reason": "Trip shortened"},
+                )
+                assert r_cancel_bk2.status_code == 200, r_cancel_bk2.text
+                r_f2_prev2 = await client.post(
+                    f"/api/v1/trips/{f2_trip_id}/boundaries/preview",
+                    json={"end_at_utc": "2026-12-17T12:00:00Z"},
+                    headers={"Authorization": f"Bearer {tok_act}"},
+                )
+                assert r_f2_prev2.status_code == 200
+                assert r_f2_prev2.json()["can_apply"] is True
+    finally:
+        await mig_engine.dispose()
+        await _cleanup_b3_and_all(migrator_db_url)
+
+
+@pytest.mark.asyncio
+async def test_b3_f4_tzdb_audit_for_share_closes_post_recheck_race_pg17(
+    app_db_url: str,
+    worker_db_url: str,
+    migrator_db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B3-F4 PG17 concurrency proof: FOR SHARE serializes post-recheck user edits & cancels."""
+    assert _run_alembic(migrator_db_url, "upgrade", "head").returncode == 0
+    await _cleanup_b3_and_all(migrator_db_url)
+
+    t0 = datetime(2026, 12, 15, 10, 0, 0, tzinfo=UTC)
+    clock = _SettableClock(t0)
+    sim_tz = _SimulatedTzProvider(tzdb_version="2026b-sim", bangkok_offset_hours=8)
+    mig_engine = create_async_db_engine(
+        migrator_db_url, pool_size=4, max_overflow=0, connect_timeout_seconds=3.0
+    )
+    worker_engine = create_async_db_engine(
+        worker_db_url, pool_size=4, max_overflow=0, connect_timeout_seconds=3.0
+    )
+    worker_sf = create_session_factory(worker_engine)
+
+    import travel_partner.bootstrap.worker_handlers as wh_mod
+    from travel_partner.platform.worker_db import list_plans_for_tzdb_audit as orig_list_plans
+
+    async def _seed_bkk_materialized_trip(
+        client: httpx.AsyncClient,
+        tok: str,
+        *,
+        prefix: str,
+    ) -> tuple[UUID, UUID, int, str]:
+        trip_id, plan_id, v_trip, _, leg_key = await _create_b3_planning_trip(
+            client,
+            tok,
+            now=t0,
+            prefix=prefix,
+            start_at_utc=datetime(2026, 12, 20, 0, 0, 0, tzinfo=UTC),
+            end_at_utc=datetime(2026, 12, 25, 0, 0, 0, tzinfo=UTC),
+        )
+        # Inject one 2026a Asia/Bangkok materialized event so 2026b-sim emits 1 finding!
+        bkk_ev = [
+            {
+                "item_id": f"{prefix}-ev-1",
+                "title": "Grand Palace Visit",
+                "day_index": 1,
+                "leg_id": leg_key,
+                "time_basis": "FIXED_LOCAL",
+                "local_date": "2026-12-20",
+                "local_time": "10:00:00",
+                "iana_timezone": "Asia/Bangkok",
+                "utc_instant": "2026-12-20T03:00:00Z",
+                "offset_at_confirmation_seconds": 25200,
+                "fold": 0,
+                "tzdb_version": "2026a",
+                "duration_minutes": 90,
+                "is_hard_booking": False,
+            }
+        ]
+        async with mig_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "UPDATE public.trip_plans "
+                    "SET materialized_events_json = CAST(:evs AS jsonb) "
+                    "WHERE id = :pid"
+                ),
+                {"evs": json.dumps(bkk_ev), "pid": plan_id},
+            )
+        return trip_id, plan_id, v_trip, leg_key
+
+    async def _enqueue_tzdb_job(dedup: str) -> None:
+        async with SqlAlchemyUnitOfWork(
+            worker_sf, actor_context=DbActorContext.system("b3_f4_seed")
+        ) as uow:
+            await uow.session.execute(
+                text(
+                    "INSERT INTO public.job_records "
+                    "(id, job_type, dedup_key, payload_json, status, attempt_count, "
+                    " max_attempts, available_at, created_at, updated_at) "
+                    "VALUES (:id, :jt, :dk, '{}'::jsonb, 'PENDING', 0, 3, :now, :now, :now)"
+                ),
+                {"id": uuid4(), "jt": JOB_TEMPORAL_TZDB_UPGRADE_AUDIT, "dk": dedup, "now": t0},
+            )
+            await uow.commit()
+
+    try:
+        with _running_ec_jwks() as (jwks, priv):
+            app_settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                auth_enabled=True,
+                auth_issuer=jwks.issuer,
+                auth_audience=("authenticated",),
+                auth_jwks_url=jwks.jwks_url,
+                auth_algorithms=(AuthAlgorithm.ES256,),
+                booking_ref_encryption_key=_TEST_KEY_HEX,
+            )
+            app = create_app(app_settings, clock=clock)
+            tok = _sign_es256(
+                priv,
+                issuer=jwks.issuer,
+                subject="pg-b3-f4-user",
+                session_id="pg-b3-f4-sess",
+                iat=t0,
+                exp=t0 + timedelta(hours=2),
+            )
+            w_settings = load_worker_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=worker_db_url,
+                worker_enabled_schedules=(),
+                worker_batch_size=10,
+                worker_tzdb_page_limit=20,
+                worker_tzdb_max_pages=2,
+                metrics_enabled=False,
+            )
+
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                await _bootstrap_user(
+                    client, token=tok, device_id="dev-b3-f4", display_name="F4 Race User"
+                )
+
+                # --- Case 1: Exact reviewer post-recheck gate vs schedule.item.create ---
+                t1_id, p1_id, _v1, leg1 = await _seed_bkk_materialized_trip(
+                    client, tok, prefix="f4mut"
+                )
+                call_num = 0
+                entered_post_recheck = asyncio.Event()
+                release_worker = asyncio.Event()
+
+                async def _gated_list_plans(session: Any, **kwargs: Any) -> Any:
+                    nonlocal call_num
+                    call_num += 1
+                    res = await orig_list_plans(session, **kwargs)
+                    if call_num == 2:
+                        # Inside Step 3 AFTER real FOR SHARE recheck returned, BEFORE writes/commit!
+                        entered_post_recheck.set()
+                        await asyncio.wait_for(release_worker.wait(), timeout=10.0)
+                    return res
+
+                monkeypatch.setattr(wh_mod, "list_plans_for_tzdb_audit", _gated_list_plans)
+                await _enqueue_tzdb_job("f4-race-mutate")
+
+                rt1 = create_worker_runtime(w_settings, clock=clock, tz_provider=sim_tz)
+                async with rt1.lifespan():
+                    worker_task = asyncio.create_task(rt1.run_cycle())
+                    await asyncio.wait_for(entered_post_recheck.wait(), timeout=10.0)
+
+                    # Launch concurrent user schedule.item.create while worker holds FOR SHARE!
+                    user_task = asyncio.create_task(
+                        _post_cmd(
+                            client,
+                            tok,
+                            op_id="f4-concurrent-si",
+                            command_type="schedule.item.create",
+                            entity_id=uuid4(),
+                            now=t0,
+                            protocol_version=3,
+                            payload={
+                                "trip_id": str(t1_id),
+                                "item_key": "f4-new-item",
+                                "title": "Concurrent Cafe",
+                                "kind": "FREE_REST",
+                                "fixity": "FLEXIBLE",
+                                "leg_key": leg1,
+                                "day_index": 2,
+                                "time_basis": "FIXED_LOCAL",
+                                "local_date": "2026-12-21",
+                                "local_time": "14:00:00",
+                                "iana_timezone": "Asia/Tokyo",
+                                "duration_minutes": 45,
+                            },
+                        )
+                    )
+                    # Prove PostgreSQL FOR SHARE blocks the user mutation from committing mid-window
+                    await asyncio.sleep(0.25)
+                    assert not user_task.done(), "User mutation bypassed FOR SHARE lock!"
+
+                    release_worker.set()
+                    await worker_task
+                    r_user = await user_task
+                    assert r_user.status_code == 201, r_user.text
+
+                async with mig_engine.connect() as conn:
+                    rev_after = await conn.scalar(
+                        text("SELECT plan_revision FROM public.trip_plans WHERE id = :pid"),
+                        {"pid": p1_id},
+                    )
+                    assert rev_after == 2
+                    stale_pending = await conn.scalar(
+                        text(
+                            "SELECT count(*) FROM public.outbox_messages "
+                            "WHERE aggregate_id = :pid AND status = 'PENDING' "
+                            "  AND event_type = 'temporal.tzdb_upgrade.review_required'"
+                        ),
+                        {"pid": str(p1_id)},
+                    )
+                    stale_cancelled = await conn.scalar(
+                        text(
+                            "SELECT count(*) FROM public.outbox_messages "
+                            "WHERE aggregate_id = :pid AND status = 'CANCELLED' "
+                            "  AND event_type = 'temporal.tzdb_upgrade.review_required'"
+                        ),
+                        {"pid": str(p1_id)},
+                    )
+                    # Zero stale rev-1 PENDING intents survive; the rev-1 intent committed under
+                    # FOR SHARE was immediately CANCELLED by the serialized user mutation!
+                    assert stale_pending == 0
+                    assert stale_cancelled == 1
+
+                # Next TZDB audit cleanly audits rev 2!
+                monkeypatch.setattr(wh_mod, "list_plans_for_tzdb_audit", orig_list_plans)
+                await _enqueue_tzdb_job("f4-audit-rev2")
+                rt1_next = create_worker_runtime(w_settings, clock=clock, tz_provider=sim_tz)
+                async with rt1_next.lifespan():
+                    await rt1_next.run_cycle()
+                async with mig_engine.connect() as conn:
+                    rev2_pending: list[str] = [
+                        str(r[0])
+                        for r in (
+                            await conn.execute(
+                                text(
+                                    "SELECT dedup_key FROM public.outbox_messages "
+                                    "WHERE aggregate_id = :pid AND status = 'PENDING' "
+                                    "  AND event_type = 'temporal.tzdb_upgrade.review_required'"
+                                ),
+                                {"pid": str(p1_id)},
+                            )
+                        ).all()
+                    ]
+                    assert len(rev2_pending) == 1
+                    assert f":{p1_id}:rev2:" in rev2_pending[0]
+
+                # --- Case 2: Post-recheck gate vs trip.cancel (zero pending survives!) ---
+                t2_id, p2_id, v2_trip, _ = await _seed_bkk_materialized_trip(
+                    client, tok, prefix="f4can"
+                )
+                r_cp = await client.post(
+                    f"/api/v1/trips/{t2_id}/cancel/preview",
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert r_cp.status_code == 200
+                cp = r_cp.json()
+
+                call_num = 0
+                entered_post_recheck = asyncio.Event()
+                release_worker = asyncio.Event()
+                monkeypatch.setattr(wh_mod, "list_plans_for_tzdb_audit", _gated_list_plans)
+                await _enqueue_tzdb_job("f4-race-cancel")
+                rt2 = create_worker_runtime(w_settings, clock=clock, tz_provider=sim_tz)
+                async with rt2.lifespan():
+                    w_task2 = asyncio.create_task(rt2.run_cycle())
+                    await asyncio.wait_for(entered_post_recheck.wait(), timeout=10.0)
+                    cancel_task = asyncio.create_task(
+                        _post_cmd(
+                            client,
+                            tok,
+                            op_id="f4-concurrent-cancel",
+                            command_type="trip.cancel",
+                            entity_id=t2_id,
+                            base_version=v2_trip,
+                            now=t0,
+                            protocol_version=3,
+                            payload={
+                                "confirm_cancel": True,
+                                "rule_set_version": cp["rule_set_version"],
+                                "preview_input_hash": cp["preview_input_hash"],
+                                "preview_token": cp["preview_token"],
+                            },
+                        )
+                    )
+                    await asyncio.sleep(0.25)
+                    assert not cancel_task.done()
+                    release_worker.set()
+                    await w_task2
+                    r_can = await cancel_task
+                    assert r_can.status_code == 200, r_can.text
+
+                async with mig_engine.connect() as conn:
+                    assert (
+                        await conn.scalar(
+                            text(
+                                "SELECT count(*) FROM public.outbox_messages "
+                                "WHERE aggregate_id = :pid AND status = 'PENDING' "
+                                "  AND event_type = 'temporal.tzdb_upgrade.review_required'"
+                            ),
+                            {"pid": str(p2_id)},
+                        )
+                        == 0
+                    )
+                    assert (
+                        await conn.scalar(
+                            text(
+                                "SELECT count(*) FROM public.outbox_messages "
+                                "WHERE aggregate_id = :pid AND status = 'CANCELLED' "
+                                "  AND event_type = 'temporal.tzdb_upgrade.review_required'"
+                            ),
+                            {"pid": str(p2_id)},
+                        )
+                        == 1
+                    )
+
+                # --- Case 3: Post-recheck gate vs trip.delete (zero pending survives!) ---
+                t3_id, p3_id, v3_trip, _ = await _seed_bkk_materialized_trip(
+                    client, tok, prefix="f4del"
+                )
+                call_num = 0
+                entered_post_recheck = asyncio.Event()
+                release_worker = asyncio.Event()
+                await _enqueue_tzdb_job("f4-race-delete")
+                rt3 = create_worker_runtime(w_settings, clock=clock, tz_provider=sim_tz)
+                async with rt3.lifespan():
+                    w_task3 = asyncio.create_task(rt3.run_cycle())
+                    await asyncio.wait_for(entered_post_recheck.wait(), timeout=10.0)
+                    del_task = asyncio.create_task(
+                        _post_cmd(
+                            client,
+                            tok,
+                            op_id="f4-concurrent-delete",
+                            command_type="trip.delete",
+                            entity_id=t3_id,
+                            base_version=v3_trip,
+                            now=t0,
+                            protocol_version=3,
+                            payload={},
+                        )
+                    )
+                    await asyncio.sleep(0.25)
+                    assert not del_task.done()
+                    release_worker.set()
+                    await w_task3
+                    r_del = await del_task
+                    assert r_del.status_code == 200, r_del.text
+
+                async with mig_engine.connect() as conn:
+                    assert (
+                        await conn.scalar(
+                            text(
+                                "SELECT count(*) FROM public.outbox_messages "
+                                "WHERE aggregate_id = :pid AND status = 'PENDING' "
+                                "  AND event_type = 'temporal.tzdb_upgrade.review_required'"
+                            ),
+                            {"pid": str(p3_id)},
+                        )
+                        == 0
+                    )
+                    assert (
+                        await conn.scalar(
+                            text(
+                                "SELECT count(*) FROM public.outbox_messages "
+                                "WHERE aggregate_id = :pid AND status = 'CANCELLED' "
+                                "  AND event_type = 'temporal.tzdb_upgrade.review_required'"
+                            ),
+                            {"pid": str(p3_id)},
+                        )
+                        == 1
+                    )
+
+                # --- Case 4: Two concurrent TZDB audit workers deduplicate with 0 deadlocks ---
+                monkeypatch.setattr(wh_mod, "list_plans_for_tzdb_audit", orig_list_plans)
+                _t4_id, p4_id, _, _ = await _seed_bkk_materialized_trip(client, tok, prefix="f4dup")
+                await _enqueue_tzdb_job("f4-concurrent-w1")
+                await _enqueue_tzdb_job("f4-concurrent-w2")
+                w_settings_b1 = load_worker_settings(
+                    env_file=None,
+                    database_enabled=True,
+                    database_url=worker_db_url,
+                    worker_enabled_schedules=(),
+                    worker_batch_size=1,
+                    worker_tzdb_page_limit=20,
+                    worker_tzdb_max_pages=2,
+                    metrics_enabled=False,
+                )
+                rt_a = create_worker_runtime(w_settings_b1, clock=clock, tz_provider=sim_tz)
+                rt_b = create_worker_runtime(w_settings_b1, clock=clock, tz_provider=sim_tz)
+                async with rt_a.lifespan(), rt_b.lifespan():
+                    await asyncio.gather(rt_a.run_cycle(), rt_b.run_cycle())
+
+                async with mig_engine.connect() as conn:
+                    chk_cnt = await conn.scalar(
+                        text(
+                            "SELECT count(*) FROM public.tzdb_audit_checkpoints "
+                            "WHERE plan_id = :pid AND plan_revision = 1 "
+                            "  AND audited_tzdb_version = '2026b-sim'"
+                        ),
+                        {"pid": p4_id},
+                    )
+                    out_cnt = await conn.scalar(
+                        text(
+                            "SELECT count(*) FROM public.outbox_messages "
+                            "WHERE aggregate_id = :pid AND status = 'PENDING' "
+                            "  AND event_type = 'temporal.tzdb_upgrade.review_required'"
+                        ),
+                        {"pid": str(p4_id)},
+                    )
+                    assert chk_cnt == 1
+                    assert out_cnt == 1
     finally:
         await mig_engine.dispose()
         await worker_engine.dispose()
