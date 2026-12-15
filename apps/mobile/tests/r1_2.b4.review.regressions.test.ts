@@ -35,6 +35,7 @@ import { SyncStore } from "@/platform/sync/syncStore";
 import type { SyncSnapshotResponseDto } from "@/platform/api/errors";
 import type { RuntimeClockPort } from "@/platform/time/nativeClockBridge";
 import {
+  loadConsistentTripEffectiveState,
   loadConsistentTripTodayProjection,
   ScopeAccessRevokedError,
   StaleTripBasisError,
@@ -2472,6 +2473,553 @@ describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F7)", () => {
     } finally {
       await dbP.closeAsync();
       cleanupTempDir(dirP);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // B4-F8: Post-Final-Await Session Attachment / Disposal / DB-Closure Guards
+  // -------------------------------------------------------------------------
+  it("B4-F8: Today and effective-state provider loaders fail closed with ScopeAccessRevokedError on detach, clock disposal, and DB closure during final trip/scope reads, while unchanged-session controls return READY", async () => {
+    const seed = runRealBackendScenario({
+      scenario: "tokyo_rich_execution",
+      tzdbVersion: "iana-2026f",
+      nowUtc: NOW_ISO,
+    });
+    const tripId = seed.ids.trip_id;
+    const scopeId = tripScopeId(tripId);
+    const baseTripDto = seed.initial_snapshot.items[0]!;
+    const INSIDE_WINDOW_ISO = "2026-05-31T12:00:00Z";
+    const INSIDE_WINDOW_MS = Date.parse(INSIDE_WINDOW_ISO);
+
+    const openAnchoredFixture = async (epochSuffix: number) => {
+      const fixture = await openFreshStoreFromSnapshot(seed.initial_snapshot);
+      const clock = new TrustedClockService({
+        store: fixture.store,
+        clockPort: makeSimulatedClockPort({
+          initialWallClockMs: INSIDE_WINDOW_MS,
+          initialMonotonicMs: 10_000 + epochSuffix * 1_000,
+          initialEpochId: `android-boot:${90 + epochSuffix}`,
+        }),
+        accountId: seed.ids.account_id,
+      });
+      await clock.recordAuthoritativeServerTime({
+        serverTimeUtc: INSIDE_WINDOW_ISO,
+        source: "SYNC_CHANGES",
+      });
+      return { ...fixture, clock };
+    };
+
+    // 1. Unchanged-session READY controls for both provider loaders + F7 reload on effective-state loader
+    {
+      const { dir, db, store, clock } = await openAnchoredFixture(1);
+      try {
+        const todayControl = await loadConsistentTripTodayProjection({
+          store,
+          clockService: clock,
+          tripId,
+          isSessionAttached: () => true,
+        });
+        expect(todayControl.availability).toBe("READY");
+        expect(todayControl.data?.storedTripState).toBe("PLANNING");
+        expect(todayControl.data?.basis.version).toBe(baseTripDto.version);
+        expect(todayControl.data?.orderedItems.length).toBeGreaterThan(0);
+
+        const effControl = await loadConsistentTripEffectiveState({
+          store,
+          clockService: clock,
+          tripId,
+          isSessionAttached: () => true,
+        });
+        expect(effControl.storedTripState).toBe("PLANNING");
+        expect(effControl.effectiveTripState).toBe("PLANNING");
+        expect(effControl.canManualActivateOffline).toBe(true);
+        expect(effControl.basis.version).toBe(baseTripDto.version);
+
+        // Attachment-only flip (clock still live, DB still open) during final isScopeAccessible
+        // MUST reject without relying on DB closure or clock.dispose() timing!
+        let attachedToday = true;
+        let afterProj = false;
+        let releaseTodayAttach!: () => void;
+        const origBuild = clock.buildLocalTodayProjection.bind(clock);
+        const origScopeToday = store.isScopeAccessible.bind(store);
+        clock.buildLocalTodayProjection = async (p) => {
+          const res = await origBuild(p);
+          afterProj = true;
+          return res;
+        };
+        const hitTodayScope = new Promise<void>((resolve) => {
+          store.isScopeAccessible = async (sid) => {
+            const ok = await origScopeToday(sid);
+            if (afterProj) {
+              store.isScopeAccessible = origScopeToday;
+              resolve();
+              await new Promise<void>((r) => {
+                releaseTodayAttach = r;
+              });
+            }
+            return ok;
+          };
+        });
+        const pendingTodayAttach = loadConsistentTripTodayProjection({
+          store,
+          clockService: clock,
+          tripId,
+          isSessionAttached: () => attachedToday,
+        });
+        await hitTodayScope;
+        attachedToday = false;
+        releaseTodayAttach();
+        await expect(pendingTodayAttach).rejects.toBeInstanceOf(ScopeAccessRevokedError);
+        clock.buildLocalTodayProjection = origBuild;
+
+        let attachedEff = true;
+        let afterEval = false;
+        let releaseEffAttach!: () => void;
+        const origEval = clock.evaluateTripEffectiveState.bind(clock);
+        const origScopeEff = store.isScopeAccessible.bind(store);
+        clock.evaluateTripEffectiveState = async (t, opts) => {
+          const res = await origEval(t, opts);
+          afterEval = true;
+          return res;
+        };
+        const hitEffScope = new Promise<void>((resolve) => {
+          store.isScopeAccessible = async (sid) => {
+            const ok = await origScopeEff(sid);
+            if (afterEval) {
+              store.isScopeAccessible = origScopeEff;
+              resolve();
+              await new Promise<void>((r) => {
+                releaseEffAttach = r;
+              });
+            }
+            return ok;
+          };
+        });
+        const pendingEffAttach = loadConsistentTripEffectiveState({
+          store,
+          clockService: clock,
+          tripId,
+          isSessionAttached: () => attachedEff,
+        });
+        await hitEffScope;
+        attachedEff = false;
+        releaseEffAttach();
+        await expect(pendingEffAttach).rejects.toBeInstanceOf(ScopeAccessRevokedError);
+        clock.evaluateTripEffectiveState = origEval;
+
+        // Post-evaluation source replacement reload on loadConsistentTripEffectiveState (F7 preserved)
+        let releaseEffReload!: () => void;
+        const hitEffReload = new Promise<void>((resolve) => {
+          clock.evaluateTripEffectiveState = async (t, opts) => {
+            const res = await origEval(t, opts);
+            clock.evaluateTripEffectiveState = origEval;
+            resolve();
+            await new Promise<void>((r) => {
+              releaseEffReload = r;
+            });
+            return res;
+          };
+        });
+        const pendingEffReload = loadConsistentTripEffectiveState({
+          store,
+          clockService: clock,
+          tripId,
+          isSessionAttached: () => true,
+        });
+        await hitEffReload;
+        await store.applyPullBatch({
+          entitlementEvents: [],
+          nextControlCursor: seed.initial_snapshot.latest_control_cursor,
+          changes: [
+            {
+              change_seq: 901,
+              cursor: "v3:901:901",
+              scope_id: scopeId,
+              entity_type: "trip",
+              entity_id: tripId,
+              change_type: "UPSERT",
+              entity_version: baseTripDto.version + 1,
+              origin_operation_id: "remote-eff-loader-cancel",
+              occurred_at: INSIDE_WINDOW_ISO,
+              payload: {
+                ...baseTripDto,
+                status: "CANCELLED",
+                version: baseTripDto.version + 1,
+              },
+            },
+          ],
+          nextCursor: "v3:901:901",
+        });
+        releaseEffReload();
+        const reloadedEff = await pendingEffReload;
+        expect(reloadedEff.storedTripState).toBe("CANCELLED");
+        expect(reloadedEff.effectiveTripState).toBe("CANCELLED");
+        expect(reloadedEff.canManualActivateOffline).toBe(false);
+        expect(reloadedEff.basis.version).toBe(baseTripDto.version + 1);
+        expect(await store.listAllPendingOperations()).toHaveLength(0);
+      } finally {
+        await db.closeAsync();
+        cleanupTempDir(dir);
+      }
+    }
+
+    // 2. Exact reviewer counterexample: Today loader final isScopeAccessible AFTER real SQLite
+    // read returns true, followed by attached=false + clock.dispose() + actual await db.closeAsync()
+    {
+      const { dir, db, store, clock } = await openAnchoredFixture(2);
+      let dbClosed = false;
+      try {
+        let attached = true;
+        let afterProjection = false;
+        let releaseFinalScope!: () => void;
+        const origBuild = clock.buildLocalTodayProjection.bind(clock);
+        const origScope = store.isScopeAccessible.bind(store);
+        clock.buildLocalTodayProjection = async (p) => {
+          const out = await origBuild(p);
+          afterProjection = true;
+          return out;
+        };
+        const hitFinalScope = new Promise<void>((resolve) => {
+          store.isScopeAccessible = async (sid) => {
+            const realResult = await origScope(sid);
+            if (afterProjection) {
+              expect(realResult).toBe(true);
+              store.isScopeAccessible = origScope;
+              resolve();
+              await new Promise<void>((r) => {
+                releaseFinalScope = r;
+              });
+            }
+            return realResult;
+          };
+        });
+
+        const inFlight = loadConsistentTripTodayProjection({
+          store,
+          clockService: clock,
+          tripId,
+          isSessionAttached: () => attached,
+        });
+        await hitFinalScope;
+
+        attached = false;
+        clock.dispose();
+        await db.closeAsync();
+        dbClosed = true;
+
+        releaseFinalScope();
+        await expect(inFlight).rejects.toBeInstanceOf(ScopeAccessRevokedError);
+      } finally {
+        if (!dbClosed) {
+          await db.closeAsync();
+        }
+        cleanupTempDir(dir);
+      }
+    }
+
+    // 3. Today loader final getVisibleTrip AFTER real SQLite read returns live trip, followed by
+    // attached=false + clock.dispose() + actual await db.closeAsync()
+    {
+      const { dir, db, store, clock } = await openAnchoredFixture(3);
+      let dbClosed = false;
+      try {
+        let attached = true;
+        let afterProjection = false;
+        let releaseFinalTrip!: () => void;
+        const origBuild = clock.buildLocalTodayProjection.bind(clock);
+        const origGetTrip = store.getVisibleTrip.bind(store);
+        clock.buildLocalTodayProjection = async (p) => {
+          const out = await origBuild(p);
+          afterProjection = true;
+          return out;
+        };
+        const hitFinalTrip = new Promise<void>((resolve) => {
+          store.getVisibleTrip = async (id, tx) => {
+            const realTrip = await origGetTrip(id, tx);
+            if (afterProjection) {
+              expect(realTrip?.id).toBe(tripId);
+              store.getVisibleTrip = origGetTrip;
+              resolve();
+              await new Promise<void>((r) => {
+                releaseFinalTrip = r;
+              });
+            }
+            return realTrip;
+          };
+        });
+
+        const inFlight = loadConsistentTripTodayProjection({
+          store,
+          clockService: clock,
+          tripId,
+          isSessionAttached: () => attached,
+        });
+        await hitFinalTrip;
+
+        attached = false;
+        clock.dispose();
+        await db.closeAsync();
+        dbClosed = true;
+
+        releaseFinalTrip();
+        await expect(inFlight).rejects.toBeInstanceOf(ScopeAccessRevokedError);
+      } finally {
+        if (!dbClosed) {
+          await db.closeAsync();
+        }
+        cleanupTempDir(dir);
+      }
+    }
+
+    // 4. Today loader DB already closed BEFORE final isScopeAccessible executes (opposite race order)
+    {
+      const { dir, db, store, clock } = await openAnchoredFixture(4);
+      let dbClosed = false;
+      try {
+        let attached = true;
+        let afterProjection = false;
+        let releaseBeforeScope!: () => void;
+        const origBuild = clock.buildLocalTodayProjection.bind(clock);
+        const origScope = store.isScopeAccessible.bind(store);
+        clock.buildLocalTodayProjection = async (p) => {
+          const out = await origBuild(p);
+          afterProjection = true;
+          return out;
+        };
+        const hitBeforeScope = new Promise<void>((resolve) => {
+          store.isScopeAccessible = async (sid) => {
+            if (afterProjection) {
+              store.isScopeAccessible = origScope;
+              resolve();
+              await new Promise<void>((r) => {
+                releaseBeforeScope = r;
+              });
+            }
+            return origScope(sid);
+          };
+        });
+
+        const inFlight = loadConsistentTripTodayProjection({
+          store,
+          clockService: clock,
+          tripId,
+          isSessionAttached: () => attached,
+        });
+        await hitBeforeScope;
+
+        attached = false;
+        clock.dispose();
+        await db.closeAsync();
+        dbClosed = true;
+
+        releaseBeforeScope();
+        await expect(inFlight).rejects.toBeInstanceOf(ScopeAccessRevokedError);
+      } finally {
+        if (!dbClosed) {
+          await db.closeAsync();
+        }
+        cleanupTempDir(dir);
+      }
+    }
+
+    // 5. Effective-state loader final isScopeAccessible AFTER real SQLite read returns true,
+    // followed by attached=false + clock.dispose() + actual await db.closeAsync()
+    {
+      const { dir, db, store, clock } = await openAnchoredFixture(5);
+      let dbClosed = false;
+      try {
+        let attached = true;
+        let afterEval = false;
+        let releaseFinalScope!: () => void;
+        const origEval = clock.evaluateTripEffectiveState.bind(clock);
+        const origScope = store.isScopeAccessible.bind(store);
+        clock.evaluateTripEffectiveState = async (t, opts) => {
+          const out = await origEval(t, opts);
+          afterEval = true;
+          return out;
+        };
+        const hitFinalScope = new Promise<void>((resolve) => {
+          store.isScopeAccessible = async (sid) => {
+            const realResult = await origScope(sid);
+            if (afterEval) {
+              expect(realResult).toBe(true);
+              store.isScopeAccessible = origScope;
+              resolve();
+              await new Promise<void>((r) => {
+                releaseFinalScope = r;
+              });
+            }
+            return realResult;
+          };
+        });
+
+        const inFlight = loadConsistentTripEffectiveState({
+          store,
+          clockService: clock,
+          tripId,
+          isSessionAttached: () => attached,
+        });
+        await hitFinalScope;
+
+        attached = false;
+        clock.dispose();
+        await db.closeAsync();
+        dbClosed = true;
+
+        releaseFinalScope();
+        await expect(inFlight).rejects.toBeInstanceOf(ScopeAccessRevokedError);
+      } finally {
+        if (!dbClosed) {
+          await db.closeAsync();
+        }
+        cleanupTempDir(dir);
+      }
+    }
+
+    // 6. Effective-state loader final getVisibleTrip AFTER real SQLite read returns live trip,
+    // followed by attached=false + clock.dispose() + actual await db.closeAsync()
+    {
+      const { dir, db, store, clock } = await openAnchoredFixture(6);
+      let dbClosed = false;
+      try {
+        let attached = true;
+        let afterEval = false;
+        let releaseFinalTrip!: () => void;
+        const origEval = clock.evaluateTripEffectiveState.bind(clock);
+        const origGetTrip = store.getVisibleTrip.bind(store);
+        clock.evaluateTripEffectiveState = async (t, opts) => {
+          const out = await origEval(t, opts);
+          afterEval = true;
+          return out;
+        };
+        const hitFinalTrip = new Promise<void>((resolve) => {
+          store.getVisibleTrip = async (id, tx) => {
+            const realTrip = await origGetTrip(id, tx);
+            if (afterEval) {
+              expect(realTrip?.id).toBe(tripId);
+              store.getVisibleTrip = origGetTrip;
+              resolve();
+              await new Promise<void>((r) => {
+                releaseFinalTrip = r;
+              });
+            }
+            return realTrip;
+          };
+        });
+
+        const inFlight = loadConsistentTripEffectiveState({
+          store,
+          clockService: clock,
+          tripId,
+          isSessionAttached: () => attached,
+        });
+        await hitFinalTrip;
+
+        attached = false;
+        clock.dispose();
+        await db.closeAsync();
+        dbClosed = true;
+
+        releaseFinalTrip();
+        await expect(inFlight).rejects.toBeInstanceOf(ScopeAccessRevokedError);
+      } finally {
+        if (!dbClosed) {
+          await db.closeAsync();
+        }
+        cleanupTempDir(dir);
+      }
+    }
+
+    // 7. Direct TrustedClockService.evaluateTripEffectiveState & buildLocalTodayProjection
+    // disposal AFTER their own final isScopeAccessible SQLite read returned true
+    {
+      const { dir, db, store, clock } = await openAnchoredFixture(7);
+      let dbClosed = false;
+      try {
+        const trip = (await store.getVisibleTrip(tripId))!;
+        let sawFinalLiveTrip = false;
+        let releaseDirectEval!: () => void;
+        const origGetTrip = store.getVisibleTrip.bind(store);
+        const origScope = store.isScopeAccessible.bind(store);
+        store.getVisibleTrip = async (id, tx) => {
+          const res = await origGetTrip(id, tx);
+          sawFinalLiveTrip = true;
+          return res;
+        };
+        const hitDirectEvalScope = new Promise<void>((resolve) => {
+          store.isScopeAccessible = async (sid) => {
+            const ok = await origScope(sid);
+            if (sawFinalLiveTrip) {
+              store.isScopeAccessible = origScope;
+              resolve();
+              await new Promise<void>((r) => {
+                releaseDirectEval = r;
+              });
+            }
+            return ok;
+          };
+        });
+        const inFlightDirectEval = clock.evaluateTripEffectiveState(trip);
+        await hitDirectEvalScope;
+        clock.dispose();
+        await db.closeAsync();
+        dbClosed = true;
+        releaseDirectEval();
+        await expect(inFlightDirectEval).rejects.toBeInstanceOf(ScopeAccessRevokedError);
+      } finally {
+        if (!dbClosed) {
+          await db.closeAsync();
+        }
+        cleanupTempDir(dir);
+      }
+    }
+
+    {
+      const { dir, db, store, clock } = await openAnchoredFixture(8);
+      let dbClosed = false;
+      try {
+        const trip = (await store.getVisibleTrip(tripId))!;
+        const plan = await store.getTripPlanForTrip(tripId);
+        const schedItems = (await store.listScheduleItemsForTrip(tripId)).data!;
+        let afterInnerEval = false;
+        let releaseDirectToday!: () => void;
+        const origEval = clock.evaluateTripEffectiveState.bind(clock);
+        const origScope = store.isScopeAccessible.bind(store);
+        clock.evaluateTripEffectiveState = async (t, opts) => {
+          const res = await origEval(t, opts);
+          afterInnerEval = true;
+          return res;
+        };
+        const hitDirectTodayScope = new Promise<void>((resolve) => {
+          store.isScopeAccessible = async (sid) => {
+            const ok = await origScope(sid);
+            if (afterInnerEval) {
+              store.isScopeAccessible = origScope;
+              resolve();
+              await new Promise<void>((r) => {
+                releaseDirectToday = r;
+              });
+            }
+            return ok;
+          };
+        });
+        const inFlightDirectToday = clock.buildLocalTodayProjection({
+          trip,
+          plan,
+          scheduleItems: schedItems,
+        });
+        await hitDirectTodayScope;
+        clock.dispose();
+        await db.closeAsync();
+        dbClosed = true;
+        releaseDirectToday();
+        await expect(inFlightDirectToday).rejects.toBeInstanceOf(ScopeAccessRevokedError);
+      } finally {
+        if (!dbClosed) {
+          await db.closeAsync();
+        }
+        cleanupTempDir(dir);
+      }
     }
   });
 });

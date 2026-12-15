@@ -102,10 +102,9 @@ import {
 import {
   type LocalTodayProjection,
   type OfflineEffectiveTripStateResult,
+  loadConsistentTripEffectiveState,
   loadConsistentTripTodayProjection,
   ScopeAccessRevokedError,
-  StaleTripBasisError,
-  tripMatchesEvaluatedBasis,
   type TrustedClockEvaluation,
   TrustedClockService,
 } from "../platform/time/trustedClock";
@@ -3034,11 +3033,31 @@ export function AppProviders({
   );
 
   const evaluateTrustedClockNow = useCallback(async (): Promise<TrustedClockEvaluation | null> => {
+    const attachSeq = runtimeAttachmentSeqRef.current;
     const clockService = trustedClockRef.current;
     if (!clockService || clockService.isDisposed()) {
       return null;
     }
-    return clockService.evaluateClockNow();
+    try {
+      const result = await clockService.evaluateClockNow();
+      if (
+        attachSeq !== runtimeAttachmentSeqRef.current ||
+        trustedClockRef.current !== clockService ||
+        clockService.isDisposed()
+      ) {
+        return null;
+      }
+      return result;
+    } catch (err) {
+      if (
+        attachSeq !== runtimeAttachmentSeqRef.current ||
+        trustedClockRef.current !== clockService ||
+        clockService.isDisposed()
+      ) {
+        return null;
+      }
+      throw err;
+    }
   }, []);
 
   const evaluateTripEffectiveStateLocalFirst = useCallback(
@@ -3050,42 +3069,19 @@ export function AppProviders({
       const active = requireUnlockedStorage();
       const clockService = trustedClockRef.current;
       if (!clockService || clockService.isDisposed()) {
-        throw new Error("Trusted clock service is not initialized.");
+        throw new ScopeAccessRevokedError("Trusted clock service is not initialized or disposed.");
       }
-      for (let attempt = 0; attempt < 4; attempt += 1) {
-        if (attachSeq !== runtimeAttachmentSeqRef.current || clockService.isDisposed()) {
-          throw new ScopeAccessRevokedError(
-            "Runtime session detached or locked during effective-state evaluation."
-          );
-        }
-        const trip = await active.store.getVisibleTrip(tripId);
-        if (!trip) {
-          throw new Error(`Trip '${tripId}' was not found locally.`);
-        }
-        const result = await clockService.evaluateTripEffectiveState(trip, { deviceTimezone });
-        if (attachSeq !== runtimeAttachmentSeqRef.current || clockService.isDisposed()) {
-          throw new ScopeAccessRevokedError(
-            "Runtime session detached or locked before returning effective-state result."
-          );
-        }
-        const postTrip = await active.store.getVisibleTrip(tripId);
-        if (
-          !postTrip ||
-          postTrip.deletedAt !== null ||
-          !(await active.store.isScopeAccessible(postTrip.scopeId))
-        ) {
-          throw new ScopeAccessRevokedError(
-            `Trip '${tripId}' became inaccessible before returning effective-state result.`
-          );
-        }
-        if (!tripMatchesEvaluatedBasis(postTrip, result.basis)) {
-          continue;
-        }
-        return result;
-      }
-      throw new StaleTripBasisError(
-        `Trip '${tripId}' source basis changed continuously during provider effective-state evaluation.`
-      );
+      return loadConsistentTripEffectiveState({
+        store: active.store,
+        clockService,
+        tripId,
+        deviceTimezone,
+        isSessionAttached: () =>
+          attachSeq === runtimeAttachmentSeqRef.current &&
+          activeStorageRef.current === active &&
+          trustedClockRef.current === clockService &&
+          !clockService.isDisposed(),
+      });
     },
     [requireUnlockedStorage]
   );
@@ -3107,7 +3103,10 @@ export function AppProviders({
         tripId,
         deviceTimezone,
         isSessionAttached: () =>
-          attachSeq === runtimeAttachmentSeqRef.current && !clockService.isDisposed(),
+          attachSeq === runtimeAttachmentSeqRef.current &&
+          activeStorageRef.current === active &&
+          trustedClockRef.current === clockService &&
+          !clockService.isDisposed(),
       });
     },
     [requireUnlockedStorage]
