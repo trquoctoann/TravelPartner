@@ -33,7 +33,8 @@
 | Remediation 2 (CI Timeout) | `ebdbc2ef5200c7cd9c7e621f8dec832928a61382` | `ebdbc2e` | `2026-12-15 14:20:19 +0700` | `test(mobile): set 30s Jest timeout for multi-process B4 review regressions` |
 | Remediation 2 Evidence | `7172e51ac9c87a0a7ce634305879ea5b3bf626c1` | `7172e51` | `2026-12-15 14:23:45 +0700` | `docs(mobile): record B4-F1 and B4-F7 remediation evidence and clean CI links` |
 | Remediation 3 (Source) | `52893d1d1a62749bd4548f2b3e940754acbb39ef` | `52893d1` | `2026-12-15 14:45:22 +0700` | `fix(mobile): bind Today projection and provider loader to one verified trip basis (B4-F7)` |
-| Remediation 3 Evidence | Evidence commit (follows `52893d1`) | — | `2026-12-15 +0700` | `docs(mobile): record B4-F7 Today projection remediation evidence and CI provenance` |
+| Remediation 3 Evidence | `abb9fd85f793e32c305bfa344e8409ac09d24a00` | `abb9fd8` | `2026-12-15 14:50:47 +0700` | `docs(mobile): record B4-F7 Today projection remediation evidence and CI provenance` |
+| Remediation 3 Evidence (Diff Scope Precision) | Evidence commit (follows `abb9fd8`) | — | `2026-12-15 +0700` | `docs(mobile): clarify Stage E baseline vs post-Stage-E plugin diff command in B4 evidence` |
 
 ### 1.2. Scope Compliance & Preserved Pre-Existing Work
 
@@ -263,7 +264,7 @@ Following independent re-review through `dec9255` (`engineering/r1-2-b4-rereview
 
 ## 9. Third Independent Re-Review Remediation (`B4-F7` Today Projection Boundary) & Verification (`52893d1`)
 
-Following independent second re-review through `7172e51` (`engineering/r1-2-b4-rereview-2-2026-12-15.md`, untracked local review record), the single remaining P2 finding (`B4-F7` at the Today projection boundary) was closed strictly inside mobile B4 scope in commit `52893d1`, preserving all closed fixes (`B4-F1`–`B4-F6` and inner `evaluateTripEffectiveState` `B4-F7`), zero `backend/` diff, zero dependency/plugin diff, and zero UI/B5/B6 scope expansion.
+Following independent second re-review through `7172e51` (`engineering/r1-2-b4-rereview-2-2026-12-15.md`, untracked local review record), the single remaining P2 finding (`B4-F7` at the Today projection boundary) was closed strictly inside mobile B4 scope in commit `52893d1`, preserving all closed fixes (`B4-F1`–`B4-F6` and inner `evaluateTripEffectiveState` `B4-F7`), zero `backend/` or dependency diff since `611f251`, zero `apps/mobile/plugins` or `apps/mobile/app.json` diff since Stage E (`77c5ac9`), and zero UI/B5/B6 scope expansion.
 
 ### 9.1. Remaining Finding Closure (`B4-F7` Today Projection & Provider Boundary)
 
@@ -281,7 +282,7 @@ Following independent second re-review through `7172e51` (`engineering/r1-2-b4-r
 | Full Mobile Jest Suite (standalone `--runInBand`) | `d:\Project\TravelPartner\apps\mobile` | `npx jest --watchAll=false --runInBand` | **PASS** — `25 passed, 25 total` suites; `212 passed, 212 total` tests (`83.567s`); `tests/r1_2.b4.review.regressions.test.ts` passed `9/9` in `14.332s`; `0` `act()` warnings |
 | Full Mobile Jest Suite (parallel `npm test`, exact CI command) | `d:\Project\TravelPartner\apps\mobile` | `npm test` (`jest --watchAll=false`) | **PASS** — `25 passed, 25 total` suites; `212 passed, 212 total` tests (`35.008s`); `tests/r1_2.b4.review.regressions.test.ts` passed `9/9` in `23.582s` |
 | Fresh Android Hermes Bundle Export | `d:\Project\TravelPartner\apps\mobile` | `npm run check:bundle:android` | **PASS** — `Android Bundled 5869ms node_modules\expo-router\entry.js (1274 modules)`; `_expo/static/js/android/entry-224c45a93af3e6785b92a4b84464d2a7.hbc` (`5,162,870 bytes`, `5.16 MB`); temp dir cleaned |
-| Operational Handoff, Repo Hygiene, Forbidden Diff & Whitespace Guards | `d:\Project\TravelPartner` | `backend\.venv\Scripts\python.exe -m pytest backend/tests/unit/test_operational_handoff.py -q`, `backend\.venv\Scripts\python.exe backend\scripts\check_repo_hygiene.py`, `git diff 611f251..52893d1 -- backend/ apps/mobile/package.json apps/mobile/pnpm-lock.yaml apps/mobile/plugins apps/mobile/app.json`, `git diff --check` | **PASS** — `3 passed` operational handoff, `Repository hygiene guard passed.`, `0` forbidden backend/dependency/plugin diffs, `0` whitespace errors; Docker/PostgreSQL (`5432`) remain stopped |
+| Operational Handoff, Repo Hygiene, Forbidden Diff & Whitespace Guards | `d:\Project\TravelPartner` | `backend\.venv\Scripts\python.exe -m pytest backend/tests/unit/test_operational_handoff.py -q`, `backend\.venv\Scripts\python.exe backend\scripts\check_repo_hygiene.py`, `git diff 611f251..52893d1 -- backend/ apps/mobile/package.json apps/mobile/pnpm-lock.yaml`, `git diff 77c5ac9..52893d1 -- apps/mobile/plugins apps/mobile/app.json`, `git diff --check` | **PASS** — `3 passed` operational handoff, `Repository hygiene guard passed.`, `0` `backend/` or dependency diffs since `611f251`, `0` Android plugin/`app.json` diffs since Stage E (`77c5ac9`, preserving §4.2 Kotlin compile proof), `0` whitespace errors; Docker/PostgreSQL (`5432`) remain stopped |
 
 ### 9.3. Native-Linux GitHub Actions CI Provenance (`52893d1` & Historical `7172e51`)
 
