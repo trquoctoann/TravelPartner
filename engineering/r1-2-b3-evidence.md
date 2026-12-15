@@ -5,6 +5,8 @@
 - **Implementer Submission Status:** **READY FOR INDEPENDENT REVIEW — NOT SELF-ACCEPTED.** Implementation and verification evidence were submitted below against all 24 rows of `engineering/r1-2-b3-acceptance-checklist.md`; the independent Architect/Reviewer retains acceptance authority. `R1.2-B4`–`R1.2-B6` and `R1.3` delivery remain unstarted.
 - **Independent Reviewer Disposition (2026-12-15):** **CHANGES REQUESTED — B3 NOT ACCEPTED** at evidence HEAD `996eb0906e0e024e2fb3fcb17f96f0cb19068556` (source `18454aa`). The independent review (`engineering/r1-2-b3-review-2026-12-15.md`) reproduces four P2 findings: B3-F1 restored-reminder generation collisions; B3-F2 execution-only Skip bypassing active HardBooking boundary protection; B3-F3 affected ordinary/materialized schedules left unresolved after boundary Apply; B3-F4 TZDB recheck/publication race. Fresh reviewer suites pass (393 fast backend, 72 real PostgreSQL, 175 mobile tests), but do not close these cases. The implementer evidence below is preserved as submitted evidence, not final acceptance; B2 stays accepted and B4 remains gated pending correction and independent re-review.
 - **Remediation Submission Status (2026-12-15):** **READY FOR INDEPENDENT RE-REVIEW — NOT SELF-ACCEPTED.** All four P2 findings (`B3-F1`–`B3-F4`) are remediated in source commit `6bef1ed09e089c426d6652a5a012ad666dc74495` (`6bef1ed`) with forward migration `20261215_0011`, unit/API/real-PG17 interaction & concurrency regressions, fresh local verification (`398` fast backend, `74` real PG17, `175` mobile tests), and green native-Linux GitHub Actions CI across all three workflows (see §6). Independent Architect/Reviewer re-review and acceptance remain pending.
+- **Independent Re-review Disposition (2026-12-15):** **CHANGES REQUESTED — B3 NOT ACCEPTED** through `c48936ef13631b24a872b1f83890cba88a96e5e7` (source `6bef1ed`). The two-commit independent re-review (`engineering/r1-2-b3-rereview-2026-12-15.md`) confirms the original B3-F1–F4 counterexamples corrected, but records one new P2 B3-F5: materialized past-DONE history is reselected for parking, its day/status/version are changed, and its materialized record is removed. Preserve the submitted implementation/CI evidence below as historical evidence; it does not grant acceptance. Correct B3-F5 and obtain independent re-review before B4. B2 and approved UX remain accepted.
+- **Re-remediation Submission Status (2026-12-15):** **READY FOR INDEPENDENT RE-REVIEW — NOT SELF-ACCEPTED.** Finding `B3-F5` is remediated in source commit `5f901ba21794db36f4618925f53f3f7e2bedd61b` (`5f901ba`) with shared completed-history immutability across boundary preview, materialized-event classification, and locked Apply, dedicated unit/API/real-PG17 regressions, fresh local verification (`400` fast backend, `75` real PG17, `175` mobile tests), and green native-Linux GitHub Actions CI (`Backend CI Harness` `#49453964192`, `Repository Hygiene Guard` `#49453964305`; see §7). Independent Architect/Reviewer re-review and acceptance remain pending.
 
 ---
 
@@ -202,4 +204,52 @@ Executed on fresh ephemeral `ubuntu-latest` runners (fresh PostGIS/PostgreSQL 17
 | **Mobile Foundation CI** | `49449068989` | `6bef1ed` | `completed` / **`success`** | `mobile-checks` (`152217682397`): **`success`** | https://github.com/trquoctoann/TravelPartner/actions/runs/49449068989 |
 | **Repository Hygiene Guard** | `49449068993` | `6bef1ed` | `completed` / **`success`** | `forbid-local-paths` (`152217682094`): **`success`** | https://github.com/trquoctoann/TravelPartner/actions/runs/49449068993 |
 
-- **Next Gate:** Independent Architect/Reviewer re-review and acceptance decision on `R1.2-B3` (`6bef1ed` + this evidence addendum). `R1.2-B4`–`R1.2-B6` remain unstarted.
+- **Next Gate:** Independent Architect/Reviewer re-review and acceptance decision on `R1.2-B3` (`6bef1ed` + §6; superseded by `5f901ba` + §7 below). `R1.2-B4`–`R1.2-B6` remain unstarted.
+
+---
+
+## 7. Second Independent Re-review Remediation Addendum — `B3-F5` Closure (`2026-12-15`)
+
+### 7.1. Remediation Commit & Closure Details
+
+- **Remediation Source Commit:** `5f901ba21794db36f4618925f53f3f7e2bedd61b` (`5f901ba`) — `fix(b3): preserve completed DONE history across boundary preview and Apply (B3-F5)` (`6` explicitly staged files; linear `main` ahead of `c48936e`).
+- **Evidence Update Commit:** Follows `5f901ba` and stages only `engineering/r1-2-b3-evidence.md`.
+- **Root Cause Closed (`B3-F5`):**
+  - Added shared domain predicate `is_completed_history_schedule_item(...)` in [lifecycle.py](../backend/src/travel_partner/modules/trips/domain/lifecycle.py) (re-exported cleanly) enforcing the accepted `R1.2-B1` completed-history contract: ordinary (`FLEXIBLE`/`PINNED`) `DONE` items are always historical and immutable, and already-past (`end_utc <= now_utc`) `DONE` HardBooking items are immutable completed history, while future `ACTIVE` HardBookings (`end_utc > now_utc`) stay strictly protected even if marked `SKIPPED`/`DONE` (`B3-F2` preserved intact).
+  - Carried `preserved_history_event_ids` consistently across `compute_boundaries_impact` (ordinary pass, past-`DONE` HardBooking pass, and materialized-event pass) so completed history never enters `out_of_range_schedule_item_ids` or `affected_materialized_event_ids` and never triggers `requires_schedule_item_decision`.
+  - Added defense-in-depth completed-history guards inside `_reconcile_out_of_range_entities_for_boundary_shift` ([r1_2_b3_handlers.py](../backend/src/travel_partner/modules/sync/application/r1_2_b3_handlers.py)) so neither ordinary parking (`out_of_range_schedule_decision = "PARK_NEEDS_REVIEW"`) nor HardBooking parking can ever mutate a `DONE` history item's `plan_status`/`day_index`/`version`, strip its `materialized_events` record, or emit a spurious `NeedsReviewEntry`.
+  - Documented the completed-history boundary invariant in [sync-v3-contract.md](sync-v3-contract.md) §8.
+- **Regressions Added:**
+  - Unit: [test_r1_2_b3_lifecycle_domain.py](../backend/tests/unit/test_r1_2_b3_lifecycle_domain.py) (`test_b3_f5_materialized_done_history_preserved_in_boundary_preview`).
+  - API: [test_r1_2_b3_sync_v3_api.py](../backend/tests/api/test_r1_2_b3_sync_v3_api.py) (`test_b3_f5_materialized_done_history_preserved_across_boundary_apply`).
+  - Real PG17: [test_r1_2_b3_lifecycle_and_maintenance_db.py](../backend/tests/integration/test_r1_2_b3_lifecycle_and_maintenance_db.py) (`test_b3_f5_materialized_done_history_preserved_and_controls_pg17` — exact materialized past-`DONE` repro at `2026-12-15T09:00:00Z`, non-materialized past-`DONE` control, and mixed materialized past-`DONE` + future-`PLANNED` + unaffected Day-3 + future protected HardBooking with full DB/projection/`needs_review_entries`/`sync_changes`/`affected_entities` parity checks).
+
+### 7.2. Fresh Local Verification After `B3-F5` Fix (`5f901ba`, Windows / PowerShell)
+
+| Suite / Gate | Exact Command (CWD) | Result |
+| --- | --- | --- |
+| Ruff Format Check | `uv run --no-sync ruff format --check src tests scripts migrations` (`backend/`) | **PASS** (`277 files already formatted`) |
+| Ruff Lint | `uv run --no-sync ruff check src tests scripts migrations` (`backend/`) | **PASS** (`All checks passed!`) |
+| Strict Mypy (Linux target) | `uv run --no-sync mypy --platform linux src tests scripts` (`backend/`) | **PASS** (`Success: no issues found in 265 source files`) |
+| Strict Mypy (Windows target) | `uv run --no-sync mypy --platform win32 src tests scripts` (`backend/`) | **PASS** (`Success: no issues found in 265 source files`) |
+| OpenAPI Drift + Hygiene | `uv run --no-sync python scripts/export_openapi.py --check`, `check_repo_hygiene.py` (`backend/`) | **PASS** |
+| Fast Backend Suite | `uv run --no-sync pytest tests -m "not integration" -q` (`backend/`) | **PASS** (`400 passed, 75 deselected`, `74.96s`) |
+| Real PG17 Migration + Check | `bootstrap_test_db.py --databases travel_partner_test`, `alembic upgrade head`, `alembic check` (`backend/`) | **PASS** (`20261215_0011`, `No new upgrade operations detected`) |
+| Full Real PG17 Integration Suite | `uv run --no-sync pytest tests/integration -q` (`backend/`, isolated `travel_partner_test`) | **PASS** (`75 passed`, `248.74s`) |
+| Mobile OpenAPI Types + TSC + Jest | `node scripts/generate-api-types.mjs --check`, `tsc --noEmit`, `jest.js --watchAll=false --runInBand` (`apps/mobile/`) | **PASS** (types up to date, `tsc` 0 errors, Jest `19/19` suites / `175/175` tests in `74.218s` standalone; first attempt under parallel mypy hit the known pre-existing R1.1 `act()` contention flake on `r1_1.ui.flows.test.tsx`, passing cleanly on standalone run) |
+| Git Whitespace Check | `git diff --check` (repo root) | **PASS** (`0` issues) |
+
+- **Local Dev DB Preservation & Service Restoration:**
+  - `DEV_DB_BEFORE=20261009_0001|4`, `DEV_DB_AFTER=20261009_0001|4` (`DEV_DB_UNCHANGED=TRUE`).
+  - `Port 5432 listening before: False`, `docker compose stop postgres` + Docker Desktop stopped in `finally:`, `Port 5432 listening after: False`.
+
+### 7.3. Fresh Native-Linux GitHub Actions CI Provenance (`5f901ba21794db36f4618925f53f3f7e2bedd61b`)
+
+| Workflow | Run ID | Head SHA | Status / Conclusion | Jobs & Conclusions | URL |
+| --- | --- | --- | --- | --- | --- |
+| **Backend CI Harness** | `49453964192` | `5f901ba` | `completed` / **`success`** | `backend-checks` (`152234157283`): **`success`**; `backend-container-and-security` (`152234156849`): **`success`**; `backend-db-integration` (`152234157398`): **`success`** | https://github.com/trquoctoann/TravelPartner/actions/runs/49453964192 |
+| **Repository Hygiene Guard** | `49453964305` | `5f901ba` | `completed` / **`success`** | `forbid-local-paths` (`152234157292`): **`success`** | https://github.com/trquoctoann/TravelPartner/actions/runs/49453964305 |
+
+*(Note: `Mobile Foundation CI` is path-filtered to `apps/mobile/**` and `contracts/**`, which were unchanged after `6bef1ed`; Run `49449068989` on `6bef1ed` remains the verified green remote run for the exact current mobile/contracts tree.)*
+
+- **Next Gate:** Independent Architect/Reviewer re-review and acceptance decision on `R1.2-B3` (`5f901ba` + this addendum). `R1.2-B4`–`R1.2-B6` remain unstarted.
