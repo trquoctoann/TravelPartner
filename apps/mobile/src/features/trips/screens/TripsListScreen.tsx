@@ -52,7 +52,12 @@ function TripCardItem({ trip, onPress }: TripCardItemProps): React.JSX.Element {
   const cardRef = useRef<View>(null);
   const focus = useHardwareFocus(cardRef, !onPress);
   const phaseLabel = formatTripPhaseLabel(trip.status);
-  const dateSpan = formatTripDateSpan(trip.startAtUtc, trip.endAtUtc);
+  const dateSpan = formatTripDateSpan(
+    trip.startAtUtc,
+    trip.endAtUtc,
+    trip.startTimezone,
+    trip.endTimezone
+  );
 
   return (
     <Pressable
@@ -73,7 +78,10 @@ function TripCardItem({ trip, onPress }: TripCardItemProps): React.JSX.Element {
       <View style={[styles.tripCoverBand, { padding: metrics.cardPadding }]}>
         <View style={styles.tripCoverTopRow}>
           <StatusChip label={phaseLabel} tone={tripPhaseChipTone(trip.status)} />
-          <ScalableText style={[styles.coverMeta, { fontSize: metrics.captionFontSize }]}>
+          <ScalableText
+            testID={`trip-card-dates-${trip.id}`}
+            style={[styles.coverMeta, { fontSize: metrics.captionFontSize }]}
+          >
             {dateSpan}
           </ScalableText>
         </View>

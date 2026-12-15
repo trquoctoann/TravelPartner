@@ -38,6 +38,7 @@ jest.mock("expo-linking", () => ({
   addEventListener: jest.fn(() => ({ remove: jest.fn() })),
 }));
 
+import { formatBoundaryLocalDate, formatTripDateSpan } from "@/features/trips/tripHelpers";
 import { mobileI18n } from "@/i18n";
 import {
   ActionButton,
@@ -512,5 +513,50 @@ describe("R1.2-B5.1 Monochrome Journeys tokens, contrast, brand, controls, and l
         "Cà phê Hà Nội · 東京 1,250,000 VND"
       );
     }
+  });
+
+  it("B51-F1: formats boundary-local trip dates in each boundary's own IANA timezone without UTC slicing or device-timezone substitution", () => {
+    // Reviewer positive-offset midnight counterexample: 00:00 Oct 10 Tokyo / 00:00 Oct 18 Seoul
+    expect(
+      formatTripDateSpan(
+        "2026-10-09T15:00:00Z",
+        "2026-10-17T15:00:00Z",
+        "Asia/Tokyo",
+        "Asia/Seoul"
+      )
+    ).toBe("2026-10-10 to 2026-10-18");
+
+    // Negative offset around local midnight: 22:30 Oct 09 New York / 21:00 Oct 14 Los Angeles
+    expect(
+      formatTripDateSpan(
+        "2026-10-10T02:30:00Z",
+        "2026-10-15T04:00:00Z",
+        "America/New_York",
+        "America/Los_Angeles"
+      )
+    ).toBe("2026-10-09 to 2026-10-14");
+
+    // Cross-hemisphere differing boundary timezones
+    expect(
+      formatTripDateSpan(
+        "2026-10-10T02:00:00Z",
+        "2026-10-15T15:30:00Z",
+        "America/New_York",
+        "Asia/Tokyo"
+      )
+    ).toBe("2026-10-09 to 2026-10-16");
+
+    // Partial & unset dates
+    expect(formatTripDateSpan("2026-10-09T15:00:00Z", null, "Asia/Tokyo", null)).toBe(
+      "Starts 2026-10-10"
+    );
+    expect(formatTripDateSpan(null, "2026-10-17T15:00:00Z", null, "Asia/Seoul")).toBe(
+      "Ends 2026-10-18"
+    );
+    expect(formatTripDateSpan(null, null, "Asia/Tokyo", "Asia/Seoul")).toBe("Dates not set");
+
+    // Missing or invalid boundary timezone falls back explicitly to labeled UTC (never device/home tz)
+    expect(formatBoundaryLocalDate("2026-10-09T15:00:00Z", null)).toBe("2026-10-09 (UTC)");
+    expect(formatBoundaryLocalDate("2026-10-09T15:00:00Z", "+09:00")).toBe("2026-10-09 (UTC)");
   });
 });

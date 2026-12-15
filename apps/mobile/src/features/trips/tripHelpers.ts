@@ -1,6 +1,11 @@
+import {
+  parseStrictUtcIsoTs,
+  utcMsToLocalWallPartsTs,
+  validateIanaTimezoneTs,
+} from "@/domain/time";
+import { safeFormatMinor, type ChipTone } from "@/features/r1_1/shared";
 import type { SyncBadge } from "@/platform/sync/syncStore";
 import type { TrustedClockEvaluation } from "@/platform/time/trustedClock";
-import { safeFormatMinor, type ChipTone } from "@/features/r1_1/shared";
 import type { SyncStatus } from "@/shared/ui/SyncStatusBadge";
 
 /** Exact ADR-005 `iso4217-subset/v1` currency allowlist aligned with FastAPI backend validators. */
@@ -95,12 +100,55 @@ export function formatTravelerCount(count: number): string {
   return count === 1 ? "1 traveler" : `${count} travelers`;
 }
 
+/**
+ * Formats a UTC ISO boundary instant into the exact local calendar date (`YYYY-MM-DD`) in its
+ * own accepted IANA boundary timezone using pure `@/domain/time` helpers.
+ *
+ * Strictly never slices raw UTC strings as local dates and never substitutes device/home
+ * timezone. If no valid IANA boundary timezone is present, returns explicit `YYYY-MM-DD (UTC)`.
+ */
+export function formatBoundaryLocalDate(
+  utcIso: string | null | undefined,
+  boundaryTimezone: string | null | undefined
+): string | null {
+  if (typeof utcIso !== "string" || utcIso.trim().length === 0) {
+    return null;
+  }
+  const trimmed = utcIso.trim();
+  let utcMs: number;
+  try {
+    utcMs = parseStrictUtcIsoTs(trimmed).utc_ms;
+  } catch {
+    if (!/(?:Z|[+-]00:00)$/.test(trimmed)) {
+      return null;
+    }
+    const parsed = Date.parse(trimmed);
+    if (!Number.isFinite(parsed)) {
+      return null;
+    }
+    utcMs = parsed;
+  }
+
+  const trimmedTz = typeof boundaryTimezone === "string" ? boundaryTimezone.trim() : "";
+  if (trimmedTz.length > 0) {
+    try {
+      const validTz = validateIanaTimezoneTs(trimmedTz);
+      return utcMsToLocalWallPartsTs(utcMs, validTz).local_date;
+    } catch {
+      // Unrecognized or invalid IANA timezone: fall back explicitly to labeled UTC, never device tz.
+    }
+  }
+  return `${utcMsToLocalWallPartsTs(utcMs, "UTC").local_date} (UTC)`;
+}
+
 export function formatTripDateSpan(
   startAtUtc: string | null | undefined,
-  endAtUtc: string | null | undefined
+  endAtUtc: string | null | undefined,
+  startTimezone?: string | null,
+  endTimezone?: string | null
 ): string {
-  const startDate = typeof startAtUtc === "string" && startAtUtc.length >= 10 ? startAtUtc.slice(0, 10) : null;
-  const endDate = typeof endAtUtc === "string" && endAtUtc.length >= 10 ? endAtUtc.slice(0, 10) : null;
+  const startDate = formatBoundaryLocalDate(startAtUtc, startTimezone);
+  const endDate = formatBoundaryLocalDate(endAtUtc, endTimezone);
   if (startDate && endDate) {
     return `${startDate} to ${endDate}`;
   }

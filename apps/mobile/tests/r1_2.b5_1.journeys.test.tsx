@@ -168,6 +168,12 @@ function buildV3Snapshot(options?: {
   readonly tripAStatus?: TripResponseDto["status"];
   readonly tripAStartUtc?: string | null;
   readonly tripAEndUtc?: string | null;
+  readonly tripAStartTimezone?: string | null;
+  readonly tripAEndTimezone?: string | null;
+  readonly tripBStartUtc?: string | null;
+  readonly tripBEndUtc?: string | null;
+  readonly tripBStartTimezone?: string | null;
+  readonly tripBEndTimezone?: string | null;
   readonly sourceRouteIdA?: string | null;
   readonly baselineStatusA?: "SET" | "UNSET";
   readonly baselineMinorA?: string | null;
@@ -175,6 +181,7 @@ function buildV3Snapshot(options?: {
   readonly forecastIncompleteA?: boolean;
   readonly includeScheduleItems?: boolean;
   readonly includeArchivedTrip?: boolean;
+  readonly extraTrips?: readonly Record<string, unknown>[];
 }): SyncSnapshotResponseDto {
   const accountId = options?.accountId ?? ACCOUNT_ALPHA;
   const scopeA = tripScopeId(TRIP_A);
@@ -191,10 +198,14 @@ function buildV3Snapshot(options?: {
         status: options?.tripAStatus ?? "PLANNING",
         base_currency: "JPY",
         expected_travelers: 2,
-        start_timezone: "Asia/Tokyo",
-        end_timezone: "Asia/Seoul",
-        start_at_utc: options?.tripAStartUtc ?? "2026-10-10T00:00:00Z",
-        end_at_utc: options?.tripAEndUtc ?? "2026-10-18T00:00:00Z",
+        start_timezone:
+          options?.tripAStartTimezone !== undefined ? options.tripAStartTimezone : "Asia/Tokyo",
+        end_timezone:
+          options?.tripAEndTimezone !== undefined ? options.tripAEndTimezone : "Asia/Seoul",
+        start_at_utc:
+          options?.tripAStartUtc !== undefined ? options.tripAStartUtc : "2026-10-10T00:00:00Z",
+        end_at_utc:
+          options?.tripAEndUtc !== undefined ? options.tripAEndUtc : "2026-10-18T00:00:00Z",
         version: 2,
       }),
       previous_status: null,
@@ -209,10 +220,16 @@ function buildV3Snapshot(options?: {
         status: "EXPLORING",
         base_currency: "VND",
         expected_travelers: 1,
-        start_timezone: "Asia/Ho_Chi_Minh",
-        end_timezone: null,
-        start_at_utc: null,
-        end_at_utc: null,
+        start_timezone:
+          options?.tripBStartTimezone !== undefined
+            ? options.tripBStartTimezone
+            : "Asia/Ho_Chi_Minh",
+        end_timezone:
+          options?.tripBEndTimezone !== undefined ? options.tripBEndTimezone : null,
+        start_at_utc:
+          options?.tripBStartUtc !== undefined ? options.tripBStartUtc : null,
+        end_at_utc:
+          options?.tripBEndUtc !== undefined ? options.tripBEndUtc : null,
         version: 1,
       }),
       previous_status: null,
@@ -246,6 +263,13 @@ function buildV3Snapshot(options?: {
       alert_settings: { ...DEFAULT_TRIP_ALERT_SETTINGS },
     });
     authorizedScopes.push({ scope_id: scopeArch, key_epoch: 1, scope_version: 1 });
+  }
+
+  for (const extra of options?.extraTrips ?? []) {
+    items.push(extra);
+    if (typeof extra.scope_id === "string") {
+      authorizedScopes.push({ scope_id: extra.scope_id, key_epoch: 1, scope_version: 1 });
+    }
   }
 
   const base = {
@@ -1937,20 +1961,30 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
       });
     });
 
-    await waitFor(() => {
-      expect(screen.getByTestId("create-trip-screen")).toBeTruthy();
-      expect(screen.getByTestId("create-trip-title-input").props.value).toBe("Secret Alpha Draft");
-      expect(screen.getByTestId("create-trip-notes-input").props.value).toBe("Passport note");
-      expect(runtimeRef!.isSyncing).toBe(false);
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("create-trip-screen")).toBeTruthy();
+        expect(screen.getByTestId("create-trip-title-input").props.value).toBe(
+          "Secret Alpha Draft"
+        );
+        expect(screen.getByTestId("create-trip-notes-input").props.value).toBe("Passport note");
+        expect(runtimeRef!.lastSyncResult).not.toBeNull();
+        expect(runtimeRef!.isSyncing).toBe(false);
+      },
+      { timeout: 10_000 }
+    );
 
     // 3. Account switch to Account Beta MUST wipe Alpha's draft completely (zero cross-account leak!)
     await act(async () => {
       await runtimeRef!.logoutCurrentDevice();
     });
-    await waitFor(() => {
-      expect(screen.queryByTestId("create-trip-screen")).toBeNull();
-    });
+    await waitFor(
+      () => {
+        expect(screen.queryByTestId("create-trip-screen")).toBeNull();
+        expect(runtimeRef!.lastSyncResult).toBeNull();
+      },
+      { timeout: 10_000 }
+    );
 
     fixture.authClient.signInWithPassword.mockImplementation(async () =>
       makeFreshAuthTokens({
@@ -1972,12 +2006,320 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
       });
     });
 
-    await waitFor(() => {
-      expect(screen.getByTestId("create-trip-screen")).toBeTruthy();
-      expect(screen.getByTestId("create-trip-title-input").props.value).toBe("");
-      expect(screen.getByTestId("create-trip-notes-input").props.value).toBe("");
-      expect(runtimeRef!.isSyncing).toBe(false);
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("create-trip-screen")).toBeTruthy();
+        expect(screen.getByTestId("create-trip-title-input").props.value).toBe("");
+        expect(screen.getByTestId("create-trip-notes-input").props.value).toBe("");
+        expect(runtimeRef!.lastSyncResult).not.toBeNull();
+        expect(runtimeRef!.isSyncing).toBe(false);
+      },
+      { timeout: 10_000 }
+    );
+  });
+
+  it("B51-F1 & B51-F2: renders boundary-local trip dates across positive/negative midnight offsets, differing zones, and partial/unset dates on Trips & Overview, and preserves approved Monochrome Journeys Overview section order & neutral cover at normal and 200% scale", async () => {
+    const fixture = trackFixture();
+    const TRIP_C_PARTIAL = "33333333-3333-4333-8333-333333333333";
+    const TRIP_D_UNSET = "44444444-4444-4444-8444-444444444444";
+    // Positive-offset midnight boundaries (2026-10-09T15:00:00Z Tokyo -> 2026-10-10; 2026-10-17T15:00:00Z Seoul -> 2026-10-18),
+    // negative-offset / differing zones on Trip B (2026-10-10T02:30:00Z New York -> 2026-10-09; 2026-10-15T15:30:00Z Tokyo -> 2026-10-16),
+    // plus start-only partial (Trip C -> Starts 2026-10-10) and unset dates (Trip D -> Dates not set).
+    const scopeC = tripScopeId(TRIP_C_PARTIAL);
+    const scopeD = tripScopeId(TRIP_D_UNSET);
+    const snapshotWithPartialAndUnset = buildV3Snapshot({
+      tripAStatus: "PLANNING",
+      tripAStartUtc: "2026-10-09T15:00:00Z",
+      tripAEndUtc: "2026-10-17T15:00:00Z",
+      tripAStartTimezone: "Asia/Tokyo",
+      tripAEndTimezone: "Asia/Seoul",
+      tripBStartUtc: "2026-10-10T02:30:00Z",
+      tripBEndUtc: "2026-10-15T15:30:00Z",
+      tripBStartTimezone: "America/New_York",
+      tripBEndTimezone: "Asia/Tokyo",
+      extraTrips: [
+        {
+          ...makeTestTripDto({
+            id: TRIP_C_PARTIAL,
+            scope_id: scopeC,
+            title: "Start-only Kyoto check",
+            destination_summary: "Kyoto",
+            status: "PLANNING",
+            base_currency: "JPY",
+            expected_travelers: 1,
+            start_timezone: "Asia/Tokyo",
+            end_timezone: null,
+            start_at_utc: "2026-10-09T15:00:00Z",
+            end_at_utc: null,
+            version: 1,
+          }),
+          previous_status: null,
+          alert_settings: { ...DEFAULT_TRIP_ALERT_SETTINGS },
+        },
+        {
+          ...makeTestTripDto({
+            id: TRIP_D_UNSET,
+            scope_id: scopeD,
+            title: "Open-dates Hanoi sketch",
+            destination_summary: "Hanoi",
+            status: "EXPLORING",
+            base_currency: "VND",
+            expected_travelers: 1,
+            start_timezone: null,
+            end_timezone: null,
+            start_at_utc: null,
+            end_at_utc: null,
+            version: 1,
+          }),
+          previous_status: null,
+          alert_settings: { ...DEFAULT_TRIP_ALERT_SETTINGS },
+        },
+      ],
     });
+    await seedAuthenticatedUser(fixture, {
+      snapshot: snapshotWithPartialAndUnset,
+      anchorClockUtc: "2026-10-05T12:00:00Z",
+    });
+
+    const planningClockPort = new StaticClockPort({
+      wallClockMs: Date.parse("2026-10-05T12:00:00Z"),
+      monotonicMs: 1_000,
+      clockEpochId: "boot:1",
+      source: "ANDROID_BOOT_ELAPSED_REALTIME",
+      bootCount: 1,
+      hasNativeBootEpoch: true,
+    });
+
+    const view = render(
+      <ExpoRoot
+        context={buildProductionRouterContext(fixture, {
+          initialOffline: true,
+          clockPort: planningClockPort,
+        })}
+      />
+    );
+
+    // 1. Verify boundary-local date spans on TripsListScreen (never UTC-sliced!), including partial & unset dates
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
+        expect(screen.getByTestId(`trip-card-dates-${TRIP_A}`).props.children).toBe(
+          "2026-10-10 to 2026-10-18"
+        );
+        expect(screen.getByTestId(`trip-card-dates-${TRIP_B}`).props.children).toBe(
+          "2026-10-09 to 2026-10-16"
+        );
+        expect(screen.getByTestId(`trip-card-dates-${TRIP_C_PARTIAL}`).props.children).toBe(
+          "Starts 2026-10-10"
+        );
+        expect(screen.getByTestId(`trip-card-dates-${TRIP_D_UNSET}`).props.children).toBe(
+          "Dates not set"
+        );
+      },
+      { timeout: 10_000 }
+    );
+
+    // 2. Open Trip A Overview via real production route wrapper
+    fireEvent.press(screen.getByTestId(`trip-card-${TRIP_A}`));
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
+        expect(screen.getByTestId("trip-overview-dates").props.children).toBe(
+          "2026-10-10 to 2026-10-18"
+        );
+        expect(screen.getByTestId("trip-overview-subtitle").props.children).toBe(
+          "Planning · 2026-10-10 to 2026-10-18"
+        );
+        expect(screen.getByTestId("trip-overview-needs-review-count").props.children).toBe("2 open");
+        expect(screen.getByTestId("trip-overview-needs-review-notice")).toBeTruthy();
+      },
+      { timeout: 10_000 }
+    );
+
+    // 3. Collect exact pre-order testID sequence from production render tree and assert approved
+    //    DUX-01 / DUX-03 / DUX-04 hierarchy: header -> cover -> facts -> route -> budget -> notices -> primary CTA -> secondary links -> sync line -> trip nav
+    const collectPreOrderTestIds = (node: unknown, out: string[] = []): string[] => {
+      if (!node || typeof node !== "object") {
+        return out;
+      }
+      if (Array.isArray(node)) {
+        for (const child of node) {
+          collectPreOrderTestIds(child, out);
+        }
+        return out;
+      }
+      const rec = node as { props?: { testID?: string }; children?: unknown };
+      if (typeof rec.props?.testID === "string") {
+        out.push(rec.props.testID);
+      }
+      if (rec.children) {
+        collectPreOrderTestIds(rec.children, out);
+      }
+      return out;
+    };
+
+    const assertApprovedOverviewOrder = (ids: readonly string[]): void => {
+      const expectedSequence = [
+        "trip-overview-header",
+        "trip-overview-cover",
+        "trip-overview-facts-section",
+        "trip-overview-route-section",
+        "trip-overview-budget-summary",
+        "trip-overview-needs-review-notice",
+        "trip-overview-primary-cta",
+        "trip-overview-secondary-links",
+        "trip-overview-sync-status-line",
+        "trip-navigation-bar",
+      ];
+      let prevIdx = -1;
+      for (const testId of expectedSequence) {
+        const idx = ids.indexOf(testId);
+        expect({ testId, idx }).toEqual({ testId, idx: expect.any(Number) });
+        expect(idx).toBeGreaterThan(prevIdx);
+        prevIdx = idx;
+      }
+    };
+
+    // Normal scale (360dp @ 100%)
+    const normalOrder = collectPreOrderTestIds(view.toJSON());
+    assertApprovedOverviewOrder(normalOrder);
+
+    const coverNode = screen.getByTestId("trip-overview-cover");
+    expect(coverNode.props.accessibilityRole).toBe("image");
+    const coverStyle = StyleSheet.flatten(coverNode.props.style) as ViewStyle;
+    expect(coverStyle.minHeight).toBeGreaterThanOrEqual(100);
+    expect(coverStyle.height).toBeUndefined();
+
+    // Tapping compact budget strip opens read-only Money cleanly
+    fireEvent.press(screen.getByTestId("trip-overview-budget-strip"));
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trip-money-screen")).toBeTruthy();
+        expect(screen.getByTestId("money-baseline-amount")).toBeTruthy();
+      },
+      { timeout: 10_000 }
+    );
+
+    // Return to Trips -> open Trip B -> verify negative-offset & differing boundary zones on Overview too
+    act(() => {
+      routerStore.goBack();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
+    });
+    act(() => {
+      routerStore.goBack();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
+    });
+    fireEvent.press(screen.getByTestId(`trip-card-${TRIP_B}`));
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
+        expect(screen.getByTestId("trip-overview-dates").props.children).toBe(
+          "2026-10-09 to 2026-10-16"
+        );
+        expect(screen.getByTestId("trip-overview-needs-review-count").props.children).toBe("0 open");
+      },
+      { timeout: 10_000 }
+    );
+
+    // Verify partial start-only date (Trip C) and unset date (Trip D) on Overview + ordinary Details control
+    act(() => {
+      routerStore.goBack();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
+    });
+    fireEvent.press(screen.getByTestId(`trip-card-${TRIP_C_PARTIAL}`));
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
+        expect(screen.getByTestId("trip-overview-dates").props.children).toBe("Starts 2026-10-10");
+        expect(screen.getByTestId("trip-overview-subtitle").props.children).toBe(
+          "Planning · Starts 2026-10-10"
+        );
+      },
+      { timeout: 10_000 }
+    );
+
+    act(() => {
+      routerStore.goBack();
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
+    });
+    fireEvent.press(screen.getByTestId(`trip-card-${TRIP_D_UNSET}`));
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
+        expect(screen.getByTestId("trip-overview-dates").props.children).toBe("Dates not set");
+        expect(screen.getByTestId("trip-overview-subtitle").props.children).toBe(
+          "Exploring · Dates not set"
+        );
+      },
+      { timeout: 10_000 }
+    );
+    fireEvent.press(screen.getByTestId("trip-overview-row-details"));
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trip-detail-screen")).toBeTruthy();
+      },
+      { timeout: 10_000 }
+    );
+    view.unmount();
+
+    // 4. Verify approved Overview section order ALSO holds at 200% font scale (360dp @ 2.0)
+    mockedDimensions = { width: 360, height: 800, scale: 3, fontScale: 2.0 };
+    const largeView = render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 360, height: 800 },
+          insets: { top: 41, left: 0, right: 0, bottom: 24 },
+        }}
+      >
+        <AppProviders
+          config={TEST_MOBILE_CONFIG}
+          apiClient={fixture.apiClient}
+          authClient={fixture.authClient}
+          tokenStore={fixture.tokenStore}
+          keyVault={fixture.keyVault}
+          fileSystem={fixture.fileSystem}
+          cipher={fixture.cipher}
+          localDb={fixture.localDb}
+          connectivityMonitor={fixture.connectivityMonitor}
+          clockPort={planningClockPort}
+          initialOffline
+          queryClient={createTestQueryClient()}
+          openAccountStorage={fixture.openAccountStorage}
+          wipeAccountStorage={fixture.wipeAccountStorage}
+        >
+          <TripOverviewScreen
+            tripId={TRIP_A}
+            onOpenExplore={() => undefined}
+            onOpenToday={() => undefined}
+            onOpenDetails={() => undefined}
+            onOpenMoney={() => undefined}
+            onOpenSyncDetails={() => undefined}
+          />
+        </AppProviders>
+      </SafeAreaProvider>
+    );
+
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
+        expect(screen.getByTestId("trip-overview-subtitle").props.children).toBe(
+          "Planning · 2026-10-10 to 2026-10-18"
+        );
+        expect(screen.getByTestId("trip-overview-needs-review-count").props.children).toBe("2 open");
+      },
+      { timeout: 10_000 }
+    );
+    assertApprovedOverviewOrder(collectPreOrderTestIds(largeView.toJSON()));
+    assert200PercentLayoutInvariants(largeView, "TripOverviewScreen-200-F2", 360, 2.0);
+    largeView.unmount();
   });
 
   it("B51-LAYOUT-01: verifies all 10 B5.1 migrated/new screens across 360dp and 407dp at 100%, 145%, and 200% font scales with long Unicode and BigInt money strings", async () => {

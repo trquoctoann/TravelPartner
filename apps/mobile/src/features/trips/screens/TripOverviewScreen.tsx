@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { StyleSheet, View } from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
 import { useAppRuntime } from "@/bootstrap/providers";
@@ -20,14 +20,14 @@ import {
   ActionRow,
   AdaptiveScreenContainer,
   ScalableText,
-  SectionCard,
   useAdaptiveFontLayout,
 } from "@/shared/ui/fontLayout";
+import { useHardwareFocus } from "@/shared/ui/hardwareFocus";
 import { TripNavigationBar, type TripNavDestination } from "@/shared/ui/NavigationBar";
 import { StateBanner } from "@/shared/ui/StateBanner";
 import { SyncStatusBadge } from "@/shared/ui/SyncStatusBadge";
 import { SyncStatusLine } from "@/shared/ui/SyncStatusLine";
-import { colors, radii, spacing, typography } from "@/shared/ui/tokens";
+import { colors, geometry, radii, spacing, typography } from "@/shared/ui/tokens";
 import {
   extractCandidateRoutePath,
   formatBoundaryPoint,
@@ -66,6 +66,7 @@ interface LoadedOverviewState {
   readonly budget: VisibleEntityOverlay | null;
   readonly effectiveState: OfflineEffectiveTripStateResult | null;
   readonly openNeedsReviewCount: number;
+  readonly scheduledItemCount: number;
   readonly needsReviewAvailabilityKnown: boolean;
 }
 
@@ -80,6 +81,7 @@ function createEmptyOverviewState(tripId: string, loading: boolean): LoadedOverv
     budget: null,
     effectiveState: null,
     openNeedsReviewCount: 0,
+    scheduledItemCount: 0,
     needsReviewAvailabilityKnown: false,
   };
 }
@@ -121,6 +123,14 @@ function readPlanDurationSummary(normalizedPlan: NormalizedTripPlanWire | null):
   return `${totalDays} ${totalDays === 1 ? "day" : "days"} · ${nights} ${nights === 1 ? "night" : "nights"}`;
 }
 
+function readBoundaryTimezone(boundaryObj: unknown): string | null {
+  if (!boundaryObj || typeof boundaryObj !== "object") {
+    return null;
+  }
+  const tz = (boundaryObj as Record<string, unknown>).timezone;
+  return typeof tz === "string" && tz.trim().length > 0 ? tz.trim() : null;
+}
+
 function resolveBoundaryLabel(
   boundaryObj: unknown,
   normalizedPlan: NormalizedTripPlanWire | null,
@@ -153,7 +163,7 @@ function readBudgetSummary(
 } {
   if (!budget) {
     return {
-      baselineText: "Not set yet",
+      baselineText: "Not set",
       forecastText: "No plan budget yet",
       completenessText: null,
     };
@@ -166,7 +176,7 @@ function readBudgetSummary(
   const baselineText =
     normalized.baselineStatus === "SET" && normalized.initialTargetBudgetMinorStr !== null
       ? formatGroupedMinor(normalized.initialTargetBudgetMinorStr, currency)
-      : "Not set (baseline unlocked)";
+      : "Not set";
 
   let forecastMinorStr: string | null = normalized.authoritativeForecastMinorStr;
   if (forecastMinorStr === null && normalized.estimates.length > 0) {
@@ -205,13 +215,16 @@ function readBudgetSummary(
 /**
  * Monochrome Journeys revision 3 Trip Overview screen (`/trips/[tripId]`).
  *
- * Strict invariants:
- * - Resolves chosen route identity ONLY from `plan.data.source_candidate_route_id` matched against
- *   authorized candidate routes; never substitutes the first or anchor candidate route.
- * - Derives time-sensitive phase strictly from accepted B4 `evaluateTripEffectiveStateLocalFirst`
- *   with zero lifecycle writes on open.
- * - Binds every async read to `(loadSeqRef, accountId, sessionPhase, tripId, localDataRevision)`
- *   so slow reads from trip A or revoked/stale sessions never overwrite current view state.
+ * Preserves the approved DUX-01 / DUX-03 / DUX-04 normal-screen hierarchy:
+ * 1. Header / phase & boundary-local date summary
+ * 2. Neutral destination cover fallback (no synthetic photography)
+ * 3. Trip facts (duration, dates, travelers & currency, starts in, ends in)
+ * 4. Current route (strictly resolved from `plan.data.source_candidate_route_id`)
+ * 5. Compact forecast / original-budget summary + distinct Needs Review & Sync Conflict counts
+ * 6. Conditional notices (errors, Needs Review, sync conflicts)
+ * 7. Primary continuation CTA (zero lifecycle writes; ARCHIVED never says "Resume travel")
+ * 8. Secondary route / navigation links (Route ideas, Today read-only, Trip details)
+ * 9. Quiet `SyncStatusLine` + `TripNavigationBar`
  */
 export function TripOverviewScreen({
   tripId,
@@ -229,6 +242,9 @@ export function TripOverviewScreen({
 }: TripOverviewScreenProps): React.JSX.Element {
   const { t } = useTranslation();
   const metrics = useAdaptiveFontLayout();
+  const budgetStripRef = useRef<View>(null);
+  const budgetFocus = useHardwareFocus(budgetStripRef, !onOpenMoney);
+
   const {
     sessionPhase,
     accountProfile,
@@ -321,6 +337,7 @@ export function TripOverviewScreen({
           budget,
           effectiveState,
           openNeedsReviewCount,
+          scheduledItemCount: scheduleItems ? scheduleItems.length : 0,
           needsReviewAvailabilityKnown:
             Boolean(plan) || scheduleResult.availability === "READY",
         });
@@ -389,6 +406,7 @@ export function TripOverviewScreen({
   const safeLoaded = loaded.tripId === tripId ? loaded : createEmptyOverviewState(tripId, true);
   const effectiveStatus = safeLoaded.effectiveState?.effectiveTripState ?? trip.status;
   const storedStatus = safeLoaded.effectiveState?.storedTripState ?? trip.status;
+  const effectivePhaseLabel = formatTripPhaseLabel(effectiveStatus);
   const phaseDiffers =
     effectiveStatus.trim().toUpperCase() !== storedStatus.trim().toUpperCase();
   const primaryAction = resolveOverviewPrimaryAction(effectiveStatus);
@@ -403,7 +421,9 @@ export function TripOverviewScreen({
   const chosenCandidateRoute = sourceRouteId
     ? (safeLoaded.candidateRoutes.find((route) => route.id === sourceRouteId) ?? null)
     : null;
-  const chosenRouteUnavailable = Boolean(sourceRouteId && !chosenCandidateRoute && !safeLoaded.loading);
+  const chosenRouteUnavailable = Boolean(
+    sourceRouteId && !chosenCandidateRoute && !safeLoaded.loading
+  );
 
   const normalizedPlan = safeLoaded.plan
     ? normalizeTripPlanWire(safeLoaded.plan.data, {
@@ -413,7 +433,19 @@ export function TripOverviewScreen({
       })
     : null;
   const durationText = readPlanDurationSummary(normalizedPlan);
-  const dateSpanText = formatTripDateSpan(trip.startAtUtc, trip.endAtUtc);
+
+  // Format each trip boundary instant in its own accepted IANA boundary timezone (never UTC slice or device tz).
+  const effectiveStartTz =
+    trip.startTimezone?.trim() || readBoundaryTimezone(safeLoaded.plan?.data.start_boundary);
+  const effectiveEndTz =
+    trip.endTimezone?.trim() || readBoundaryTimezone(safeLoaded.plan?.data.end_boundary);
+  const dateSpanText = formatTripDateSpan(
+    trip.startAtUtc,
+    trip.endAtUtc,
+    effectiveStartTz,
+    effectiveEndTz
+  );
+
   const startBoundaryText = resolveBoundaryLabel(
     safeLoaded.plan?.data.start_boundary,
     normalizedPlan,
@@ -470,22 +502,14 @@ export function TripOverviewScreen({
   };
 
   const failedCount = trip.syncBadge === "Sync failed" ? 1 : 0;
+  const factsCellStyle = metrics.isLargeFont ? styles.factCellFull : styles.factCellHalf;
+  const staysCount = normalizedPlan?.legs.length ?? 0;
 
   return (
     <AdaptiveScreenContainer testID="trip-overview-screen">
       <View style={[styles.mainContent, { gap: metrics.sectionGap }]}>
-        <View style={styles.heroHeader}>
-          <View style={styles.badgeRow}>
-            <StatusChip
-              testID="trip-overview-phase-chip"
-              label={formatTripPhaseLabel(effectiveStatus)}
-              tone={tripPhaseChipTone(effectiveStatus)}
-            />
-            <SyncStatusBadge
-              testID="trip-overview-sync-badge"
-              status={mapSyncBadgeToStatus(trip.syncBadge)}
-            />
-          </View>
+        {/* 1. Header / phase & boundary-local date subtitle */}
+        <View testID="trip-overview-header" style={styles.headerBlock}>
           <ScalableText
             testID="trip-overview-title"
             accessibilityRole="header"
@@ -497,17 +521,28 @@ export function TripOverviewScreen({
             {trip.title}
           </ScalableText>
           <ScalableText
-            testID="trip-overview-destination"
-            style={[styles.destination, { fontSize: metrics.bodyFontSize }]}
+            testID="trip-overview-subtitle"
+            style={[styles.subtitle, { fontSize: metrics.captionFontSize }]}
           >
-            {trip.destinationSummary}
+            {`${effectivePhaseLabel} · ${dateSpanText}`}
           </ScalableText>
+          <View style={styles.badgeRow}>
+            <StatusChip
+              testID="trip-overview-phase-chip"
+              label={effectivePhaseLabel}
+              tone={tripPhaseChipTone(effectiveStatus)}
+            />
+            <SyncStatusBadge
+              testID="trip-overview-sync-badge"
+              status={mapSyncBadgeToStatus(trip.syncBadge)}
+            />
+          </View>
           {phaseDiffers ? (
             <ScalableText
               testID="trip-overview-stored-phase-note"
               style={[styles.quietNote, { fontSize: metrics.captionFontSize }]}
             >
-              {`${t("b51.overviewStoredStateLabel")}: ${formatTripPhaseLabel(storedStatus)} · ${t("b51.overviewEffectiveStateLabel")}: ${formatTripPhaseLabel(effectiveStatus)}`}
+              {`${t("b51.overviewStoredStateLabel")}: ${formatTripPhaseLabel(storedStatus)} · ${t("b51.overviewEffectiveStateLabel")}: ${effectivePhaseLabel}`}
             </ScalableText>
           ) : null}
           {safeLoaded.effectiveState ? (
@@ -520,37 +555,39 @@ export function TripOverviewScreen({
           ) : null}
         </View>
 
-        {safeLoaded.error ? (
-          <StateBanner
-            testID="trip-overview-error-banner"
-            tone="error"
-            title={t("shell.errorTitle")}
-            message={safeLoaded.error}
-          />
-        ) : null}
+        {/* 2. Neutral destination cover fallback (no synthetic photography) */}
+        <View
+          testID="trip-overview-cover"
+          accessible
+          accessibilityRole="image"
+          accessibilityLabel={`Destination cover: ${trip.destinationSummary}`}
+          style={[styles.coverSurface, { padding: metrics.cardPadding }]}
+        >
+          <ScalableText style={[styles.coverEyebrow, { fontSize: metrics.captionFontSize }]}>
+            {t("trips.modeSoloLabel")}
+          </ScalableText>
+          <ScalableText
+            testID="trip-overview-destination"
+            style={[
+              styles.coverDestination,
+              { fontSize: metrics.isLargeFont ? metrics.cardTitleFontSize : typography.section },
+            ]}
+          >
+            {trip.destinationSummary}
+          </ScalableText>
+          <ScalableText style={[styles.coverCaption, { fontSize: metrics.captionFontSize }]}>
+            Neutral destination cover · Saved offline on this device
+          </ScalableText>
+        </View>
 
-        {firstConflict ? (
-          <StateBanner
-            testID="trip-overview-conflict-banner"
-            tone="warning"
-            title={t("trips.conflictSummaryTitle")}
-            message={t("conflicts.subtitle")}
-            actionLabel={onOpenConflict ? t("trips.reviewConflictButton") : undefined}
-            onAction={
-              onOpenConflict ? () => onOpenConflict(firstConflict.operationId) : undefined
-            }
-          />
-        ) : null}
-
-        <ActionButton
-          testID="trip-overview-primary-cta"
-          label={primaryAction.label}
-          onPress={handlePrimaryAction}
-        />
-
-        <SectionCard title={t("b51.overviewSectionFacts")} testID="trip-overview-facts-card">
-          <View style={styles.factsGrid}>
-            <View style={styles.factCell}>
+        {/* 3. Trip facts (approved editorial grid, reflows to single column at large text) */}
+        <View
+          testID="trip-overview-facts-section"
+          accessibilityLabel={t("b51.overviewSectionFacts")}
+          style={styles.sectionRule}
+        >
+          <View style={metrics.isLargeFont ? styles.factsStack : styles.factsGrid}>
+            <View style={factsCellStyle}>
               <ScalableText style={[styles.factLabel, { fontSize: metrics.captionFontSize }]}>
                 Duration
               </ScalableText>
@@ -561,7 +598,7 @@ export function TripOverviewScreen({
                 {durationText}
               </ScalableText>
             </View>
-            <View style={styles.factCell}>
+            <View style={factsCellStyle}>
               <ScalableText style={[styles.factLabel, { fontSize: metrics.captionFontSize }]}>
                 Dates
               </ScalableText>
@@ -572,7 +609,7 @@ export function TripOverviewScreen({
                 {dateSpanText}
               </ScalableText>
             </View>
-            <View style={styles.factCell}>
+            <View style={factsCellStyle}>
               <ScalableText style={[styles.factLabel, { fontSize: metrics.captionFontSize }]}>
                 Travelers & currency
               </ScalableText>
@@ -583,22 +620,41 @@ export function TripOverviewScreen({
                 {`${formatTravelerCount(trip.expectedTravelers)} · ${trip.baseCurrency}`}
               </ScalableText>
             </View>
-            <View style={styles.factCell}>
+            <View style={factsCellStyle}>
               <ScalableText style={[styles.factLabel, { fontSize: metrics.captionFontSize }]}>
-                Start / End
+                Starts in
               </ScalableText>
               <ScalableText
                 softBreak
-                testID="trip-overview-boundaries"
+                testID="trip-overview-start-boundary"
                 style={[styles.factValue, { fontSize: metrics.bodyFontSize }]}
               >
-                {`${startBoundaryText} → ${endBoundaryText}`}
+                {startBoundaryText}
+              </ScalableText>
+            </View>
+            <View style={factsCellStyle}>
+              <ScalableText style={[styles.factLabel, { fontSize: metrics.captionFontSize }]}>
+                Ends in
+              </ScalableText>
+              <ScalableText
+                softBreak
+                testID="trip-overview-end-boundary"
+                style={[styles.factValue, { fontSize: metrics.bodyFontSize }]}
+              >
+                {endBoundaryText}
               </ScalableText>
             </View>
           </View>
-        </SectionCard>
+        </View>
 
-        <SectionCard title={t("b51.overviewSectionRoute")} testID="trip-overview-route-card">
+        {/* 4. Current route section */}
+        <View testID="trip-overview-route-section" style={styles.sectionRule}>
+          <ScalableText
+            accessibilityRole="header"
+            style={[styles.sectionHeading, { fontSize: metrics.cardTitleFontSize }]}
+          >
+            {safeLoaded.plan ? t("b51.overviewSectionRoute") : "Find the route that fits"}
+          </ScalableText>
           {chosenCandidateRoute ? (
             <View style={styles.routeBlock}>
               <ScalableText
@@ -613,6 +669,11 @@ export function TripOverviewScreen({
               >
                 {extractCandidateRoutePath(chosenCandidateRoute.data)}
               </ScalableText>
+              {staysCount > 0 ? (
+                <ScalableText style={[styles.quietNote, { fontSize: metrics.captionFontSize }]}>
+                  {`${staysCount} ${staysCount === 1 ? "stay" : "stays"} · ${safeLoaded.scheduledItemCount} scheduled ${safeLoaded.scheduledItemCount === 1 ? "item" : "items"}`}
+                </ScalableText>
+              ) : null}
             </View>
           ) : chosenRouteUnavailable ? (
             <StateBanner
@@ -642,39 +703,77 @@ export function TripOverviewScreen({
                 {t("b51.overviewNoRoute")}
               </ScalableText>
               <ScalableText style={[styles.quietNote, { fontSize: metrics.captionFontSize }]}>
-                {t("b51.overviewNoRouteDetail")}
+                {safeLoaded.candidateRoutes.length > 0
+                  ? `${safeLoaded.candidateRoutes.length} saved ${safeLoaded.candidateRoutes.length === 1 ? "idea" : "ideas"} · Compare duration, pace, and cost before choosing.`
+                  : t("b51.overviewNoRouteDetail")}
               </ScalableText>
             </View>
           )}
-        </SectionCard>
+        </View>
 
-        <SectionCard title={t("b51.overviewSectionBudget")} testID="trip-overview-budget-card">
-          <View style={styles.factsGrid}>
-            <View style={styles.factCell}>
-              <ScalableText style={[styles.factLabel, { fontSize: metrics.captionFontSize }]}>
-                Original budget
-              </ScalableText>
-              <ScalableText
-                softBreak
-                testID="trip-overview-budget-baseline"
-                style={[styles.factValue, { fontSize: metrics.bodyFontSize }]}
-              >
-                {budgetSummary.baselineText}
-              </ScalableText>
+        {/* 5. Compact forecast & original budget summary + distinct Needs Review & Sync Conflict counts */}
+        <View testID="trip-overview-budget-summary" style={styles.budgetSection}>
+          <Pressable
+            ref={budgetStripRef}
+            testID="trip-overview-budget-strip"
+            accessibilityRole={onOpenMoney ? "button" : "summary"}
+            accessibilityLabel={`Current estimate ${budgetSummary.forecastText}. Original budget ${budgetSummary.baselineText}.${onOpenMoney ? " Open budget summary." : ""}`}
+            disabled={!onOpenMoney}
+            focusable={Boolean(onOpenMoney)}
+            onFocus={budgetFocus.onFocus}
+            onBlur={budgetFocus.onBlur}
+            onPress={onOpenMoney}
+            style={({ pressed }) => [
+              styles.budgetStrip,
+              budgetFocus.isFocused ? styles.budgetStripFocused : styles.budgetStripIdle,
+              pressed && onOpenMoney ? styles.budgetStripPressed : null,
+            ]}
+          >
+            <View style={styles.budgetCols}>
+              <View style={metrics.isLargeFont ? styles.factsStack : styles.factsGrid}>
+                <View style={factsCellStyle}>
+                  <ScalableText style={[styles.factLabel, { fontSize: metrics.captionFontSize }]}>
+                    Current estimate
+                  </ScalableText>
+                  <ScalableText
+                    softBreak
+                    testID="trip-overview-budget-forecast"
+                    style={[styles.factValue, { fontSize: metrics.bodyFontSize }]}
+                  >
+                    {budgetSummary.forecastText}
+                  </ScalableText>
+                </View>
+                <View style={factsCellStyle}>
+                  <ScalableText style={[styles.factLabel, { fontSize: metrics.captionFontSize }]}>
+                    Original budget
+                  </ScalableText>
+                  <ScalableText
+                    softBreak
+                    testID="trip-overview-budget-baseline"
+                    style={[styles.factValue, { fontSize: metrics.bodyFontSize }]}
+                  >
+                    {budgetSummary.baselineText}
+                  </ScalableText>
+                </View>
+              </View>
+              {budgetSummary.completenessText ? (
+                <ScalableText style={[styles.quietNote, { fontSize: metrics.captionFontSize }]}>
+                  {budgetSummary.completenessText}
+                </ScalableText>
+              ) : null}
             </View>
-            <View style={styles.factCell}>
-              <ScalableText style={[styles.factLabel, { fontSize: metrics.captionFontSize }]}>
-                Current forecast
+            {onOpenMoney ? (
+              <ScalableText accessible={false} style={styles.budgetChevron}>
+                ›
               </ScalableText>
-              <ScalableText
-                softBreak
-                testID="trip-overview-budget-forecast"
-                style={[styles.factValue, { fontSize: metrics.bodyFontSize }]}
-              >
-                {budgetSummary.forecastText}
-              </ScalableText>
-            </View>
-            <View style={styles.factCell}>
+            ) : null}
+          </Pressable>
+
+          <View
+            testID="trip-overview-review-counts"
+            style={metrics.isLargeFont ? styles.factsStack : styles.factsGrid}
+          >
+            <View style={factsCellStyle}>
               <ScalableText style={[styles.factLabel, { fontSize: metrics.captionFontSize }]}>
                 {t("b51.overviewNeedsReviewLabel")}
               </ScalableText>
@@ -687,7 +786,7 @@ export function TripOverviewScreen({
                   : `${safeLoaded.openNeedsReviewCount} open`}
               </ScalableText>
             </View>
-            <View style={styles.factCell}>
+            <View style={factsCellStyle}>
               <ScalableText style={[styles.factLabel, { fontSize: metrics.captionFontSize }]}>
                 {t("b51.overviewConflictsLabel")}
               </ScalableText>
@@ -699,14 +798,48 @@ export function TripOverviewScreen({
               </ScalableText>
             </View>
           </View>
-          {budgetSummary.completenessText ? (
-            <ScalableText style={[styles.quietNote, { fontSize: metrics.captionFontSize }]}>
-              {budgetSummary.completenessText}
-            </ScalableText>
-          ) : null}
-        </SectionCard>
+        </View>
 
-        <SectionCard testID="trip-overview-actions-card">
+        {/* 6. Conditional notices (errors, Needs Review, sync conflicts) */}
+        {safeLoaded.error ? (
+          <StateBanner
+            testID="trip-overview-error-banner"
+            tone="error"
+            title={t("shell.errorTitle")}
+            message={safeLoaded.error}
+          />
+        ) : null}
+
+        {!safeLoaded.loading && safeLoaded.openNeedsReviewCount > 0 ? (
+          <View testID="trip-overview-needs-review-notice" style={styles.reviewNotice}>
+            <ScalableText style={[styles.reviewNoticeText, { fontSize: metrics.captionFontSize }]}>
+              {`${safeLoaded.openNeedsReviewCount} itinerary ${safeLoaded.openNeedsReviewCount === 1 ? "record needs" : "records need"} review in your plan.`}
+            </ScalableText>
+          </View>
+        ) : null}
+
+        {firstConflict ? (
+          <StateBanner
+            testID="trip-overview-conflict-banner"
+            tone="warning"
+            title={t("trips.conflictSummaryTitle")}
+            message={t("conflicts.subtitle")}
+            actionLabel={onOpenConflict ? t("trips.reviewConflictButton") : undefined}
+            onAction={
+              onOpenConflict ? () => onOpenConflict(firstConflict.operationId) : undefined
+            }
+          />
+        ) : null}
+
+        {/* 7. Primary continuation CTA (strictly after cover, facts, route, budget, and notices) */}
+        <ActionButton
+          testID="trip-overview-primary-cta"
+          label={primaryAction.label}
+          onPress={handlePrimaryAction}
+        />
+
+        {/* 8. Secondary route & navigation links */}
+        <View testID="trip-overview-secondary-links" style={styles.secondaryLinks}>
           {onOpenExplore ? (
             <ActionRow
               testID="trip-overview-row-ideas"
@@ -736,9 +869,10 @@ export function TripOverviewScreen({
               onPress={onOpenDetails}
             />
           ) : null}
-        </SectionCard>
+        </View>
       </View>
 
+      {/* 9. Quiet sync line + single Trip navigation capsule */}
       <View style={styles.footerBlock}>
         {onOpenSyncDetails ? (
           <SyncStatusLine
@@ -768,12 +902,7 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     marginTop: spacing.sm,
   },
-  heroHeader: {
-    backgroundColor: colors.surfaceMuted,
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: colors.line,
-    padding: spacing.lg,
+  headerBlock: {
     gap: spacing.xs,
   },
   badgeRow: {
@@ -781,22 +910,64 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     gap: spacing.sm,
+    marginTop: spacing.xs,
   },
   title: {
     fontWeight: "600",
     color: colors.textPrimary,
     letterSpacing: -0.3,
   },
-  destination: {
+  subtitle: {
     color: colors.textSecondary,
+    fontWeight: "500",
   },
   quietNote: {
     color: colors.textSecondary,
   },
+  coverSurface: {
+    minHeight: 112,
+    backgroundColor: colors.surfaceMuted,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.line,
+    justifyContent: "flex-end",
+    gap: spacing.xs,
+  },
+  coverEyebrow: {
+    color: colors.textSecondary,
+    fontWeight: "600",
+  },
+  coverDestination: {
+    color: colors.textPrimary,
+    fontWeight: "600",
+  },
+  coverCaption: {
+    color: colors.textSecondary,
+  },
+  sectionRule: {
+    paddingBottom: spacing.md,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.line,
+    gap: spacing.sm,
+  },
+  sectionHeading: {
+    fontWeight: "600",
+    color: colors.textPrimary,
+  },
   factsGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
     gap: spacing.md,
   },
-  factCell: {
+  factsStack: {
+    gap: spacing.md,
+  },
+  factCellHalf: {
+    width: "46%",
+    gap: 2,
+  },
+  factCellFull: {
+    width: "100%",
     gap: 2,
   },
   factLabel: {
@@ -813,5 +984,51 @@ const styles = StyleSheet.create({
   routeTitle: {
     fontWeight: "600",
     color: colors.textPrimary,
+  },
+  budgetSection: {
+    gap: spacing.md,
+  },
+  budgetStrip: {
+    minHeight: geometry.primaryMinHeight,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: spacing.md,
+    backgroundColor: colors.surfaceMuted,
+    borderRadius: radii.lg,
+    borderWidth: 2,
+    padding: spacing.md,
+  },
+  budgetStripIdle: {
+    borderColor: colors.line,
+  },
+  budgetStripFocused: {
+    borderColor: colors.focusRing,
+  },
+  budgetStripPressed: {
+    backgroundColor: colors.secondaryPressed,
+  },
+  budgetCols: {
+    flex: 1,
+    gap: spacing.xs,
+  },
+  budgetChevron: {
+    fontSize: 20,
+    color: colors.textPrimary,
+    fontWeight: "600",
+  },
+  reviewNotice: {
+    backgroundColor: colors.warningBg,
+    borderColor: colors.warningBorder,
+    borderWidth: 1,
+    borderRadius: radii.md,
+    padding: spacing.md,
+  },
+  reviewNoticeText: {
+    color: colors.warningText,
+    fontWeight: "500",
+  },
+  secondaryLinks: {
+    gap: spacing.xs,
   },
 });

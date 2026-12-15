@@ -960,6 +960,7 @@ export function AppProviders({
     setLocalDataRevision(localDataRevisionRef.current);
     setLastSyncedAt(null);
     setLastSyncResult(null);
+    setIsSyncing(false);
     setProtocolState("OK");
   }, [queryClient]);
 
@@ -1560,7 +1561,7 @@ export function AppProviders({
         }
         return result;
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && attachmentSeq === runtimeAttachmentSeqRef.current) {
           setIsSyncing(false);
         }
       }
