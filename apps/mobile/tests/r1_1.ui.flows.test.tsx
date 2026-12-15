@@ -4344,6 +4344,9 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           expect(fixture.apiClient.pullSyncChanges.mock.calls.length).toBeGreaterThan(
             callsBeforeFg
           );
+          expect(
+            screen.getByTestId("trips-sync-now-button").props.accessibilityState?.disabled
+          ).toBe(false);
         },
         { timeout: 4000 }
       );

@@ -468,6 +468,9 @@ describe("R1.0-B5 Local-First Solo Trips, Sync States, and Conflict Resolution U
       expect(screen.queryByTestId("trips-conflict-summary-banner")).toBeNull();
       expect(screen.getByText("Kyoto Server Title v2")).toBeTruthy();
       expect(screen.getByText("[OK] Synced")).toBeTruthy();
+      expect(
+        screen.getByTestId("trips-sync-now-button").props.accessibilityState?.disabled
+      ).toBe(false);
     });
     viewA.unmount();
 
@@ -513,6 +516,9 @@ describe("R1.0-B5 Local-First Solo Trips, Sync States, and Conflict Resolution U
       expect(screen.queryByTestId("trips-conflict-summary-banner")).toBeNull();
       expect(screen.getByText("Kyoto Local Phone Edit — Đẹp")).toBeTruthy();
       expect(screen.getByText("[OK] Synced")).toBeTruthy();
+      expect(
+        screen.getByTestId("trips-sync-now-button").props.accessibilityState?.disabled
+      ).toBe(false);
     });
   });
 
