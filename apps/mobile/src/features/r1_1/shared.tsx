@@ -21,7 +21,7 @@ import { colors, radii, spacing, typography } from "@/shared/ui/tokens";
 export type ChipTone = "neutral" | "info" | "success" | "warning" | "error";
 
 const CHIP_PALETTES: Readonly<Record<ChipTone, { bg: string; border: string; text: string }>> = {
-  neutral: { bg: colors.surfaceMuted, border: colors.border, text: colors.textSecondary },
+  neutral: { bg: colors.surfaceMuted, border: colors.controlBorder, text: colors.textSecondary },
   info: { bg: colors.infoBg, border: colors.infoBorder, text: colors.infoText },
   success: { bg: colors.successBg, border: colors.successBorder, text: colors.successText },
   warning: { bg: colors.warningBg, border: colors.warningBorder, text: colors.warningText },

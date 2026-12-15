@@ -8,34 +8,44 @@ export type StateBannerTone = "info" | "success" | "warning" | "error";
 
 interface TonePalette {
   readonly prefix: string;
+  readonly symbol: string;
   readonly bg: string;
   readonly border: string;
+  readonly accent: string;
   readonly text: string;
 }
 
 const TONE_PALETTES: Readonly<Record<StateBannerTone, TonePalette>> = {
   info: {
     prefix: "INFO",
+    symbol: "•",
     bg: colors.infoBg,
     border: colors.infoBorder,
+    accent: colors.infoText,
     text: colors.infoText,
   },
   success: {
     prefix: "READY",
+    symbol: "✓",
     bg: colors.successBg,
     border: colors.successBorder,
+    accent: colors.successText,
     text: colors.successText,
   },
   warning: {
     prefix: "NOTICE",
+    symbol: "△",
     bg: colors.warningBg,
     border: colors.warningBorder,
+    accent: colors.warningAccent,
     text: colors.warningText,
   },
   error: {
     prefix: "ERROR",
+    symbol: "!",
     bg: colors.errorBg,
     border: colors.errorBorder,
+    accent: colors.errorText,
     text: colors.errorText,
   },
 };
@@ -82,7 +92,12 @@ export function StateBanner({
         accessibilityLabel={summaryLabel}
         style={styles.summary}
       >
-        <ScalableText style={[styles.tag, { color: palette.text }]}>{palette.prefix}</ScalableText>
+        <View style={styles.tagRow}>
+          <ScalableText accessible={false} style={[styles.symbol, { color: palette.accent }]}>
+            {palette.symbol}
+          </ScalableText>
+          <ScalableText style={[styles.tag, { color: palette.text }]}>{palette.prefix}</ScalableText>
+        </View>
         <ScalableText style={[styles.title, { color: palette.text }]}>{title}</ScalableText>
         <ScalableText style={styles.message}>{message}</ScalableText>
         {metadataLines?.map((line) => (
@@ -115,14 +130,23 @@ const styles = StyleSheet.create({
   summary: {
     gap: spacing.xs,
   },
-  tag: {
+  tagRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.xs,
+  },
+  symbol: {
     fontSize: typography.caption,
+    fontWeight: "700",
+  },
+  tag: {
+    fontSize: typography.micro,
     fontWeight: "700",
     letterSpacing: 0.6,
   },
   title: {
     fontSize: typography.section,
-    fontWeight: "700",
+    fontWeight: "600",
   },
   message: {
     fontSize: typography.body,
@@ -134,6 +158,6 @@ const styles = StyleSheet.create({
   },
   actionRow: {
     marginTop: spacing.xs,
-    alignItems: "flex-start",
+    width: "100%",
   },
 });

@@ -24,7 +24,7 @@ const BADGE_VISUALS: Readonly<Record<SyncStatus, BadgeVisual>> = {
   unavailable: {
     symbol: "[--]",
     bg: colors.surfaceMuted,
-    border: colors.border,
+    border: colors.controlBorder,
     text: colors.textSecondary,
     labelKey: "sync.unavailable",
   },
@@ -102,7 +102,7 @@ const styles = StyleSheet.create({
     paddingVertical: spacing.xs,
   },
   text: {
-    fontSize: typography.caption,
+    fontSize: typography.micro,
     fontWeight: "600",
   },
 });

@@ -1,5 +1,5 @@
 /**
- * Production R1.0 Hermes-safe dynamic font-scale layout barrel (plan v1.5 §5.5).
+ * Production R1.0/R1.2 Hermes-safe dynamic font-scale layout barrel.
  *
  * Re-exports pure helpers from `fontLayoutCore.ts` and native primitives from
  * `ScalablePrimitives.tsx` with zero circular imports.
@@ -21,6 +21,8 @@ export {
   ActionButton,
   type ActionButtonProps,
   type ActionButtonVariant,
+  ActionRow,
+  type ActionRowProps,
   AdaptiveScreenContainer,
   type AdaptiveScreenContainerProps,
   FormField,

@@ -176,6 +176,11 @@ import {
   type VisibleEntityOverlay,
   type VisibleTripView,
 } from "../platform/sync/syncStore";
+import {
+  clearAccountDrafts,
+  clearAllAccountDrafts,
+  clearDraftsExceptAccount,
+} from "../shared/ui/accountDraftStore";
 import { travelPartnerTheme } from "../shared/ui/theme";
 import { loadMobileConfig, type MobileConfig } from "./config";
 
@@ -360,6 +365,7 @@ export interface AppRuntimeContextValue {
   ) => Promise<V3ScopedReadResult<readonly VisibleEntityOverlay[]>>;
   readonly loadTrashedTrips: () => Promise<readonly VisibleTripView[]>;
   readonly loadTripPendingChanges: (tripId: string) => Promise<readonly PendingOperationRecord[]>;
+  readonly loadAllPendingChanges: () => Promise<readonly PendingOperationRecord[]>;
   readonly evaluateTripConflictsLocalFirst: (
     tripId: string,
     deviceTimezone?: string
@@ -903,6 +909,7 @@ export function AppProviders({
         active.vault.lock();
         void active.db.closeAsync().catch(() => undefined);
       }
+      clearAllAccountDrafts();
       queryClient.clear();
     };
   }, [cancelPendingRetry, queryClient]);
@@ -1220,6 +1227,7 @@ export function AppProviders({
       onWipeAccountData: async (targetAccountId, reason) => {
         const current = activeStorageRef.current;
         const isCurrent = current?.accountId === targetAccountId;
+        clearAccountDrafts(targetAccountId);
         // Hide protected UI and close active storage BEFORE potentially failing wipe/cleanup so
         // a revocation or logout failure can never leave cached private Trips visible.
         await enterLockedProtectedState();
@@ -1234,6 +1242,7 @@ export function AppProviders({
         await targetVault.wipeAccount(reason);
       },
       onAfterWipeCleared: async (reason) => {
+        clearAllAccountDrafts();
         cancelPendingRetry();
         clearInMemoryAccountViews();
         if (mountedRef.current) {
@@ -1247,6 +1256,15 @@ export function AppProviders({
       },
       onAccountSessionReady: async ({ bootstrap, outcome }) => {
         queryClient.clear();
+        if (
+          outcome === "WIPED_EPOCH_ADVANCED" ||
+          outcome === "ACCOUNT_SWITCHED_AND_WIPED" ||
+          outcome === "WIPED_AND_REINITIALIZED"
+        ) {
+          clearAllAccountDrafts();
+        } else {
+          clearDraftsExceptAccount(bootstrap.account_id);
+        }
         let storage = activeStorageRef.current;
         if (
           !storage ||
@@ -1438,6 +1456,7 @@ export function AppProviders({
             sessionTokenStore.getRefreshToken(),
           ]);
           if (activeAccountId && (accessToken || refreshToken)) {
+            clearDraftsExceptAccount(activeAccountId);
             const opened = await openAccountStorage(activeAccountId);
             if (!active) {
               opened.vault.lock();
@@ -1644,6 +1663,7 @@ export function AppProviders({
   }, [authSessionManager, enterLockedProtectedState, refreshConnectivity]);
 
   const logoutCurrentDevice = useCallback(async (): Promise<void> => {
+    clearAllAccountDrafts();
     try {
       await authSessionManager.logoutCurrentDevice();
     } catch (error) {
@@ -1653,6 +1673,7 @@ export function AppProviders({
   }, [authSessionManager, enterLockedProtectedState]);
 
   const revokeAllSessionsAndLogout = useCallback(async (): Promise<RevokeAllOutcome> => {
+    clearAllAccountDrafts();
     try {
       const result = await authSessionManager.revokeAllSessionsAndLogout();
       if (result.status === "LOCKED_REAUTH_REQUIRED") {
@@ -2126,6 +2147,26 @@ export function AppProviders({
     },
     []
   );
+
+  const loadAllPendingChanges = useCallback(async (): Promise<
+    readonly PendingOperationRecord[]
+  > => {
+    const active = activeStorageRef.current;
+    if (!active) {
+      return [];
+    }
+    const [allOps, scopes] = await Promise.all([
+      active.store.listAllPendingOperations(),
+      active.store.listScopes(),
+    ]);
+    if (activeStorageRef.current !== active) {
+      return [];
+    }
+    const revokedScopes = new Set(
+      scopes.filter((s) => s.status === "REVOKED" || s.key_locked === 1).map((s) => s.scope_id)
+    );
+    return allOps.filter((op) => !op.scopeId || !revokedScopes.has(op.scopeId));
+  }, []);
 
   const requireUnlockedStorage = useCallback((): OpenedAccountStorage => {
     const active = activeStorageRef.current;
@@ -3294,6 +3335,7 @@ export function AppProviders({
       loadTripChecklist,
       loadTrashedTrips,
       loadTripPendingChanges,
+      loadAllPendingChanges,
       evaluateTripConflictsLocalFirst,
       previewRippleShiftLocalFirst,
       previewDisruptionRecoveryLocalFirst,
@@ -3407,6 +3449,7 @@ export function AppProviders({
       loadTripChecklist,
       loadTrashedTrips,
       loadTripPendingChanges,
+      loadAllPendingChanges,
       evaluateTripConflictsLocalFirst,
       previewRippleShiftLocalFirst,
       previewDisruptionRecoveryLocalFirst,
