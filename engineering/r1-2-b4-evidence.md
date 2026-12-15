@@ -3,10 +3,11 @@
 | Field | Value |
 | --- | --- |
 | Batch | `R1.2-B4` — Mobile Sync v3, Non-Destructive Schema `2 -> 3`, Local Execution/Lifecycle Adapters & Trusted Clock Anchor |
-| Status | **READY FOR INDEPENDENT RE-REVIEW** (`B4-F1`–`B4-F6` remediation at `ec7809b`; not self-accepted — Architect/Reviewer retains acceptance authority) |
-| Independent Review (2026-12-15) | **CHANGES REQUESTED — B4 NOT ACCEPTED** at `5b18d94` (source `77c5ac9`); [six P2 findings B4-F1–F6](r1-2-b4-review-2026-12-15.md). Mobile context/hash and temporal parity, multi-entity booking effects, transaction source freshness, terminal-state guards and revoked-scope progression writes require correction. Submitted evidence below remains historical implementation evidence, not acceptance; B3 stays accepted and B5 remains gated. |
+| Status | **READY FOR INDEPENDENT RE-REVIEW** (`B4-F1` & `B4-F7` remediation at `47f54d5` + `ebdbc2e`; supersedes `dec9255` / `ec7809b`; not self-accepted — Architect/Reviewer retains acceptance authority; B5 remains gated) |
+| Independent Review (2026-12-15) | **CHANGES REQUESTED — B4 NOT ACCEPTED** at `5b18d94` (source `77c5ac9`); six P2 findings B4-F1–F6 (`engineering/r1-2-b4-review-2026-12-15.md`, untracked local review record). Mobile context/hash and temporal parity, multi-entity booking effects, transaction source freshness, terminal-state guards and revoked-scope progression writes require correction. Submitted evidence below remains historical implementation evidence, not acceptance; B3 stays accepted and B5 remains gated. |
+| Independent Re-review (2026-12-15) | Latest review (`engineering/r1-2-b4-rereview-2026-12-15.md`, untracked local review record): retained historical confirmation tags still override the current engine basis (B4-F1); a rejected stale clock basis still returns obsolete lifecycle/Start eligibility (B4-F7). Fresh local Jest: **208/209**, same R1.1 act-warning guard fails on both full runs; all six submitted B4 regressions pass. Type/API drift and fresh Hermes pass; exact-source Linux CI independently verified green. Preserve the implementation receipts below as separate historical claims, not reviewer acceptance. |
 | Entry Baseline | `611f2514b67c086d1b8388cfd72c8b44923cd0af` (`R1.2-B3` independently accepted locally; `B3-F1`–`B3-F5` closed) |
-| Final Application Source Commit | `ec7809b69a3f58d5c66f93d0f8728520ae3bab45` (`ec7809b`; supersedes reviewed source `77c5ac9`) |
+| Final Application Source Commit | `ebdbc2ef5200c7cd9c7e621f8dec832928a61382` (`ebdbc2e`, test timeout fix following application remediation `47f54d5`; supersedes reviewed source `ec7809b`) |
 | Verification Date (Local) | `2026-12-15`, Asia/Bangkok (`+07:00`) |
 | Runtime Contract | [R1.2-B4 Mobile Runtime Contract](r1-2-b4-mobile-runtime-contract.md) |
 | Related Tracked Contracts | [Sync v3 Contract](sync-v3-contract.md), [Sync v2 Contract](sync-v2-contract.md), [B1 Domain Contract](r1-2-b1-domain-contract.md), [ADR-002](adr/002-mobile-native-architecture-and-local-storage.md), [ADR-004](adr/004-sync-protocol-and-offline-engine.md), [ADR-005](adr/005-route-time-and-money-invariants.md), [ADR-006](adr/006-offline-security-and-private-vault-storage.md), [DUX-05 Handoff](ux/dux-05-implementation-handoff.md) |
@@ -26,7 +27,10 @@
 | Stage E | `77c5ac90a90549de41a70e682b6d230e1f7d296d` | `77c5ac9` | `2026-12-15 12:08:12 +0700` | `feat(mobile): add Android boot-epoch clock bridge, trusted clock anchor, and offline Today projection` |
 | Stage F | `5b18d94f118da1972002df5e9f5a1859c19baadb` | `5b18d94` | `2026-12-15 12:20:06 +0700` | `docs(mobile): record R1.2-B4 verification evidence and handoff` |
 | Remediation | `ec7809b69a3f58d5c66f93d0f8728520ae3bab45` | `ec7809b` | `2026-12-15 13:41:28 +0700` | `fix(mobile): resolve R1.2-B4 review findings B4-F1 through B4-F6` |
-| Remediation Evidence | Evidence commit (follows `ec7809b`) | — | `2026-12-15 +0700` | `docs(mobile): record R1.2-B4 review remediation evidence and CI provenance` |
+| Remediation Evidence | `dec9255de701f1d7aa620b838f592f8dadbc0452` | `dec9255` | `2026-12-15 13:48:36 +0700` | `docs(mobile): record R1.2-B4 review remediation evidence and CI provenance` |
+| Remediation 2 (Source) | `47f54d5736c9bdf58c2bda7e5acf4995489c9a05` | `47f54d5` | `2026-12-15 14:13:40 +0700` | `fix(mobile): resolve R1.2-B4 review findings B4-F1 and B4-F7` |
+| Remediation 2 (CI Timeout) | `ebdbc2ef5200c7cd9c7e621f8dec832928a61382` | `ebdbc2e` | `2026-12-15 14:20:19 +0700` | `test(mobile): set 30s Jest timeout for multi-process B4 review regressions` |
+| Remediation 2 Evidence | Evidence commit (follows `ebdbc2e`) | — | `2026-12-15 +0700` | `docs(mobile): record B4-F1 and B4-F7 remediation evidence and clean CI links` |
 
 ### 1.2. Scope Compliance & Preserved Pre-Existing Work
 
@@ -172,7 +176,7 @@
 
 ## 7. Independent Review Remediation (`B4-F1`–`B4-F6`) & Re-Review Verification (`ec7809b`)
 
-Following the independent review at `5b18d94` ([r1-2-b4-review-2026-12-15.md](r1-2-b4-review-2026-12-15.md)), all six P2 findings (`B4-F1`–`B4-F6`) were resolved strictly inside mobile B4 scope in commit `ec7809b69a3f58d5c66f93d0f8728520ae3bab45` (`ec7809b`) with **zero `backend/` edits**, **zero dependency changes**, and **zero UI/B5/B6 changes**.
+Following the independent review at `5b18d94` (`engineering/r1-2-b4-review-2026-12-15.md`), all six P2 findings (`B4-F1`–`B4-F6`) were resolved strictly inside mobile B4 scope in commit `ec7809b69a3f58d5c66f93d0f8728520ae3bab45` (`ec7809b`) with **zero `backend/` edits**, **zero dependency changes**, and **zero UI/B5/B6 changes**.
 
 ### 7.1. Finding-by-Finding Closure Matrix
 
@@ -210,4 +214,44 @@ Following the independent review at `5b18d94` ([r1-2-b4-review-2026-12-15.md](r1
 
 ---
 
-**Handoff Status**: **READY FOR INDEPENDENT RE-REVIEW** — awaiting independent Architect/Reviewer verification of `611f251..HEAD` (remediation commits after `5b18d94`) before B4 acceptance or B5 start.
+**Historical independent re-review disposition (2026-12-15, through `dec9255`)**: **CHANGES REQUESTED — B4 NOT ACCEPTED** through `dec9255`, source `ec7809b` (`engineering/r1-2-b4-rereview-2026-12-15.md`, untracked local review record): B4-F1 remained open, original B4-F2–F6 cases were closed, and B4-F7 was identified as a new P2. The preceding remediation submission and its CI/local receipts remain historical evidence.
+
+---
+
+## 8. Second Independent Re-Review Remediation (`B4-F1` & `B4-F7`) & Verification (`47f54d5`, `ebdbc2e`)
+
+Following independent re-review through `dec9255` (`engineering/r1-2-b4-rereview-2026-12-15.md`), both remaining P2 findings (`B4-F1` and `B4-F7`) were resolved strictly inside mobile B4 scope in commits `47f54d5` and `ebdbc2e`, preserving the five closed fixes (`B4-F2`–`B4-F6`), zero `backend/` diff, zero dependency/plugin diff, and zero UI/B5/B6 scope expansion.
+
+### 8.1. Remaining Finding Closure Matrix (`B4-F1` & `B4-F7`)
+
+| Finding | Root Cause Closed | Production Changes (`47f54d5`) | Targeted Regressions (`47f54d5`, `ebdbc2e`) |
+| --- | --- | --- | --- |
+| `B4-F1` (P2, previously OPEN) | `resolveAuthoritativeTzdbVersion` inferred current engine authority from the first dated record's historical `tzdb_version` before checking persisted `server_tzdb_version`; `applySnapshotResync` and `upsertServerEntityInTx` also overwrote `sync_meta.server_tzdb_version` with historical entity tags. | Removed `extractObservedTzdbVersion` and all historical-entity writes to `sync_meta.server_tzdb_version` during snapshot, pull, and ACK ingestion (`syncStore.ts`); restricted `resolveAuthoritativeTzdbVersion` (`offlineExecution.ts`) strictly to explicit caller input or validated current `sync_meta.server_tzdb_version` (never inferring from historical `schedule_items`, `bookings`, or `materialized_events`, failing closed with `SERVER_TZDB_BASIS_UNAVAILABLE` when unavailable while keeping immutable per-record confirmation provenance untouched inside `ExecutionScheduleContext`); wired `previewMaterializeTripDatesOnline` alongside `previewRippleShiftOnline`, `previewDisruptionRecoveryOnline`, and `previewTransportSwitchOnline` in `providers.tsx` to persist authenticated current-engine `tzdb_version`. | `tests/r1_2.b4.review.regressions.test.ts` (`B4-F1` & new `B4-F1 (historical & mixed tags)`) + `tests/helpers/realBackendRoundTrip.ts` (`tokyo_historical_mixed_tzdb` scenario): proves unprepared snapshots with dated `iana-2025a`/`iana-2025b` records fail closed with `SERVER_TZDB_BASIS_UNAVAILABLE`; proves prepared `iana-2026f` engine basis is NEVER overwritten by subsequent `iana-2025a` snapshot, pull, or ACK payloads; proves `serializeContextCanonicalTs` == Python `ctx.to_canonical_dict()` (`context.tzdb_version === "iana-2026f"` while per-record `iana-2025a`/`iana-2025b` tags remain verbatim); proves byte-identical `preview_input_hash` and real-backend **200** Apply across Ripple Shift, Disruption Recovery, and Transport Switch. |
+| `B4-F7` (P2, NEW) | `TrustedClockService.evaluateTripEffectiveState` ignored `STALE_TRIP_BASIS` returned by `saveTripClockProgression` and skipped live-basis comparison on terminal and no-save paths, allowing a mid-read `CANCELLED` (or changed-basis) trip to return obsolete `PLANNING` and `canManualActivateOffline: true`. | Exported `StaleTripBasisError` (`code = "STALE_TRIP_BASIS"`) and refactored `TrustedClockService.evaluateTripEffectiveState` (`trustedClock.ts`) into a bounded live-basis revalidation loop (`MAX_TRIP_BASIS_RELOAD_ATTEMPTS = 4`) checking exact `sameTripClockBasis` (`id`, `scopeId`, `deletedAt`, `version`, `status`, `startAtUtc`, `endAtUtc`) plus disposal and `isScopeAccessible` across **every** return path (terminal/non-progressing, no-save, and post-save). `STALE_TRIP_BASIS` is consumed as invalidation to reload and re-evaluate cleanly; continuous churn exhausting retries fails closed with `StaleTripBasisError`. Updated `buildLocalTodayProjection` to re-read live trip metadata post-evaluation and `evaluateTripEffectiveStateLocalFirst` (`providers.tsx`) to read via `getVisibleTrip`. | `tests/r1_2.b4.review.regressions.test.ts` (`B4-F7`): verifies reviewer's exact interleaved `PLANNING -> CANCELLED` (save path) leaves `0` progression rows and returns `CANCELLED` with `canManualActivateOffline: false`; verifies interleaved `PLANNING -> COMPLETED` on the **no-save** path reloads and returns `COMPLETED` with `canManualActivateOffline: false`; verifies stale `ARCHIVED` capture on the **terminal** path reloads live `PLANNING`; verifies interleaved boundary postponement (`start_at_utc` +10d at `version + 1`) returns `ACTIVATION_WINDOW_NOT_OPEN` and updates progression to the new `basisTripVersion`; verifies continuous mutation throws `StaleTripBasisError`; verifies unchanged `PLANNING` control inside 24h window returns `canManualActivateOffline: true`. Also updated `tests/r1_2.b4.trusted.clock.test.ts` to apply its version-3 postponement through SQLite `applyPullBatch`. |
+
+### 8.2. Fresh Local Verification Matrix Against `47f54d5` & `ebdbc2e`
+
+| Check | Working Directory | Exact Command | Result & Counts |
+| --- | --- | --- | --- |
+| Mobile TypeScript check | `d:\Project\TravelPartner\apps\mobile` | `npm run typecheck` (`tsc --noEmit`) | **PASS** — exit `0`, `0` errors |
+| Generated OpenAPI TS drift | `d:\Project\TravelPartner\apps\mobile` | `npm run check:api-drift` | **PASS** — `contracts/generated/openapi.d.ts` up to date |
+| Expo App Config validation | `d:\Project\TravelPartner\apps\mobile` | `$env:EXPO_NO_TELEMETRY='1'; npx expo config --json > $null` | **PASS** — exit `0` |
+| Full Mobile Jest Suite (standalone `--runInBand`, on `47f54d5`) | `d:\Project\TravelPartner\apps\mobile` | `npx jest --watchAll=false --runInBand` | **PASS** — `25 passed, 25 total` suites; `211 passed, 211 total` tests (`84.499s`); `0` `act()` warnings on this run (see honest R1.1 T1 note below) |
+| Full Mobile Jest Suite (parallel `npm test`, on `ebdbc2e`) | `d:\Project\TravelPartner\apps\mobile` | `npm test` (`jest --watchAll=false`) | **PASS** — `25 passed, 25 total` suites; `211 passed, 211 total` tests (`37.394s`); `tests/r1_2.b4.review.regressions.test.ts` passed all `8/8` tests in `25.984s` |
+| Fresh Android Hermes Bundle Export | `d:\Project\TravelPartner\apps\mobile` | `npm run check:bundle:android` | **PASS** — `Android Bundled 8073ms node_modules\expo-router\entry.js (1274 modules)`; `_expo/static/js/android/entry-171e7bbd0fdbb15f6f62233386aa1534.hbc` (`5,157,027 bytes`, `5.16 MB`); temp dir cleaned |
+| Backend Static, OpenAPI, Handoff, Hygiene & Diff Guards | `d:\Project\TravelPartner\backend` & root | `ruff check`, `ruff format --check`, `mypy --platform linux`, `mypy --platform win32`, `export_openapi.py --check`, `pytest tests/unit/test_operational_handoff.py -q`, `check_repo_hygiene.py`, `git diff 611f251..ebdbc2e -- backend/ apps/mobile/package.json apps/mobile/pnpm-lock.yaml apps/mobile/plugins apps/mobile/app.json`, `git diff --check` | **PASS** — `All checks passed!`, `265 files already formatted`, `0` mypy issues (both platforms), OpenAPI up to date, `3 passed` operational handoff, `Repository hygiene guard passed.`, `0` forbidden diffs, `0` whitespace issues; Docker/PostgreSQL (`5432`) remain stopped |
+
+> [!NOTE]
+> **Honest Local Jest / R1.1 T1 Limitation Preserved**: Independent re-review of `ec7809b` observed `208/209` twice locally due to the pre-existing R1.1 T1 `act()` warning guard in `tests/r1_1.ui.flows.test.tsx:941` (`CandidateRouteEditorScreen`), while all submitted B4 regression tests passed. That reviewer finding is retained transparently and is not erased by the implementer's `211/211` local runs or green Linux `Mobile Foundation CI` (`49487083838`).
+
+### 8.3. Native-Linux GitHub Actions CI Provenance (`47f54d5`, `ebdbc2e`)
+
+| Workflow | Commit SHA | Run ID | Job ID(s) | Conclusion | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `Mobile Foundation CI` | `ebdbc2ef5200c7cd9c7e621f8dec832928a61382` (`ebdbc2e`) | `49487083838` | `152344338833` (`mobile-checks`) | **success** | Fresh `ubuntu-latest` green run on exact final B4 source commit: Expo config, API drift, `tsc`, full 25-suite / 211-test parallel Jest (including historical/mixed `B4-F1` and `B4-F7` regressions), and Android Metro Hermes export |
+| `Repository Hygiene Guard` | `ebdbc2ef5200c7cd9c7e621f8dec832928a61382` (`ebdbc2e`) | `49487083751` | `152344338019` (`forbid-local-paths`) | **success** | Confirms zero ignored/local paths published |
+| `Mobile Foundation CI` / `Backend CI Harness` (historical diagnosis) | `47f54d5736c9bdf58c2bda7e5acf4995489c9a05` (`47f54d5`) | `49486093171`, `49486093088`, `49486093048` | `mobile-checks` (`failure`), `backend-checks` (`failure`), `backend-db-integration` (`success`), `backend-container-and-security` (`success`), `forbid-local-paths` (`success`) | resolved | `mobile-checks` timed out at Jest's default 5s limit on multi-process `B4-F1` under parallel CI load (fixed in `ebdbc2e`, green in `49487083838`); `backend-checks` failed `test_operational_handoff.py` on clean CI checkout because `dec9255` committed relative markdown links to untracked reviewer files `r1-2-b4-review-2026-12-15.md` / `r1-2-b4-rereview-2026-12-15.md` (fixed in this evidence commit, triggering fresh `Backend CI Harness` verification) |
+
+---
+
+**Handoff Status**: **READY FOR INDEPENDENT RE-REVIEW** — awaiting independent Architect/Reviewer verification of `dec9255..HEAD` (`47f54d5`, `ebdbc2e`, and this evidence commit) before B4 acceptance or B5 start. B4 is not self-accepted.
