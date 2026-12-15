@@ -9,8 +9,9 @@ export default function CreateTripRoute(): React.JSX.Element {
   return (
     <ProtectedRouteGate>
       <CreateTripScreen
-        onCreated={() => router.back()}
+        onCreated={(tripId) => router.replace(`/trips/${encodeURIComponent(tripId)}`)}
         onCancel={() => router.back()}
+        onOpenSyncDetails={() => router.push("/more/sync")}
       />
     </ProtectedRouteGate>
   );

@@ -35,6 +35,10 @@ export default function RootLayout(): React.JSX.Element {
           <Stack.Screen name="trips/create" options={{ title: en.navigation.createTripTitle }} />
           <Stack.Screen
             name="trips/[tripId]/index"
+            options={{ title: en.navigation.tripOverviewTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/details"
             options={{ title: en.navigation.tripDetailTitle }}
           />
           <Stack.Screen

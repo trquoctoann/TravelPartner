@@ -6,6 +6,11 @@ import { useAppRuntime } from "@/bootstrap/providers";
 import type { SyncTripCommandPayloadDto } from "@/platform/api/errors";
 import type { VisibleTripView } from "@/platform/sync/syncStore";
 import {
+  clearAccountDraft,
+  readAccountDraft,
+  writeAccountDraft,
+} from "@/shared/ui/accountDraftStore";
+import {
   ActionButton,
   AdaptiveScreenContainer,
   FormField,
@@ -15,7 +20,8 @@ import {
 } from "@/shared/ui/fontLayout";
 import { StateBanner } from "@/shared/ui/StateBanner";
 import { SyncStatusBadge } from "@/shared/ui/SyncStatusBadge";
-import { colors } from "@/shared/ui/tokens";
+import { SyncStatusLine } from "@/shared/ui/SyncStatusLine";
+import { colors, spacing, typography } from "@/shared/ui/tokens";
 import { isSupportedCurrency, mapSyncBadgeToStatus, parseExpectedTravelers } from "../tripHelpers";
 
 type TripFormFieldKey = "title" | "destination" | "baseCurrency" | "travelersText" | "notes";
@@ -80,9 +86,19 @@ export interface TripDetailScreenProps {
   readonly onBack?: () => void;
   readonly onDeleted?: () => void;
   readonly onOpenConflict?: (operationId: string) => void;
+  readonly onOpenSyncDetails?: () => void;
   readonly onOpenExplore?: () => void;
   readonly onOpenPlan?: () => void;
   readonly onOpenWishlist?: () => void;
+}
+
+interface TripDetailDraft {
+  readonly form: TripFormSnapshot;
+  readonly dirtyFields: DirtyFieldMap;
+}
+
+function tripDetailDraftKey(tripId: string): string {
+  return `trip-detail:${tripId}`;
 }
 
 export function TripDetailScreen({
@@ -90,25 +106,57 @@ export function TripDetailScreen({
   onBack,
   onDeleted,
   onOpenConflict,
+  onOpenSyncDetails,
   onOpenExplore,
   onOpenPlan,
   onOpenWishlist,
 }: TripDetailScreenProps): React.JSX.Element {
   const { t } = useTranslation();
   const metrics = useAdaptiveFontLayout();
-  const { trips, conflicts, updateTripLocalFirst, deleteTripLocalFirst } = useAppRuntime();
+  const {
+    accountProfile,
+    isOffline,
+    authSyncState,
+    protocolState,
+    lastSyncedAt,
+    isSyncing,
+    trips,
+    conflicts,
+    updateTripLocalFirst,
+    deleteTripLocalFirst,
+  } = useAppRuntime();
 
+  const accountId = accountProfile?.accountId ?? null;
+  const draftKey = tripDetailDraftKey(tripId);
   const trip = trips.find((item) => item.id === tripId) ?? null;
   const openConflict =
     conflicts.find((c) => c.entityId === tripId || (trip && c.scopeId === trip.scopeId)) ?? null;
 
-  const initialSnapshot = tripToFormSnapshot(trip);
-  const [form, setForm] = useState<TripFormSnapshot>(initialSnapshot);
-  const formRef = useRef<TripFormSnapshot>(initialSnapshot);
+  const tripSnapshot = tripToFormSnapshot(trip);
+  const restoredDraft = readAccountDraft<TripDetailDraft>(accountId, draftKey);
+  const initialForm: TripFormSnapshot = restoredDraft
+    ? {
+        title: restoredDraft.dirtyFields.title ? restoredDraft.form.title : tripSnapshot.title,
+        destination: restoredDraft.dirtyFields.destination
+          ? restoredDraft.form.destination
+          : tripSnapshot.destination,
+        baseCurrency: restoredDraft.dirtyFields.baseCurrency
+          ? restoredDraft.form.baseCurrency
+          : tripSnapshot.baseCurrency,
+        travelersText: restoredDraft.dirtyFields.travelersText
+          ? restoredDraft.form.travelersText
+          : tripSnapshot.travelersText,
+        notes: restoredDraft.dirtyFields.notes ? restoredDraft.form.notes : tripSnapshot.notes,
+      }
+    : tripSnapshot;
+  const initialDirty: DirtyFieldMap = restoredDraft?.dirtyFields ?? EMPTY_DIRTY_FIELDS;
+
+  const [form, setForm] = useState<TripFormSnapshot>(initialForm);
+  const formRef = useRef<TripFormSnapshot>(initialForm);
   formRef.current = form;
 
-  const [dirtyFields, setDirtyFields] = useState<DirtyFieldMap>(EMPTY_DIRTY_FIELDS);
-  const dirtyFieldsRef = useRef<DirtyFieldMap>(EMPTY_DIRTY_FIELDS);
+  const [dirtyFields, setDirtyFields] = useState<DirtyFieldMap>(initialDirty);
+  const dirtyFieldsRef = useRef<DirtyFieldMap>(initialDirty);
   dirtyFieldsRef.current = dirtyFields;
 
   // Strictly monotonic per-field edit revisions + form generation epoch so neither Reload
@@ -143,7 +191,7 @@ export function TripDetailScreen({
   }>({
     tripId: trip?.id ?? null,
     version: trip?.version ?? null,
-    snapshot: initialSnapshot,
+    snapshot: tripSnapshot,
   });
 
   const [remoteUpdateVersion, setRemoteUpdateVersion] = useState<number | null>(null);
@@ -156,6 +204,21 @@ export function TripDetailScreen({
   const savingRef = useRef(false);
   const [deleting, setDeleting] = useState(false);
 
+  const persistDraftState = (nextForm: TripFormSnapshot, nextDirty: DirtyFieldMap): void => {
+    if (!accountId) {
+      return;
+    }
+    const anyDirty = FORM_FIELD_KEYS.some((key) => nextDirty[key]);
+    if (anyDirty) {
+      writeAccountDraft<TripDetailDraft>(accountId, draftKey, {
+        form: nextForm,
+        dirtyFields: nextDirty,
+      });
+    } else {
+      clearAccountDraft(accountId, draftKey);
+    }
+  };
+
   const updateField = (key: TripFormFieldKey, value: string): void => {
     editRevRef.current = {
       ...editRevRef.current,
@@ -164,11 +227,14 @@ export function TripDetailScreen({
     const nextForm: TripFormSnapshot = { ...formRef.current, [key]: value };
     formRef.current = nextForm;
     setForm(nextForm);
-    if (!dirtyFieldsRef.current[key]) {
-      const nextDirty: DirtyFieldMap = { ...dirtyFieldsRef.current, [key]: true };
+    const nextDirty: DirtyFieldMap = dirtyFieldsRef.current[key]
+      ? dirtyFieldsRef.current
+      : { ...dirtyFieldsRef.current, [key]: true };
+    if (nextDirty !== dirtyFieldsRef.current) {
       dirtyFieldsRef.current = nextDirty;
       setDirtyFields(nextDirty);
     }
+    persistDraftState(nextForm, nextDirty);
   };
 
   useEffect(() => {
@@ -184,10 +250,31 @@ export function TripDetailScreen({
       formEpochRef.current += 1;
       bumpAllFieldRevisions();
       baselineRef.current = { tripId: trip.id, version: trip.version, snapshot: incoming };
-      formRef.current = incoming;
-      setForm(incoming);
-      dirtyFieldsRef.current = EMPTY_DIRTY_FIELDS;
-      setDirtyFields(EMPTY_DIRTY_FIELDS);
+      const savedDraft = readAccountDraft<TripDetailDraft>(accountId, tripDetailDraftKey(trip.id));
+      if (savedDraft && FORM_FIELD_KEYS.some((key) => savedDraft.dirtyFields[key])) {
+        const mergedDraft: TripFormSnapshot = {
+          title: savedDraft.dirtyFields.title ? savedDraft.form.title : incoming.title,
+          destination: savedDraft.dirtyFields.destination
+            ? savedDraft.form.destination
+            : incoming.destination,
+          baseCurrency: savedDraft.dirtyFields.baseCurrency
+            ? savedDraft.form.baseCurrency
+            : incoming.baseCurrency,
+          travelersText: savedDraft.dirtyFields.travelersText
+            ? savedDraft.form.travelersText
+            : incoming.travelersText,
+          notes: savedDraft.dirtyFields.notes ? savedDraft.form.notes : incoming.notes,
+        };
+        formRef.current = mergedDraft;
+        setForm(mergedDraft);
+        dirtyFieldsRef.current = savedDraft.dirtyFields;
+        setDirtyFields(savedDraft.dirtyFields);
+      } else {
+        formRef.current = incoming;
+        setForm(incoming);
+        dirtyFieldsRef.current = EMPTY_DIRTY_FIELDS;
+        setDirtyFields(EMPTY_DIRTY_FIELDS);
+      }
       setRemoteUpdateVersion(null);
       return;
     }
@@ -270,6 +357,7 @@ export function TripDetailScreen({
     setForm(latest);
     dirtyFieldsRef.current = EMPTY_DIRTY_FIELDS;
     setDirtyFields(EMPTY_DIRTY_FIELDS);
+    clearAccountDraft(accountId, draftKey);
     setRemoteUpdateVersion(null);
     setTitleError(null);
     setDestError(null);
@@ -404,6 +492,7 @@ export function TripDetailScreen({
       setForm(preservedForm);
       dirtyFieldsRef.current = preservedDirty;
       setDirtyFields(preservedDirty);
+      persistDraftState(preservedForm, preservedDirty);
       if (!remoteArrivedDuringSaveRef.current) {
         setRemoteUpdateVersion(null);
       }
@@ -420,6 +509,7 @@ export function TripDetailScreen({
     setDeleting(true);
     try {
       await deleteTripLocalFirst(trip.id);
+      clearAccountDraft(accountId, draftKey);
       onDeleted?.();
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : t("shell.errorTitle"));
@@ -428,12 +518,27 @@ export function TripDetailScreen({
     }
   };
 
+  const handleBack = (): void => {
+    clearAccountDraft(accountId, draftKey);
+    onBack?.();
+  };
+
   const deleteBlockedByActiveStatus = trip.status === "ACTIVE";
+  const tripConflictsCount = conflicts.filter(
+    (c) => c.entityId === trip.id || c.scopeId === trip.scopeId
+  ).length;
+  const failedCount = trip.syncBadge === "Sync failed" ? 1 : 0;
 
   return (
     <AdaptiveScreenContainer testID="trip-detail-screen">
       <View style={styles.headerBlock}>
-        <ScalableText style={[styles.heading, { fontSize: metrics.headingFontSize }]}>
+        <ScalableText
+          accessibilityRole="header"
+          style={[
+            styles.heading,
+            { fontSize: metrics.isLargeFont ? metrics.headingFontSize : typography.title },
+          ]}
+        >
           {trip.title}
         </ScalableText>
         <SyncStatusBadge
@@ -597,28 +702,43 @@ export function TripDetailScreen({
               testID="trip-detail-back-button"
               variant="secondary"
               label={t("common.back")}
-              onPress={onBack}
+              onPress={handleBack}
             />
           ) : null}
         </View>
       </SectionCard>
+
+      {onOpenSyncDetails ? (
+        <SyncStatusLine
+          testID="trip-detail-sync-status-line"
+          protocolState={protocolState}
+          authSyncState={authSyncState}
+          conflictCount={tripConflictsCount}
+          failedCount={failedCount}
+          pendingCount={trip.pendingCount}
+          isSyncing={isSyncing}
+          isOffline={isOffline}
+          lastSyncedAt={lastSyncedAt}
+          onPress={onOpenSyncDetails}
+        />
+      ) : null}
     </AdaptiveScreenContainer>
   );
 }
 
 const styles = StyleSheet.create({
   headerBlock: {
-    gap: 8,
+    gap: spacing.sm,
   },
   heading: {
-    fontWeight: "700",
+    fontWeight: "600",
     color: colors.textPrimary,
   },
   metaLine: {
     color: colors.textSecondary,
   },
   actionsBlock: {
-    gap: 10,
-    marginTop: 6,
+    gap: spacing.sm,
+    marginTop: spacing.xs,
   },
 });

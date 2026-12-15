@@ -1,4 +1,6 @@
 import type { SyncBadge } from "@/platform/sync/syncStore";
+import type { TrustedClockEvaluation } from "@/platform/time/trustedClock";
+import type { ChipTone } from "@/features/r1_1/shared";
 import type { SyncStatus } from "@/shared/ui/SyncStatusBadge";
 
 /** Exact ADR-005 `iso4217-subset/v1` currency allowlist aligned with FastAPI backend validators. */
@@ -52,4 +54,142 @@ export function parseExpectedTravelers(raw: string): number | null {
     return null;
   }
   return value;
+}
+
+export function formatTripPhaseLabel(status: string): string {
+  switch (status.trim().toUpperCase()) {
+    case "EXPLORING":
+      return "Exploring";
+    case "PLANNING":
+      return "Planning";
+    case "ACTIVE":
+      return "Active";
+    case "COMPLETED":
+      return "Completed";
+    case "CANCELLED":
+      return "Cancelled";
+    case "ARCHIVED":
+      return "Archived";
+    default:
+      return status.replace(/[_-]+/g, " ").trim() || "Unknown";
+  }
+}
+
+export function tripPhaseChipTone(status: string): ChipTone {
+  switch (status.trim().toUpperCase()) {
+    case "ACTIVE":
+      return "success";
+    case "PLANNING":
+    case "EXPLORING":
+      return "info";
+    case "CANCELLED":
+      return "warning";
+    case "COMPLETED":
+    case "ARCHIVED":
+    default:
+      return "neutral";
+  }
+}
+
+export function formatTravelerCount(count: number): string {
+  return count === 1 ? "1 traveler" : `${count} travelers`;
+}
+
+export function formatTripDateSpan(
+  startAtUtc: string | null | undefined,
+  endAtUtc: string | null | undefined
+): string {
+  const startDate = typeof startAtUtc === "string" && startAtUtc.length >= 10 ? startAtUtc.slice(0, 10) : null;
+  const endDate = typeof endAtUtc === "string" && endAtUtc.length >= 10 ? endAtUtc.slice(0, 10) : null;
+  if (startDate && endDate) {
+    return `${startDate} to ${endDate}`;
+  }
+  if (startDate) {
+    return `Starts ${startDate}`;
+  }
+  if (endDate) {
+    return `Ends ${endDate}`;
+  }
+  return "Dates not set";
+}
+
+export function formatBoundaryPoint(
+  boundary: unknown,
+  fallbackTimezone?: string | null
+): string {
+  if (boundary && typeof boundary === "object") {
+    const rec = boundary as Record<string, unknown>;
+    const code = typeof rec.location_code === "string" ? rec.location_code.trim() : "";
+    const country = typeof rec.country_code === "string" ? rec.country_code.trim() : "";
+    const tz = typeof rec.timezone === "string" ? rec.timezone.trim() : "";
+    if (code) {
+      const parts = [code, country, tz].filter((p) => p.length > 0);
+      return parts.join(" · ");
+    }
+  }
+  if (fallbackTimezone && fallbackTimezone.trim().length > 0) {
+    return fallbackTimezone.trim();
+  }
+  return "Not set";
+}
+
+export function extractCandidateRoutePath(routeData: Readonly<Record<string, unknown>>): string {
+  const rawStops = Array.isArray(routeData.main_stops) ? routeData.main_stops : [];
+  const cities = rawStops
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
+    .sort((a, b) => {
+      const pa = typeof a.position === "number" ? a.position : 0;
+      const pb = typeof b.position === "number" ? b.position : 0;
+      return pa - pb;
+    })
+    .map((entry) => {
+      const label =
+        typeof entry.city_name === "string" && entry.city_name.trim().length > 0
+          ? entry.city_name.trim()
+          : typeof entry.city_code === "string"
+            ? entry.city_code.trim()
+            : "";
+      return label;
+    })
+    .filter((name) => name.length > 0);
+
+  return cities.length > 0 ? cities.join(" → ") : "No stops added yet";
+}
+
+export type OverviewPrimaryTarget = "explore" | "plan" | "today" | "details";
+
+export interface OverviewPrimaryAction {
+  readonly target: OverviewPrimaryTarget;
+  readonly label: string;
+}
+
+/**
+ * Pure phase-to-navigation primary CTA selector for Trip Overview (zero lifecycle writes).
+ * `ARCHIVED` trips never offer "Resume travel".
+ */
+export function resolveOverviewPrimaryAction(effectiveStatus: string): OverviewPrimaryAction {
+  switch (effectiveStatus.trim().toUpperCase()) {
+    case "EXPLORING":
+      return { target: "explore", label: "Explore route ideas" };
+    case "PLANNING":
+      return { target: "plan", label: "Continue planning your days" };
+    case "ACTIVE":
+      return { target: "today", label: "Open Today" };
+    case "ARCHIVED":
+      return { target: "details", label: "Review archived summary" };
+    case "COMPLETED":
+    case "CANCELLED":
+    default:
+      return { target: "plan", label: "Review saved plan" };
+  }
+}
+
+export function formatClockTrustNote(clock: TrustedClockEvaluation): string {
+  if (clock.anchorState === "UNANCHORED_OFFLINE") {
+    return "Offline clock unanchored · Live phase transitions paused until server time is verified.";
+  }
+  if (clock.deviceClockSkewWarning) {
+    return "Device clock differs from verified server time · Using trusted server time anchor.";
+  }
+  return "Verified against trusted server time anchor.";
 }

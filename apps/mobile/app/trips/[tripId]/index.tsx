@@ -2,9 +2,9 @@ import React from "react";
 import { useLocalSearchParams, useRouter } from "expo-router";
 
 import { ProtectedRouteGate } from "@/features/auth/components/ProtectedRouteGate";
-import { TripDetailScreen } from "@/features/trips/screens/TripDetailScreen";
+import { TripOverviewScreen } from "@/features/trips/screens/TripOverviewScreen";
 
-export default function TripDetailRoute(): React.JSX.Element {
+export default function TripOverviewRoute(): React.JSX.Element {
   const router = useRouter();
   const params = useLocalSearchParams<{ tripId?: string | string[] }>();
   const tripId = Array.isArray(params.tripId) ? (params.tripId[0] ?? "") : (params.tripId ?? "");
@@ -12,16 +12,20 @@ export default function TripDetailRoute(): React.JSX.Element {
 
   return (
     <ProtectedRouteGate>
-      <TripDetailScreen
+      <TripOverviewScreen
         tripId={tripId}
-        onBack={() => router.back()}
-        onDeleted={() => router.replace("/")}
+        onBack={() => router.replace("/")}
+        onOpenDetails={() => router.push(`/trips/${encodedTripId}/details`)}
+        onOpenExplore={() => router.push(`/trips/${encodedTripId}/explore`)}
+        onOpenPlan={() => router.push(`/trips/${encodedTripId}/plan`)}
+        onOpenPlaces={() => router.push(`/trips/${encodedTripId}/wishlist`)}
+        onOpenToday={() => router.push(`/trips/${encodedTripId}/today`)}
+        onOpenMoney={() => router.push(`/trips/${encodedTripId}/money`)}
+        onOpenMore={() => router.push(`/trips/${encodedTripId}/more`)}
+        onOpenSyncDetails={() => router.push(`/trips/${encodedTripId}/more/sync`)}
         onOpenConflict={(operationId) =>
           router.push(`/trips/conflict/${encodeURIComponent(operationId)}`)
         }
-        onOpenExplore={() => router.push(`/trips/${encodedTripId}/explore`)}
-        onOpenPlan={() => router.push(`/trips/${encodedTripId}/plan`)}
-        onOpenWishlist={() => router.push(`/trips/${encodedTripId}/wishlist`)}
       />
     </ProtectedRouteGate>
   );
