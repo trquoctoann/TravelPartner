@@ -3,7 +3,12 @@ import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
 import { useAppRuntime } from "@/bootstrap/providers";
-import { safeFormatMinor, StatusChip } from "@/features/r1_1/shared";
+import { StatusChip } from "@/features/r1_1/shared";
+import {
+  normalizeTripBudgetWire,
+  normalizeTripPlanWire,
+  type NormalizedTripPlanWire,
+} from "@/features/r1_1/wireNormalizers";
 import type { VisibleEntityOverlay } from "@/platform/sync/syncStore";
 import {
   type OfflineEffectiveTripStateResult,
@@ -27,6 +32,7 @@ import {
   extractCandidateRoutePath,
   formatBoundaryPoint,
   formatClockTrustNote,
+  formatGroupedMinor,
   formatTravelerCount,
   formatTripDateSpan,
   formatTripPhaseLabel,
@@ -79,27 +85,13 @@ function createEmptyOverviewState(tripId: string, loading: boolean): LoadedOverv
 }
 
 function countOpenNeedsReview(
-  plan: VisibleEntityOverlay | null,
+  normalizedPlan: NormalizedTripPlanWire | null,
   scheduleItems: readonly VisibleEntityOverlay[] | null
 ): number {
   const seenKeys = new Set<string>();
-  if (plan) {
-    const rawItems = Array.isArray(plan.data.needs_review_items)
-      ? plan.data.needs_review_items
-      : [];
-    for (let i = 0; i < rawItems.length; i += 1) {
-      const entry = rawItems[i];
-      if (entry && typeof entry === "object") {
-        const rec = entry as Record<string, unknown>;
-        const status = String(rec.status ?? "OPEN").toUpperCase();
-        if (status === "RESOLVED" || status === "DISMISSED") {
-          continue;
-        }
-        const key = String(rec.item_key ?? rec.id ?? rec.schedule_item_id ?? `plan-nr-${i}`);
-        seenKeys.add(key);
-      } else if (typeof entry === "string" && entry.trim().length > 0) {
-        seenKeys.add(entry.trim());
-      }
+  if (normalizedPlan) {
+    for (const entry of normalizedPlan.openNeedsReview) {
+      seenKeys.add(entry.sourceId || entry.entryKey);
     }
   }
   if (scheduleItems) {
@@ -114,27 +106,41 @@ function countOpenNeedsReview(
   return seenKeys.size;
 }
 
-function readPlanDurationSummary(plan: VisibleEntityOverlay | null): string {
-  if (!plan) {
+function readPlanDurationSummary(normalizedPlan: NormalizedTripPlanWire | null): string {
+  if (!normalizedPlan) {
     return "Not set yet";
   }
   const totalDays =
-    typeof plan.data.total_days === "number" && plan.data.total_days > 0
-      ? plan.data.total_days
-      : Array.isArray(plan.data.legs)
-        ? plan.data.legs.reduce((maxDay: number, raw: unknown) => {
-            if (raw && typeof raw === "object") {
-              const endDay = Number((raw as Record<string, unknown>).end_day ?? 0);
-              return Number.isFinite(endDay) ? Math.max(maxDay, endDay) : maxDay;
-            }
-            return maxDay;
-          }, 0)
-        : 0;
+    normalizedPlan.totalDays > 0
+      ? normalizedPlan.totalDays
+      : normalizedPlan.legs.reduce((maxDay, leg) => Math.max(maxDay, leg.endDay), 0);
   if (totalDays <= 0) {
     return "Not set yet";
   }
   const nights = Math.max(0, totalDays - 1);
   return `${totalDays} ${totalDays === 1 ? "day" : "days"} · ${nights} ${nights === 1 ? "night" : "nights"}`;
+}
+
+function resolveBoundaryLabel(
+  boundaryObj: unknown,
+  normalizedPlan: NormalizedTripPlanWire | null,
+  kind: "START" | "END",
+  fallbackTimezone?: string | null
+): string {
+  const direct = formatBoundaryPoint(boundaryObj, null);
+  if (direct !== "Not set") {
+    return direct;
+  }
+  const bt = normalizedPlan?.boundaryTransits.find(
+    (entry) => entry.boundaryKind.toUpperCase() === kind
+  );
+  if (bt) {
+    const code = kind === "START" ? bt.fromLocationCode : bt.toLocationCode;
+    if (code.trim().length > 0) {
+      return code.trim();
+    }
+  }
+  return formatBoundaryPoint(null, fallbackTimezone);
 }
 
 function readBudgetSummary(
@@ -156,20 +162,37 @@ function readBudgetSummary(
     typeof budget.data.currency === "string" && budget.data.currency.trim().length === 3
       ? budget.data.currency.trim().toUpperCase()
       : tripCurrency;
-  const baselineStatus = String(budget.data.baseline_status ?? "UNSET").toUpperCase();
-  const baselineMinor = budget.data.initial_target_baseline_minor ?? budget.data.baseline_minor;
+  const normalized = normalizeTripBudgetWire(budget.data, currency);
   const baselineText =
-    baselineStatus === "SET" && baselineMinor !== null && baselineMinor !== undefined
-      ? safeFormatMinor(baselineMinor as string | number | bigint, currency)
+    normalized.baselineStatus === "SET" && normalized.initialTargetBudgetMinorStr !== null
+      ? formatGroupedMinor(normalized.initialTargetBudgetMinorStr, currency)
       : "Not set (baseline unlocked)";
 
-  const forecastMinor = budget.data.current_forecast_minor ?? budget.data.forecast_total_minor;
+  let forecastMinorStr: string | null = normalized.authoritativeForecastMinorStr;
+  if (forecastMinorStr === null && normalized.estimates.length > 0) {
+    let sum = 0n;
+    for (const est of normalized.estimates) {
+      if (est.isActive && !est.includedInMainTicket) {
+        try {
+          sum += BigInt(est.convertedTripMinorStr);
+        } catch {
+          // Skip unparseable item without coercing through Number
+        }
+      }
+    }
+    forecastMinorStr = sum.toString();
+  }
+
   const isIncomplete =
     Boolean(budget.data.is_incomplete) ||
-    String(budget.data.forecast_completeness ?? "").toUpperCase() === "INCOMPLETE";
+    String(
+      budget.data.forecast_completeness ?? budget.data.completeness_status ?? ""
+    ).toUpperCase() === "INCOMPLETE" ||
+    forecastMinorStr === null;
+
   const forecastText =
-    forecastMinor !== null && forecastMinor !== undefined
-      ? safeFormatMinor(forecastMinor as string | number | bigint, currency)
+    forecastMinorStr !== null
+      ? formatGroupedMinor(forecastMinorStr, currency)
       : "Unknown / incomplete";
 
   const completenessText = isIncomplete
@@ -280,7 +303,14 @@ export function TripOverviewScreen({
           return;
         }
         const scheduleItems = scheduleResult.availability === "READY" ? scheduleResult.data : null;
-        const openNeedsReviewCount = countOpenNeedsReview(plan, scheduleItems);
+        const normalizedPlan = plan
+          ? normalizeTripPlanWire(plan.data, {
+              startAtUtc: trip.startAtUtc,
+              endAtUtc: trip.endAtUtc,
+              startTimezone: trip.startTimezone,
+            })
+          : null;
+        const openNeedsReviewCount = countOpenNeedsReview(normalizedPlan, scheduleItems);
         setLoaded({
           tripId,
           loading: false,
@@ -375,14 +405,25 @@ export function TripOverviewScreen({
     : null;
   const chosenRouteUnavailable = Boolean(sourceRouteId && !chosenCandidateRoute && !safeLoaded.loading);
 
-  const durationText = readPlanDurationSummary(safeLoaded.plan);
+  const normalizedPlan = safeLoaded.plan
+    ? normalizeTripPlanWire(safeLoaded.plan.data, {
+        startAtUtc: trip.startAtUtc,
+        endAtUtc: trip.endAtUtc,
+        startTimezone: trip.startTimezone,
+      })
+    : null;
+  const durationText = readPlanDurationSummary(normalizedPlan);
   const dateSpanText = formatTripDateSpan(trip.startAtUtc, trip.endAtUtc);
-  const startBoundaryText = formatBoundaryPoint(
+  const startBoundaryText = resolveBoundaryLabel(
     safeLoaded.plan?.data.start_boundary,
+    normalizedPlan,
+    "START",
     trip.startTimezone
   );
-  const endBoundaryText = formatBoundaryPoint(
+  const endBoundaryText = resolveBoundaryLabel(
     safeLoaded.plan?.data.end_boundary,
+    normalizedPlan,
+    "END",
     trip.endTimezone
   );
   const budgetSummary = readBudgetSummary(safeLoaded.budget, trip.baseCurrency);
@@ -614,6 +655,7 @@ export function TripOverviewScreen({
                 Original budget
               </ScalableText>
               <ScalableText
+                softBreak
                 testID="trip-overview-budget-baseline"
                 style={[styles.factValue, { fontSize: metrics.bodyFontSize }]}
               >
@@ -625,6 +667,7 @@ export function TripOverviewScreen({
                 Current forecast
               </ScalableText>
               <ScalableText
+                softBreak
                 testID="trip-overview-budget-forecast"
                 style={[styles.factValue, { fontSize: metrics.bodyFontSize }]}
               >

@@ -1,6 +1,6 @@
 import type { SyncBadge } from "@/platform/sync/syncStore";
 import type { TrustedClockEvaluation } from "@/platform/time/trustedClock";
-import type { ChipTone } from "@/features/r1_1/shared";
+import { safeFormatMinor, type ChipTone } from "@/features/r1_1/shared";
 import type { SyncStatus } from "@/shared/ui/SyncStatusBadge";
 
 /** Exact ADR-005 `iso4217-subset/v1` currency allowlist aligned with FastAPI backend validators. */
@@ -192,4 +192,32 @@ export function formatClockTrustNote(clock: TrustedClockEvaluation): string {
     return "Device clock differs from verified server time · Using trusted server time anchor.";
   }
   return "Verified against trusted server time anchor.";
+}
+
+/**
+ * Pure BigInt-safe thousands-grouped money display helper built on `safeFormatMinor`.
+ * Never coerces canonical minor-unit strings through `Number`, and produces comma-grouped
+ * output that wraps cleanly with `softBreak` at 200% font scale on 360dp viewports.
+ */
+export function formatGroupedMinor(
+  minor: bigint | string | number | null | undefined,
+  currency: string
+): string {
+  const raw = safeFormatMinor(minor, currency);
+  const spaceIdx = raw.indexOf(" ");
+  if (spaceIdx <= 0) {
+    return raw;
+  }
+  const numPart = raw.slice(0, spaceIdx);
+  const rest = raw.slice(spaceIdx);
+  const sign = numPart.startsWith("-") ? "-" : "";
+  const unsigned = sign ? numPart.slice(1) : numPart;
+  const dotIdx = unsigned.indexOf(".");
+  const intPart = dotIdx >= 0 ? unsigned.slice(0, dotIdx) : unsigned;
+  const fracPart = dotIdx >= 0 ? unsigned.slice(dotIdx) : "";
+  if (!/^\d+$/.test(intPart)) {
+    return raw;
+  }
+  const groupedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${sign}${groupedInt}${fracPart}${rest}`;
 }

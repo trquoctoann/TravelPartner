@@ -3,8 +3,9 @@ import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
 import { useAppRuntime } from "@/bootstrap/providers";
-import { safeFormatMinor, StatusChip } from "@/features/r1_1/shared";
-import { formatTravelerCount } from "@/features/trips/tripHelpers";
+import { StatusChip } from "@/features/r1_1/shared";
+import { normalizeTripBudgetWire } from "@/features/r1_1/wireNormalizers";
+import { formatGroupedMinor, formatTravelerCount } from "@/features/trips/tripHelpers";
 import type { VisibleEntityOverlay } from "@/platform/sync/syncStore";
 import { ScopeAccessRevokedError } from "@/platform/time/trustedClock";
 import {
@@ -184,31 +185,41 @@ export function TripMoneyScreen({
       ? budget.data.currency.trim().toUpperCase()
       : trip.baseCurrency;
 
-  const baselineStatus = budget
-    ? String(budget.data.baseline_status ?? "UNSET").toUpperCase()
-    : "UNSET";
-  const baselineBig = budget
-    ? parseExactMinorBigInt(
-        budget.data.initial_target_baseline_minor ?? budget.data.baseline_minor
-      )
+  const normalizedBudget = budget ? normalizeTripBudgetWire(budget.data, currency) : null;
+  const baselineBig = normalizedBudget
+    ? parseExactMinorBigInt(normalizedBudget.initialTargetBudgetMinorStr)
     : null;
-  const baselineSet = baselineStatus === "SET" && baselineBig !== null;
+  const baselineSet = normalizedBudget?.baselineStatus === "SET" && baselineBig !== null;
 
-  const forecastBig = budget
-    ? parseExactMinorBigInt(
-        budget.data.current_forecast_minor ?? budget.data.forecast_total_minor
-      )
+  let forecastBig: bigint | null = normalizedBudget
+    ? parseExactMinorBigInt(normalizedBudget.authoritativeForecastMinorStr)
     : null;
+  if (forecastBig === null && normalizedBudget && normalizedBudget.estimates.length > 0) {
+    let sum = 0n;
+    let hadValidEstimate = false;
+    for (const est of normalizedBudget.estimates) {
+      if (est.isActive && !est.includedInMainTicket) {
+        const parsed = parseExactMinorBigInt(est.convertedTripMinorStr);
+        if (parsed !== null) {
+          sum += parsed;
+          hadValidEstimate = true;
+        }
+      }
+    }
+    if (hadValidEstimate) {
+      forecastBig = sum;
+    }
+  }
+
   const forecastIncomplete = Boolean(
     budget &&
       (budget.data.is_incomplete ||
-        String(budget.data.forecast_completeness ?? "").toUpperCase() === "INCOMPLETE" ||
+        String(
+          budget.data.forecast_completeness ?? budget.data.completeness_status ?? ""
+        ).toUpperCase() === "INCOMPLETE" ||
         forecastBig === null)
   );
-  const forecastRevision =
-    budget && typeof budget.data.forecast_revision === "number"
-      ? budget.data.forecast_revision
-      : null;
+  const forecastRevision = normalizedBudget ? normalizedBudget.forecastRevision : null;
 
   const perPersonForecastBig =
     forecastBig !== null && trip.expectedTravelers > 0
@@ -296,10 +307,11 @@ export function TripMoneyScreen({
               {baselineSet && baselineBig !== null ? (
                 <>
                   <ScalableText
+                    softBreak
                     testID="money-baseline-amount"
                     style={[styles.amountText, { fontSize: metrics.headingFontSize }]}
                   >
-                    {safeFormatMinor(baselineBig, currency)}
+                    {formatGroupedMinor(baselineBig, currency)}
                   </ScalableText>
                   <ScalableText style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
                     Immutable baseline locked once. Future forecast updates remain separate from
@@ -323,27 +335,30 @@ export function TripMoneyScreen({
                 tone={forecastIncomplete ? "warning" : "success"}
               />
               <ScalableText
+                softBreak
                 testID="money-forecast-amount"
                 style={[styles.amountText, { fontSize: metrics.headingFontSize }]}
               >
                 {forecastBig !== null
-                  ? safeFormatMinor(forecastBig, currency)
+                  ? formatGroupedMinor(forecastBig, currency)
                   : "Unknown / incomplete"}
               </ScalableText>
               {perPersonForecastBig !== null ? (
                 <ScalableText
+                  softBreak
                   testID="money-forecast-per-person"
                   style={[styles.metaText, { fontSize: metrics.captionFontSize }]}
                 >
-                  {`Per traveler estimate: ${safeFormatMinor(perPersonForecastBig, currency)}`}
+                  {`Per traveler estimate: ${formatGroupedMinor(perPersonForecastBig, currency)}`}
                 </ScalableText>
               ) : null}
               {varianceBig !== null ? (
                 <ScalableText
+                  softBreak
                   testID="money-forecast-variance"
                   style={[styles.metaText, { fontSize: metrics.captionFontSize }]}
                 >
-                  {`Difference vs baseline: ${varianceBig >= 0n ? "+" : "-"}${safeFormatMinor(varianceBig < 0n ? -varianceBig : varianceBig, currency)}`}
+                  {`Difference vs baseline: ${varianceBig >= 0n ? "+" : "-"}${formatGroupedMinor(varianceBig < 0n ? -varianceBig : varianceBig, currency)}`}
                 </ScalableText>
               ) : null}
               {forecastRevision !== null ? (

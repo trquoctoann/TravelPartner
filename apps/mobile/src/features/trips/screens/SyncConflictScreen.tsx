@@ -97,10 +97,22 @@ export function SyncConflictScreen({
   });
   const loadSeqRef = useRef(0);
 
+  const hasConflict = Boolean(conflict);
+  const needsPendingOpLookup = Boolean(
+    conflict &&
+      (conflict.conflictKind === "REPREVIEW_REQUIRED" ||
+        conflict.entityType !== "trip" ||
+        (!conflict.localDraft.title &&
+          !conflict.localDraft.destination_summary &&
+          conflict.localDraft.notes === undefined &&
+          !conflict.localDraft.base_currency &&
+          conflict.localDraft.expected_travelers === undefined))
+  );
+
   useEffect(() => {
     loadSeqRef.current += 1;
     const seq = loadSeqRef.current;
-    if (!conflict || sessionPhase !== "AUTHENTICATED" || !accountId) {
+    if (!hasConflict || !needsPendingOpLookup || sessionPhase !== "AUTHENTICATED" || !accountId) {
       setPendingOpState({ operationId, loaded: true, operation: null });
       return;
     }
@@ -127,7 +139,15 @@ export function SyncConflictScreen({
     return () => {
       cancelled = true;
     };
-  }, [accountId, conflict, loadPendingOperation, localDataRevision, operationId, sessionPhase]);
+  }, [
+    accountId,
+    hasConflict,
+    loadPendingOperation,
+    localDataRevision,
+    needsPendingOpLookup,
+    operationId,
+    sessionPhase,
+  ]);
 
   if (!conflict) {
     return (
