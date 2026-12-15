@@ -615,16 +615,38 @@ describe("R1.2-B4 Stage E — Trusted Clock Anchor, Skew, Boot-Epoch & Offline E
       expect(eff1.effectiveTripState).toBe("ACTIVE");
 
       // Basis change (e.g. server postponed Trip A start_at_utc to 2026-06-20 at version 3)
-      // MUST immediately invalidate the stale ACTIVE latch without cross-basis leakage!
-      const postponedTripA = {
-        ...tripA,
-        version: 3,
-        startAtUtc: "2026-06-20T00:00:00Z",
-        endAtUtc: "2026-06-25T00:00:00Z",
-      };
+      // persisted via Sync pull MUST immediately invalidate the stale ACTIVE latch without cross-basis leakage!
+      const baseTripADto = buildSnapshot().items[0]!;
+      await store1.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: "10:1",
+        changes: [
+          {
+            change_seq: 51,
+            cursor: "v3:51:51",
+            scope_id: SCOPE_A,
+            entity_type: "trip",
+            entity_id: TRIP_A_ID,
+            change_type: "UPSERT",
+            entity_version: 3,
+            origin_operation_id: "op-server-postpone-v3",
+            occurred_at: "2026-06-11T00:05:00Z",
+            payload: {
+              ...baseTripADto,
+              version: 3,
+              start_at_utc: "2026-06-20T00:00:00Z",
+              end_at_utc: "2026-06-25T00:00:00Z",
+            },
+          },
+        ],
+        nextCursor: "v3:51:51",
+      });
+      const postponedTripA = (await store1.getVisibleTrip(TRIP_A_ID))!;
+      expect(postponedTripA.version).toBe(3);
       const effAfterBasisChange = await clock1.evaluateTripEffectiveState(postponedTripA);
       expect(effAfterBasisChange.effectiveTripState).toBe("PLANNING");
       expect(effAfterBasisChange.progressionHeldOffline).toBe(false);
+      expect((await store1.getTripClockProgression(TRIP_A_ID))?.basisTripVersion).toBe(3);
 
       // Seed Trip B progression too, then revoke Trip A's scope via snapshot and verify Trip A's
       // progression row is purged while Trip B's remains intact!

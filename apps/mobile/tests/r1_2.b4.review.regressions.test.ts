@@ -36,6 +36,7 @@ import type { SyncSnapshotResponseDto } from "@/platform/api/errors";
 import type { RuntimeClockPort } from "@/platform/time/nativeClockBridge";
 import {
   ScopeAccessRevokedError,
+  StaleTripBasisError,
   TrustedClockService,
 } from "@/platform/time/trustedClock";
 
@@ -69,7 +70,10 @@ function makeSimulatedClockPort(params: {
   };
 }
 
-async function openFreshStoreFromSnapshot(snapshot: SyncSnapshotResponseDto): Promise<{
+async function openFreshStoreFromSnapshot(
+  snapshot: SyncSnapshotResponseDto,
+  options?: { readonly preparedServerTzdbVersion?: string }
+): Promise<{
   readonly dir: string;
   readonly db: RealSqliteBridgeAdapter;
   readonly store: SyncStore;
@@ -79,6 +83,9 @@ async function openFreshStoreFromSnapshot(snapshot: SyncSnapshotResponseDto): Pr
   const store = new SyncStore(db);
   await store.initialize();
   await store.applySnapshotResync(snapshot);
+  if (options?.preparedServerTzdbVersion) {
+    await store.setServerTzdbVersion(options.preparedServerTzdbVersion);
+  }
   return { dir, db, store };
 }
 
@@ -90,7 +97,7 @@ function cleanupTempDir(dir: string): void {
   }
 }
 
-describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F6)", () => {
+describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F7)", () => {
   // -------------------------------------------------------------------------
   // B4-F1: Context, TZDB & Preview-Hash Parity vs Real Backend (200 Apply, No 409)
   // -------------------------------------------------------------------------
@@ -103,7 +110,8 @@ describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F6)", () => {
       });
       const { dir, db, store } = await openFreshStoreFromSnapshot(seed.initial_snapshot);
       try {
-        expect(await store.getServerTzdbVersion()).toBe(serverTzdb);
+        // Snapshot ingestion MUST NOT infer current engine basis from historical per-record tags!
+        expect(await store.getServerTzdbVersion()).toBeNull();
 
         const rippleReq = {
           scope_leg_id: "leg-tokyo",
@@ -111,6 +119,13 @@ describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F6)", () => {
           anchor_item_id: "item-morning",
           delta_minutes: 15,
         };
+        await expect(
+          previewRippleShiftLocal({ store, tripId: seed.ids.trip_id, request: rippleReq })
+        ).rejects.toMatchObject({ code: "SERVER_TZDB_BASIS_UNAVAILABLE" });
+
+        // Once current validated server engine tzdb_version is persisted, full parity holds!
+        await store.setServerTzdbVersion(serverTzdb);
+        expect(await store.getServerTzdbVersion()).toBe(serverTzdb);
         const disruptionReq = {
           trigger: "PLACE_CLOSED" as const,
           scope_leg_id: "leg-tokyo",
@@ -229,7 +244,8 @@ describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F6)", () => {
       nowUtc: NOW_ISO,
     });
     const { dir: dirD, db: dbD, store: storeD } = await openFreshStoreFromSnapshot(
-      seed2.initial_snapshot
+      seed2.initial_snapshot,
+      { preparedServerTzdbVersion: "iana-2026f" }
     );
     try {
       const disruptionReq = {
@@ -267,7 +283,8 @@ describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F6)", () => {
     }
 
     const { dir: dirT, db: dbT, store: storeT } = await openFreshStoreFromSnapshot(
-      seed2.initial_snapshot
+      seed2.initial_snapshot,
+      { preparedServerTzdbVersion: "iana-2026f" }
     );
     try {
       const transportReq = {
@@ -348,6 +365,282 @@ describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F6)", () => {
     }
   });
 
+  it("B4-F1 (historical & mixed tags): retained iana-2025a/iana-2025b confirmation provenance never overrides prepared current iana-2026f engine basis across snapshot, pull, ACK, Ripple, Disruption, and Transport Switch", async () => {
+    const CURRENT_ENGINE_TZDB = "iana-2026f";
+    const histSeed = runRealBackendScenario({
+      scenario: "tokyo_historical_mixed_tzdb",
+      tzdbVersion: CURRENT_ENGINE_TZDB,
+      nowUtc: NOW_ISO,
+    });
+
+    const rippleReq = {
+      scope_leg_id: "leg-tokyo",
+      scope_day_index: 2,
+      anchor_item_id: "item-morning",
+      delta_minutes: 15,
+    };
+    const disruptionReq = {
+      trigger: "PLACE_CLOSED" as const,
+      scope_leg_id: "leg-tokyo",
+      scope_day_index: 2,
+      resume_after_utc: "2026-06-02T01:00:00Z",
+      disrupted_item_id: "item-morning",
+      decisions: {
+        item_actions: {
+          "item-morning": {
+            action: "SWAP_WITH_BACKUP" as const,
+            backup_place_id: histSeed.ids.place_backup_id,
+          },
+        },
+      },
+    };
+    const transportReq = {
+      from_item_id: "item-morning",
+      to_item_id: "item-midday",
+      planned_mode: "PUBLIC_TRANSIT" as const,
+      new_mode: "TAXI" as const,
+      new_duration_minutes: 10,
+      new_cost_minor: "2500",
+      new_cost_currency: "JPY",
+    };
+
+    const { dir, db, store } = await openFreshStoreFromSnapshot(histSeed.initial_snapshot);
+    try {
+      // 1. Unprepared snapshot with historical iana-2025a / iana-2025b dated records MUST NOT
+      // infer current engine authority from historical entity tags — fails closed!
+      expect(await store.getServerTzdbVersion()).toBeNull();
+      await expect(
+        previewRippleShiftLocal({ store, tripId: histSeed.ids.trip_id, request: rippleReq })
+      ).rejects.toMatchObject({ code: "SERVER_TZDB_BASIS_UNAVAILABLE" });
+      await expect(
+        previewDisruptionRecoveryLocal({
+          store,
+          tripId: histSeed.ids.trip_id,
+          request: disruptionReq,
+        })
+      ).rejects.toMatchObject({ code: "SERVER_TZDB_BASIS_UNAVAILABLE" });
+      await expect(
+        previewTransportSwitchLocal({ store, tripId: histSeed.ids.trip_id, request: transportReq })
+      ).rejects.toMatchObject({ code: "SERVER_TZDB_BASIS_UNAVAILABLE" });
+
+      // 2. Prepare validated current engine basis (iana-2026f), then ingest historical-tag
+      // snapshot, pull batch, and ACK — prepared engine basis MUST stay iana-2026f!
+      await store.setServerTzdbVersion(CURRENT_ENGINE_TZDB);
+      expect(await store.getServerTzdbVersion()).toBe(CURRENT_ENGINE_TZDB);
+
+      // Re-apply snapshot carrying iana-2025a/iana-2025b entities
+      await store.applySnapshotResync(histSeed.initial_snapshot);
+      expect(await store.getServerTzdbVersion()).toBe(CURRENT_ENGINE_TZDB);
+
+      // Pull an entity carrying historical tag iana-2025a (does not alter item version/notes yet
+      // on a fresh store — test on isolated store below too, and test pull here on item-day3!)
+      const day3Snap = histSeed.initial_snapshot.schedule_items!.find(
+        (s) => s.id === histSeed.ids.item_day3_id
+      )!;
+      await store.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: histSeed.initial_snapshot.latest_control_cursor,
+        changes: [
+          {
+            change_seq: 500,
+            cursor: "v3:500:500",
+            scope_id: tripScopeId(histSeed.ids.trip_id),
+            entity_type: "schedule_item",
+            entity_id: histSeed.ids.item_day3_id,
+            change_type: "UPSERT",
+            entity_version: 2,
+            origin_operation_id: "remote-hist-pull",
+            occurred_at: NOW_ISO,
+            payload: { ...day3Snap, tzdb_version: "iana-2025a", version: 2 },
+          },
+        ],
+        nextCursor: "v3:500:500",
+      });
+      expect(await store.getServerTzdbVersion()).toBe(CURRENT_ENGINE_TZDB);
+
+      // ACK an operation whose affected_entity carries historical tag iana-2025a
+      const notesEdit = await queueScheduleItemUpdateOffline({
+        store,
+        operationId: "op-f1-hist-ack",
+        tripId: histSeed.ids.trip_id,
+        itemId: histSeed.ids.item_day3_id,
+        patch: { notes: "Retained provenance note" },
+        clientCreatedAtIso: NOW_ISO,
+      });
+      await store.applyCommandAck({
+        operationId: notesEdit.operation.operationId,
+        serverTrip: histSeed.initial_snapshot.items[0]!,
+        entityType: "schedule_item",
+        entityId: histSeed.ids.item_day3_id,
+        committedVersion: 3,
+        affectedEntities: [
+          {
+            entity_type: "schedule_item",
+            entity_id: histSeed.ids.item_day3_id,
+            scope_id: tripScopeId(histSeed.ids.trip_id),
+            committed_version: 3,
+            change_seq: 501,
+            deleted_at: null,
+            snapshot: {
+              ...day3Snap,
+              notes: "Retained provenance note",
+              tzdb_version: "iana-2025a",
+              version: 3,
+            },
+          },
+        ],
+      });
+      expect(await store.getServerTzdbVersion()).toBe(CURRENT_ENGINE_TZDB);
+    } finally {
+      await db.closeAsync();
+      cleanupTempDir(dir);
+    }
+
+    // 3. Exact canonical context, preview_input_hash & 200 Apply parity across Ripple, Disruption,
+    // and Transport Switch on mixed historical records (iana-2025a/iana-2025b) under iana-2026f engine!
+    const srvPreviews = runRealBackendScenario({
+      scenario: "tokyo_historical_mixed_tzdb",
+      tzdbVersion: CURRENT_ENGINE_TZDB,
+      nowUtc: NOW_ISO,
+      steps: [
+        { kind: "preview_ripple", trip_id: histSeed.ids.trip_id, request: rippleReq },
+        { kind: "preview_disruption", trip_id: histSeed.ids.trip_id, request: disruptionReq },
+        { kind: "preview_transport", trip_id: histSeed.ids.trip_id, request: transportReq },
+        { kind: "debug_context", trip_id: histSeed.ids.trip_id },
+      ],
+    });
+    const srvRipple = srvPreviews.step_results[0] as RealBackendPreviewStepResult;
+    const srvDisruption = srvPreviews.step_results[1] as RealBackendPreviewStepResult;
+    const srvTransport = srvPreviews.step_results[2] as RealBackendPreviewStepResult;
+    const srvDebugCtx = srvPreviews.step_results[3] as RealBackendDebugContextStepResult;
+    expect(srvRipple.ok).toBe(true);
+    expect(srvDisruption.ok).toBe(true);
+    expect(srvTransport.ok).toBe(true);
+
+    // Ripple Apply round trip
+    const { dir: dirHR, db: dbHR, store: storeHR } = await openFreshStoreFromSnapshot(
+      histSeed.initial_snapshot,
+      { preparedServerTzdbVersion: CURRENT_ENGINE_TZDB }
+    );
+    try {
+      const localTrip = (await storeHR.getVisibleTrip(histSeed.ids.trip_id))!;
+      const localPlan = (await storeHR.getTripPlanForTrip(histSeed.ids.trip_id))!;
+      const localItems = (await storeHR.listScheduleItemsForTrip(histSeed.ids.trip_id)).data!;
+      const localCtx = buildLocalExecutionContext({
+        trip: localTrip,
+        plan: localPlan,
+        scheduleItems: localItems,
+        bookings: (await storeHR.listBookingsForTrip(histSeed.ids.trip_id)).data!,
+        places: await storeHR.listPlaces(),
+        wishlistItems: await storeHR.listWishlistItemsForTrip(histSeed.ids.trip_id),
+        persistedServerTzdbVersion: await storeHR.getServerTzdbVersion(),
+      });
+      // Context engine basis is iana-2026f while immutable per-record tags stay iana-2025a/iana-2025b!
+      expect(localCtx.tzdb_version).toBe(CURRENT_ENGINE_TZDB);
+      expect(localCtx.items.find((i) => i.item_id === "item-morning")?.tzdb_version).toBe("iana-2025a");
+      expect(localCtx.items.find((i) => i.item_id === "item-midday")?.tzdb_version).toBe("iana-2025b");
+      expect(localCtx.items.find((i) => i.item_id === "item-instant")?.tzdb_version).toBe("iana-2025a");
+
+      const validatedLocal = validateExecutionContextTs(localCtx);
+      expect(
+        serializeContextCanonicalTs(
+          localCtx,
+          validatedLocal.warning_settings,
+          validatedLocal.tzdb_version
+        )
+      ).toEqual(srvDebugCtx.canonical_context);
+
+      const [localRipple, localDisruption, localTransport] = await Promise.all([
+        previewRippleShiftLocal({ store: storeHR, tripId: histSeed.ids.trip_id, request: rippleReq }),
+        previewDisruptionRecoveryLocal({
+          store: storeHR,
+          tripId: histSeed.ids.trip_id,
+          request: disruptionReq,
+        }),
+        previewTransportSwitchLocal({
+          store: storeHR,
+          tripId: histSeed.ids.trip_id,
+          request: transportReq,
+        }),
+      ]);
+      expect(localRipple.preview_input_hash).toBe(srvRipple.preview?.preview_input_hash);
+      expect(localDisruption.preview_input_hash).toBe(srvDisruption.preview?.preview_input_hash);
+      expect(localTransport.preview_input_hash).toBe(srvTransport.preview?.preview_input_hash);
+
+      const queuedR = await queueRippleShiftApplyOffline({
+        store: storeHR,
+        operationId: "op-f1-hist-ripple",
+        tripId: histSeed.ids.trip_id,
+        request: rippleReq,
+        expectedPreviewInputHash: localRipple.preview_input_hash,
+        clientCreatedAtIso: NOW_ISO,
+      });
+      const srvApplyR = runRealBackendScenario({
+        scenario: "tokyo_historical_mixed_tzdb",
+        tzdbVersion: CURRENT_ENGINE_TZDB,
+        nowUtc: NOW_ISO,
+        steps: [pendingOpToRealBackendStep(queuedR.operation)],
+      }).step_results[0] as RealBackendCommandStepResult;
+      expect(srvApplyR.ok).toBe(true);
+      expect(srvApplyR.status_code).toBe(200);
+    } finally {
+      await dbHR.closeAsync();
+      cleanupTempDir(dirHR);
+    }
+
+    // Disruption Apply round trip on mixed historical tags
+    const { dir: dirHD, db: dbHD, store: storeHD } = await openFreshStoreFromSnapshot(
+      histSeed.initial_snapshot,
+      { preparedServerTzdbVersion: CURRENT_ENGINE_TZDB }
+    );
+    try {
+      const queuedD = await queueDisruptionApplyOffline({
+        store: storeHD,
+        operationId: "op-f1-hist-disrupt",
+        tripId: histSeed.ids.trip_id,
+        request: disruptionReq,
+        clientCreatedAtIso: NOW_ISO,
+      });
+      const srvApplyD = runRealBackendScenario({
+        scenario: "tokyo_historical_mixed_tzdb",
+        tzdbVersion: CURRENT_ENGINE_TZDB,
+        nowUtc: NOW_ISO,
+        steps: [pendingOpToRealBackendStep(queuedD.operation)],
+      }).step_results[0] as RealBackendCommandStepResult;
+      expect(srvApplyD.ok).toBe(true);
+      expect(srvApplyD.status_code).toBe(200);
+    } finally {
+      await dbHD.closeAsync();
+      cleanupTempDir(dirHD);
+    }
+
+    // Transport Switch Apply round trip on mixed historical tags
+    const { dir: dirHT, db: dbHT, store: storeHT } = await openFreshStoreFromSnapshot(
+      histSeed.initial_snapshot,
+      { preparedServerTzdbVersion: CURRENT_ENGINE_TZDB }
+    );
+    try {
+      const queuedT = await queueTransportSwitchOffline({
+        store: storeHT,
+        operationId: "op-f1-hist-transport",
+        tripId: histSeed.ids.trip_id,
+        request: transportReq,
+        clientCreatedAtIso: NOW_ISO,
+      });
+      const srvApplyT = runRealBackendScenario({
+        scenario: "tokyo_historical_mixed_tzdb",
+        tzdbVersion: CURRENT_ENGINE_TZDB,
+        nowUtc: NOW_ISO,
+        steps: [pendingOpToRealBackendStep(queuedT.operation)],
+      }).step_results[0] as RealBackendCommandStepResult;
+      expect(srvApplyT.ok).toBe(true);
+      expect(srvApplyT.status_code).toBe(200);
+    } finally {
+      await dbHT.closeAsync();
+      cleanupTempDir(dirHT);
+    }
+  });
+
   // -------------------------------------------------------------------------
   // B4-F2: Temporal Derivation Parity on Create, Update & Ripple Shift + Today Ordering
   // -------------------------------------------------------------------------
@@ -360,7 +653,8 @@ describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F6)", () => {
 
     // Part A: Update 10:00:00 -> 14:00:00 JST must recompute start_utc to 05:00:00Z (not stale 01:00:00Z!)
     const { dir: dirU, db: dbU, store: storeU } = await openFreshStoreFromSnapshot(
-      seed.initial_snapshot
+      seed.initial_snapshot,
+      { preparedServerTzdbVersion: "iana-2026f" }
     );
     try {
       const updated = await queueScheduleItemUpdateOffline({
@@ -440,7 +734,8 @@ describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F6)", () => {
 
     // Part B: Ripple Shift +15m must preserve derived start_utc/end_utc on FIXED_LOCAL and leave untouched items at original version
     const { dir: dirR, db: dbR, store: storeR } = await openFreshStoreFromSnapshot(
-      seed.initial_snapshot
+      seed.initial_snapshot,
+      { preparedServerTzdbVersion: "iana-2026f" }
     );
     try {
       const rippleReq = {
@@ -504,7 +799,8 @@ describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F6)", () => {
 
     // Part C: Local schedule.item.create for FIXED_LOCAL derives exact UTC and RELATIVE_DAY stays undated
     const { dir: dirC, db: dbC, store: storeC } = await openFreshStoreFromSnapshot(
-      seed.initial_snapshot
+      seed.initial_snapshot,
+      { preparedServerTzdbVersion: "iana-2026f" }
     );
     try {
       const newLocalId = "77777777-7777-4777-8777-777777777791";
@@ -808,7 +1104,9 @@ describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F6)", () => {
       tzdbVersion: "iana-2026f",
       nowUtc: NOW_ISO,
     });
-    const { dir, db, store } = await openFreshStoreFromSnapshot(seed.initial_snapshot);
+    const { dir, db, store } = await openFreshStoreFromSnapshot(seed.initial_snapshot, {
+      preparedServerTzdbVersion: "iana-2026f",
+    });
     try {
       // Deterministic concurrency gate: pause inside the first transaction's prepareInTx hook
       // while launching the second concurrent queueScheduleItemUpdateOffline call!
@@ -1477,6 +1775,315 @@ describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F6)", () => {
     } finally {
       await dbB.closeAsync();
       cleanupTempDir(dirB);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // B4-F7: Stale Clock Basis Invalidation Across Save, No-Save & Terminal Paths
+  // -------------------------------------------------------------------------
+  it("B4-F7: evaluateTripEffectiveState consumes STALE_TRIP_BASIS and verifies live source basis across save, no-save, terminal, boundary-replacement, and rapid-churn paths", async () => {
+    const seed = runRealBackendScenario({
+      scenario: "tokyo_rich_execution",
+      tzdbVersion: "iana-2026f",
+      nowUtc: NOW_ISO,
+    });
+    const tripId = seed.ids.trip_id;
+    const scopeId = tripScopeId(tripId);
+    const baseTripDto = seed.initial_snapshot.items[0]!;
+    // Trip starts 2026-06-01T00:00:00Z -> evaluating at 2026-05-31T12:00:00Z is strictly inside
+    // the lawful 24-hour early-activation window (canManualActivateOffline === true when PLANNING!).
+    const INSIDE_WINDOW_ISO = "2026-05-31T12:00:00Z";
+    const INSIDE_WINDOW_MS = Date.parse(INSIDE_WINDOW_ISO);
+
+    // 1. Valid unchanged-source control: PLANNING within 24h window -> canManualActivateOffline=true
+    const { dir: dirCtrl, db: dbCtrl, store: storeCtrl } = await openFreshStoreFromSnapshot(
+      seed.initial_snapshot
+    );
+    try {
+      const clockCtrl = new TrustedClockService({
+        store: storeCtrl,
+        clockPort: makeSimulatedClockPort({
+          initialWallClockMs: INSIDE_WINDOW_MS,
+          initialMonotonicMs: 1_000,
+          initialEpochId: "android-boot:70",
+        }),
+        accountId: seed.ids.account_id,
+      });
+      await clockCtrl.recordAuthoritativeServerTime({
+        serverTimeUtc: INSIDE_WINDOW_ISO,
+        source: "SYNC_CHANGES",
+      });
+      const trip = (await storeCtrl.getVisibleTrip(tripId))!;
+      const resCtrl = await clockCtrl.evaluateTripEffectiveState(trip);
+      expect(resCtrl.storedTripState).toBe("PLANNING");
+      expect(resCtrl.effectiveTripState).toBe("PLANNING");
+      expect(resCtrl.canManualActivateOffline).toBe(true);
+      expect(resCtrl.manualActivateBlockedReason).toBeNull();
+      expect((await storeCtrl.getTripClockProgression(tripId))?.basisTripVersion).toBe(trip.version);
+    } finally {
+      await dbCtrl.closeAsync();
+      cleanupTempDir(dirCtrl);
+    }
+
+    // 2. Reviewer exact counterexample (save path): pause PLANNING read right after
+    // getTripClockProgression, replace live trip with CANCELLED + version+1 -> 0 progression rows,
+    // returns CANCELLED with canManualActivateOffline=false!
+    const { dir: dirCancel, db: dbCancel, store: storeCancel } = await openFreshStoreFromSnapshot(
+      seed.initial_snapshot
+    );
+    try {
+      const clockCancel = new TrustedClockService({
+        store: storeCancel,
+        clockPort: makeSimulatedClockPort({
+          initialWallClockMs: INSIDE_WINDOW_MS,
+          initialMonotonicMs: 2_000,
+          initialEpochId: "android-boot:71",
+        }),
+        accountId: seed.ids.account_id,
+      });
+      await clockCancel.recordAuthoritativeServerTime({
+        serverTimeUtc: INSIDE_WINDOW_ISO,
+        source: "SYNC_CHANGES",
+      });
+      const capturedPlanning = (await storeCancel.getVisibleTrip(tripId))!;
+      expect(capturedPlanning.status).toBe("PLANNING");
+
+      let releaseAfterCancel!: () => void;
+      const origGetProg = storeCancel.getTripClockProgression.bind(storeCancel);
+      const reachedSeam = new Promise<void>((resolve) => {
+        storeCancel.getTripClockProgression = async (id, tx) => {
+          const out = await origGetProg(id, tx);
+          storeCancel.getTripClockProgression = origGetProg;
+          resolve();
+          await new Promise<void>((r) => {
+            releaseAfterCancel = r;
+          });
+          return out;
+        };
+      });
+
+      const inFlight = clockCancel.evaluateTripEffectiveState(capturedPlanning);
+      await reachedSeam;
+
+      await storeCancel.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: seed.initial_snapshot.latest_control_cursor,
+        changes: [
+          {
+            change_seq: 701,
+            cursor: "v3:701:701",
+            scope_id: scopeId,
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: baseTripDto.version + 1,
+            origin_operation_id: "remote-cancel-op",
+            occurred_at: INSIDE_WINDOW_ISO,
+            payload: {
+              ...baseTripDto,
+              status: "CANCELLED",
+              version: baseTripDto.version + 1,
+            },
+          },
+        ],
+        nextCursor: "v3:701:701",
+      });
+
+      releaseAfterCancel();
+      const resAfterCancel = await inFlight;
+      expect(resAfterCancel.storedTripState).toBe("CANCELLED");
+      expect(resAfterCancel.effectiveTripState).toBe("CANCELLED");
+      expect(resAfterCancel.canManualActivateOffline).toBe(false);
+      expect(resAfterCancel.manualActivateBlockedReason).toBe("INVALID_STATE_TRANSITION");
+      const progCount = await dbCancel.getFirstAsync<{ cnt: number }>(
+        "SELECT COUNT(*) AS cnt FROM trip_clock_progressions WHERE trip_id = ?",
+        tripId
+      );
+      expect(progCount?.cnt).toBe(0);
+    } finally {
+      await dbCancel.closeAsync();
+      cleanupTempDir(dirCancel);
+    }
+
+    // 3. No-save path interleaving: matching progression already exists (save skipped), trip flips
+    // to COMPLETED mid-read -> live basis check detects drift, reloads COMPLETED, blocks Start!
+    const { dir: dirNoSave, db: dbNoSave, store: storeNoSave } = await openFreshStoreFromSnapshot(
+      seed.initial_snapshot
+    );
+    try {
+      const clockNoSave = new TrustedClockService({
+        store: storeNoSave,
+        clockPort: makeSimulatedClockPort({
+          initialWallClockMs: INSIDE_WINDOW_MS,
+          initialMonotonicMs: 3_000,
+          initialEpochId: "android-boot:72",
+        }),
+        accountId: seed.ids.account_id,
+      });
+      await clockNoSave.recordAuthoritativeServerTime({
+        serverTimeUtc: INSIDE_WINDOW_ISO,
+        source: "SYNC_CHANGES",
+      });
+      const planningTrip = (await storeNoSave.getVisibleTrip(tripId))!;
+      // Prime progression so the second read takes the NO-SAVE path!
+      const primed = await clockNoSave.evaluateTripEffectiveState(planningTrip);
+      expect(primed.canManualActivateOffline).toBe(true);
+
+      let releaseAfterComplete!: () => void;
+      const origGetProg = storeNoSave.getTripClockProgression.bind(storeNoSave);
+      const reachedNoSaveSeam = new Promise<void>((resolve) => {
+        storeNoSave.getTripClockProgression = async (id, tx) => {
+          const out = await origGetProg(id, tx);
+          storeNoSave.getTripClockProgression = origGetProg;
+          resolve();
+          await new Promise<void>((r) => {
+            releaseAfterComplete = r;
+          });
+          return out;
+        };
+      });
+
+      const inFlightNoSave = clockNoSave.evaluateTripEffectiveState(planningTrip);
+      await reachedNoSaveSeam;
+
+      await storeNoSave.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: seed.initial_snapshot.latest_control_cursor,
+        changes: [
+          {
+            change_seq: 702,
+            cursor: "v3:702:702",
+            scope_id: scopeId,
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: baseTripDto.version + 1,
+            origin_operation_id: "remote-complete-op",
+            occurred_at: INSIDE_WINDOW_ISO,
+            payload: {
+              ...baseTripDto,
+              status: "COMPLETED",
+              version: baseTripDto.version + 1,
+            },
+          },
+        ],
+        nextCursor: "v3:702:702",
+      });
+
+      releaseAfterComplete();
+      const resNoSave = await inFlightNoSave;
+      expect(resNoSave.storedTripState).toBe("COMPLETED");
+      expect(resNoSave.effectiveTripState).toBe("COMPLETED");
+      expect(resNoSave.canManualActivateOffline).toBe(false);
+      expect(resNoSave.manualActivateBlockedReason).toBe("INVALID_STATE_TRANSITION");
+    } finally {
+      await dbNoSave.closeAsync();
+      cleanupTempDir(dirNoSave);
+    }
+
+    // 4. Boundary/version replacement & terminal->restored re-evaluation + rapid-churn fail-closed
+    const { dir: dirBound, db: dbBound, store: storeBound } = await openFreshStoreFromSnapshot(
+      seed.initial_snapshot
+    );
+    try {
+      const clockBound = new TrustedClockService({
+        store: storeBound,
+        clockPort: makeSimulatedClockPort({
+          initialWallClockMs: INSIDE_WINDOW_MS,
+          initialMonotonicMs: 4_000,
+          initialEpochId: "android-boot:73",
+        }),
+        accountId: seed.ids.account_id,
+      });
+      await clockBound.recordAuthoritativeServerTime({
+        serverTimeUtc: INSIDE_WINDOW_ISO,
+        source: "SYNC_CHANGES",
+      });
+      const planningTrip = (await storeBound.getVisibleTrip(tripId))!;
+
+      // 4a. Terminal early-return path detects stale ARCHIVED capture when live trip is PLANNING!
+      const staleArchivedCapture = { ...planningTrip, status: "ARCHIVED" as const };
+      const resFromTerminal = await clockBound.evaluateTripEffectiveState(staleArchivedCapture);
+      expect(resFromTerminal.storedTripState).toBe("PLANNING");
+      expect(resFromTerminal.canManualActivateOffline).toBe(true);
+
+      // 4b. Interleaved boundary postponement (start_at_utc moved +10 days at version+1) ->
+      // consumes STALE_TRIP_BASIS, reloads fresh boundaries, blocks Start (ACTIVATION_WINDOW_NOT_OPEN),
+      // and persists progression at the NEW version!
+      let releaseAfterPostpone!: () => void;
+      const origGetProg = storeBound.getTripClockProgression.bind(storeBound);
+      const reachedPostponeSeam = new Promise<void>((resolve) => {
+        storeBound.getTripClockProgression = async (id, tx) => {
+          const out = await origGetProg(id, tx);
+          storeBound.getTripClockProgression = origGetProg;
+          resolve();
+          await new Promise<void>((r) => {
+            releaseAfterPostpone = r;
+          });
+          return out;
+        };
+      });
+      const inFlightPostpone = clockBound.evaluateTripEffectiveState(planningTrip);
+      await reachedPostponeSeam;
+
+      await storeBound.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: seed.initial_snapshot.latest_control_cursor,
+        changes: [
+          {
+            change_seq: 703,
+            cursor: "v3:703:703",
+            scope_id: scopeId,
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: baseTripDto.version + 1,
+            origin_operation_id: "remote-postpone-op",
+            occurred_at: INSIDE_WINDOW_ISO,
+            payload: {
+              ...baseTripDto,
+              status: "PLANNING",
+              start_at_utc: "2026-06-11T00:00:00Z",
+              end_at_utc: "2026-06-15T14:00:00Z",
+              version: baseTripDto.version + 1,
+            },
+          },
+        ],
+        nextCursor: "v3:703:703",
+      });
+      releaseAfterPostpone();
+      const resPostponed = await inFlightPostpone;
+      expect(resPostponed.storedTripState).toBe("PLANNING");
+      expect(resPostponed.effectiveTripState).toBe("PLANNING");
+      expect(resPostponed.canManualActivateOffline).toBe(false);
+      expect(resPostponed.manualActivateBlockedReason).toBe("ACTIVATION_WINDOW_NOT_OPEN");
+      expect((await storeBound.getTripClockProgression(tripId))?.basisTripVersion).toBe(
+        baseTripDto.version + 1
+      );
+
+      // 4c. Continuous concurrent mutation exceeding bounded reload attempts fails closed with
+      // StaleTripBasisError instead of ever returning obsolete state!
+      const origGetVisible = storeBound.getVisibleTrip.bind(storeBound);
+      let churnCounter = 100;
+      storeBound.getVisibleTrip = async (id, tx) => {
+        const live = await origGetVisible(id, tx);
+        if (!live) {
+          return live;
+        }
+        churnCounter += 1;
+        return { ...live, version: churnCounter };
+      };
+      try {
+        const latestTrip = (await origGetVisible(tripId))!;
+        await expect(
+          clockBound.evaluateTripEffectiveState(latestTrip)
+        ).rejects.toBeInstanceOf(StaleTripBasisError);
+      } finally {
+        storeBound.getVisibleTrip = origGetVisible;
+      }
+    } finally {
+      await dbBound.closeAsync();
+      cleanupTempDir(dirBound);
     }
   });
 });

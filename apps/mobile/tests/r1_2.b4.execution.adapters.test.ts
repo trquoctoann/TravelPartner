@@ -623,6 +623,8 @@ describe("R1.2-B4 Stage D — Atomic Execution & Lifecycle Adapters", () => {
       const store = new SyncStore(db);
       await store.initialize();
       await store.applySnapshotResync(snapshot);
+      // Explicitly prepare validated current execution-engine tzdb basis (`B4-F1`)
+      await store.setServerTzdbVersion("2025b");
       return { db, store, snapshot };
     } catch (err) {
       await db.closeAsync();

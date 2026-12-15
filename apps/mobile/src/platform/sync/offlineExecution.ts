@@ -512,10 +512,13 @@ function canonicalizeTravelEstimateForHash(te: TravelEstimateDto): Record<string
 }
 
 /**
- * Resolves the authoritative server `tzdb_version` from explicit caller input, synchronized dated
- * entities (`schedule_items`, `bookings`, `trip_plan.materialized_events`), or persisted
- * `sync_meta.server_tzdb_version`. Fails closed (`SERVER_TZDB_BASIS_UNAVAILABLE`) for execution
- * previews/applies instead of fabricating a hardcoded TZDB version (`B4-F1`).
+ * Resolves the validated current server execution-engine `tzdb_version` strictly from explicit
+ * caller input or persisted `sync_meta.server_tzdb_version`.
+ *
+ * Immutable historical per-record confirmation provenance tags on `schedule_items`, `bookings`, or
+ * `trip_plan.materialized_events` are NEVER treated as the current execution-engine basis (`B4-F1`).
+ * Fails closed (`SERVER_TZDB_BASIS_UNAVAILABLE`) for hash-bound execution previews/applies whenever
+ * a validated current server engine basis has not been established.
  */
 export function resolveAuthoritativeTzdbVersion(params: {
   readonly explicitTzdbVersion?: string | null;
@@ -529,41 +532,6 @@ export function resolveAuthoritativeTzdbVersion(params: {
   if (explicit) {
     return explicit;
   }
-  const sortedItems = [...params.scheduleItems].sort((a, b) =>
-    String(a.data.item_key ?? a.id).localeCompare(String(b.data.item_key ?? b.id))
-  );
-  for (const it of sortedItems) {
-    if (it.data.deleted_at !== null && it.data.deleted_at !== undefined) {
-      continue;
-    }
-    const raw = it.data.tzdb_version;
-    if (typeof raw === "string" && raw.trim().length > 0) {
-      return raw.trim();
-    }
-  }
-  const sortedBookings = [...params.bookings].sort((a, b) =>
-    String(a.data.booking_key ?? a.id).localeCompare(String(b.data.booking_key ?? b.id))
-  );
-  for (const bk of sortedBookings) {
-    if (bk.data.deleted_at !== null && bk.data.deleted_at !== undefined) {
-      continue;
-    }
-    const raw = bk.data.tzdb_version;
-    if (typeof raw === "string" && raw.trim().length > 0) {
-      return raw.trim();
-    }
-  }
-  if (params.planWire && Array.isArray(params.planWire.materialized_events)) {
-    const sortedMat = [...params.planWire.materialized_events]
-      .filter((ev): ev is Record<string, unknown> => Boolean(ev && typeof ev === "object"))
-      .sort((a, b) => String(a.item_id ?? "").localeCompare(String(b.item_id ?? "")));
-    for (const ev of sortedMat) {
-      const raw = ev.tzdb_version;
-      if (typeof raw === "string" && raw.trim().length > 0) {
-        return raw.trim();
-      }
-    }
-  }
   const persisted = params.persistedServerTzdbVersion?.trim();
   if (persisted) {
     return persisted;
@@ -573,7 +541,7 @@ export function resolveAuthoritativeTzdbVersion(params: {
   }
   throw new ExecutionAdapterError(
     "SERVER_TZDB_BASIS_UNAVAILABLE",
-    "Authoritative server tzdb_version is unavailable locally; sync dated records or run an online preview first."
+    "Authoritative current server tzdb_version basis is unavailable locally; run an online preview or refresh current server engine metadata first."
   );
 }
 

@@ -3047,8 +3047,7 @@ export function AppProviders({
       if (!clockService || clockService.isDisposed()) {
         throw new Error("Trusted clock service is not initialized.");
       }
-      const visibleTrips = await active.store.listVisibleTrips();
-      const trip = visibleTrips.find((t) => t.id === tripId);
+      const trip = await active.store.getVisibleTrip(tripId);
       if (!trip) {
         throw new Error(`Trip '${tripId}' was not found locally.`);
       }
@@ -3157,11 +3156,21 @@ export function AppProviders({
 
   const previewMaterializeTripDatesOnline = useCallback(
     async (tripId: string, body: PreviewMaterializeDatesRequestDto) => {
+      const attachSeq = runtimeAttachmentSeqRef.current;
       const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
         apiClient.previewMaterializeTripDates(tripId, body, accessToken)
       );
       if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
         await enterLockedProtectedState();
+      } else if (
+        outcome.ok &&
+        attachSeq === runtimeAttachmentSeqRef.current &&
+        activeStorageRef.current &&
+        typeof (outcome.data as unknown as Record<string, unknown>)?.tzdb_version === "string"
+      ) {
+        await activeStorageRef.current.store.setServerTzdbVersion(
+          String((outcome.data as unknown as Record<string, unknown>).tzdb_version)
+        );
       }
       return outcome;
     },

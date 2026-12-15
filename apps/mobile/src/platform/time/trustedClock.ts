@@ -44,6 +44,29 @@ export class ScopeAccessRevokedError extends Error {
   }
 }
 
+export class StaleTripBasisError extends Error {
+  readonly code = "STALE_TRIP_BASIS";
+
+  constructor(message: string) {
+    super(`STALE_TRIP_BASIS: ${message}`);
+    this.name = "StaleTripBasisError";
+  }
+}
+
+const MAX_TRIP_BASIS_RELOAD_ATTEMPTS = 4;
+
+function sameTripClockBasis(a: VisibleTripView, b: VisibleTripView): boolean {
+  return (
+    a.id === b.id &&
+    a.scopeId === b.scopeId &&
+    a.deletedAt === b.deletedAt &&
+    a.version === b.version &&
+    a.status === b.status &&
+    (a.startAtUtc ?? null) === (b.startAtUtc ?? null) &&
+    (a.endAtUtc ?? null) === (b.endAtUtc ?? null)
+  );
+}
+
 export type AuthoritativeServerTimeSource = "SYNC_CHANGES" | "SYNC_SNAPSHOT";
 export type ClockSkewDirection = "AHEAD" | "BEHIND" | "IN_SYNC" | "UNKNOWN";
 
@@ -353,9 +376,10 @@ export class TrustedClockService {
 
   /**
    * Read-only offline effective trip-state evaluator (`B4-TRIP-01`, `B4-CLOCK-03`, `B4-CLOCK-04`,
-   * `B4-F6`). NEVER mutates stored `Trip.status`, NEVER queues sync writes on read, and fails
+   * `B4-F6`, `B4-F7`). NEVER mutates stored `Trip.status`, NEVER queues sync writes on read, fails
    * closed without recreating purged metadata if the trip's scope is revoked/locked or the clock
-   * service is disposed mid-evaluation.
+   * service is disposed mid-evaluation, and consumes `STALE_TRIP_BASIS` / live source-basis drift
+   * on every return path by reloading and re-evaluating against the authoritative live trip.
    */
   async evaluateTripEffectiveState(
     trip: VisibleTripView,
@@ -369,185 +393,215 @@ export class TrustedClockService {
     const deviceTz = options?.deviceTimezone ?? "UTC";
     validateIanaTimezoneTs(deviceTz);
 
-    if (!(await this.store.isScopeAccessible(trip.scopeId))) {
-      throw new ScopeAccessRevokedError(
-        `Scope '${trip.scopeId}' is revoked or locked; refusing to evaluate trip '${trip.id}'.`
-      );
-    }
+    let currentTrip: VisibleTripView = trip;
 
-    const clock = await this.evaluateClockNow();
-    if (this.disposed || !(await this.store.isScopeAccessible(trip.scopeId))) {
-      throw new ScopeAccessRevokedError(
-        `Scope '${trip.scopeId}' was revoked or session disposed during clock evaluation.`
-      );
-    }
-
-    if (
-      trip.status === "EXPLORING" ||
-      trip.status === "COMPLETED" ||
-      trip.status === "CANCELLED" ||
-      trip.status === "ARCHIVED"
-    ) {
-      const liveVisible = await this.store.getVisibleTrip(trip.id);
-      if (
-        this.disposed ||
-        !(await this.store.isScopeAccessible(trip.scopeId)) ||
-        !liveVisible ||
-        liveVisible.scopeId !== trip.scopeId
-      ) {
+    for (let attempt = 0; attempt < MAX_TRIP_BASIS_RELOAD_ATTEMPTS; attempt += 1) {
+      if (this.disposed || !(await this.store.isScopeAccessible(currentTrip.scopeId))) {
         throw new ScopeAccessRevokedError(
-          `Scope '${trip.scopeId}' or trip '${trip.id}' is no longer accessible.`
+          `Scope '${currentTrip.scopeId}' is revoked or locked; refusing to evaluate trip '${currentTrip.id}'.`
         );
       }
+
+      const clock = await this.evaluateClockNow();
+      if (this.disposed || !(await this.store.isScopeAccessible(currentTrip.scopeId))) {
+        throw new ScopeAccessRevokedError(
+          `Scope '${currentTrip.scopeId}' was revoked or session disposed during clock evaluation.`
+        );
+      }
+
+      // Non-progressing terminal / pre-plan statuses: verify live visibility AND exact material
+      // source basis before returning so mid-read restoration/finalization/replacement is never
+      // masked by a stale snapshot (`B4-F7`).
+      if (
+        currentTrip.status === "EXPLORING" ||
+        currentTrip.status === "COMPLETED" ||
+        currentTrip.status === "CANCELLED" ||
+        currentTrip.status === "ARCHIVED"
+      ) {
+        const liveVisible = await this.store.getVisibleTrip(currentTrip.id);
+        if (
+          this.disposed ||
+          !(await this.store.isScopeAccessible(currentTrip.scopeId)) ||
+          !liveVisible ||
+          liveVisible.scopeId !== currentTrip.scopeId ||
+          liveVisible.deletedAt !== null
+        ) {
+          throw new ScopeAccessRevokedError(
+            `Scope '${currentTrip.scopeId}' or trip '${currentTrip.id}' is no longer accessible.`
+          );
+        }
+        if (!sameTripClockBasis(currentTrip, liveVisible)) {
+          currentTrip = liveVisible;
+          continue;
+        }
+        return {
+          tripId: currentTrip.id,
+          storedTripState: currentTrip.status,
+          effectiveTripState: currentTrip.status,
+          evaluatedAtUtc: clock.effectiveNowUtcIso,
+          clock,
+          progressionHeldOffline: false,
+          canManualActivateOffline: false,
+          manualActivateBlockedReason: "INVALID_STATE_TRANSITION",
+        };
+      }
+
+      const storedState = currentTrip.status as EffectiveTripState;
+      let rawEffective: EffectiveTripState = storedState;
+      if (currentTrip.startAtUtc && currentTrip.endAtUtc) {
+        rawEffective = computeEffectiveTripStateTs({
+          stored_state: storedState,
+          start_boundary_utc: currentTrip.startAtUtc,
+          end_boundary_utc: currentTrip.endAtUtc,
+          now_utc: clock.effectiveNowUtcIso,
+          device_timezone: deviceTz,
+        });
+      } else if (currentTrip.startAtUtc && storedState === "PLANNING") {
+        const startMs = parseStrictUtcIsoTs(currentTrip.startAtUtc, "INVALID_START_UTC").utc_ms;
+        if (clock.effectiveNowMs >= startMs) {
+          rawEffective = "ACTIVE";
+        }
+      } else if (currentTrip.endAtUtc && storedState === "ACTIVE") {
+        const endMs = parseStrictUtcIsoTs(currentTrip.endAtUtc, "INVALID_END_UTC").utc_ms;
+        if (clock.effectiveNowMs >= endMs) {
+          rawEffective = "COMPLETED";
+        }
+      }
+
+      // Per-trip monotonic offline progression latch keyed strictly by exact source basis
+      // `(trip_version, stored_status, start_at_utc, end_at_utc)` (`B4-CLOCK-03`, `B4-CLOCK-04`),
+      // guarded transactionally against revoked/purged scopes (`B4-F6`) and stale bases (`B4-F7`).
+      let effectiveState: EffectiveTripState = rawEffective;
+      let progressionHeldOffline = false;
+
+      const existingProg = await this.store.getTripClockProgression(currentTrip.id);
+      if (this.disposed || !(await this.store.isScopeAccessible(currentTrip.scopeId))) {
+        throw new ScopeAccessRevokedError(
+          `Scope '${currentTrip.scopeId}' was revoked or session disposed before progression update.`
+        );
+      }
+
+      const basisMatches =
+        existingProg !== null &&
+        existingProg.basisTripVersion === currentTrip.version &&
+        existingProg.basisStoredStatus === currentTrip.status &&
+        existingProg.basisStartAtUtc === (currentTrip.startAtUtc ?? null) &&
+        existingProg.basisEndAtUtc === (currentTrip.endAtUtc ?? null);
+
+      if (
+        basisMatches &&
+        existingProg &&
+        isEffectiveProgressionState(existingProg.highestEffectiveState) &&
+        PROGRESSION_RANK[existingProg.highestEffectiveState] > PROGRESSION_RANK[rawEffective]
+      ) {
+        effectiveState = existingProg.highestEffectiveState;
+        progressionHeldOffline = true;
+      }
+
+      if (
+        !basisMatches ||
+        !existingProg ||
+        PROGRESSION_RANK[effectiveState] > PROGRESSION_RANK[existingProg.highestEffectiveState]
+      ) {
+        const saveResult = await this.store.saveTripClockProgression({
+          tripId: currentTrip.id,
+          scopeId: currentTrip.scopeId,
+          highestEffectiveState: effectiveState,
+          basisTripVersion: currentTrip.version,
+          basisStoredStatus: currentTrip.status,
+          basisStartAtUtc: currentTrip.startAtUtc ?? null,
+          basisEndAtUtc: currentTrip.endAtUtc ?? null,
+          basisEvaluatedAtUtc: clock.effectiveNowUtcIso,
+          updatedAt: clock.effectiveNowUtcIso,
+        });
+        if (!saveResult.saved) {
+          if (
+            saveResult.reason === "SCOPE_REVOKED_OR_LOCKED" ||
+            saveResult.reason === "TRIP_PURGED_OR_DELETED"
+          ) {
+            throw new ScopeAccessRevokedError(
+              `Refused to persist clock progression for revoked or purged trip '${currentTrip.id}' (${saveResult.reason}).`
+            );
+          }
+          // `STALE_TRIP_BASIS`: consume rejection as invalidation, reload live trip, and
+          // re-evaluate consistently instead of returning obsolete status / Start eligibility (`B4-F7`).
+          const refreshed = await this.store.getVisibleTrip(currentTrip.id);
+          if (
+            this.disposed ||
+            !(await this.store.isScopeAccessible(currentTrip.scopeId)) ||
+            !refreshed ||
+            refreshed.scopeId !== currentTrip.scopeId ||
+            refreshed.deletedAt !== null
+          ) {
+            throw new ScopeAccessRevokedError(
+              `Trip '${currentTrip.id}' in scope '${currentTrip.scopeId}' became inaccessible after stale basis.`
+            );
+          }
+          currentTrip = refreshed;
+          continue;
+        }
+      }
+
+      // Final fail-closed scope + exact material-basis verification across BOTH save and no-save
+      // paths so concurrent cancellation/completion/boundary/version edits never surface obsolete
+      // lifecycle state or Start eligibility (`B4-F6`, `B4-F7`).
+      const liveVisible = await this.store.getVisibleTrip(currentTrip.id);
+      if (
+        this.disposed ||
+        !(await this.store.isScopeAccessible(currentTrip.scopeId)) ||
+        !liveVisible ||
+        liveVisible.scopeId !== currentTrip.scopeId ||
+        liveVisible.deletedAt !== null
+      ) {
+        throw new ScopeAccessRevokedError(
+          `Trip '${currentTrip.id}' in scope '${currentTrip.scopeId}' was revoked or purged mid-evaluation.`
+        );
+      }
+      if (!sameTripClockBasis(currentTrip, liveVisible)) {
+        currentTrip = liveVisible;
+        continue;
+      }
+
+      // Evaluate manual offline `trip.activate` eligibility (`BR-ST10`)
+      let canManualActivateOffline = false;
+      let manualActivateBlockedReason: OfflineEffectiveTripStateResult["manualActivateBlockedReason"] =
+        null;
+      if (currentTrip.status !== "PLANNING") {
+        manualActivateBlockedReason = "INVALID_STATE_TRANSITION";
+      } else if (clock.anchorState !== "ANCHORED") {
+        manualActivateBlockedReason = "UNVERIFIED_OFFLINE_CLOCK";
+      } else if (!currentTrip.startAtUtc) {
+        manualActivateBlockedReason = "TRIP_START_REQUIRED";
+      } else {
+        const startMs = parseStrictUtcIsoTs(currentTrip.startAtUtc, "INVALID_START_UTC").utc_ms;
+        const earliestMs = startMs - EARLY_ACTIVATION_WINDOW_HOURS * 3_600_000;
+        const endMs = currentTrip.endAtUtc
+          ? parseStrictUtcIsoTs(currentTrip.endAtUtc, "INVALID_END_UTC").utc_ms
+          : null;
+        if (clock.effectiveNowMs < earliestMs) {
+          manualActivateBlockedReason = "ACTIVATION_WINDOW_NOT_OPEN";
+        } else if (endMs !== null && clock.effectiveNowMs >= endMs) {
+          manualActivateBlockedReason = "TRIP_ALREADY_ENDED";
+        } else {
+          canManualActivateOffline = true;
+        }
+      }
+
       return {
-        tripId: trip.id,
-        storedTripState: trip.status,
-        effectiveTripState: trip.status,
+        tripId: currentTrip.id,
+        storedTripState: currentTrip.status,
+        effectiveTripState: effectiveState,
         evaluatedAtUtc: clock.effectiveNowUtcIso,
         clock,
-        progressionHeldOffline: false,
-        canManualActivateOffline: false,
-        manualActivateBlockedReason: "INVALID_STATE_TRANSITION",
+        progressionHeldOffline,
+        canManualActivateOffline,
+        manualActivateBlockedReason,
       };
     }
 
-    const storedState = trip.status as EffectiveTripState;
-    let rawEffective: EffectiveTripState = storedState;
-    if (trip.startAtUtc && trip.endAtUtc) {
-      rawEffective = computeEffectiveTripStateTs({
-        stored_state: storedState,
-        start_boundary_utc: trip.startAtUtc,
-        end_boundary_utc: trip.endAtUtc,
-        now_utc: clock.effectiveNowUtcIso,
-        device_timezone: deviceTz,
-      });
-    } else if (trip.startAtUtc && storedState === "PLANNING") {
-      const startMs = parseStrictUtcIsoTs(trip.startAtUtc, "INVALID_START_UTC").utc_ms;
-      if (clock.effectiveNowMs >= startMs) {
-        rawEffective = "ACTIVE";
-      }
-    } else if (trip.endAtUtc && storedState === "ACTIVE") {
-      const endMs = parseStrictUtcIsoTs(trip.endAtUtc, "INVALID_END_UTC").utc_ms;
-      if (clock.effectiveNowMs >= endMs) {
-        rawEffective = "COMPLETED";
-      }
-    }
-
-    // Per-trip monotonic offline progression latch keyed strictly by exact source basis
-    // `(trip_version, stored_status, start_at_utc, end_at_utc)` (`B4-CLOCK-03`, `B4-CLOCK-04`),
-    // guarded transactionally against revoked/purged scopes (`B4-F6`).
-    let effectiveState: EffectiveTripState = rawEffective;
-    let progressionHeldOffline = false;
-
-    const existingProg = await this.store.getTripClockProgression(trip.id);
-    if (this.disposed || !(await this.store.isScopeAccessible(trip.scopeId))) {
-      throw new ScopeAccessRevokedError(
-        `Scope '${trip.scopeId}' was revoked or session disposed before progression update.`
-      );
-    }
-
-    const basisMatches =
-      existingProg !== null &&
-      existingProg.basisTripVersion === trip.version &&
-      existingProg.basisStoredStatus === trip.status &&
-      existingProg.basisStartAtUtc === (trip.startAtUtc ?? null) &&
-      existingProg.basisEndAtUtc === (trip.endAtUtc ?? null);
-
-    if (
-      basisMatches &&
-      existingProg &&
-      isEffectiveProgressionState(existingProg.highestEffectiveState) &&
-      PROGRESSION_RANK[existingProg.highestEffectiveState] > PROGRESSION_RANK[rawEffective]
-    ) {
-      effectiveState = existingProg.highestEffectiveState;
-      progressionHeldOffline = true;
-    }
-
-    let saveAttempted = false;
-    if (
-      !basisMatches ||
-      !existingProg ||
-      PROGRESSION_RANK[effectiveState] > PROGRESSION_RANK[existingProg.highestEffectiveState]
-    ) {
-      saveAttempted = true;
-      const saveResult = await this.store.saveTripClockProgression({
-        tripId: trip.id,
-        scopeId: trip.scopeId,
-        highestEffectiveState: effectiveState,
-        basisTripVersion: trip.version,
-        basisStoredStatus: trip.status,
-        basisStartAtUtc: trip.startAtUtc ?? null,
-        basisEndAtUtc: trip.endAtUtc ?? null,
-        basisEvaluatedAtUtc: clock.effectiveNowUtcIso,
-        updatedAt: clock.effectiveNowUtcIso,
-      });
-      if (
-        !saveResult.saved &&
-        (saveResult.reason === "SCOPE_REVOKED_OR_LOCKED" ||
-          saveResult.reason === "TRIP_PURGED_OR_DELETED")
-      ) {
-        throw new ScopeAccessRevokedError(
-          `Refused to persist clock progression for revoked or purged trip '${trip.id}' (${saveResult.reason}).`
-        );
-      }
-    }
-
-    // Final fail-closed re-check so late in-flight reads never surface protected trip data
-    // after revocation, purge, or account lock/disposal (`B4-F6`).
-    if (this.disposed || !(await this.store.isScopeAccessible(trip.scopeId))) {
-      throw new ScopeAccessRevokedError(
-        `Scope '${trip.scopeId}' became inaccessible before completing effective-state read.`
-      );
-    }
-    if (!saveAttempted) {
-      const liveVisible = await this.store.getVisibleTrip(trip.id);
-      if (
-        this.disposed ||
-        !(await this.store.isScopeAccessible(trip.scopeId)) ||
-        !liveVisible ||
-        liveVisible.scopeId !== trip.scopeId
-      ) {
-        throw new ScopeAccessRevokedError(
-          `Trip '${trip.id}' in scope '${trip.scopeId}' was revoked or purged mid-evaluation.`
-        );
-      }
-    }
-
-    // Evaluate manual offline `trip.activate` eligibility (`BR-ST10`)
-    let canManualActivateOffline = false;
-    let manualActivateBlockedReason: OfflineEffectiveTripStateResult["manualActivateBlockedReason"] =
-      null;
-    if (trip.status !== "PLANNING") {
-      manualActivateBlockedReason = "INVALID_STATE_TRANSITION";
-    } else if (clock.anchorState !== "ANCHORED") {
-      manualActivateBlockedReason = "UNVERIFIED_OFFLINE_CLOCK";
-    } else if (!trip.startAtUtc) {
-      manualActivateBlockedReason = "TRIP_START_REQUIRED";
-    } else {
-      const startMs = parseStrictUtcIsoTs(trip.startAtUtc, "INVALID_START_UTC").utc_ms;
-      const earliestMs = startMs - EARLY_ACTIVATION_WINDOW_HOURS * 3_600_000;
-      const endMs = trip.endAtUtc
-        ? parseStrictUtcIsoTs(trip.endAtUtc, "INVALID_END_UTC").utc_ms
-        : null;
-      if (clock.effectiveNowMs < earliestMs) {
-        manualActivateBlockedReason = "ACTIVATION_WINDOW_NOT_OPEN";
-      } else if (endMs !== null && clock.effectiveNowMs >= endMs) {
-        manualActivateBlockedReason = "TRIP_ALREADY_ENDED";
-      } else {
-        canManualActivateOffline = true;
-      }
-    }
-
-    return {
-      tripId: trip.id,
-      storedTripState: trip.status,
-      effectiveTripState: effectiveState,
-      evaluatedAtUtc: clock.effectiveNowUtcIso,
-      clock,
-      progressionHeldOffline,
-      canManualActivateOffline,
-      manualActivateBlockedReason,
-    };
+    throw new StaleTripBasisError(
+      `Trip '${trip.id}' source basis changed continuously across ${MAX_TRIP_BASIS_RELOAD_ATTEMPTS} evaluation attempts.`
+    );
   }
 
   /**
@@ -566,6 +620,18 @@ export class TrustedClockService {
     validateIanaTimezoneTs(deviceTz);
 
     const eff = await this.evaluateTripEffectiveState(params.trip, { deviceTimezone: deviceTz });
+    const liveTrip = await this.store.getVisibleTrip(params.trip.id);
+    if (
+      this.disposed ||
+      !(await this.store.isScopeAccessible(params.trip.scopeId)) ||
+      !liveTrip ||
+      liveTrip.scopeId !== params.trip.scopeId ||
+      liveTrip.deletedAt !== null
+    ) {
+      throw new ScopeAccessRevokedError(
+        `Trip '${params.trip.id}' in scope '${params.trip.scopeId}' became inaccessible during Today projection.`
+      );
+    }
     const pendingOverlayCount = params.scheduleItems.filter(
       (s) => s.syncBadge === "Pending sync"
     ).length;
@@ -590,7 +656,7 @@ export class TrustedClockService {
         const tz =
           typeof d.iana_timezone === "string" && d.iana_timezone.length > 0
             ? d.iana_timezone
-            : (legKey ? legTzByKey.get(legKey) : undefined) ?? params.trip.startTimezone ?? "UTC";
+            : (legKey ? legTzByKey.get(legKey) : undefined) ?? liveTrip.startTimezone ?? "UTC";
         const startUtc = typeof d.start_utc === "string" ? d.start_utc : null;
         const endUtc = typeof d.end_utc === "string" ? d.end_utc : null;
         const sortMs = startUtc
@@ -648,9 +714,9 @@ export class TrustedClockService {
 
     // Derive active leg context by matching effectiveNowMs against trip start_at_utc + leg day ranges
     let activeLegKey: string | null = legs.length > 0 ? String(legs[0]!.leg_key ?? "") || null : null;
-    if (params.trip.startAtUtc && legs.length > 0) {
-      const startMs = parseStrictUtcIsoTs(params.trip.startAtUtc, "INVALID_START_UTC").utc_ms;
-      const startTz = params.trip.startTimezone ?? "UTC";
+    if (liveTrip.startAtUtc && legs.length > 0) {
+      const startMs = parseStrictUtcIsoTs(liveTrip.startAtUtc, "INVALID_START_UTC").utc_ms;
+      const startTz = liveTrip.startTimezone ?? "UTC";
       const startWall = utcMsToLocalWallPartsTs(startMs, startTz);
       const nowWall = utcMsToLocalWallPartsTs(eff.clock.effectiveNowMs, startTz);
       const startDayUtc = Date.UTC(startWall.year, startWall.month - 1, startWall.day);

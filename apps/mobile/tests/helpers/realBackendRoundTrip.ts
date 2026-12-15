@@ -24,6 +24,7 @@ import type { PendingOperationRecord } from "@/platform/sync/syncStore";
 
 export type BackendSeedScenario =
   | "tokyo_rich_execution"
+  | "tokyo_historical_mixed_tzdb"
   | "relative_only_no_tzdb"
   | "completed_trip_execution"
   | "needs_review_booking";
@@ -1315,6 +1316,12 @@ async def _main() -> None:
             updated_at=now,
         )
     else:
+        morning_tzdb = "iana-2025a" if scenario == "tokyo_historical_mixed_tzdb" else tzdb_ver
+        midday_tzdb = "iana-2025b" if scenario == "tokyo_historical_mixed_tzdb" else tzdb_ver
+        instant_tzdb = "iana-2025a" if scenario == "tokyo_historical_mixed_tzdb" else tzdb_ver
+        day3_tzdb = "iana-2025a" if scenario == "tokyo_historical_mixed_tzdb" else tzdb_ver
+        cancelled_bk_tzdb = "iana-2025a" if scenario == "tokyo_historical_mixed_tzdb" else tzdb_ver
+
         store.r1_1.schedule_items[item_morning_id] = StoredScheduleItem(
             id=item_morning_id,
             plan_id=plan_id,
@@ -1343,7 +1350,7 @@ async def _main() -> None:
             fold=0,
             ambiguous_policy="REJECT",
             nonexistent_policy="REJECT",
-            tzdb_version=tzdb_ver,
+            tzdb_version=morning_tzdb,
             duration_minutes=60,
             booking_id=None,
             booking_key=None,
@@ -1391,7 +1398,7 @@ async def _main() -> None:
             fold=0,
             ambiguous_policy="REJECT",
             nonexistent_policy="REJECT",
-            tzdb_version=tzdb_ver,
+            tzdb_version=midday_tzdb,
             duration_minutes=60,
             booking_id=None,
             booking_key=None,
@@ -1446,7 +1453,7 @@ async def _main() -> None:
             fold=0,
             ambiguous_policy=None,
             nonexistent_policy=None,
-            tzdb_version=tzdb_ver,
+            tzdb_version=instant_tzdb,
             duration_minutes=60,
             booking_id=None,
             booking_key=None,
@@ -1494,7 +1501,7 @@ async def _main() -> None:
             fold=0,
             ambiguous_policy="REJECT",
             nonexistent_policy="REJECT",
-            tzdb_version=tzdb_ver,
+            tzdb_version=day3_tzdb,
             duration_minutes=60,
             booking_id=None,
             booking_key=None,
@@ -1539,7 +1546,7 @@ async def _main() -> None:
             fold=0,
             ambiguous_policy="REJECT",
             nonexistent_policy="REJECT",
-            tzdb_version=tzdb_ver,
+            tzdb_version=cancelled_bk_tzdb,
             duration_minutes=60,
             check_in_buffer_minutes=0,
             provider_name="Old Provider",

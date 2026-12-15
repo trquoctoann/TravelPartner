@@ -2501,11 +2501,20 @@ export class SyncStore {
     await tx.runAsync("DELETE FROM sync_meta WHERE key = ?", key);
   }
 
+  /**
+   * Returns the validated current server execution-engine `tzdb_version` persisted in `sync_meta`
+   * (strictly separate from historical per-record confirmation `tzdb_version` tags; `B4-F1`).
+   */
   async getServerTzdbVersion(tx: EncryptedSqliteAdapter = this.db): Promise<string | null> {
     const raw = await this.getMeta("server_tzdb_version", tx);
     return raw && raw.trim().length > 0 ? raw.trim() : null;
   }
 
+  /**
+   * Persists a validated current server execution-engine `tzdb_version` (for example from an
+   * authenticated online preview/engine response). Never called with historical per-record entity
+   * confirmation tags during snapshot/pull/ACK ingestion (`B4-F1`).
+   */
   async setServerTzdbVersion(
     tzdbVersion: string,
     tx?: EncryptedSqliteAdapter
@@ -2521,30 +2530,6 @@ export class SyncStore {
         await this.setMeta("server_tzdb_version", trimmed, conn);
       });
     }
-  }
-
-  private extractObservedTzdbVersion(
-    entityType: string,
-    payload: Readonly<Record<string, unknown>> | null | undefined
-  ): string | null {
-    if (!payload || typeof payload !== "object") {
-      return null;
-    }
-    if (entityType === "schedule_item" || entityType === "booking") {
-      const raw = payload.tzdb_version;
-      return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
-    }
-    if (entityType === "trip_plan" && Array.isArray(payload.materialized_events)) {
-      for (const ev of payload.materialized_events) {
-        if (ev && typeof ev === "object") {
-          const raw = (ev as Record<string, unknown>).tzdb_version;
-          if (typeof raw === "string" && raw.trim().length > 0) {
-            return raw.trim();
-          }
-        }
-      }
-    }
-    return null;
   }
 
   async getCursor(tx: EncryptedSqliteAdapter = this.db): Promise<string> {
@@ -5869,10 +5854,6 @@ export class SyncStore {
       readonly fallbackTimestamp: string;
     }
   ): Promise<void> {
-    const observedTzdb = this.extractObservedTzdbVersion(params.entityType, params.snapshot);
-    if (observedTzdb) {
-      await this.setMeta("server_tzdb_version", observedTzdb, tx);
-    }
     if (params.entityType === "trip") {
       if (isTripPayload(params.snapshot)) {
         await this.upsertServerTripInTx(tx, normalizeServerTrip(params.snapshot));
@@ -7543,36 +7524,9 @@ export class SyncStore {
         await this.setMeta("protocol_upgrade_resync_required", "0", tx);
       }
 
-      // Persist authoritative server tzdb_version observed from synced dated entities (`B4-F1`).
-      let observedSnapshotTzdb: string | null = null;
-      for (const s of snapshot.schedule_items ?? []) {
-        const tzdb = this.extractObservedTzdbVersion("schedule_item", s);
-        if (tzdb) {
-          observedSnapshotTzdb = tzdb;
-          break;
-        }
-      }
-      if (!observedSnapshotTzdb) {
-        for (const b of snapshot.bookings ?? []) {
-          const tzdb = this.extractObservedTzdbVersion("booking", b);
-          if (tzdb) {
-            observedSnapshotTzdb = tzdb;
-            break;
-          }
-        }
-      }
-      if (!observedSnapshotTzdb) {
-        for (const p of snapshot.trip_plans ?? []) {
-          const tzdb = this.extractObservedTzdbVersion("trip_plan", p);
-          if (tzdb) {
-            observedSnapshotTzdb = tzdb;
-            break;
-          }
-        }
-      }
-      if (observedSnapshotTzdb) {
-        await this.setMeta("server_tzdb_version", observedSnapshotTzdb, tx);
-      }
+      // Immutable per-record confirmation `tzdb_version` tags inside snapshot entities are never
+      // promoted into `sync_meta.server_tzdb_version` (`B4-F1`); prepared current engine basis
+      // remains untouched across historical or mixed-tag snapshot resyncs.
       return revokedIds;
     });
 
