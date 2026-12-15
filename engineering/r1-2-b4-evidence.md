@@ -3,11 +3,12 @@
 | Field | Value |
 | --- | --- |
 | Batch | `R1.2-B4` — Mobile Sync v3, Non-Destructive Schema `2 -> 3`, Local Execution/Lifecycle Adapters & Trusted Clock Anchor |
-| Status | **READY FOR INDEPENDENT RE-REVIEW** (`B4-F1` & `B4-F7` remediation at `47f54d5` + `ebdbc2e`; supersedes `dec9255` / `ec7809b`; not self-accepted — Architect/Reviewer retains acceptance authority; B5 remains gated) |
+| Status | **READY FOR INDEPENDENT RE-REVIEW** (`B4-F7` Today projection & provider boundary remediation at `52893d1`; supersedes `7172e51` / `ebdbc2e` / `47f54d5`; not self-accepted — Architect/Reviewer retains acceptance authority; B5 remains gated) |
 | Independent Review (2026-12-15) | **CHANGES REQUESTED — B4 NOT ACCEPTED** at `5b18d94` (source `77c5ac9`); six P2 findings B4-F1–F6 (`engineering/r1-2-b4-review-2026-12-15.md`, untracked local review record). Mobile context/hash and temporal parity, multi-entity booking effects, transaction source freshness, terminal-state guards and revoked-scope progression writes require correction. Submitted evidence below remains historical implementation evidence, not acceptance; B3 stays accepted and B5 remains gated. |
 | Independent Re-review (2026-12-15) | Latest review (`engineering/r1-2-b4-rereview-2026-12-15.md`, untracked local review record): retained historical confirmation tags still override the current engine basis (B4-F1); a rejected stale clock basis still returns obsolete lifecycle/Start eligibility (B4-F7). Fresh local Jest: **208/209**, same R1.1 act-warning guard fails on both full runs; all six submitted B4 regressions pass. Type/API drift and fresh Hermes pass; exact-source Linux CI independently verified green. Preserve the implementation receipts below as separate historical claims, not reviewer acceptance. |
+| Independent Second Re-review (2026-12-15) | Local report `engineering/r1-2-b4-rereview-2-2026-12-15.md` (untracked review record): B4-F1 historical/current-basis HTTP round trips now return 200; the original F7 evaluator case now returns CANCELLED with Start false. Today still observes CANCELLED/version 3 after evaluation yet returns PLANNING, so F7 remains open. Completed host Jest **25 suites / 211 tests PASS**; type/API drift, fresh Hermes, 3 operational handoff tests and exact-source CI pass. An initial restricted Jest attempt stalled without a suite verdict; earlier T1 failures and submitted implementation claims below remain historical evidence. |
 | Entry Baseline | `611f2514b67c086d1b8388cfd72c8b44923cd0af` (`R1.2-B3` independently accepted locally; `B3-F1`–`B3-F5` closed) |
-| Final Application Source Commit | `ebdbc2ef5200c7cd9c7e621f8dec832928a61382` (`ebdbc2e`, test timeout fix following application remediation `47f54d5`; supersedes reviewed source `ec7809b`) |
+| Final Application Source Commit | `52893d1d1a62749bd4548f2b3e940754acbb39ef` (`52893d1`, `B4-F7` Today projection & provider boundary remediation; supersedes `ebdbc2e` / `47f54d5`) |
 | Verification Date (Local) | `2026-12-15`, Asia/Bangkok (`+07:00`) |
 | Runtime Contract | [R1.2-B4 Mobile Runtime Contract](r1-2-b4-mobile-runtime-contract.md) |
 | Related Tracked Contracts | [Sync v3 Contract](sync-v3-contract.md), [Sync v2 Contract](sync-v2-contract.md), [B1 Domain Contract](r1-2-b1-domain-contract.md), [ADR-002](adr/002-mobile-native-architecture-and-local-storage.md), [ADR-004](adr/004-sync-protocol-and-offline-engine.md), [ADR-005](adr/005-route-time-and-money-invariants.md), [ADR-006](adr/006-offline-security-and-private-vault-storage.md), [DUX-05 Handoff](ux/dux-05-implementation-handoff.md) |
@@ -30,7 +31,9 @@
 | Remediation Evidence | `dec9255de701f1d7aa620b838f592f8dadbc0452` | `dec9255` | `2026-12-15 13:48:36 +0700` | `docs(mobile): record R1.2-B4 review remediation evidence and CI provenance` |
 | Remediation 2 (Source) | `47f54d5736c9bdf58c2bda7e5acf4995489c9a05` | `47f54d5` | `2026-12-15 14:13:40 +0700` | `fix(mobile): resolve R1.2-B4 review findings B4-F1 and B4-F7` |
 | Remediation 2 (CI Timeout) | `ebdbc2ef5200c7cd9c7e621f8dec832928a61382` | `ebdbc2e` | `2026-12-15 14:20:19 +0700` | `test(mobile): set 30s Jest timeout for multi-process B4 review regressions` |
-| Remediation 2 Evidence | Evidence commit (follows `ebdbc2e`) | — | `2026-12-15 +0700` | `docs(mobile): record B4-F1 and B4-F7 remediation evidence and clean CI links` |
+| Remediation 2 Evidence | `7172e51ac9c87a0a7ce634305879ea5b3bf626c1` | `7172e51` | `2026-12-15 14:23:45 +0700` | `docs(mobile): record B4-F1 and B4-F7 remediation evidence and clean CI links` |
+| Remediation 3 (Source) | `52893d1d1a62749bd4548f2b3e940754acbb39ef` | `52893d1` | `2026-12-15 14:45:22 +0700` | `fix(mobile): bind Today projection and provider loader to one verified trip basis (B4-F7)` |
+| Remediation 3 Evidence | Evidence commit (follows `52893d1`) | — | `2026-12-15 +0700` | `docs(mobile): record B4-F7 Today projection remediation evidence and CI provenance` |
 
 ### 1.2. Scope Compliance & Preserved Pre-Existing Work
 
@@ -254,4 +257,41 @@ Following independent re-review through `dec9255` (`engineering/r1-2-b4-rereview
 
 ---
 
-**Handoff Status**: **READY FOR INDEPENDENT RE-REVIEW** — awaiting independent Architect/Reviewer verification of `dec9255..HEAD` (`47f54d5`, `ebdbc2e`, and this evidence commit) before B4 acceptance or B5 start. B4 is not self-accepted.
+**Historical independent second re-review disposition (2026-12-15, through `7172e51`)**: **CHANGES REQUESTED — B4 NOT ACCEPTED** through `7172e51`. See local `engineering/r1-2-b4-rereview-2-2026-12-15.md`: F1–F6 original defects are closed; F7 remains open only at the Today projection boundary. Correct that path, add wrapper-level source-replacement regressions and submit the new commit range for independent review before B5. The preceding remediation closure claims and local/CI receipts remain historical implementation evidence.
+
+---
+
+## 9. Third Independent Re-Review Remediation (`B4-F7` Today Projection Boundary) & Verification (`52893d1`)
+
+Following independent second re-review through `7172e51` (`engineering/r1-2-b4-rereview-2-2026-12-15.md`, untracked local review record), the single remaining P2 finding (`B4-F7` at the Today projection boundary) was closed strictly inside mobile B4 scope in commit `52893d1`, preserving all closed fixes (`B4-F1`–`B4-F6` and inner `evaluateTripEffectiveState` `B4-F7`), zero `backend/` diff, zero dependency/plugin diff, and zero UI/B5/B6 scope expansion.
+
+### 9.1. Remaining Finding Closure (`B4-F7` Today Projection & Provider Boundary)
+
+| Finding | Root Cause Closed | Production Changes (`52893d1`) | Targeted Regressions (`52893d1`) |
+| --- | --- | --- | --- |
+| `B4-F7` (P2, Today projection & provider boundary) | `TrustedClockService.buildLocalTodayProjection` evaluated `evaluateTripEffectiveState(params.trip)` and then called `getVisibleTrip(params.trip.id)` without verifying that the live trip still matched the evaluated source basis, allowing a post-evaluation replacement (`CANCELLED / version 3`, `COMPLETED`, or boundary/timezone change) to be paired with stale `PLANNING` output. `providers.tsx:loadTripTodayLocalFirst` also returned projections without re-checking session attachment or source-basis equality. | Exported `EvaluatedTripSourceBasis`, `extractEvaluatedTripSourceBasis`, `tripMatchesEvaluatedBasis`, and `loadConsistentTripTodayProjection` in `apps/mobile/src/platform/time/trustedClock.ts`; attached `readonly basis: EvaluatedTripSourceBasis` (`tripId`, `scopeId`, `version`, `status`, `startAtUtc`, `endAtUtc`, `startTimezone`, `endTimezone`) to both `OfflineEffectiveTripStateResult` and `LocalTodayProjection`; extended `sameTripClockBasis` with `startTimezone` and `endTimezone`; refactored `buildLocalTodayProjection` into a bounded single-basis convergence loop (`MAX_TRIP_BASIS_RELOAD_ATTEMPTS = 4`) that verifies disposal, `isScopeAccessible`, non-deletion, and `tripMatchesEvaluatedBasis(liveTrip, eff.basis)` after inner evaluation — invalidating and reloading live trip, plan, and schedule items cleanly on any change, or failing closed with `StaleTripBasisError` / `ScopeAccessRevokedError` (zero mixed sources, zero sync writes). Wired `providers.tsx:loadTripTodayLocalFirst` to `loadConsistentTripTodayProjection` with `attachSeq` session guard and added matching `attachSeq` + post-evaluation `tripMatchesEvaluatedBasis` enforcement in `evaluateTripEffectiveStateLocalFirst`. Documented the invariant in [R1.2-B4 Mobile Runtime Contract](r1-2-b4-mobile-runtime-contract.md) §4.4. | `tests/r1_2.b4.review.regressions.test.ts` (test #9: `B4-F7 (Today projection & provider wrapper)`): (1) reproduces exact reviewer counterexample on `buildLocalTodayProjection` — inner `evaluateTripEffectiveState` finishes `PLANNING v2`, held before Today's post-evaluation `getVisibleTrip`, `applyPullBatch` pulls `CANCELLED v3`, Today discards stale `PLANNING`, reloads, and returns `CANCELLED` with `basis.version === 3`, `canManualActivateOffline: false`, and `0` pending ops; (2) verifies post-evaluation `PLANNING -> COMPLETED` transition reloads to `COMPLETED / version 3`; (3) verifies unchanged `ACTIVE` control + backward wall-clock tamper retains offline `ACTIVE` progression, then post-evaluation boundary & timezone postponement (`start_at_utc` +5d, `start_timezone: "Europe/Paris"`, `version + 1`) invalidates stale `ACTIVE` latch and returns `PLANNING` with `basis.version === 3`, `basis.startTimezone === "Europe/Paris"`, and updated progression; (4) verifies `loadConsistentTripTodayProjection` wrapper reloads post-projection `CANCELLED v4` replacement, fails closed on session detach (`ScopeAccessRevokedError`), and fails closed on continuous basis churn (`StaleTripBasisError`). |
+
+### 9.2. Fresh Local Verification Matrix Against `52893d1`
+
+| Check | Working Directory | Exact Command | Result & Counts |
+| --- | --- | --- | --- |
+| Mobile TypeScript check | `d:\Project\TravelPartner\apps\mobile` | `npm run typecheck` (`tsc --noEmit`) | **PASS** — exit `0`, `0` errors |
+| Generated OpenAPI TS drift | `d:\Project\TravelPartner\apps\mobile` | `npm run check:api-drift` | **PASS** — `contracts/generated/openapi.d.ts` up to date |
+| Expo App Config validation | `d:\Project\TravelPartner\apps\mobile` | `$env:EXPO_NO_TELEMETRY='1'; npx expo config --json > $null` | **PASS** — exit `0` |
+| Full Mobile Jest Suite (standalone `--runInBand`) | `d:\Project\TravelPartner\apps\mobile` | `npx jest --watchAll=false --runInBand` | **PASS** — `25 passed, 25 total` suites; `212 passed, 212 total` tests (`83.567s`); `tests/r1_2.b4.review.regressions.test.ts` passed `9/9` in `14.332s`; `0` `act()` warnings |
+| Full Mobile Jest Suite (parallel `npm test`, exact CI command) | `d:\Project\TravelPartner\apps\mobile` | `npm test` (`jest --watchAll=false`) | **PASS** — `25 passed, 25 total` suites; `212 passed, 212 total` tests (`35.008s`); `tests/r1_2.b4.review.regressions.test.ts` passed `9/9` in `23.582s` |
+| Fresh Android Hermes Bundle Export | `d:\Project\TravelPartner\apps\mobile` | `npm run check:bundle:android` | **PASS** — `Android Bundled 5869ms node_modules\expo-router\entry.js (1274 modules)`; `_expo/static/js/android/entry-224c45a93af3e6785b92a4b84464d2a7.hbc` (`5,162,870 bytes`, `5.16 MB`); temp dir cleaned |
+| Operational Handoff, Repo Hygiene, Forbidden Diff & Whitespace Guards | `d:\Project\TravelPartner` | `backend\.venv\Scripts\python.exe -m pytest backend/tests/unit/test_operational_handoff.py -q`, `backend\.venv\Scripts\python.exe backend\scripts\check_repo_hygiene.py`, `git diff 611f251..52893d1 -- backend/ apps/mobile/package.json apps/mobile/pnpm-lock.yaml apps/mobile/plugins apps/mobile/app.json`, `git diff --check` | **PASS** — `3 passed` operational handoff, `Repository hygiene guard passed.`, `0` forbidden backend/dependency/plugin diffs, `0` whitespace errors; Docker/PostgreSQL (`5432`) remain stopped |
+
+### 9.3. Native-Linux GitHub Actions CI Provenance (`52893d1` & Historical `7172e51`)
+
+| Workflow | Commit SHA | Run ID | Job ID(s) | Conclusion | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `Mobile Foundation CI` | `52893d1d1a62749bd4548f2b3e940754acbb39ef` (`52893d1`) | `49490850992` | `152356876669` (`mobile-checks`) | **success** | Fresh `ubuntu-latest` green run on exact final B4 source commit: Expo config, API drift, `tsc`, full 25-suite / 212-test parallel Jest (including Today projection & provider `B4-F7` regressions), and Android Metro Hermes export |
+| `Backend CI Harness` | `52893d1d1a62749bd4548f2b3e940754acbb39ef` (`52893d1`) | `49490851137` | `152356877000` (`backend-checks`), `152356877287` (`backend-db-integration`), `152356877337` (`backend-container-and-security`) | **success** | All three native-Linux jobs green on exact final B4 source commit including PostgreSQL 17 integration, operational handoff link validation, and container/security checks |
+| `Repository Hygiene Guard` | `52893d1d1a62749bd4548f2b3e940754acbb39ef` (`52893d1`) | `49490851084` | `152356876846` (`forbid-local-paths`) | **success** | Confirms zero ignored/local paths published |
+| `Backend CI Harness` + `Repository Hygiene Guard` (historical `7172e51`) | `7172e51ac9c87a0a7ce634305879ea5b3bf626c1` (`7172e51`) | `49487597162`, `49487597234` | `152346044336`, `152346044822`, `152346044869`, `152346044569` | **success** | Historical Remediation 2 evidence commit runs verified green |
+
+---
+
+**Handoff Status**: **READY FOR INDEPENDENT RE-REVIEW** — awaiting independent Architect/Reviewer verification of `7172e51..HEAD` (`52893d1` and this evidence commit) before B4 acceptance or B5 start. B4 is not self-accepted.
