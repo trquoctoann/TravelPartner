@@ -980,15 +980,19 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
     fireEvent.press(submitBtn);
 
     // Creation replaces into returned new trip's Overview (zero invented route/dates/budget)
-    await waitFor(() => {
-      expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
-      expect(screen.getByTestId("trip-overview-title").props.children).toBe("Kyoto Solo");
-      expect(screen.getByTestId("trip-overview-no-route")).toBeTruthy();
-      expect(screen.getByTestId("trip-overview-dates").props.children).toBe("Dates not set");
-      expect(screen.getByTestId("trip-overview-needs-review-count").props.children).toBe("0 open");
-      expect(screen.getByTestId("trip-navigation-bar")).toBeTruthy();
-      expect(screen.queryByTestId("global-navigation-bar")).toBeNull();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
+        expect(screen.getByTestId("trip-overview-title").props.children).toBe("Kyoto Solo");
+        expect(screen.getByTestId("trip-overview-no-route")).toBeTruthy();
+        expect(screen.getByTestId("trip-overview-dates").props.children).toBe("Dates not set");
+        expect(screen.getByTestId("trip-overview-needs-review-count").props.children).toBe("0 open");
+        expect(screen.getByTestId("trip-overview-clock-provenance")).toBeTruthy();
+        expect(screen.getByTestId("trip-navigation-bar")).toBeTruthy();
+        expect(screen.queryByTestId("global-navigation-bar")).toBeNull();
+      },
+      { timeout: 10_000 }
+    );
 
     const opsAfterCreate = await runtimeRef!.loadAllPendingChanges();
     expect(runtimeRef!.trips).toHaveLength(1);
@@ -999,37 +1003,54 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
     act(() => {
       routerStore.goBack();
     });
-    await waitFor(() => {
-      expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
-      expect(screen.queryByTestId("create-trip-screen")).toBeNull();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
+        expect(screen.queryByTestId("create-trip-screen")).toBeNull();
+      },
+      { timeout: 10_000 }
+    );
     expect(runtimeRef!.trips).toHaveLength(1);
 
     // Re-open trip Overview -> reach Details metadata editor -> update title -> Save -> Back to Overview
     const createdTripId = runtimeRef!.trips[0]!.id;
     fireEvent.press(screen.getByTestId(`trip-card-${createdTripId}`));
-    await waitFor(() => {
-      expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
-      expect(screen.getByTestId("trip-overview-needs-review-count").props.children).toBe("0 open");
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
+        expect(screen.getByTestId("trip-overview-needs-review-count").props.children).toBe("0 open");
+        expect(screen.getByTestId("trip-overview-clock-provenance")).toBeTruthy();
+      },
+      { timeout: 10_000 }
+    );
 
     fireEvent.press(screen.getByTestId("trip-overview-row-details"));
-    await waitFor(() => {
-      expect(screen.getByTestId("trip-detail-screen")).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trip-detail-screen")).toBeTruthy();
+      },
+      { timeout: 10_000 }
+    );
 
     fireEvent.changeText(screen.getByTestId("trip-detail-title-input"), "Kyoto Solo Revised");
     fireEvent.press(screen.getByTestId("trip-detail-save-button"));
-    await waitFor(() => {
-      expect(runtimeRef!.trips[0]!.title).toBe("Kyoto Solo Revised");
-    });
+    await waitFor(
+      () => {
+        expect(runtimeRef!.trips[0]!.title).toBe("Kyoto Solo Revised");
+      },
+      { timeout: 10_000 }
+    );
 
     fireEvent.press(screen.getByTestId("trip-detail-back-button"));
-    await waitFor(() => {
-      expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
-      expect(screen.getByTestId("trip-overview-title").props.children).toBe("Kyoto Solo Revised");
-      expect(screen.getByTestId("trip-overview-needs-review-count").props.children).toBe("0 open");
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
+        expect(screen.getByTestId("trip-overview-title").props.children).toBe("Kyoto Solo Revised");
+        expect(screen.getByTestId("trip-overview-needs-review-count").props.children).toBe("0 open");
+        expect(screen.getByTestId("trip-overview-clock-provenance")).toBeTruthy();
+      },
+      { timeout: 10_000 }
+    );
   });
 
   it("B51-OVERVIEW-01: resolves real chosen candidate strictly by source_candidate_route_id (never anchor/first), handles missing candidate, distinguishes Needs Review vs Sync Conflicts, and never offers Resume travel for ARCHIVED", async () => {
@@ -2132,6 +2153,7 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
         );
         expect(screen.getByTestId("trip-overview-needs-review-count").props.children).toBe("2 open");
         expect(screen.getByTestId("trip-overview-needs-review-notice")).toBeTruthy();
+        expect(screen.getByTestId("trip-overview-clock-provenance")).toBeTruthy();
       },
       { timeout: 10_000 }
     );
@@ -2204,15 +2226,22 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
     act(() => {
       routerStore.goBack();
     });
-    await waitFor(() => {
-      expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trip-overview-screen")).toBeTruthy();
+        expect(screen.getByTestId("trip-overview-clock-provenance")).toBeTruthy();
+      },
+      { timeout: 10_000 }
+    );
     act(() => {
       routerStore.goBack();
     });
-    await waitFor(() => {
-      expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
+      },
+      { timeout: 10_000 }
+    );
     fireEvent.press(screen.getByTestId(`trip-card-${TRIP_B}`));
     await waitFor(
       () => {
@@ -2221,6 +2250,7 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
           "2026-10-09 to 2026-10-16"
         );
         expect(screen.getByTestId("trip-overview-needs-review-count").props.children).toBe("0 open");
+        expect(screen.getByTestId("trip-overview-clock-provenance")).toBeTruthy();
       },
       { timeout: 10_000 }
     );
@@ -2229,9 +2259,12 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
     act(() => {
       routerStore.goBack();
     });
-    await waitFor(() => {
-      expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
+      },
+      { timeout: 10_000 }
+    );
     fireEvent.press(screen.getByTestId(`trip-card-${TRIP_C_PARTIAL}`));
     await waitFor(
       () => {
@@ -2240,6 +2273,7 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
         expect(screen.getByTestId("trip-overview-subtitle").props.children).toBe(
           "Planning · Starts 2026-10-10"
         );
+        expect(screen.getByTestId("trip-overview-clock-provenance")).toBeTruthy();
       },
       { timeout: 10_000 }
     );
@@ -2247,9 +2281,12 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
     act(() => {
       routerStore.goBack();
     });
-    await waitFor(() => {
-      expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
-    });
+    await waitFor(
+      () => {
+        expect(screen.getByTestId("trips-list-screen")).toBeTruthy();
+      },
+      { timeout: 10_000 }
+    );
     fireEvent.press(screen.getByTestId(`trip-card-${TRIP_D_UNSET}`));
     await waitFor(
       () => {
@@ -2258,6 +2295,7 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
         expect(screen.getByTestId("trip-overview-subtitle").props.children).toBe(
           "Exploring · Dates not set"
         );
+        expect(screen.getByTestId("trip-overview-clock-provenance")).toBeTruthy();
       },
       { timeout: 10_000 }
     );
@@ -2314,6 +2352,7 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
           "Planning · 2026-10-10 to 2026-10-18"
         );
         expect(screen.getByTestId("trip-overview-needs-review-count").props.children).toBe("2 open");
+        expect(screen.getByTestId("trip-overview-clock-provenance")).toBeTruthy();
       },
       { timeout: 10_000 }
     );
@@ -2369,7 +2408,7 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
       },
       {
         name: "TripOverviewScreen",
-        readyTestId: "trip-overview-screen",
+        readyTestId: "trip-overview-clock-provenance",
         renderNode: () => (
           <TripOverviewScreen
             tripId={TRIP_A}
@@ -2394,7 +2433,7 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
       },
       {
         name: "TripTodayScreen",
-        readyTestId: "trip-today-screen",
+        readyTestId: "today-context-card",
         renderNode: () => (
           <TripTodayScreen
             tripId={TRIP_A}
@@ -2405,7 +2444,7 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
       },
       {
         name: "TripMoneyScreen",
-        readyTestId: "trip-money-screen",
+        readyTestId: "money-baseline-card",
         renderNode: () => (
           <TripMoneyScreen
             tripId={TRIP_A}
@@ -2456,7 +2495,7 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
       },
       {
         name: "SyncDetailsScreen",
-        readyTestId: "sync-details-screen",
+        readyTestId: "sync-details-empty-queue",
         renderNode: () => (
           <SyncDetailsScreen
             tripId={TRIP_A}
@@ -2503,10 +2542,6 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
           },
           { timeout: 10_000 }
         );
-        // Wait for async TripOverview / Today / Money / SyncDetails loads to settle cleanly
-        await act(async () => {
-          await new Promise((resolve) => setTimeout(resolve, 25));
-        });
 
         assert200PercentLayoutInvariants(view, entry.name, dims.width, dims.fontScale);
         view.unmount();
