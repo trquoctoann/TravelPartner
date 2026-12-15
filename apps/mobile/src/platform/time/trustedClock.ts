@@ -28,6 +28,7 @@ import type {
   EffectiveProgressionState,
   PersistedClockAnchorRecord,
   SyncStore,
+  V3ScopedReadResult,
   VisibleEntityOverlay,
   VisibleTripView,
 } from "../sync/syncStore";
@@ -55,6 +56,47 @@ export class StaleTripBasisError extends Error {
 
 const MAX_TRIP_BASIS_RELOAD_ATTEMPTS = 4;
 
+export interface EvaluatedTripSourceBasis {
+  readonly tripId: string;
+  readonly scopeId: string;
+  readonly version: number;
+  readonly status: string;
+  readonly startAtUtc: string | null;
+  readonly endAtUtc: string | null;
+  readonly startTimezone: string | null;
+  readonly endTimezone: string | null;
+}
+
+function extractEvaluatedTripSourceBasis(trip: VisibleTripView): EvaluatedTripSourceBasis {
+  return {
+    tripId: trip.id,
+    scopeId: trip.scopeId,
+    version: trip.version,
+    status: trip.status,
+    startAtUtc: trip.startAtUtc ?? null,
+    endAtUtc: trip.endAtUtc ?? null,
+    startTimezone: trip.startTimezone ?? null,
+    endTimezone: trip.endTimezone ?? null,
+  };
+}
+
+export function tripMatchesEvaluatedBasis(
+  trip: VisibleTripView,
+  basis: EvaluatedTripSourceBasis
+): boolean {
+  return (
+    trip.id === basis.tripId &&
+    trip.scopeId === basis.scopeId &&
+    trip.deletedAt === null &&
+    trip.version === basis.version &&
+    trip.status === basis.status &&
+    (trip.startAtUtc ?? null) === basis.startAtUtc &&
+    (trip.endAtUtc ?? null) === basis.endAtUtc &&
+    (trip.startTimezone ?? null) === basis.startTimezone &&
+    (trip.endTimezone ?? null) === basis.endTimezone
+  );
+}
+
 function sameTripClockBasis(a: VisibleTripView, b: VisibleTripView): boolean {
   return (
     a.id === b.id &&
@@ -63,7 +105,9 @@ function sameTripClockBasis(a: VisibleTripView, b: VisibleTripView): boolean {
     a.version === b.version &&
     a.status === b.status &&
     (a.startAtUtc ?? null) === (b.startAtUtc ?? null) &&
-    (a.endAtUtc ?? null) === (b.endAtUtc ?? null)
+    (a.endAtUtc ?? null) === (b.endAtUtc ?? null) &&
+    (a.startTimezone ?? null) === (b.startTimezone ?? null) &&
+    (a.endTimezone ?? null) === (b.endTimezone ?? null)
   );
 }
 
@@ -95,6 +139,7 @@ export interface OfflineEffectiveTripStateResult {
   readonly effectiveTripState: string;
   readonly evaluatedAtUtc: string;
   readonly clock: TrustedClockEvaluation;
+  readonly basis: EvaluatedTripSourceBasis;
   readonly progressionHeldOffline: boolean;
   readonly canManualActivateOffline: boolean;
   readonly manualActivateBlockedReason:
@@ -137,6 +182,7 @@ export interface LocalTodayProjection {
   readonly evaluatedAtUtc: string;
   readonly deviceTimezone: string;
   readonly clock: TrustedClockEvaluation;
+  readonly basis: EvaluatedTripSourceBasis;
   readonly activeLegKey: string | null;
   readonly orderedItems: readonly LocalTodayOrderedItem[];
   readonly timezoneDividers: readonly LocalTodayTimezoneDivider[];
@@ -440,6 +486,7 @@ export class TrustedClockService {
           effectiveTripState: currentTrip.status,
           evaluatedAtUtc: clock.effectiveNowUtcIso,
           clock,
+          basis: extractEvaluatedTripSourceBasis(currentTrip),
           progressionHeldOffline: false,
           canManualActivateOffline: false,
           manualActivateBlockedReason: "INVALID_STATE_TRANSITION",
@@ -593,6 +640,7 @@ export class TrustedClockService {
         effectiveTripState: effectiveState,
         evaluatedAtUtc: clock.effectiveNowUtcIso,
         clock,
+        basis: extractEvaluatedTripSourceBasis(currentTrip),
         progressionHeldOffline,
         canManualActivateOffline,
         manualActivateBlockedReason,
@@ -605,10 +653,11 @@ export class TrustedClockService {
   }
 
   /**
-   * Read-only local Today view projection (`B4-READ-01`, `B4-TRIP-01`).
-   * Orders schedule items deterministically by UTC instant (then local time / sort order), emits
-   * cross-timezone dividers when consecutive items cross IANA timezones, and never mutates local
-   * storage or queues sync commands.
+   * Read-only local Today view projection (`B4-READ-01`, `B4-TRIP-01`, `B4-F7`).
+   * Binds the entire Today projection (lifecycle state, active leg, timezone defaults, and
+   * ordered items) to ONE verified material trip basis via a bounded convergence loop, never
+   * combining an earlier `evaluateTripEffectiveState` result with a replacement post-evaluation
+   * trip read. Never mutates local storage or queues sync commands.
    */
   async buildLocalTodayProjection(params: {
     readonly trip: VisibleTripView;
@@ -616,135 +665,251 @@ export class TrustedClockService {
     readonly scheduleItems: readonly VisibleEntityOverlay[];
     readonly deviceTimezone?: string;
   }): Promise<LocalTodayProjection> {
+    if (this.disposed) {
+      throw new ScopeAccessRevokedError(
+        "TrustedClockService is disposed; refusing to build Today projection."
+      );
+    }
     const deviceTz = params.deviceTimezone ?? "UTC";
     validateIanaTimezoneTs(deviceTz);
 
-    const eff = await this.evaluateTripEffectiveState(params.trip, { deviceTimezone: deviceTz });
-    const liveTrip = await this.store.getVisibleTrip(params.trip.id);
+    let currentTrip: VisibleTripView = params.trip;
+    let currentPlan: VisibleEntityOverlay | null = params.plan;
+    let currentScheduleItems: readonly VisibleEntityOverlay[] = params.scheduleItems;
+
+    for (let attempt = 0; attempt < MAX_TRIP_BASIS_RELOAD_ATTEMPTS; attempt += 1) {
+      if (this.disposed || !(await this.store.isScopeAccessible(currentTrip.scopeId))) {
+        throw new ScopeAccessRevokedError(
+          `Scope '${currentTrip.scopeId}' is revoked or locked; refusing to project Today for trip '${currentTrip.id}'.`
+        );
+      }
+
+      const eff = await this.evaluateTripEffectiveState(currentTrip, { deviceTimezone: deviceTz });
+      const liveTrip = await this.store.getVisibleTrip(currentTrip.id);
+      if (
+        this.disposed ||
+        !(await this.store.isScopeAccessible(currentTrip.scopeId)) ||
+        !liveTrip ||
+        liveTrip.scopeId !== currentTrip.scopeId ||
+        liveTrip.deletedAt !== null
+      ) {
+        throw new ScopeAccessRevokedError(
+          `Trip '${currentTrip.id}' in scope '${currentTrip.scopeId}' became inaccessible during Today projection.`
+        );
+      }
+      if (!tripMatchesEvaluatedBasis(liveTrip, eff.basis)) {
+        // Replacement trip observed AFTER inner evaluator finished and BEFORE Today's live read
+        // (`B4-F7`): invalidate the stale `eff`, refresh live trip/plan/schedule overlays, and
+        // re-evaluate so Today NEVER combines old lifecycle state with a newer trip basis.
+        currentTrip = liveTrip;
+        const [refreshedPlan, refreshedSched] = await Promise.all([
+          this.store.getTripPlanForTrip(currentTrip.id),
+          this.store.listScheduleItemsForTrip(currentTrip.id),
+        ]);
+        if (this.disposed || !(await this.store.isScopeAccessible(currentTrip.scopeId))) {
+          throw new ScopeAccessRevokedError(
+            `Scope '${currentTrip.scopeId}' became inaccessible while reloading Today projection.`
+          );
+        }
+        currentPlan = refreshedPlan;
+        if (refreshedSched.availability === "READY") {
+          currentScheduleItems = refreshedSched.data;
+        }
+        continue;
+      }
+
+      const pendingOverlayCount = currentScheduleItems.filter(
+        (s) => s.syncBadge === "Pending sync"
+      ).length;
+
+      const legs =
+        currentPlan && Array.isArray(currentPlan.data.legs)
+          ? currentPlan.data.legs.map((l) => asRecord(l))
+          : [];
+      const legTzByKey = new Map<string, string>();
+      for (const lg of legs) {
+        const k = String(lg.leg_key ?? lg.leg_id ?? "");
+        if (k) {
+          legTzByKey.set(k, typeof lg.timezone === "string" ? lg.timezone : "UTC");
+        }
+      }
+
+      const sortable = currentScheduleItems
+        .filter((s) => s.data.deleted_at === null || s.data.deleted_at === undefined)
+        .map((entry) => {
+          const d = entry.data;
+          const legKey = typeof d.leg_key === "string" ? d.leg_key : null;
+          const tz =
+            typeof d.iana_timezone === "string" && d.iana_timezone.length > 0
+              ? d.iana_timezone
+              : (legKey ? legTzByKey.get(legKey) : undefined) ?? liveTrip.startTimezone ?? "UTC";
+          const startUtc = typeof d.start_utc === "string" ? d.start_utc : null;
+          const endUtc = typeof d.end_utc === "string" ? d.end_utc : null;
+          const sortMs = startUtc
+            ? parseStrictUtcIsoTs(startUtc, "INVALID_START_UTC").utc_ms
+            : Number.MAX_SAFE_INTEGER;
+          const dayIndex = typeof d.day_index === "number" ? d.day_index : null;
+          const sortOrder = typeof d.sort_order === "number" ? d.sort_order : 0;
+          const item: LocalTodayOrderedItem = {
+            id: entry.id,
+            itemKey: String(d.item_key ?? entry.id),
+            title: String(d.title ?? ""),
+            legKey,
+            dayIndex,
+            timeBasis: String(d.time_basis ?? "RELATIVE_DAY"),
+            startUtc,
+            endUtc,
+            localDate: typeof d.local_date === "string" ? d.local_date : null,
+            localTime: typeof d.local_time === "string" ? d.local_time : null,
+            ianaTimezone: tz,
+            executionStatus: String(d.execution_status ?? "PLANNED"),
+            planStatus: String(d.plan_status ?? "SCHEDULED"),
+            fixity: String(d.fixity ?? "FLEXIBLE"),
+            hasPendingSync: entry.syncBadge === "Pending sync",
+          };
+          return { item, sortMs, sortOrder };
+        })
+        .sort((a, b) => {
+          if (a.sortMs !== b.sortMs) {
+            return a.sortMs - b.sortMs;
+          }
+          const da = a.item.dayIndex ?? Number.MAX_SAFE_INTEGER;
+          const db = b.item.dayIndex ?? Number.MAX_SAFE_INTEGER;
+          if (da !== db) {
+            return da - db;
+          }
+          if (a.sortOrder !== b.sortOrder) {
+            return a.sortOrder - b.sortOrder;
+          }
+          return a.item.itemKey.localeCompare(b.item.itemKey);
+        });
+
+      const orderedItems = sortable.map((s) => s.item);
+      const timezoneDividers: LocalTodayTimezoneDivider[] = [];
+      for (let i = 1; i < orderedItems.length; i += 1) {
+        const prev = orderedItems[i - 1]!;
+        const curr = orderedItems[i]!;
+        if (prev.ianaTimezone !== curr.ianaTimezone) {
+          timezoneDividers.push({
+            beforeItemId: curr.id,
+            fromTimezone: prev.ianaTimezone,
+            toTimezone: curr.ianaTimezone,
+          });
+        }
+      }
+
+      // Derive active leg context by matching effectiveNowMs against trip start_at_utc + leg day ranges
+      let activeLegKey: string | null =
+        legs.length > 0 ? String(legs[0]!.leg_key ?? "") || null : null;
+      if (liveTrip.startAtUtc && legs.length > 0) {
+        const startMs = parseStrictUtcIsoTs(liveTrip.startAtUtc, "INVALID_START_UTC").utc_ms;
+        const startTz = liveTrip.startTimezone ?? "UTC";
+        const startWall = utcMsToLocalWallPartsTs(startMs, startTz);
+        const nowWall = utcMsToLocalWallPartsTs(eff.clock.effectiveNowMs, startTz);
+        const startDayUtc = Date.UTC(startWall.year, startWall.month - 1, startWall.day);
+        const nowDayUtc = Date.UTC(nowWall.year, nowWall.month - 1, nowWall.day);
+        const currentDayIdx = Math.floor((nowDayUtc - startDayUtc) / 86_400_000) + 1;
+        const matched = legs.find(
+          (lg) =>
+            typeof lg.start_day === "number" &&
+            typeof lg.end_day === "number" &&
+            currentDayIdx >= lg.start_day &&
+            currentDayIdx <= lg.end_day
+        );
+        if (matched && typeof matched.leg_key === "string") {
+          activeLegKey = matched.leg_key;
+        }
+      }
+
+      return {
+        tripId: liveTrip.id,
+        storedTripState: eff.storedTripState,
+        effectiveTripState: eff.effectiveTripState,
+        evaluatedAtUtc: eff.evaluatedAtUtc,
+        deviceTimezone: deviceTz,
+        clock: eff.clock,
+        basis: eff.basis,
+        activeLegKey,
+        orderedItems,
+        timezoneDividers,
+        pendingOverlayCount,
+      };
+    }
+
+    throw new StaleTripBasisError(
+      `Trip '${params.trip.id}' source basis changed continuously across ${MAX_TRIP_BASIS_RELOAD_ATTEMPTS} Today projection attempts.`
+    );
+  }
+}
+
+/**
+ * Provider-level wrapper (`providers.tsx:loadTripTodayLocalFirst`, `B4-F7`) that binds trip/plan/
+ * schedule reads, `TrustedClockService.buildLocalTodayProjection`, session attachment, and a final
+ * post-projection source-basis check to ONE verified material trip basis before returning `READY`.
+ */
+export async function loadConsistentTripTodayProjection(params: {
+  readonly store: SyncStore;
+  readonly clockService: TrustedClockService;
+  readonly tripId: string;
+  readonly deviceTimezone?: string;
+  readonly isSessionAttached?: () => boolean;
+}): Promise<V3ScopedReadResult<LocalTodayProjection>> {
+  const sessionOk = () =>
+    !params.clockService.isDisposed() &&
+    (params.isSessionAttached ? params.isSessionAttached() : true);
+
+  for (let attempt = 0; attempt < MAX_TRIP_BASIS_RELOAD_ATTEMPTS; attempt += 1) {
+    if (!sessionOk()) {
+      throw new ScopeAccessRevokedError(
+        "Runtime session detached or locked during Today projection load."
+      );
+    }
+    const [trip, plan, schedRes] = await Promise.all([
+      params.store.getVisibleTrip(params.tripId),
+      params.store.getTripPlanForTrip(params.tripId),
+      params.store.listScheduleItemsForTrip(params.tripId),
+    ]);
+    if (schedRes.availability !== "READY") {
+      return schedRes;
+    }
+    if (!sessionOk()) {
+      throw new ScopeAccessRevokedError(
+        "Runtime session detached or locked after reading Today inputs."
+      );
+    }
+    if (!trip || trip.deletedAt !== null || !(await params.store.isScopeAccessible(trip.scopeId))) {
+      throw new ScopeAccessRevokedError(
+        `Trip '${params.tripId}' was not found or is no longer accessible.`
+      );
+    }
+    const projection = await params.clockService.buildLocalTodayProjection({
+      trip,
+      plan,
+      scheduleItems: schedRes.data,
+      deviceTimezone: params.deviceTimezone,
+    });
+    if (!sessionOk()) {
+      throw new ScopeAccessRevokedError(
+        "Runtime session detached or locked before returning Today projection."
+      );
+    }
+    const postTrip = await params.store.getVisibleTrip(params.tripId);
     if (
-      this.disposed ||
-      !(await this.store.isScopeAccessible(params.trip.scopeId)) ||
-      !liveTrip ||
-      liveTrip.scopeId !== params.trip.scopeId ||
-      liveTrip.deletedAt !== null
+      !postTrip ||
+      postTrip.deletedAt !== null ||
+      !(await params.store.isScopeAccessible(postTrip.scopeId))
     ) {
       throw new ScopeAccessRevokedError(
-        `Trip '${params.trip.id}' in scope '${params.trip.scopeId}' became inaccessible during Today projection.`
+        `Trip '${params.tripId}' became inaccessible before returning Today projection.`
       );
     }
-    const pendingOverlayCount = params.scheduleItems.filter(
-      (s) => s.syncBadge === "Pending sync"
-    ).length;
-
-    const legs =
-      params.plan && Array.isArray(params.plan.data.legs)
-        ? params.plan.data.legs.map((l) => asRecord(l))
-        : [];
-    const legTzByKey = new Map<string, string>();
-    for (const lg of legs) {
-      const k = String(lg.leg_key ?? lg.leg_id ?? "");
-      if (k) {
-        legTzByKey.set(k, typeof lg.timezone === "string" ? lg.timezone : "UTC");
-      }
+    if (!tripMatchesEvaluatedBasis(postTrip, projection.basis)) {
+      continue;
     }
-
-    const sortable = params.scheduleItems
-      .filter((s) => s.data.deleted_at === null || s.data.deleted_at === undefined)
-      .map((entry) => {
-        const d = entry.data;
-        const legKey = typeof d.leg_key === "string" ? d.leg_key : null;
-        const tz =
-          typeof d.iana_timezone === "string" && d.iana_timezone.length > 0
-            ? d.iana_timezone
-            : (legKey ? legTzByKey.get(legKey) : undefined) ?? liveTrip.startTimezone ?? "UTC";
-        const startUtc = typeof d.start_utc === "string" ? d.start_utc : null;
-        const endUtc = typeof d.end_utc === "string" ? d.end_utc : null;
-        const sortMs = startUtc
-          ? parseStrictUtcIsoTs(startUtc, "INVALID_START_UTC").utc_ms
-          : Number.MAX_SAFE_INTEGER;
-        const dayIndex = typeof d.day_index === "number" ? d.day_index : null;
-        const sortOrder = typeof d.sort_order === "number" ? d.sort_order : 0;
-        const item: LocalTodayOrderedItem = {
-          id: entry.id,
-          itemKey: String(d.item_key ?? entry.id),
-          title: String(d.title ?? ""),
-          legKey,
-          dayIndex,
-          timeBasis: String(d.time_basis ?? "RELATIVE_DAY"),
-          startUtc,
-          endUtc,
-          localDate: typeof d.local_date === "string" ? d.local_date : null,
-          localTime: typeof d.local_time === "string" ? d.local_time : null,
-          ianaTimezone: tz,
-          executionStatus: String(d.execution_status ?? "PLANNED"),
-          planStatus: String(d.plan_status ?? "SCHEDULED"),
-          fixity: String(d.fixity ?? "FLEXIBLE"),
-          hasPendingSync: entry.syncBadge === "Pending sync",
-        };
-        return { item, sortMs, sortOrder };
-      })
-      .sort((a, b) => {
-        if (a.sortMs !== b.sortMs) {
-          return a.sortMs - b.sortMs;
-        }
-        const da = a.item.dayIndex ?? Number.MAX_SAFE_INTEGER;
-        const db = b.item.dayIndex ?? Number.MAX_SAFE_INTEGER;
-        if (da !== db) {
-          return da - db;
-        }
-        if (a.sortOrder !== b.sortOrder) {
-          return a.sortOrder - b.sortOrder;
-        }
-        return a.item.itemKey.localeCompare(b.item.itemKey);
-      });
-
-    const orderedItems = sortable.map((s) => s.item);
-    const timezoneDividers: LocalTodayTimezoneDivider[] = [];
-    for (let i = 1; i < orderedItems.length; i += 1) {
-      const prev = orderedItems[i - 1]!;
-      const curr = orderedItems[i]!;
-      if (prev.ianaTimezone !== curr.ianaTimezone) {
-        timezoneDividers.push({
-          beforeItemId: curr.id,
-          fromTimezone: prev.ianaTimezone,
-          toTimezone: curr.ianaTimezone,
-        });
-      }
-    }
-
-    // Derive active leg context by matching effectiveNowMs against trip start_at_utc + leg day ranges
-    let activeLegKey: string | null = legs.length > 0 ? String(legs[0]!.leg_key ?? "") || null : null;
-    if (liveTrip.startAtUtc && legs.length > 0) {
-      const startMs = parseStrictUtcIsoTs(liveTrip.startAtUtc, "INVALID_START_UTC").utc_ms;
-      const startTz = liveTrip.startTimezone ?? "UTC";
-      const startWall = utcMsToLocalWallPartsTs(startMs, startTz);
-      const nowWall = utcMsToLocalWallPartsTs(eff.clock.effectiveNowMs, startTz);
-      const startDayUtc = Date.UTC(startWall.year, startWall.month - 1, startWall.day);
-      const nowDayUtc = Date.UTC(nowWall.year, nowWall.month - 1, nowWall.day);
-      const currentDayIdx = Math.floor((nowDayUtc - startDayUtc) / 86_400_000) + 1;
-      const matched = legs.find(
-        (lg) =>
-          typeof lg.start_day === "number" &&
-          typeof lg.end_day === "number" &&
-          currentDayIdx >= lg.start_day &&
-          currentDayIdx <= lg.end_day
-      );
-      if (matched && typeof matched.leg_key === "string") {
-        activeLegKey = matched.leg_key;
-      }
-    }
-
-    return {
-      tripId: params.trip.id,
-      storedTripState: eff.storedTripState,
-      effectiveTripState: eff.effectiveTripState,
-      evaluatedAtUtc: eff.evaluatedAtUtc,
-      deviceTimezone: deviceTz,
-      clock: eff.clock,
-      activeLegKey,
-      orderedItems,
-      timezoneDividers,
-      pendingOverlayCount,
-    };
+    return { availability: "READY", data: projection };
   }
+
+  throw new StaleTripBasisError(
+    `Trip '${params.tripId}' source basis changed continuously across ${MAX_TRIP_BASIS_RELOAD_ATTEMPTS} Today load attempts.`
+  );
 }

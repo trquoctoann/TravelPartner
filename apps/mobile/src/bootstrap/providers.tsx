@@ -102,6 +102,10 @@ import {
 import {
   type LocalTodayProjection,
   type OfflineEffectiveTripStateResult,
+  loadConsistentTripTodayProjection,
+  ScopeAccessRevokedError,
+  StaleTripBasisError,
+  tripMatchesEvaluatedBasis,
   type TrustedClockEvaluation,
   TrustedClockService,
 } from "../platform/time/trustedClock";
@@ -3042,16 +3046,46 @@ export function AppProviders({
       tripId: string,
       deviceTimezone?: string
     ): Promise<OfflineEffectiveTripStateResult> => {
+      const attachSeq = runtimeAttachmentSeqRef.current;
       const active = requireUnlockedStorage();
       const clockService = trustedClockRef.current;
       if (!clockService || clockService.isDisposed()) {
         throw new Error("Trusted clock service is not initialized.");
       }
-      const trip = await active.store.getVisibleTrip(tripId);
-      if (!trip) {
-        throw new Error(`Trip '${tripId}' was not found locally.`);
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        if (attachSeq !== runtimeAttachmentSeqRef.current || clockService.isDisposed()) {
+          throw new ScopeAccessRevokedError(
+            "Runtime session detached or locked during effective-state evaluation."
+          );
+        }
+        const trip = await active.store.getVisibleTrip(tripId);
+        if (!trip) {
+          throw new Error(`Trip '${tripId}' was not found locally.`);
+        }
+        const result = await clockService.evaluateTripEffectiveState(trip, { deviceTimezone });
+        if (attachSeq !== runtimeAttachmentSeqRef.current || clockService.isDisposed()) {
+          throw new ScopeAccessRevokedError(
+            "Runtime session detached or locked before returning effective-state result."
+          );
+        }
+        const postTrip = await active.store.getVisibleTrip(tripId);
+        if (
+          !postTrip ||
+          postTrip.deletedAt !== null ||
+          !(await active.store.isScopeAccessible(postTrip.scopeId))
+        ) {
+          throw new ScopeAccessRevokedError(
+            `Trip '${tripId}' became inaccessible before returning effective-state result.`
+          );
+        }
+        if (!tripMatchesEvaluatedBasis(postTrip, result.basis)) {
+          continue;
+        }
+        return result;
       }
-      return clockService.evaluateTripEffectiveState(trip, { deviceTimezone });
+      throw new StaleTripBasisError(
+        `Trip '${tripId}' source basis changed continuously during provider effective-state evaluation.`
+      );
     },
     [requireUnlockedStorage]
   );
@@ -3061,30 +3095,20 @@ export function AppProviders({
       tripId: string,
       deviceTimezone?: string
     ): Promise<V3ScopedReadResult<LocalTodayProjection>> => {
+      const attachSeq = runtimeAttachmentSeqRef.current;
       const active = requireUnlockedStorage();
       const clockService = trustedClockRef.current;
       if (!clockService || clockService.isDisposed()) {
         return { availability: "V3_BOOTSTRAP_REQUIRED", data: null };
       }
-      const [visibleTrips, plan, schedRes] = await Promise.all([
-        active.store.listVisibleTrips(),
-        active.store.getTripPlanForTrip(tripId),
-        active.store.listScheduleItemsForTrip(tripId),
-      ]);
-      if (schedRes.availability !== "READY") {
-        return schedRes;
-      }
-      const trip = visibleTrips.find((t) => t.id === tripId);
-      if (!trip) {
-        throw new Error(`Trip '${tripId}' was not found locally.`);
-      }
-      const projection = await clockService.buildLocalTodayProjection({
-        trip,
-        plan,
-        scheduleItems: schedRes.data,
+      return loadConsistentTripTodayProjection({
+        store: active.store,
+        clockService,
+        tripId,
         deviceTimezone,
+        isSessionAttached: () =>
+          attachSeq === runtimeAttachmentSeqRef.current && !clockService.isDisposed(),
       });
-      return { availability: "READY", data: projection };
     },
     [requireUnlockedStorage]
   );

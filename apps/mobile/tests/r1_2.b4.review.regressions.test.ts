@@ -35,6 +35,7 @@ import { SyncStore } from "@/platform/sync/syncStore";
 import type { SyncSnapshotResponseDto } from "@/platform/api/errors";
 import type { RuntimeClockPort } from "@/platform/time/nativeClockBridge";
 import {
+  loadConsistentTripTodayProjection,
   ScopeAccessRevokedError,
   StaleTripBasisError,
   TrustedClockService,
@@ -2088,6 +2089,389 @@ describe("R1.2-B4 Independent Review Regressions (B4-F1..B4-F7)", () => {
     } finally {
       await dbBound.closeAsync();
       cleanupTempDir(dirBound);
+    }
+  });
+
+  it("B4-F7 (Today projection & provider wrapper): binds Today lifecycle state, active leg, and timezone defaults to one verified basis across post-evaluation cancellation, completion, boundary postponement, provider reload, and unchanged-source controls", async () => {
+    const seed = runRealBackendScenario({
+      scenario: "tokyo_rich_execution",
+      tzdbVersion: "iana-2026f",
+      nowUtc: NOW_ISO,
+    });
+    const tripId = seed.ids.trip_id;
+    const scopeId = tripScopeId(tripId);
+    const baseTripDto = seed.initial_snapshot.items[0]!;
+    const INSIDE_WINDOW_ISO = "2026-05-31T12:00:00Z";
+    const INSIDE_WINDOW_MS = Date.parse(INSIDE_WINDOW_ISO);
+    const DAY2_ACTIVE_ISO = "2026-06-02T00:00:00Z";
+    const DAY2_ACTIVE_MS = Date.parse(DAY2_ACTIVE_ISO);
+
+    // 1. Reviewer exact counterexample on buildLocalTodayProjection:
+    // Let evaluateTripEffectiveState finish cleanly (PLANNING v2), hold continuation BEFORE Today's
+    // post-evaluation getVisibleTrip, pull CANCELLED v3 -> Today MUST reload and return CANCELLED v3!
+    const { dir: dirC, db: dbC, store: storeC } = await openFreshStoreFromSnapshot(
+      seed.initial_snapshot
+    );
+    try {
+      const clockC = new TrustedClockService({
+        store: storeC,
+        clockPort: makeSimulatedClockPort({
+          initialWallClockMs: INSIDE_WINDOW_MS,
+          initialMonotonicMs: 10_000,
+          initialEpochId: "android-boot:80",
+        }),
+        accountId: seed.ids.account_id,
+      });
+      await clockC.recordAuthoritativeServerTime({
+        serverTimeUtc: INSIDE_WINDOW_ISO,
+        source: "SYNC_CHANGES",
+      });
+      const tripV2 = (await storeC.getVisibleTrip(tripId))!;
+      const plan = await storeC.getTripPlanForTrip(tripId);
+      const schedItems = (await storeC.listScheduleItemsForTrip(tripId)).data!;
+
+      let releaseAfterInnerEval!: () => void;
+      const origEval = clockC.evaluateTripEffectiveState.bind(clockC);
+      const reachedPostEvalSeam = new Promise<void>((resolve) => {
+        clockC.evaluateTripEffectiveState = async (t, opts) => {
+          const out = await origEval(t, opts);
+          clockC.evaluateTripEffectiveState = origEval;
+          resolve();
+          await new Promise<void>((r) => {
+            releaseAfterInnerEval = r;
+          });
+          return out;
+        };
+      });
+
+      const inFlightToday = clockC.buildLocalTodayProjection({
+        trip: tripV2,
+        plan,
+        scheduleItems: schedItems,
+      });
+      await reachedPostEvalSeam;
+
+      await storeC.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: seed.initial_snapshot.latest_control_cursor,
+        changes: [
+          {
+            change_seq: 801,
+            cursor: "v3:801:801",
+            scope_id: scopeId,
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: baseTripDto.version + 1,
+            origin_operation_id: "remote-today-cancel",
+            occurred_at: INSIDE_WINDOW_ISO,
+            payload: {
+              ...baseTripDto,
+              status: "CANCELLED",
+              version: baseTripDto.version + 1,
+            },
+          },
+        ],
+        nextCursor: "v3:801:801",
+      });
+
+      releaseAfterInnerEval();
+      const todayAfterCancel = await inFlightToday;
+      expect(todayAfterCancel.storedTripState).toBe("CANCELLED");
+      expect(todayAfterCancel.effectiveTripState).toBe("CANCELLED");
+      expect(todayAfterCancel.basis.status).toBe("CANCELLED");
+      expect(todayAfterCancel.basis.version).toBe(baseTripDto.version + 1);
+      // Zero illegal sync commands queued on read!
+      expect(await storeC.listAllPendingOperations()).toHaveLength(0);
+    } finally {
+      await dbC.closeAsync();
+      cleanupTempDir(dirC);
+    }
+
+    // 2. Post-evaluation COMPLETED transition on buildLocalTodayProjection
+    const { dir: dirComp, db: dbComp, store: storeComp } = await openFreshStoreFromSnapshot(
+      seed.initial_snapshot
+    );
+    try {
+      const clockComp = new TrustedClockService({
+        store: storeComp,
+        clockPort: makeSimulatedClockPort({
+          initialWallClockMs: INSIDE_WINDOW_MS,
+          initialMonotonicMs: 11_000,
+          initialEpochId: "android-boot:81",
+        }),
+        accountId: seed.ids.account_id,
+      });
+      await clockComp.recordAuthoritativeServerTime({
+        serverTimeUtc: INSIDE_WINDOW_ISO,
+        source: "SYNC_CHANGES",
+      });
+      const tripV2 = (await storeComp.getVisibleTrip(tripId))!;
+      const plan = await storeComp.getTripPlanForTrip(tripId);
+      const schedItems = (await storeComp.listScheduleItemsForTrip(tripId)).data!;
+
+      let releaseAfterEvalComp!: () => void;
+      const origEval = clockComp.evaluateTripEffectiveState.bind(clockComp);
+      const reachedSeam = new Promise<void>((resolve) => {
+        clockComp.evaluateTripEffectiveState = async (t, opts) => {
+          const out = await origEval(t, opts);
+          clockComp.evaluateTripEffectiveState = origEval;
+          resolve();
+          await new Promise<void>((r) => {
+            releaseAfterEvalComp = r;
+          });
+          return out;
+        };
+      });
+
+      const inFlight = clockComp.buildLocalTodayProjection({
+        trip: tripV2,
+        plan,
+        scheduleItems: schedItems,
+      });
+      await reachedSeam;
+
+      await storeComp.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: seed.initial_snapshot.latest_control_cursor,
+        changes: [
+          {
+            change_seq: 802,
+            cursor: "v3:802:802",
+            scope_id: scopeId,
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: baseTripDto.version + 1,
+            origin_operation_id: "remote-today-complete",
+            occurred_at: INSIDE_WINDOW_ISO,
+            payload: {
+              ...baseTripDto,
+              status: "COMPLETED",
+              version: baseTripDto.version + 1,
+            },
+          },
+        ],
+        nextCursor: "v3:802:802",
+      });
+
+      releaseAfterEvalComp();
+      const todayAfterComp = await inFlight;
+      expect(todayAfterComp.storedTripState).toBe("COMPLETED");
+      expect(todayAfterComp.effectiveTripState).toBe("COMPLETED");
+      expect(todayAfterComp.basis.version).toBe(baseTripDto.version + 1);
+      expect(await storeComp.listAllPendingOperations()).toHaveLength(0);
+    } finally {
+      await dbComp.closeAsync();
+      cleanupTempDir(dirComp);
+    }
+
+    // 3. Post-evaluation boundary postponement (ACTIVE -> PLANNING) + timezone update + unchanged control & valid offline progression
+    const { dir: dirP, db: dbP, store: storeP } = await openFreshStoreFromSnapshot(
+      seed.initial_snapshot
+    );
+    try {
+      let currentWallMs = DAY2_ACTIVE_MS;
+      let currentMonoMs = 20_000;
+      const clockP = new TrustedClockService({
+        store: storeP,
+        clockPort: {
+          async readSample() {
+            return {
+              wallClockMs: currentWallMs,
+              monotonicMs: currentMonoMs,
+              clockEpochId: "android-boot:82",
+              source: "ANDROID_BOOT_ELAPSED_REALTIME" as const,
+              bootCount: 82,
+              hasNativeBootEpoch: true,
+            };
+          },
+        },
+        accountId: seed.ids.account_id,
+      });
+      await clockP.recordAuthoritativeServerTime({
+        serverTimeUtc: DAY2_ACTIVE_ISO,
+        source: "SYNC_CHANGES",
+      });
+
+      // 3a. Unchanged-source control: PLANNING trip past start_at_utc evaluates to ACTIVE and preserves
+      // monotonic offline progression even if device wall clock is tampered backward!
+      const unchangedToday = await loadConsistentTripTodayProjection({
+        store: storeP,
+        clockService: clockP,
+        tripId,
+      });
+      expect(unchangedToday.availability).toBe("READY");
+      expect(unchangedToday.data?.storedTripState).toBe("PLANNING");
+      expect(unchangedToday.data?.effectiveTripState).toBe("ACTIVE");
+      expect(unchangedToday.data?.basis.version).toBe(baseTripDto.version);
+      expect(unchangedToday.data?.activeLegKey).toBe("leg-tokyo");
+
+      // Backward wall tampering while anchored stays ACTIVE
+      currentWallMs = INSIDE_WINDOW_MS;
+      currentMonoMs = 25_000;
+      const tamperedControl = await loadConsistentTripTodayProjection({
+        store: storeP,
+        clockService: clockP,
+        tripId,
+      });
+      expect(tamperedControl.availability).toBe("READY");
+      expect(tamperedControl.data?.effectiveTripState).toBe("ACTIVE");
+
+      // 3b. Boundary postponement AFTER inner evaluator finishes (ACTIVE v2 -> postponed PLANNING v3)
+      const tripV2 = (await storeP.getVisibleTrip(tripId))!;
+      const plan = await storeP.getTripPlanForTrip(tripId);
+      const schedItems = (await storeP.listScheduleItemsForTrip(tripId)).data!;
+
+      let releasePostpone!: () => void;
+      const origEval = clockP.evaluateTripEffectiveState.bind(clockP);
+      const reachedPostpone = new Promise<void>((resolve) => {
+        clockP.evaluateTripEffectiveState = async (t, opts) => {
+          const out = await origEval(t, opts);
+          clockP.evaluateTripEffectiveState = origEval;
+          resolve();
+          await new Promise<void>((r) => {
+            releasePostpone = r;
+          });
+          return out;
+        };
+      });
+
+      const inFlightPostpone = clockP.buildLocalTodayProjection({
+        trip: tripV2,
+        plan,
+        scheduleItems: schedItems,
+      });
+      await reachedPostpone;
+
+      await storeP.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: seed.initial_snapshot.latest_control_cursor,
+        changes: [
+          {
+            change_seq: 803,
+            cursor: "v3:803:803",
+            scope_id: scopeId,
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: baseTripDto.version + 1,
+            origin_operation_id: "remote-today-postpone",
+            occurred_at: DAY2_ACTIVE_ISO,
+            payload: {
+              ...baseTripDto,
+              status: "PLANNING",
+              start_at_utc: "2026-06-06T00:00:00Z",
+              end_at_utc: "2026-06-10T14:00:00Z",
+              start_timezone: "Europe/Paris",
+              version: baseTripDto.version + 1,
+            },
+          },
+        ],
+        nextCursor: "v3:803:803",
+      });
+
+      releasePostpone();
+      const todayPostponed = await inFlightPostpone;
+      expect(todayPostponed.storedTripState).toBe("PLANNING");
+      expect(todayPostponed.effectiveTripState).toBe("PLANNING");
+      expect(todayPostponed.basis.version).toBe(baseTripDto.version + 1);
+      expect(todayPostponed.basis.startAtUtc).toBe("2026-06-06T00:00:00Z");
+      expect(todayPostponed.basis.startTimezone).toBe("Europe/Paris");
+      const progAfterPostpone = await storeP.getTripClockProgression(tripId);
+      expect(progAfterPostpone?.basisTripVersion).toBe(baseTripDto.version + 1);
+      expect(progAfterPostpone?.highestEffectiveState).toBe("PLANNING");
+
+      // 4. Provider wrapper (loadConsistentTripTodayProjection) post-projection basis drift,
+      // session detach fail-closed, and continuous churn StaleTripBasisError!
+      let releaseProviderSeam!: () => void;
+      const origBuild = clockP.buildLocalTodayProjection.bind(clockP);
+      const reachedProviderSeam = new Promise<void>((resolve) => {
+        clockP.buildLocalTodayProjection = async (p) => {
+          const out = await origBuild(p);
+          clockP.buildLocalTodayProjection = origBuild;
+          resolve();
+          await new Promise<void>((r) => {
+            releaseProviderSeam = r;
+          });
+          return out;
+        };
+      });
+
+      const inFlightProvider = loadConsistentTripTodayProjection({
+        store: storeP,
+        clockService: clockP,
+        tripId,
+      });
+      await reachedProviderSeam;
+
+      await storeP.applyPullBatch({
+        entitlementEvents: [],
+        nextControlCursor: seed.initial_snapshot.latest_control_cursor,
+        changes: [
+          {
+            change_seq: 804,
+            cursor: "v3:804:804",
+            scope_id: scopeId,
+            entity_type: "trip",
+            entity_id: tripId,
+            change_type: "UPSERT",
+            entity_version: baseTripDto.version + 2,
+            origin_operation_id: "remote-provider-cancel",
+            occurred_at: DAY2_ACTIVE_ISO,
+            payload: {
+              ...baseTripDto,
+              status: "CANCELLED",
+              version: baseTripDto.version + 2,
+            },
+          },
+        ],
+        nextCursor: "v3:804:804",
+      });
+
+      releaseProviderSeam();
+      const providerRes = await inFlightProvider;
+      expect(providerRes.availability).toBe("READY");
+      expect(providerRes.data?.storedTripState).toBe("CANCELLED");
+      expect(providerRes.data?.effectiveTripState).toBe("CANCELLED");
+      expect(providerRes.data?.basis.version).toBe(baseTripDto.version + 2);
+
+      // Session detach fails closed with ScopeAccessRevokedError
+      await expect(
+        loadConsistentTripTodayProjection({
+          store: storeP,
+          clockService: clockP,
+          tripId,
+          isSessionAttached: () => false,
+        })
+      ).rejects.toBeInstanceOf(ScopeAccessRevokedError);
+
+      // Continuous churn on buildLocalTodayProjection fails closed with StaleTripBasisError
+      const origGetVisible = storeP.getVisibleTrip.bind(storeP);
+      let churnVer = 500;
+      storeP.getVisibleTrip = async (id, tx) => {
+        const live = await origGetVisible(id, tx);
+        if (!live) {
+          return live;
+        }
+        churnVer += 1;
+        return { ...live, version: churnVer };
+      };
+      try {
+        await expect(
+          loadConsistentTripTodayProjection({
+            store: storeP,
+            clockService: clockP,
+            tripId,
+          })
+        ).rejects.toBeInstanceOf(StaleTripBasisError);
+      } finally {
+        storeP.getVisibleTrip = origGetVisible;
+      }
+      expect(await storeP.listAllPendingOperations()).toHaveLength(0);
+    } finally {
+      await dbP.closeAsync();
+      cleanupTempDir(dirP);
     }
   });
 });
