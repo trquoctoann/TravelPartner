@@ -11,12 +11,15 @@ import {
   type BootstrapAccountRequestDto,
   type BootstrapAccountResponseDto,
   type CandidateRouteImpactPreviewResponseDto,
+  type DisruptionRecoveryPreviewResponseDto,
   type ExecuteSyncCommandRequestDto,
+  type ExecutionPreviewRequestDto,
   isAccountProfilePayload,
   isAccountSessionListPayload,
   isBootstrapAccountPayload,
   isCandidateRouteImpactPreviewPayload,
   isCurrentPrincipalPayload,
+  isDisruptionRecoveryPreviewPayload,
   isLivenessPayload,
   isMaterializationPreviewPayload,
   isPlaceSearchPayload,
@@ -24,14 +27,24 @@ import {
   isReverseGeocodePayload,
   isRevokeAllSessionsPayload,
   isRevokeSessionPayload,
+  isRippleShiftPreviewPayload,
   isRoutingEstimatePayload,
   isSessionStatusPayload,
   isStructureImpactPreviewPayload,
   isSyncChangesPayload,
   isSyncCommandPayload,
   isSyncSnapshotPayload,
+  isTransportSwitchPreviewPayload,
+  isTripBookingsPayload,
+  isTripBoundariesPreviewPayload,
+  isTripCancelPreviewPayload,
+  isTripChecklistPayload,
+  isTripConflictsPayload,
   isTripListPayload,
+  isTripLodgingsPayload,
   isTripPayload,
+  isTripSchedulePayload,
+  isTripTodayPayload,
   mapErrorResponseToApiError,
   type MaterializationPreviewResponseDto,
   type PlaceSearchResponseDto,
@@ -42,6 +55,7 @@ import {
   type ReverseGeocodeResponseDto,
   type RevokeAllSessionsResponseDto,
   type RevokeSessionResponseDto,
+  type RippleShiftPreviewResponseDto,
   type RoutingEstimateRequestDto,
   type RoutingEstimateResponseDto,
   type SessionStatusResponseDto,
@@ -49,8 +63,18 @@ import {
   type SyncChangesResponseDto,
   type SyncCommandResponseDto,
   type SyncSnapshotResponseDto,
+  type TransportSwitchPreviewResponseDto,
+  type TripBookingsResponseDto,
+  type TripBoundariesPreviewRequestDto,
+  type TripBoundariesPreviewResponseDto,
+  type TripCancelPreviewResponseDto,
+  type TripChecklistResponseDto,
+  type TripConflictsResponseDto,
   type TripListResponseDto,
+  type TripLodgingsResponseDto,
   type TripResponseDto,
+  type TripScheduleResponseDto,
+  type TripTodayResponseDto,
   type UpdateAccountRequestDto,
 } from "./errors";
 
@@ -172,6 +196,58 @@ export interface TravelPartnerApiClient {
     body: PreviewMaterializeDatesRequestDto,
     accessTokenOverride?: string
   ): Promise<MaterializationPreviewResponseDto>;
+
+  // R1.2-B2 / B3 Read & Phase-1 Execution/Lifecycle Preview Endpoints
+  getTripSchedule(
+    tripId: string,
+    accessTokenOverride?: string
+  ): Promise<TripScheduleResponseDto>;
+  getTripBookings(
+    tripId: string,
+    accessTokenOverride?: string
+  ): Promise<TripBookingsResponseDto>;
+  getTripLodgings(
+    tripId: string,
+    accessTokenOverride?: string
+  ): Promise<TripLodgingsResponseDto>;
+  getTripChecklist(
+    tripId: string,
+    accessTokenOverride?: string
+  ): Promise<TripChecklistResponseDto>;
+  getTripConflicts(
+    tripId: string,
+    accessTokenOverride?: string
+  ): Promise<TripConflictsResponseDto>;
+  getTripToday(
+    tripId: string,
+    query?: { readonly deviceTimezone?: string },
+    accessTokenOverride?: string
+  ): Promise<TripTodayResponseDto>;
+  previewRippleShift(
+    tripId: string,
+    body: ExecutionPreviewRequestDto,
+    accessTokenOverride?: string
+  ): Promise<RippleShiftPreviewResponseDto>;
+  previewDisruptionRecovery(
+    tripId: string,
+    body: ExecutionPreviewRequestDto,
+    accessTokenOverride?: string
+  ): Promise<DisruptionRecoveryPreviewResponseDto>;
+  previewTransportSwitch(
+    tripId: string,
+    body: ExecutionPreviewRequestDto,
+    accessTokenOverride?: string
+  ): Promise<TransportSwitchPreviewResponseDto>;
+  previewTripCancel(
+    tripId: string,
+    body?: components["schemas"]["TripCancelPreviewRequest"] | null,
+    accessTokenOverride?: string
+  ): Promise<TripCancelPreviewResponseDto>;
+  previewTripBoundaries(
+    tripId: string,
+    body: TripBoundariesPreviewRequestDto,
+    accessTokenOverride?: string
+  ): Promise<TripBoundariesPreviewResponseDto>;
 }
 
 const CORRELATION_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
@@ -684,6 +760,209 @@ export function createTravelPartnerApiClient(
     return data;
   }
 
+  async function getTripSchedule(
+    tripId: string,
+    accessTokenOverride?: string
+  ): Promise<TripScheduleResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.GET("/api/v1/trips/{trip_id}/schedule", {
+          headers,
+          params: { path: { trip_id: tripId } },
+        }),
+      isTripSchedulePayload,
+      "/api/v1/trips/{trip_id}/schedule"
+    );
+    return data;
+  }
+
+  async function getTripBookings(
+    tripId: string,
+    accessTokenOverride?: string
+  ): Promise<TripBookingsResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.GET("/api/v1/trips/{trip_id}/bookings", {
+          headers,
+          params: { path: { trip_id: tripId } },
+        }),
+      isTripBookingsPayload,
+      "/api/v1/trips/{trip_id}/bookings"
+    );
+    return data;
+  }
+
+  async function getTripLodgings(
+    tripId: string,
+    accessTokenOverride?: string
+  ): Promise<TripLodgingsResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.GET("/api/v1/trips/{trip_id}/lodgings", {
+          headers,
+          params: { path: { trip_id: tripId } },
+        }),
+      isTripLodgingsPayload,
+      "/api/v1/trips/{trip_id}/lodgings"
+    );
+    return data;
+  }
+
+  async function getTripChecklist(
+    tripId: string,
+    accessTokenOverride?: string
+  ): Promise<TripChecklistResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.GET("/api/v1/trips/{trip_id}/checklist", {
+          headers,
+          params: { path: { trip_id: tripId } },
+        }),
+      isTripChecklistPayload,
+      "/api/v1/trips/{trip_id}/checklist"
+    );
+    return data;
+  }
+
+  async function getTripConflicts(
+    tripId: string,
+    accessTokenOverride?: string
+  ): Promise<TripConflictsResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.GET("/api/v1/trips/{trip_id}/conflicts", {
+          headers,
+          params: { path: { trip_id: tripId } },
+        }),
+      isTripConflictsPayload,
+      "/api/v1/trips/{trip_id}/conflicts"
+    );
+    return data;
+  }
+
+  async function getTripToday(
+    tripId: string,
+    query?: { readonly deviceTimezone?: string },
+    accessTokenOverride?: string
+  ): Promise<TripTodayResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.GET("/api/v1/trips/{trip_id}/today", {
+          headers,
+          params: {
+            path: { trip_id: tripId },
+            ...(query?.deviceTimezone !== undefined
+              ? { query: { device_timezone: query.deviceTimezone } }
+              : {}),
+          },
+        }),
+      isTripTodayPayload,
+      "/api/v1/trips/{trip_id}/today"
+    );
+    return data;
+  }
+
+  async function previewRippleShift(
+    tripId: string,
+    body: ExecutionPreviewRequestDto,
+    accessTokenOverride?: string
+  ): Promise<RippleShiftPreviewResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.POST("/api/v1/trips/{trip_id}/schedule/ripple-shift/preview", {
+          headers,
+          params: { path: { trip_id: tripId } },
+          body,
+        }),
+      isRippleShiftPreviewPayload,
+      "/api/v1/trips/{trip_id}/schedule/ripple-shift/preview"
+    );
+    return data;
+  }
+
+  async function previewDisruptionRecovery(
+    tripId: string,
+    body: ExecutionPreviewRequestDto,
+    accessTokenOverride?: string
+  ): Promise<DisruptionRecoveryPreviewResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.POST("/api/v1/trips/{trip_id}/schedule/disruption/preview", {
+          headers,
+          params: { path: { trip_id: tripId } },
+          body,
+        }),
+      isDisruptionRecoveryPreviewPayload,
+      "/api/v1/trips/{trip_id}/schedule/disruption/preview"
+    );
+    return data;
+  }
+
+  async function previewTransportSwitch(
+    tripId: string,
+    body: ExecutionPreviewRequestDto,
+    accessTokenOverride?: string
+  ): Promise<TransportSwitchPreviewResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.POST("/api/v1/trips/{trip_id}/schedule/transport-switch/preview", {
+          headers,
+          params: { path: { trip_id: tripId } },
+          body,
+        }),
+      isTransportSwitchPreviewPayload,
+      "/api/v1/trips/{trip_id}/schedule/transport-switch/preview"
+    );
+    return data;
+  }
+
+  async function previewTripCancel(
+    tripId: string,
+    body?: components["schemas"]["TripCancelPreviewRequest"] | null,
+    accessTokenOverride?: string
+  ): Promise<TripCancelPreviewResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.POST("/api/v1/trips/{trip_id}/cancel/preview", {
+          headers,
+          params: { path: { trip_id: tripId } },
+          ...(body !== undefined ? { body } : {}),
+        }),
+      isTripCancelPreviewPayload,
+      "/api/v1/trips/{trip_id}/cancel/preview"
+    );
+    return data;
+  }
+
+  async function previewTripBoundaries(
+    tripId: string,
+    body: TripBoundariesPreviewRequestDto,
+    accessTokenOverride?: string
+  ): Promise<TripBoundariesPreviewResponseDto> {
+    const headers = await buildAuthHeaders(accessTokenOverride);
+    const { data } = await executeValidatedCall(
+      () =>
+        client.POST("/api/v1/trips/{trip_id}/boundaries/preview", {
+          headers,
+          params: { path: { trip_id: tripId } },
+          body,
+        }),
+      isTripBoundariesPreviewPayload,
+      "/api/v1/trips/{trip_id}/boundaries/preview"
+    );
+    return data;
+  }
+
   return {
     checkLiveness,
     checkReadiness,
@@ -708,5 +987,16 @@ export function createTravelPartnerApiClient(
     previewCandidateRouteStructureChange,
     previewStructureChange,
     previewMaterializeTripDates,
+    getTripSchedule,
+    getTripBookings,
+    getTripLodgings,
+    getTripChecklist,
+    getTripConflicts,
+    getTripToday,
+    previewRippleShift,
+    previewDisruptionRecovery,
+    previewTransportSwitch,
+    previewTripCancel,
+    previewTripBoundaries,
   };
 }

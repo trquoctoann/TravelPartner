@@ -620,6 +620,7 @@ async function createB5Harness(opts: {
       authSessionManager,
       store,
       deviceId: "device-b5-1",
+      protocolVersion: 2,
       nowMs: () => nowMs,
       jitterRandom: () => 0.5,
       onScopeRevoked: async (scopeId) => {
@@ -2580,6 +2581,7 @@ describe("R1.1-B5 Sync v2 protocol, JCS parity, offline structural preview, and 
         authSessionManager: h.authSessionManager,
         store: h.store,
         deviceId: "device-b5-1",
+        protocolVersion: 2,
         pullPageLimit: 1,
         maxPullPages: 1,
         nowMs: () => Date.parse("2026-12-08T10:02:00Z"),
@@ -2602,6 +2604,7 @@ describe("R1.1-B5 Sync v2 protocol, JCS parity, offline structural preview, and 
           authSessionManager: h.authSessionManager,
           store: reopenedStore,
           deviceId: "device-b5-1",
+          protocolVersion: 2,
           pullPageLimit: 1,
           maxPullPages: 10,
           nowMs: () => Date.parse("2026-12-08T10:02:05Z"),
@@ -5730,6 +5733,7 @@ describe("R1.1-B5 Sync v2 protocol, JCS parity, offline structural preview, and 
         authSessionManager: h.authSessionManager,
         store: h.store,
         deviceId: "device-rm-hb",
+        protocolVersion: 2,
         nowMs: () => nowMs,
         jitterRandom: () => 0.5,
       });

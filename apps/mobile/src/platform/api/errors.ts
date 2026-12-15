@@ -792,13 +792,19 @@ export function isRippleShiftPreviewPayload(
     isPlainRecord(value) &&
     typeof value.trip_id === "string" &&
     typeof value.plan_id === "string" &&
-    typeof value.base_plan_revision === "number" &&
+    typeof value.operation === "string" &&
     typeof value.rule_set_version === "string" &&
+    typeof value.tzdb_version === "string" &&
     typeof value.preview_input_hash === "string" &&
     typeof value.preview_token === "string" &&
     typeof value.expires_at_utc === "string" &&
     typeof value.can_apply === "boolean" &&
-    Array.isArray(value.blocking_reason_codes)
+    typeof value.is_noop === "boolean" &&
+    Array.isArray(value.blocking_reason_codes) &&
+    Array.isArray(value.shifted_items) &&
+    Array.isArray(value.proposed_effects) &&
+    isPlainRecord(value.source_revisions) &&
+    isPlainRecord(value.resulting_conflicts)
   );
 }
 
@@ -809,13 +815,20 @@ export function isDisruptionRecoveryPreviewPayload(
     isPlainRecord(value) &&
     typeof value.trip_id === "string" &&
     typeof value.plan_id === "string" &&
-    typeof value.base_plan_revision === "number" &&
+    typeof value.operation === "string" &&
+    typeof value.trigger === "string" &&
     typeof value.rule_set_version === "string" &&
+    typeof value.tzdb_version === "string" &&
     typeof value.preview_input_hash === "string" &&
     typeof value.preview_token === "string" &&
     typeof value.expires_at_utc === "string" &&
     typeof value.can_apply === "boolean" &&
-    Array.isArray(value.blocking_reason_codes)
+    Array.isArray(value.blocking_reason_codes) &&
+    Array.isArray(value.suggestions) &&
+    Array.isArray(value.backup_rankings) &&
+    Array.isArray(value.proposed_effects) &&
+    isPlainRecord(value.source_revisions) &&
+    isPlainRecord(value.resulting_conflicts)
   );
 }
 
@@ -826,13 +839,19 @@ export function isTransportSwitchPreviewPayload(
     isPlainRecord(value) &&
     typeof value.trip_id === "string" &&
     typeof value.plan_id === "string" &&
-    typeof value.base_plan_revision === "number" &&
+    typeof value.operation === "string" &&
     typeof value.rule_set_version === "string" &&
+    typeof value.tzdb_version === "string" &&
     typeof value.preview_input_hash === "string" &&
     typeof value.preview_token === "string" &&
     typeof value.expires_at_utc === "string" &&
     typeof value.can_apply === "boolean" &&
-    Array.isArray(value.blocking_reason_codes)
+    typeof value.requires_hard_booking_detach_confirmation === "boolean" &&
+    Array.isArray(value.blocking_reason_codes) &&
+    Array.isArray(value.shifted_items) &&
+    Array.isArray(value.proposed_effects) &&
+    isPlainRecord(value.source_revisions) &&
+    isPlainRecord(value.resulting_conflicts)
   );
 }
 

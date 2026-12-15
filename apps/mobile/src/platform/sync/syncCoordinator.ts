@@ -30,6 +30,7 @@ import {
   SyncChecksumError,
   ZERO_CURSOR,
   ZERO_CURSOR_V2,
+  ZERO_CURSOR_V3,
 } from "./cursor";
 import type { SyncStore } from "./syncStore";
 
@@ -117,9 +118,19 @@ export interface SyncCoordinatorOptions {
    * are purged (wired to `EncryptedAccountVault.wipeScope(scopeId)`).
    */
   readonly onScopeRevoked?: (scopeId: string) => Promise<void>;
+  /**
+   * Authoritative server-time sampling hook (`B4-CLOCK-02`, Option 1).
+   * Invoked STRICTLY on validated authenticated `GET /api/v1/sync/changes` (`server_time`) and
+   * checksum-verified `GET /api/v1/sync/snapshot` (`generated_at`) responses — NEVER on command
+   * ACKs (`applied_at`), unauthenticated endpoints, or failed responses.
+   */
+  readonly onAuthoritativeServerTime?: (sample: {
+    readonly serverTimeUtc: string;
+    readonly source: "SYNC_CHANGES" | "SYNC_SNAPSHOT";
+  }) => Promise<void> | void;
 }
 
-const DEFAULT_PROTOCOL_VERSION = 2;
+const DEFAULT_PROTOCOL_VERSION = 3;
 const DEFAULT_PULL_PAGE_LIMIT = 50;
 const DEFAULT_MAX_PULL_PAGES = 200;
 const DEFAULT_MAX_PUSH_BATCH = 100;
@@ -435,7 +446,11 @@ export class SyncCoordinator {
 
       const rawCursor = await this.options.store.getCursor();
       const cursor =
-        this.protocolVersion >= 2 && rawCursor === ZERO_CURSOR ? ZERO_CURSOR_V2 : rawCursor;
+        this.protocolVersion >= 3 && (rawCursor === ZERO_CURSOR || rawCursor === ZERO_CURSOR_V2)
+          ? ZERO_CURSOR_V3
+          : this.protocolVersion === 2 && rawCursor === ZERO_CURSOR
+            ? ZERO_CURSOR_V2
+            : rawCursor;
       const controlCursor = await this.options.store.getControlCursor();
 
       try {
@@ -498,6 +513,13 @@ export class SyncCoordinator {
           hasMore: body.has_more,
         });
         revokedScopes.push(...applied.revokedScopeIds);
+
+        if (typeof body.server_time === "string" && body.server_time.length > 0) {
+          await this.options.onAuthoritativeServerTime?.({
+            serverTimeUtc: body.server_time,
+            source: "SYNC_CHANGES",
+          });
+        }
 
         pulledChanges += body.changes.length;
         pagesFetched += 1;
@@ -688,6 +710,13 @@ export class SyncCoordinator {
         if (!preRevokedIds.includes(scopeId)) {
           await this.options.onScopeRevoked?.(scopeId);
         }
+      }
+
+      if (typeof snapshot.generated_at === "string" && snapshot.generated_at.length > 0) {
+        await this.options.onAuthoritativeServerTime?.({
+          serverTimeUtc: snapshot.generated_at,
+          source: "SYNC_SNAPSHOT",
+        });
       }
 
       return {

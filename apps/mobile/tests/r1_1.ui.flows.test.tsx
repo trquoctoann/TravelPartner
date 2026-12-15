@@ -754,13 +754,13 @@ async function seedAuthenticatedR11World(
     await store.applyPullBatch({
       entitlementEvents: [],
       nextControlCursor: ZERO_CURSOR,
-      nextCursor: "v2:200:10",
+      nextCursor: "v3:200:10",
       changes: [
         makeUpsertSyncChange(trip, 1),
         {
           change_seq: 2,
           change_type: "UPSERT",
-          cursor: "v2:200:2",
+          cursor: "v3:200:2",
           entity_type: "candidate_route",
           entity_id: routeCompleteId,
           entity_version: 1,
@@ -772,7 +772,7 @@ async function seedAuthenticatedR11World(
         {
           change_seq: 3,
           change_type: "UPSERT",
-          cursor: "v2:200:3",
+          cursor: "v3:200:3",
           entity_type: "candidate_route",
           entity_id: routeIncompleteId,
           entity_version: 1,
@@ -784,7 +784,7 @@ async function seedAuthenticatedR11World(
         {
           change_seq: 4,
           change_type: "UPSERT",
-          cursor: "v2:200:4",
+          cursor: "v3:200:4",
           entity_type: "trip_plan",
           entity_id: planId,
           entity_version: 2,
@@ -796,7 +796,7 @@ async function seedAuthenticatedR11World(
         {
           change_seq: 5,
           change_type: "UPSERT",
-          cursor: "v2:200:5",
+          cursor: "v3:200:5",
           entity_type: "trip_budget",
           entity_id: budgetId,
           entity_version: 1,
@@ -808,7 +808,7 @@ async function seedAuthenticatedR11World(
         {
           change_seq: 6,
           change_type: "UPSERT",
-          cursor: "v2:200:6",
+          cursor: "v3:200:6",
           entity_type: "place",
           entity_id: placeTokyoId,
           entity_version: 1,
@@ -820,7 +820,7 @@ async function seedAuthenticatedR11World(
         {
           change_seq: 7,
           change_type: "UPSERT",
-          cursor: "v2:200:7",
+          cursor: "v3:200:7",
           entity_type: "place",
           entity_id: placeOsakaId,
           entity_version: 1,
@@ -832,7 +832,7 @@ async function seedAuthenticatedR11World(
         {
           change_seq: 8,
           change_type: "UPSERT",
-          cursor: "v2:200:8",
+          cursor: "v3:200:8",
           entity_type: "place",
           entity_id: placeNikkoId,
           entity_version: 1,
@@ -844,7 +844,7 @@ async function seedAuthenticatedR11World(
         {
           change_seq: 9,
           change_type: "UPSERT",
-          cursor: "v2:200:9",
+          cursor: "v3:200:9",
           entity_type: "wishlist_item",
           entity_id: "66666666-6666-4666-8666-666666666661",
           entity_version: 1,
@@ -870,7 +870,7 @@ async function seedAuthenticatedR11World(
         {
           change_seq: 10,
           change_type: "UPSERT",
-          cursor: "v2:200:10",
+          cursor: "v3:200:10",
           entity_type: "wishlist_item",
           entity_id: "66666666-6666-4666-8666-666666666662",
           entity_version: 1,
@@ -956,7 +956,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       await store.applyPullBatch({
         entitlementEvents: [],
         nextControlCursor: ZERO_CURSOR,
-        nextCursor: "v2:101:1",
+        nextCursor: "v3:101:1",
         changes: [
           makeUpsertSyncChange(
             makeTestTripDto({ id: tripId, status: "EXPLORING", base_currency: "USD" }),
@@ -1339,7 +1339,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       await store.applyPullBatch({
         entitlementEvents: [],
         nextControlCursor: ZERO_CURSOR,
-        nextCursor: "v2:150:2",
+        nextCursor: "v3:150:2",
         changes: [
           makeUpsertSyncChange(
             makeTestTripDto({
@@ -1354,7 +1354,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           {
             change_seq: 2,
             change_type: "UPSERT",
-            cursor: "v2:150:2",
+            cursor: "v3:150:2",
             entity_type: "candidate_route",
             entity_id: offlineRouteId,
             entity_version: 1,
@@ -1722,12 +1722,12 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       await store.applyPullBatch({
         entitlementEvents: [],
         nextControlCursor: ZERO_CURSOR,
-        nextCursor: "v2:201:11",
+        nextCursor: "v3:201:11",
         changes: [
           {
             change_seq: 11,
             change_type: "UPSERT",
-            cursor: "v2:201:11",
+            cursor: "v3:201:11",
             entity_type: "trip_plan",
             entity_id: seedPlanId,
             entity_version: 2,
@@ -2030,12 +2030,12 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       await store.applyPullBatch({
         entitlementEvents: [],
         nextControlCursor: ZERO_CURSOR,
-        nextCursor: "v2:205:12",
+        nextCursor: "v3:205:12",
         changes: [
           {
             change_seq: 12,
             change_type: "TOMBSTONE",
-            cursor: "v2:205:12",
+            cursor: "v3:205:12",
             entity_type: "place",
             entity_id: "55555555-5555-4555-8555-555555555553",
             entity_version: 2,
@@ -2618,7 +2618,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       await store.applyPullBatch({
         entitlementEvents: [],
         nextControlCursor: ZERO_CURSOR,
-        nextCursor: "v2:210:12",
+        nextCursor: "v3:210:12",
         changes: [
           makeUpsertSyncChange(
             makeTestTripDto({
@@ -2637,7 +2637,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           {
             change_seq: 12,
             change_type: "UPSERT",
-            cursor: "v2:210:12",
+            cursor: "v3:210:12",
             entity_type: "trip_plan",
             entity_id: "33333333-3333-4333-8333-333333333333",
             entity_version: 3,
@@ -2975,7 +2975,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       await store.applyPullBatch({
         entitlementEvents: [],
         nextControlCursor: ZERO_CURSOR,
-        nextCursor: "v2:220:30",
+        nextCursor: "v3:220:30",
         changes: [
           makeUpsertSyncChange(
             makeTestTripDto({
@@ -2992,7 +2992,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           {
             change_seq: 28,
             change_type: "UPSERT",
-            cursor: "v2:220:28",
+            cursor: "v3:220:28",
             entity_type: "trip_plan",
             entity_id: planId,
             entity_version: 1,
@@ -3004,7 +3004,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           {
             change_seq: 29,
             change_type: "UPSERT",
-            cursor: "v2:220:29",
+            cursor: "v3:220:29",
             entity_type: "trip_budget",
             entity_id: budgetId,
             entity_version: 1,
@@ -3016,7 +3016,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           {
             change_seq: 30,
             change_type: "UPSERT",
-            cursor: "v2:220:30",
+            cursor: "v3:220:30",
             entity_type: "candidate_route",
             entity_id: kyotoRouteId,
             entity_version: 1,
@@ -3483,7 +3483,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       await store.applyPullBatch({
         entitlementEvents: [],
         nextControlCursor: ZERO_CURSOR,
-        nextCursor: "v2:230:40",
+        nextCursor: "v3:230:40",
         changes: [
           makeUpsertSyncChange(
             makeTestTripDto({
@@ -3500,7 +3500,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           {
             change_seq: 38,
             change_type: "UPSERT",
-            cursor: "v2:230:38",
+            cursor: "v3:230:38",
             entity_type: "trip_plan",
             entity_id: planId,
             entity_version: 1,
@@ -3512,7 +3512,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           {
             change_seq: 39,
             change_type: "UPSERT",
-            cursor: "v2:230:39",
+            cursor: "v3:230:39",
             entity_type: "trip_budget",
             entity_id: budgetId,
             entity_version: 1,
@@ -3524,7 +3524,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           {
             change_seq: 40,
             change_type: "UPSERT",
-            cursor: "v2:230:40",
+            cursor: "v3:230:40",
             entity_type: "candidate_route",
             entity_id: kyotoRouteId,
             entity_version: 1,
@@ -3547,7 +3547,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       await store.applyPullBatch({
         entitlementEvents: [],
         nextControlCursor: ZERO_CURSOR,
-        nextCursor: "v2:230:40",
+        nextCursor: "v3:230:40",
         changes: [
           makeUpsertSyncChange(
             makeTestTripDto({
@@ -3564,7 +3564,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           {
             change_seq: 38,
             change_type: "UPSERT",
-            cursor: "v2:230:38",
+            cursor: "v3:230:38",
             entity_type: "trip_plan",
             entity_id: planId,
             entity_version: 1,
@@ -3576,7 +3576,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           {
             change_seq: 39,
             change_type: "UPSERT",
-            cursor: "v2:230:39",
+            cursor: "v3:230:39",
             entity_type: "trip_budget",
             entity_id: budgetId,
             entity_version: 1,
@@ -3588,7 +3588,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           {
             change_seq: 40,
             change_type: "UPSERT",
-            cursor: "v2:230:40",
+            cursor: "v3:230:40",
             entity_type: "candidate_route",
             entity_id: kyotoRouteId,
             entity_version: 1,
@@ -3753,7 +3753,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       await store.applyPullBatch({
         entitlementEvents: [],
         nextControlCursor: ZERO_CURSOR,
-        nextCursor: "v2:700:1",
+        nextCursor: "v3:700:1",
         changes: [
           makeUpsertSyncChange(
             makeTestTripDto({
@@ -4486,7 +4486,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
       fixture.connectivityMonitor.setOffline(false);
     });
     fixture.apiClient.pullSyncChanges.mockResolvedValueOnce({
-      protocol_version: 2,
+      protocol_version: 3,
       changes: [
         makeUpsertSyncChange(
           makeTestTripDto({
@@ -4501,7 +4501,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
         {
           change_seq: 101,
           change_type: "UPSERT",
-          cursor: "v2:50:101",
+          cursor: "v3:50:101",
           entity_type: "candidate_route",
           entity_id: world.routeCompleteId,
           entity_version: 2,
@@ -4511,7 +4511,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
           payload: updatedRouteForPull,
         },
       ],
-      next_cursor: "v2:50:101",
+      next_cursor: "v3:50:101",
       entitlement_events: [],
       next_control_cursor: ZERO_CURSOR,
       has_more: false,
@@ -4615,7 +4615,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
             await store.applyPullBatch({
               entitlementEvents: [],
               nextControlCursor: ZERO_CURSOR,
-              nextCursor: "v2:900:200",
+              nextCursor: "v3:900:200",
               changes: [
                 makeUpsertSyncChange(
                   makeTestTripDto({
@@ -4702,7 +4702,7 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
             await store.applyPullBatch({
               entitlementEvents: [],
               nextControlCursor: ZERO_CURSOR,
-              nextCursor: "v2:901:201",
+              nextCursor: "v3:901:201",
               changes: [
                 makeUpsertSyncChange(
                   makeTestTripDto({

@@ -369,6 +369,17 @@ describe("HomeRoute and DiagnosticsScreen runtime state transitions", () => {
       previewCandidateRouteStructureChange: notUsed,
       previewStructureChange: notUsed,
       previewMaterializeTripDates: notUsed,
+      getTripSchedule: notUsed,
+      getTripBookings: notUsed,
+      getTripLodgings: notUsed,
+      getTripChecklist: notUsed,
+      getTripConflicts: notUsed,
+      getTripToday: notUsed,
+      previewRippleShift: notUsed,
+      previewDisruptionRecovery: notUsed,
+      previewTransportSwitch: notUsed,
+      previewTripCancel: notUsed,
+      previewTripBoundaries: notUsed,
     };
   }
 
