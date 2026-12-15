@@ -29,17 +29,24 @@ import {
 import type {
   AccountSessionListResponseDto,
   CandidateRouteImpactPreviewResponseDto,
+  DisruptionRecoveryPreviewResponseDto,
+  ExecutionPreviewRequestDto,
   MaterializationPreviewResponseDto,
   PlaceSearchResponseDto,
   PreviewMaterializeDatesRequestDto,
   ReverseGeocodeRequestDto,
   ReverseGeocodeResponseDto,
   RevokeSessionResponseDto,
+  RippleShiftPreviewResponseDto,
   RoutingEstimateRequestDto,
   RoutingEstimateResponseDto,
   StructureImpactPreviewResponseDto,
   SyncEntityType,
   SyncTripCommandPayloadDto,
+  TransportSwitchPreviewResponseDto,
+  TripBoundariesPreviewRequestDto,
+  TripBoundariesPreviewResponseDto,
+  TripCancelPreviewResponseDto,
 } from "../platform/api/errors";
 import {
   type AuthProviderClient,
@@ -88,12 +95,61 @@ import {
   type SyncCycleResult,
   type SyncOnceOptions,
 } from "../platform/sync/syncCoordinator";
-import { tripScopeId } from "../platform/sync/cursor";
+import type {
+  DisruptionRecoveryPreviewDto,
+  DisruptionRecoveryRequestDto,
+  PlaceAvailabilityDto,
+  PlaceOpeningOverrideDto,
+  RippleShiftPreviewDto,
+  RippleShiftRequestDto,
+  ScheduleConflictEvaluationDto,
+  TransportSwitchPreviewDto,
+  TransportSwitchRequestDto,
+  TravelEstimateDto,
+} from "../domain/schedule";
+import { type CanonicalTripAlertSettings, tripScopeId } from "../platform/sync/cursor";
+import {
+  type ClockTrustSnapshot,
+  type LocalAtomicQueueResult,
+  type LocalTripBoundariesImpact,
+  type LocalTripCancelImpact,
+  evaluateTripConflictsLocal,
+  previewDisruptionRecoveryLocal,
+  previewRippleShiftLocal,
+  previewTransportSwitchLocal,
+  previewTripBoundariesLocal,
+  previewTripCancelLocal,
+  queueBookingCancelOffline,
+  queueBookingUpsertOffline,
+  queueChecklistItemCreateOffline,
+  queueChecklistItemDeleteOffline,
+  queueChecklistItemSetStatusOffline,
+  queueChecklistItemUpdateOffline,
+  queueDisruptionApplyOffline,
+  queueLodgingDeleteOffline,
+  queueLodgingUpsertOffline,
+  queueNeedsReviewResolveOffline,
+  queueRippleShiftApplyOffline,
+  queueScheduleItemCreateOffline,
+  queueScheduleItemDeleteOffline,
+  queueScheduleItemPinToggleOffline,
+  queueScheduleItemSetStatusOffline,
+  queueScheduleItemUpdateOffline,
+  queueTransportSwitchOffline,
+  queueTripActivateOffline,
+  queueTripArchiveOffline,
+  queueTripCancelOffline,
+  queueTripCompleteOffline,
+  queueTripRestoreOffline,
+  queueTripSettingsUpdateOffline,
+  queueTripUpdateBoundariesOffline,
+} from "../platform/sync/offlineExecution";
 import type {
   OfflineCandidateStructureResult,
   OfflineTripPlanStructureResult,
 } from "../platform/sync/offlineStructure";
 import {
+  type ExecutionOptimisticEffects,
   type LocalAccountProfile,
   type PendingOperationRecord,
   type SyncAuthState,
@@ -102,6 +158,8 @@ import {
   type SyncProtocolState,
   SyncStore,
   TripStateGuardError,
+  type V3BootstrapStatus,
+  type V3ScopedReadResult,
   type VisibleEntityOverlay,
   type VisibleTripView,
 } from "../platform/sync/syncStore";
@@ -267,8 +325,263 @@ export interface AppRuntimeContextValue {
     readonly updatedRuleSetVersion?: string;
     readonly updatedBaseVersion?: number;
     readonly updatedExpectedVersions?: Readonly<Record<string, number>>;
+    readonly updatedPayload?: Readonly<Record<string, unknown>>;
+    readonly updatedExecutionPreImage?: Readonly<Record<string, unknown>>;
+    readonly updatedExecutionOptimisticEffects?: ExecutionOptimisticEffects;
   }) => Promise<void>;
   readonly resolveRepreviewDiscardLocalFirst: (operationId: string) => Promise<void>;
+
+  // R1.2-B4 single-authority normalized local reads, local/online previews & atomic adapters
+  readonly getV3BootstrapStatus: () => Promise<V3BootstrapStatus>;
+  readonly loadTripScheduleItems: (
+    tripId: string
+  ) => Promise<V3ScopedReadResult<readonly VisibleEntityOverlay[]>>;
+  readonly loadTripBookings: (
+    tripId: string
+  ) => Promise<V3ScopedReadResult<readonly VisibleEntityOverlay[]>>;
+  readonly loadTripLodgings: (
+    tripId: string
+  ) => Promise<V3ScopedReadResult<readonly VisibleEntityOverlay[]>>;
+  readonly loadTripChecklist: (
+    tripId: string
+  ) => Promise<V3ScopedReadResult<readonly VisibleEntityOverlay[]>>;
+  readonly loadTrashedTrips: () => Promise<readonly VisibleTripView[]>;
+  readonly loadTripPendingChanges: (tripId: string) => Promise<readonly PendingOperationRecord[]>;
+  readonly evaluateTripConflictsLocalFirst: (
+    tripId: string,
+    deviceTimezone?: string
+  ) => Promise<ScheduleConflictEvaluationDto>;
+  readonly previewRippleShiftLocalFirst: (params: {
+    readonly tripId: string;
+    readonly request: RippleShiftRequestDto;
+    readonly manualTravelEstimates?: readonly TravelEstimateDto[];
+    readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
+    readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+    readonly deviceTimezone?: string;
+  }) => Promise<{ readonly stale: boolean; readonly preview: RippleShiftPreviewDto }>;
+  readonly previewDisruptionRecoveryLocalFirst: (params: {
+    readonly tripId: string;
+    readonly request: DisruptionRecoveryRequestDto;
+    readonly manualTravelEstimates?: readonly TravelEstimateDto[];
+    readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
+    readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+    readonly deviceTimezone?: string;
+  }) => Promise<{ readonly stale: boolean; readonly preview: DisruptionRecoveryPreviewDto }>;
+  readonly previewTransportSwitchLocalFirst: (params: {
+    readonly tripId: string;
+    readonly request: TransportSwitchRequestDto;
+    readonly manualTravelEstimates?: readonly TravelEstimateDto[];
+    readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
+    readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+    readonly deviceTimezone?: string;
+  }) => Promise<{ readonly stale: boolean; readonly preview: TransportSwitchPreviewDto }>;
+  readonly previewTripCancelLocalFirst: (
+    tripId: string,
+    nowUtcIso?: string
+  ) => Promise<{ readonly stale: boolean; readonly impact: LocalTripCancelImpact }>;
+  readonly previewTripBoundariesLocalFirst: (
+    tripId: string,
+    proposed: {
+      readonly start_at_utc?: string | null;
+      readonly end_at_utc?: string | null;
+      readonly start_timezone?: string | null;
+      readonly end_timezone?: string | null;
+    },
+    nowUtcIso?: string
+  ) => Promise<{ readonly stale: boolean; readonly impact: LocalTripBoundariesImpact }>;
+  readonly previewRippleShiftOnline: (
+    tripId: string,
+    body: ExecutionPreviewRequestDto
+  ) => Promise<{ readonly stale: boolean; readonly outcome: AuthorizedApiCallOutcome<RippleShiftPreviewResponseDto> }>;
+  readonly previewDisruptionRecoveryOnline: (
+    tripId: string,
+    body: ExecutionPreviewRequestDto
+  ) => Promise<{ readonly stale: boolean; readonly outcome: AuthorizedApiCallOutcome<DisruptionRecoveryPreviewResponseDto> }>;
+  readonly previewTransportSwitchOnline: (
+    tripId: string,
+    body: ExecutionPreviewRequestDto
+  ) => Promise<{ readonly stale: boolean; readonly outcome: AuthorizedApiCallOutcome<TransportSwitchPreviewResponseDto> }>;
+  readonly previewTripCancelOnline: (
+    tripId: string
+  ) => Promise<{ readonly stale: boolean; readonly outcome: AuthorizedApiCallOutcome<TripCancelPreviewResponseDto> }>;
+  readonly previewTripBoundariesOnline: (
+    tripId: string,
+    body: TripBoundariesPreviewRequestDto
+  ) => Promise<{ readonly stale: boolean; readonly outcome: AuthorizedApiCallOutcome<TripBoundariesPreviewResponseDto> }>;
+  readonly queueScheduleItemCreateLocalFirst: (params: {
+    readonly tripId: string;
+    readonly itemId?: string;
+    readonly payload: Readonly<Record<string, unknown>>;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult<{ readonly conflicts: ScheduleConflictEvaluationDto }>>;
+  readonly queueScheduleItemUpdateLocalFirst: (params: {
+    readonly tripId: string;
+    readonly itemId: string;
+    readonly patch: Readonly<Record<string, unknown>>;
+    readonly allowNeedsReview?: boolean;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult<{ readonly conflicts: ScheduleConflictEvaluationDto }>>;
+  readonly queueScheduleItemDeleteLocalFirst: (params: {
+    readonly tripId: string;
+    readonly itemId: string;
+    readonly returnToBackup?: boolean;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueScheduleItemSetStatusLocalFirst: (params: {
+    readonly tripId: string;
+    readonly itemId: string;
+    readonly executionStatus: "PLANNED" | "DONE" | "SKIPPED";
+    readonly returnToBackup?: boolean;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueScheduleItemPinToggleLocalFirst: (params: {
+    readonly tripId: string;
+    readonly itemId: string;
+    readonly pinned: boolean;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueRippleShiftApplyLocalFirst: (params: {
+    readonly tripId: string;
+    readonly request: RippleShiftRequestDto;
+    readonly expectedPreviewInputHash?: string;
+    readonly previewToken?: string | null;
+    readonly manualTravelEstimates?: readonly TravelEstimateDto[];
+    readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
+    readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult<{ readonly preview: RippleShiftPreviewDto }>>;
+  readonly queueDisruptionApplyLocalFirst: (params: {
+    readonly tripId: string;
+    readonly request: DisruptionRecoveryRequestDto;
+    readonly expectedPreviewInputHash?: string;
+    readonly previewToken?: string | null;
+    readonly manualTravelEstimates?: readonly TravelEstimateDto[];
+    readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
+    readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult<{ readonly preview: DisruptionRecoveryPreviewDto }>>;
+  readonly queueTransportSwitchLocalFirst: (params: {
+    readonly tripId: string;
+    readonly request: TransportSwitchRequestDto;
+    readonly expectedPreviewInputHash?: string;
+    readonly previewToken?: string | null;
+    readonly manualTravelEstimates?: readonly TravelEstimateDto[];
+    readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
+    readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult<{ readonly preview: TransportSwitchPreviewDto }>>;
+  readonly queueBookingUpsertLocalFirst: (params: {
+    readonly tripId: string;
+    readonly bookingId?: string;
+    readonly payload: Readonly<Record<string, unknown>>;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueBookingCancelLocalFirst: (params: {
+    readonly tripId: string;
+    readonly bookingId: string;
+    readonly reason?: string;
+    readonly removeLinkedScheduleItems?: boolean;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueNeedsReviewResolveLocalFirst: (params: {
+    readonly tripId: string;
+    readonly entryKey: string;
+    readonly resolutionAction: "REATTACH" | "EDIT" | "MARK_CANCELLED";
+    readonly targetKind?: "LEG" | "TRANSIT" | "BOUNDARY_TRANSIT" | "DAY_TRIP";
+    readonly targetId?: string;
+    readonly scheduledDay?: number | null;
+    readonly bookingUpdates?: Readonly<Record<string, unknown>>;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueLodgingUpsertLocalFirst: (params: {
+    readonly tripId: string;
+    readonly lodgingId?: string;
+    readonly payload: Readonly<Record<string, unknown>>;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueLodgingDeleteLocalFirst: (params: {
+    readonly tripId: string;
+    readonly lodgingId: string;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueChecklistItemCreateLocalFirst: (params: {
+    readonly tripId: string;
+    readonly checklistItemId?: string;
+    readonly title: string;
+    readonly phase?: "BEFORE_DEPARTURE" | "PACKING" | "DOCUMENTS" | "ON_TRIP" | "OTHER";
+    readonly dueDate?: string | null;
+    readonly notes?: string;
+    readonly linkedPlaceId?: string | null;
+    readonly linkedBookingId?: string | null;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueChecklistItemUpdateLocalFirst: (params: {
+    readonly tripId: string;
+    readonly checklistItemId: string;
+    readonly patch: Readonly<Record<string, unknown>>;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueChecklistItemSetStatusLocalFirst: (params: {
+    readonly tripId: string;
+    readonly checklistItemId: string;
+    readonly status: "NOT_STARTED" | "IN_PROGRESS" | "DONE" | "SKIPPED";
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueChecklistItemDeleteLocalFirst: (params: {
+    readonly tripId: string;
+    readonly checklistItemId: string;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueTripActivateLocalFirst: (params: {
+    readonly tripId: string;
+    readonly clock?: ClockTrustSnapshot;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueTripCompleteLocalFirst: (params: {
+    readonly tripId: string;
+    readonly confirmComplete: boolean;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueTripCancelLocalFirst: (params: {
+    readonly tripId: string;
+    readonly confirmCancel: boolean;
+    readonly acknowledgeActiveHardBookings?: boolean;
+    readonly expectedPreviewInputHash?: string;
+    readonly previewToken?: string | null;
+    readonly nowUtcIso?: string;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult<{ readonly impact: LocalTripCancelImpact }>>;
+  readonly queueTripArchiveLocalFirst: (params: {
+    readonly tripId: string;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueTripRestoreLocalFirst: (params: {
+    readonly tripId: string;
+    readonly restoreKind: "ARCHIVE" | "TRASH";
+    readonly nowUtcIso?: string;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult>;
+  readonly queueTripUpdateBoundariesLocalFirst: (params: {
+    readonly tripId: string;
+    readonly proposed: {
+      readonly start_at_utc?: string | null;
+      readonly end_at_utc?: string | null;
+      readonly start_timezone?: string | null;
+      readonly end_timezone?: string | null;
+    };
+    readonly confirmHardBookingImpact?: boolean;
+    readonly outOfRangeScheduleDecision?: "PARK_NEEDS_REVIEW" | null;
+    readonly expectedPreviewInputHash?: string;
+    readonly previewToken?: string | null;
+    readonly nowUtcIso?: string;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult<{ readonly impact: LocalTripBoundariesImpact }>>;
+  readonly queueTripSettingsUpdateLocalFirst: (params: {
+    readonly tripId: string;
+    readonly patch: Readonly<Record<string, unknown>>;
+    readonly resetToDefaults?: boolean;
+    readonly skipAutoSync?: boolean;
+  }) => Promise<LocalAtomicQueueResult<{ readonly alertSettings: CanonicalTripAlertSettings }>>;
 
   // R1.1 authorized transient online endpoints (strictly non-domain-cache queries/previews)
   readonly searchPlacesOnline: (
@@ -461,6 +774,8 @@ export function AppProviders({
   const isOfflineRef = useRef<boolean>(initialOffline);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const runtimeAttachmentSeqRef = useRef<number>(0);
+  const previewSeqRef = useRef<number>(0);
+  const localDataRevisionRef = useRef<number>(0);
   const appStateRef = useRef<string>(
     typeof AppState.currentState === "string" && AppState.currentState.length > 0
       ? AppState.currentState
@@ -599,7 +914,8 @@ export function AppProviders({
     setAccountProfile(null);
     setTrips([]);
     setConflicts([]);
-    setLocalDataRevision((prev) => prev + 1);
+    localDataRevisionRef.current += 1;
+    setLocalDataRevision(localDataRevisionRef.current);
     setLastSyncedAt(null);
     setLastSyncResult(null);
     setProtocolState("OK");
@@ -635,7 +951,8 @@ export function AppProviders({
     }
     setTrips(visible);
     setConflicts(openConflicts);
-    setLocalDataRevision((prev) => prev + 1);
+    localDataRevisionRef.current += 1;
+    setLocalDataRevision(localDataRevisionRef.current);
     setAccountProfile(profile);
     if (storedAuthState) {
       setAuthSyncState(storedAuthState);
@@ -1624,6 +1941,9 @@ export function AppProviders({
       readonly updatedRuleSetVersion?: string;
       readonly updatedBaseVersion?: number;
       readonly updatedExpectedVersions?: Readonly<Record<string, number>>;
+      readonly updatedPayload?: Readonly<Record<string, unknown>>;
+      readonly updatedExecutionPreImage?: Readonly<Record<string, unknown>>;
+      readonly updatedExecutionOptimisticEffects?: ExecutionOptimisticEffects;
     }): Promise<void> => {
       const active = activeStorageRef.current;
       if (!active) {
@@ -1663,6 +1983,968 @@ export function AppProviders({
       }
     },
     [refreshLocalTrips, syncNow]
+  );
+
+  // R1.2-B4 single-authority normalized reads, stale-guarded previews & atomic execution adapters
+  const getV3BootstrapStatus = useCallback(async (): Promise<V3BootstrapStatus> => {
+    const active = activeStorageRef.current;
+    if (!active) {
+      return {
+        state: "V3_BOOTSTRAP_REQUIRED",
+        syncedProtocolVersion: 0,
+        protocolUpgradeResyncRequired: true,
+        cursor: "",
+      };
+    }
+    return active.store.getV3BootstrapStatus();
+  }, []);
+
+  const loadTripScheduleItems = useCallback(
+    async (tripId: string): Promise<V3ScopedReadResult<readonly VisibleEntityOverlay[]>> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        return {
+          availability: "V3_BOOTSTRAP_REQUIRED",
+          data: null,
+        };
+      }
+      return active.store.listScheduleItemsForTrip(tripId);
+    },
+    []
+  );
+
+  const loadTripBookings = useCallback(
+    async (tripId: string): Promise<V3ScopedReadResult<readonly VisibleEntityOverlay[]>> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        return {
+          availability: "V3_BOOTSTRAP_REQUIRED",
+          data: null,
+        };
+      }
+      return active.store.listBookingsForTrip(tripId);
+    },
+    []
+  );
+
+  const loadTripLodgings = useCallback(
+    async (tripId: string): Promise<V3ScopedReadResult<readonly VisibleEntityOverlay[]>> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        return {
+          availability: "V3_BOOTSTRAP_REQUIRED",
+          data: null,
+        };
+      }
+      return active.store.listTripLodgingsForTrip(tripId);
+    },
+    []
+  );
+
+  const loadTripChecklist = useCallback(
+    async (tripId: string): Promise<V3ScopedReadResult<readonly VisibleEntityOverlay[]>> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        return {
+          availability: "V3_BOOTSTRAP_REQUIRED",
+          data: null,
+        };
+      }
+      return active.store.listChecklistItemsForTrip(tripId);
+    },
+    []
+  );
+
+  const loadTrashedTrips = useCallback(async (): Promise<readonly VisibleTripView[]> => {
+    const active = activeStorageRef.current;
+    if (!active) {
+      return [];
+    }
+    return active.store.listTrashedTrips();
+  }, []);
+
+  const loadTripPendingChanges = useCallback(
+    async (tripId: string): Promise<readonly PendingOperationRecord[]> => {
+      const active = activeStorageRef.current;
+      if (!active) {
+        return [];
+      }
+      return active.store.listTripPendingChanges(tripId);
+    },
+    []
+  );
+
+  const requireUnlockedStorage = useCallback((): OpenedAccountStorage => {
+    const active = activeStorageRef.current;
+    if (!active) {
+      throw new Error("Encrypted account storage is not unlocked.");
+    }
+    return active;
+  }, []);
+
+  const finalizeExecutionMutation = useCallback(
+    async (skipAutoSync?: boolean): Promise<void> => {
+      await refreshLocalTrips();
+      if (!skipAutoSync && !isOfflineRef.current) {
+        void syncNow({ trigger: "mutation" }).catch(() => undefined);
+      }
+    },
+    [refreshLocalTrips, syncNow]
+  );
+
+  const evaluateTripConflictsLocalFirst = useCallback(
+    async (tripId: string, deviceTimezone?: string): Promise<ScheduleConflictEvaluationDto> => {
+      const active = requireUnlockedStorage();
+      return evaluateTripConflictsLocal({
+        store: active.store,
+        tripId,
+        deviceTimezone,
+      });
+    },
+    [requireUnlockedStorage]
+  );
+
+  const previewRippleShiftLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly request: RippleShiftRequestDto;
+      readonly manualTravelEstimates?: readonly TravelEstimateDto[];
+      readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
+      readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+      readonly deviceTimezone?: string;
+    }): Promise<{ readonly stale: boolean; readonly preview: RippleShiftPreviewDto }> => {
+      const active = requireUnlockedStorage();
+      const previewSeq = (previewSeqRef.current += 1);
+      const attachSeq = runtimeAttachmentSeqRef.current;
+      const revStart = localDataRevisionRef.current;
+      const preview = await previewRippleShiftLocal({
+        store: active.store,
+        ...params,
+      });
+      const stale =
+        previewSeq !== previewSeqRef.current ||
+        attachSeq !== runtimeAttachmentSeqRef.current ||
+        revStart !== localDataRevisionRef.current;
+      return { stale, preview };
+    },
+    [requireUnlockedStorage]
+  );
+
+  const previewDisruptionRecoveryLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly request: DisruptionRecoveryRequestDto;
+      readonly manualTravelEstimates?: readonly TravelEstimateDto[];
+      readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
+      readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+      readonly deviceTimezone?: string;
+    }): Promise<{ readonly stale: boolean; readonly preview: DisruptionRecoveryPreviewDto }> => {
+      const active = requireUnlockedStorage();
+      const previewSeq = (previewSeqRef.current += 1);
+      const attachSeq = runtimeAttachmentSeqRef.current;
+      const revStart = localDataRevisionRef.current;
+      const preview = await previewDisruptionRecoveryLocal({
+        store: active.store,
+        ...params,
+      });
+      const stale =
+        previewSeq !== previewSeqRef.current ||
+        attachSeq !== runtimeAttachmentSeqRef.current ||
+        revStart !== localDataRevisionRef.current;
+      return { stale, preview };
+    },
+    [requireUnlockedStorage]
+  );
+
+  const previewTransportSwitchLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly request: TransportSwitchRequestDto;
+      readonly manualTravelEstimates?: readonly TravelEstimateDto[];
+      readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
+      readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+      readonly deviceTimezone?: string;
+    }): Promise<{ readonly stale: boolean; readonly preview: TransportSwitchPreviewDto }> => {
+      const active = requireUnlockedStorage();
+      const previewSeq = (previewSeqRef.current += 1);
+      const attachSeq = runtimeAttachmentSeqRef.current;
+      const revStart = localDataRevisionRef.current;
+      const preview = await previewTransportSwitchLocal({
+        store: active.store,
+        ...params,
+      });
+      const stale =
+        previewSeq !== previewSeqRef.current ||
+        attachSeq !== runtimeAttachmentSeqRef.current ||
+        revStart !== localDataRevisionRef.current;
+      return { stale, preview };
+    },
+    [requireUnlockedStorage]
+  );
+
+  const previewTripCancelLocalFirst = useCallback(
+    async (
+      tripId: string,
+      nowUtcIso?: string
+    ): Promise<{ readonly stale: boolean; readonly impact: LocalTripCancelImpact }> => {
+      const active = requireUnlockedStorage();
+      const previewSeq = (previewSeqRef.current += 1);
+      const attachSeq = runtimeAttachmentSeqRef.current;
+      const revStart = localDataRevisionRef.current;
+      const impact = await previewTripCancelLocal({
+        store: active.store,
+        tripId,
+        nowUtcIso: nowUtcIso ?? new Date().toISOString(),
+      });
+      const stale =
+        previewSeq !== previewSeqRef.current ||
+        attachSeq !== runtimeAttachmentSeqRef.current ||
+        revStart !== localDataRevisionRef.current;
+      return { stale, impact };
+    },
+    [requireUnlockedStorage]
+  );
+
+  const previewTripBoundariesLocalFirst = useCallback(
+    async (
+      tripId: string,
+      proposed: {
+        readonly start_at_utc?: string | null;
+        readonly end_at_utc?: string | null;
+        readonly start_timezone?: string | null;
+        readonly end_timezone?: string | null;
+      },
+      nowUtcIso?: string
+    ): Promise<{ readonly stale: boolean; readonly impact: LocalTripBoundariesImpact }> => {
+      const active = requireUnlockedStorage();
+      const previewSeq = (previewSeqRef.current += 1);
+      const attachSeq = runtimeAttachmentSeqRef.current;
+      const revStart = localDataRevisionRef.current;
+      const impact = await previewTripBoundariesLocal({
+        store: active.store,
+        tripId,
+        proposed,
+        nowUtcIso: nowUtcIso ?? new Date().toISOString(),
+      });
+      const stale =
+        previewSeq !== previewSeqRef.current ||
+        attachSeq !== runtimeAttachmentSeqRef.current ||
+        revStart !== localDataRevisionRef.current;
+      return { stale, impact };
+    },
+    [requireUnlockedStorage]
+  );
+
+  const previewRippleShiftOnline = useCallback(
+    async (tripId: string, body: ExecutionPreviewRequestDto) => {
+      const previewSeq = (previewSeqRef.current += 1);
+      const attachSeq = runtimeAttachmentSeqRef.current;
+      const revStart = localDataRevisionRef.current;
+      const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
+        apiClient.previewRippleShift(tripId, body, accessToken)
+      );
+      if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      const stale =
+        previewSeq !== previewSeqRef.current ||
+        attachSeq !== runtimeAttachmentSeqRef.current ||
+        revStart !== localDataRevisionRef.current;
+      return { stale, outcome };
+    },
+    [apiClient, authSessionManager, enterLockedProtectedState]
+  );
+
+  const previewDisruptionRecoveryOnline = useCallback(
+    async (tripId: string, body: ExecutionPreviewRequestDto) => {
+      const previewSeq = (previewSeqRef.current += 1);
+      const attachSeq = runtimeAttachmentSeqRef.current;
+      const revStart = localDataRevisionRef.current;
+      const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
+        apiClient.previewDisruptionRecovery(tripId, body, accessToken)
+      );
+      if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      const stale =
+        previewSeq !== previewSeqRef.current ||
+        attachSeq !== runtimeAttachmentSeqRef.current ||
+        revStart !== localDataRevisionRef.current;
+      return { stale, outcome };
+    },
+    [apiClient, authSessionManager, enterLockedProtectedState]
+  );
+
+  const previewTransportSwitchOnline = useCallback(
+    async (tripId: string, body: ExecutionPreviewRequestDto) => {
+      const previewSeq = (previewSeqRef.current += 1);
+      const attachSeq = runtimeAttachmentSeqRef.current;
+      const revStart = localDataRevisionRef.current;
+      const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
+        apiClient.previewTransportSwitch(tripId, body, accessToken)
+      );
+      if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      const stale =
+        previewSeq !== previewSeqRef.current ||
+        attachSeq !== runtimeAttachmentSeqRef.current ||
+        revStart !== localDataRevisionRef.current;
+      return { stale, outcome };
+    },
+    [apiClient, authSessionManager, enterLockedProtectedState]
+  );
+
+  const previewTripCancelOnline = useCallback(
+    async (tripId: string) => {
+      const previewSeq = (previewSeqRef.current += 1);
+      const attachSeq = runtimeAttachmentSeqRef.current;
+      const revStart = localDataRevisionRef.current;
+      const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
+        apiClient.previewTripCancel(tripId, {}, accessToken)
+      );
+      if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      const stale =
+        previewSeq !== previewSeqRef.current ||
+        attachSeq !== runtimeAttachmentSeqRef.current ||
+        revStart !== localDataRevisionRef.current;
+      return { stale, outcome };
+    },
+    [apiClient, authSessionManager, enterLockedProtectedState]
+  );
+
+  const previewTripBoundariesOnline = useCallback(
+    async (tripId: string, body: TripBoundariesPreviewRequestDto) => {
+      const previewSeq = (previewSeqRef.current += 1);
+      const attachSeq = runtimeAttachmentSeqRef.current;
+      const revStart = localDataRevisionRef.current;
+      const outcome = await authSessionManager.executeAuthorizedApiCall((accessToken) =>
+        apiClient.previewTripBoundaries(tripId, body, accessToken)
+      );
+      if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
+        await enterLockedProtectedState();
+      }
+      const stale =
+        previewSeq !== previewSeqRef.current ||
+        attachSeq !== runtimeAttachmentSeqRef.current ||
+        revStart !== localDataRevisionRef.current;
+      return { stale, outcome };
+    },
+    [apiClient, authSessionManager, enterLockedProtectedState]
+  );
+
+  const queueScheduleItemCreateLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly itemId?: string;
+      readonly payload: Readonly<Record<string, unknown>>;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const itemId = params.itemId ?? (await mintUuidV4());
+      const res = await queueScheduleItemCreateOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        itemId,
+        payload: params.payload,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueScheduleItemUpdateLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly itemId: string;
+      readonly patch: Readonly<Record<string, unknown>>;
+      readonly allowNeedsReview?: boolean;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueScheduleItemUpdateOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        itemId: params.itemId,
+        patch: params.patch,
+        allowNeedsReview: params.allowNeedsReview,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueScheduleItemDeleteLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly itemId: string;
+      readonly returnToBackup?: boolean;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueScheduleItemDeleteOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        itemId: params.itemId,
+        returnToBackup: params.returnToBackup,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueScheduleItemSetStatusLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly itemId: string;
+      readonly executionStatus: "PLANNED" | "DONE" | "SKIPPED";
+      readonly returnToBackup?: boolean;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueScheduleItemSetStatusOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        itemId: params.itemId,
+        executionStatus: params.executionStatus,
+        returnToBackup: params.returnToBackup,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueScheduleItemPinToggleLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly itemId: string;
+      readonly pinned: boolean;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueScheduleItemPinToggleOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        itemId: params.itemId,
+        pinned: params.pinned,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueRippleShiftApplyLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly request: RippleShiftRequestDto;
+      readonly expectedPreviewInputHash?: string;
+      readonly previewToken?: string | null;
+      readonly manualTravelEstimates?: readonly TravelEstimateDto[];
+      readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
+      readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueRippleShiftApplyOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        request: params.request,
+        expectedPreviewInputHash: params.expectedPreviewInputHash,
+        previewToken: params.previewToken,
+        manualTravelEstimates: params.manualTravelEstimates,
+        manualPlaceAvailabilities: params.manualPlaceAvailabilities,
+        manualOpeningOverrides: params.manualOpeningOverrides,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueDisruptionApplyLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly request: DisruptionRecoveryRequestDto;
+      readonly expectedPreviewInputHash?: string;
+      readonly previewToken?: string | null;
+      readonly manualTravelEstimates?: readonly TravelEstimateDto[];
+      readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
+      readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueDisruptionApplyOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        request: params.request,
+        expectedPreviewInputHash: params.expectedPreviewInputHash,
+        previewToken: params.previewToken,
+        manualTravelEstimates: params.manualTravelEstimates,
+        manualPlaceAvailabilities: params.manualPlaceAvailabilities,
+        manualOpeningOverrides: params.manualOpeningOverrides,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueTransportSwitchLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly request: TransportSwitchRequestDto;
+      readonly expectedPreviewInputHash?: string;
+      readonly previewToken?: string | null;
+      readonly manualTravelEstimates?: readonly TravelEstimateDto[];
+      readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
+      readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueTransportSwitchOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        request: params.request,
+        expectedPreviewInputHash: params.expectedPreviewInputHash,
+        previewToken: params.previewToken,
+        manualTravelEstimates: params.manualTravelEstimates,
+        manualPlaceAvailabilities: params.manualPlaceAvailabilities,
+        manualOpeningOverrides: params.manualOpeningOverrides,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueBookingUpsertLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly bookingId?: string;
+      readonly payload: Readonly<Record<string, unknown>>;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const bookingId = params.bookingId ?? (await mintUuidV4());
+      const res = await queueBookingUpsertOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        bookingId,
+        payload: params.payload,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueBookingCancelLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly bookingId: string;
+      readonly reason?: string;
+      readonly removeLinkedScheduleItems?: boolean;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueBookingCancelOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        bookingId: params.bookingId,
+        reason: params.reason,
+        removeLinkedScheduleItems: params.removeLinkedScheduleItems,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueNeedsReviewResolveLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly entryKey: string;
+      readonly resolutionAction: "REATTACH" | "EDIT" | "MARK_CANCELLED";
+      readonly targetKind?: "LEG" | "TRANSIT" | "BOUNDARY_TRANSIT" | "DAY_TRIP";
+      readonly targetId?: string;
+      readonly scheduledDay?: number | null;
+      readonly bookingUpdates?: Readonly<Record<string, unknown>>;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueNeedsReviewResolveOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        entryKey: params.entryKey,
+        resolutionAction: params.resolutionAction,
+        targetKind: params.targetKind,
+        targetId: params.targetId,
+        scheduledDay: params.scheduledDay,
+        bookingUpdates: params.bookingUpdates,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueLodgingUpsertLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly lodgingId?: string;
+      readonly payload: Readonly<Record<string, unknown>>;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const lodgingId = params.lodgingId ?? (await mintUuidV4());
+      const res = await queueLodgingUpsertOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        lodgingId,
+        payload: params.payload,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueLodgingDeleteLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly lodgingId: string;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueLodgingDeleteOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        lodgingId: params.lodgingId,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueChecklistItemCreateLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly checklistItemId?: string;
+      readonly title: string;
+      readonly phase?: "BEFORE_DEPARTURE" | "PACKING" | "DOCUMENTS" | "ON_TRIP" | "OTHER";
+      readonly dueDate?: string | null;
+      readonly notes?: string;
+      readonly linkedPlaceId?: string | null;
+      readonly linkedBookingId?: string | null;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const checklistItemId = params.checklistItemId ?? (await mintUuidV4());
+      const res = await queueChecklistItemCreateOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        checklistItemId,
+        title: params.title,
+        phase: params.phase,
+        dueDate: params.dueDate,
+        notes: params.notes,
+        linkedPlaceId: params.linkedPlaceId,
+        linkedBookingId: params.linkedBookingId,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueChecklistItemUpdateLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly checklistItemId: string;
+      readonly patch: Readonly<Record<string, unknown>>;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueChecklistItemUpdateOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        checklistItemId: params.checklistItemId,
+        patch: params.patch,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueChecklistItemSetStatusLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly checklistItemId: string;
+      readonly status: "NOT_STARTED" | "IN_PROGRESS" | "DONE" | "SKIPPED";
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueChecklistItemSetStatusOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        checklistItemId: params.checklistItemId,
+        status: params.status,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueChecklistItemDeleteLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly checklistItemId: string;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueChecklistItemDeleteOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        checklistItemId: params.checklistItemId,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueTripActivateLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly clock?: ClockTrustSnapshot;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const effectiveClock: ClockTrustSnapshot = params.clock ?? {
+        anchorState: "UNANCHORED_OFFLINE",
+        trustedNowUtcIso: new Date().toISOString(),
+      };
+      const res = await queueTripActivateOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        clock: effectiveClock,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueTripCompleteLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly confirmComplete: boolean;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueTripCompleteOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        confirmComplete: params.confirmComplete,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueTripCancelLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly confirmCancel: boolean;
+      readonly acknowledgeActiveHardBookings?: boolean;
+      readonly expectedPreviewInputHash?: string;
+      readonly previewToken?: string | null;
+      readonly nowUtcIso?: string;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueTripCancelOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        confirmCancel: params.confirmCancel,
+        acknowledgeActiveHardBookings: params.acknowledgeActiveHardBookings,
+        expectedPreviewInputHash: params.expectedPreviewInputHash,
+        previewToken: params.previewToken,
+        nowUtcIso: params.nowUtcIso ?? new Date().toISOString(),
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueTripArchiveLocalFirst = useCallback(
+    async (params: { readonly tripId: string; readonly skipAutoSync?: boolean }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueTripArchiveOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueTripRestoreLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly restoreKind: "ARCHIVE" | "TRASH";
+      readonly nowUtcIso?: string;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueTripRestoreOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        restoreKind: params.restoreKind,
+        nowUtcIso: params.nowUtcIso ?? new Date().toISOString(),
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueTripUpdateBoundariesLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly proposed: {
+        readonly start_at_utc?: string | null;
+        readonly end_at_utc?: string | null;
+        readonly start_timezone?: string | null;
+        readonly end_timezone?: string | null;
+      };
+      readonly confirmHardBookingImpact?: boolean;
+      readonly outOfRangeScheduleDecision?: "PARK_NEEDS_REVIEW" | null;
+      readonly expectedPreviewInputHash?: string;
+      readonly previewToken?: string | null;
+      readonly nowUtcIso?: string;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueTripUpdateBoundariesOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        proposed: params.proposed,
+        confirmHardBookingImpact: params.confirmHardBookingImpact,
+        outOfRangeScheduleDecision: params.outOfRangeScheduleDecision,
+        expectedPreviewInputHash: params.expectedPreviewInputHash,
+        previewToken: params.previewToken,
+        nowUtcIso: params.nowUtcIso ?? new Date().toISOString(),
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const queueTripSettingsUpdateLocalFirst = useCallback(
+    async (params: {
+      readonly tripId: string;
+      readonly patch: Readonly<Record<string, unknown>>;
+      readonly resetToDefaults?: boolean;
+      readonly skipAutoSync?: boolean;
+    }) => {
+      const active = requireUnlockedStorage();
+      const operationId = await mintUuidV4();
+      const res = await queueTripSettingsUpdateOffline({
+        store: active.store,
+        operationId,
+        tripId: params.tripId,
+        patch: params.patch,
+        resetToDefaults: params.resetToDefaults,
+        clientCreatedAtIso: new Date().toISOString(),
+      });
+      await finalizeExecutionMutation(params.skipAutoSync);
+      return res;
+    },
+    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
   );
 
   const searchPlacesOnline = useCallback(
@@ -1830,6 +3112,48 @@ export function AppProviders({
       queueTripPlanStructureLocalFirst,
       resolveRepreviewReapplyLocalFirst,
       resolveRepreviewDiscardLocalFirst,
+      getV3BootstrapStatus,
+      loadTripScheduleItems,
+      loadTripBookings,
+      loadTripLodgings,
+      loadTripChecklist,
+      loadTrashedTrips,
+      loadTripPendingChanges,
+      evaluateTripConflictsLocalFirst,
+      previewRippleShiftLocalFirst,
+      previewDisruptionRecoveryLocalFirst,
+      previewTransportSwitchLocalFirst,
+      previewTripCancelLocalFirst,
+      previewTripBoundariesLocalFirst,
+      previewRippleShiftOnline,
+      previewDisruptionRecoveryOnline,
+      previewTransportSwitchOnline,
+      previewTripCancelOnline,
+      previewTripBoundariesOnline,
+      queueScheduleItemCreateLocalFirst,
+      queueScheduleItemUpdateLocalFirst,
+      queueScheduleItemDeleteLocalFirst,
+      queueScheduleItemSetStatusLocalFirst,
+      queueScheduleItemPinToggleLocalFirst,
+      queueRippleShiftApplyLocalFirst,
+      queueDisruptionApplyLocalFirst,
+      queueTransportSwitchLocalFirst,
+      queueBookingUpsertLocalFirst,
+      queueBookingCancelLocalFirst,
+      queueNeedsReviewResolveLocalFirst,
+      queueLodgingUpsertLocalFirst,
+      queueLodgingDeleteLocalFirst,
+      queueChecklistItemCreateLocalFirst,
+      queueChecklistItemUpdateLocalFirst,
+      queueChecklistItemSetStatusLocalFirst,
+      queueChecklistItemDeleteLocalFirst,
+      queueTripActivateLocalFirst,
+      queueTripCompleteLocalFirst,
+      queueTripCancelLocalFirst,
+      queueTripArchiveLocalFirst,
+      queueTripRestoreLocalFirst,
+      queueTripUpdateBoundariesLocalFirst,
+      queueTripSettingsUpdateLocalFirst,
       searchPlacesOnline,
       reverseGeocodeOnline,
       estimateTransitDurationOnline,
@@ -1898,6 +3222,48 @@ export function AppProviders({
       queueTripPlanStructureLocalFirst,
       resolveRepreviewReapplyLocalFirst,
       resolveRepreviewDiscardLocalFirst,
+      getV3BootstrapStatus,
+      loadTripScheduleItems,
+      loadTripBookings,
+      loadTripLodgings,
+      loadTripChecklist,
+      loadTrashedTrips,
+      loadTripPendingChanges,
+      evaluateTripConflictsLocalFirst,
+      previewRippleShiftLocalFirst,
+      previewDisruptionRecoveryLocalFirst,
+      previewTransportSwitchLocalFirst,
+      previewTripCancelLocalFirst,
+      previewTripBoundariesLocalFirst,
+      previewRippleShiftOnline,
+      previewDisruptionRecoveryOnline,
+      previewTransportSwitchOnline,
+      previewTripCancelOnline,
+      previewTripBoundariesOnline,
+      queueScheduleItemCreateLocalFirst,
+      queueScheduleItemUpdateLocalFirst,
+      queueScheduleItemDeleteLocalFirst,
+      queueScheduleItemSetStatusLocalFirst,
+      queueScheduleItemPinToggleLocalFirst,
+      queueRippleShiftApplyLocalFirst,
+      queueDisruptionApplyLocalFirst,
+      queueTransportSwitchLocalFirst,
+      queueBookingUpsertLocalFirst,
+      queueBookingCancelLocalFirst,
+      queueNeedsReviewResolveLocalFirst,
+      queueLodgingUpsertLocalFirst,
+      queueLodgingDeleteLocalFirst,
+      queueChecklistItemCreateLocalFirst,
+      queueChecklistItemUpdateLocalFirst,
+      queueChecklistItemSetStatusLocalFirst,
+      queueChecklistItemDeleteLocalFirst,
+      queueTripActivateLocalFirst,
+      queueTripCompleteLocalFirst,
+      queueTripCancelLocalFirst,
+      queueTripArchiveLocalFirst,
+      queueTripRestoreLocalFirst,
+      queueTripUpdateBoundariesLocalFirst,
+      queueTripSettingsUpdateLocalFirst,
       searchPlacesOnline,
       reverseGeocodeOnline,
       estimateTransitDurationOnline,

@@ -1593,3 +1593,462 @@ export function assertTransitSelectAndStructureConvergeOnBackend(params: {
     afterStructureRevision: res.after_structure_revision,
   };
 }
+
+// ---------------------------------------------------------------------------
+// R1.2-B4 Sync v3 B2 + B3 Backend Codec & Preview-Hash Parity Helpers
+// ---------------------------------------------------------------------------
+
+const PYTHON_V3_B2_B3_VALIDATOR_SCRIPT = `
+import json
+import sys
+from uuid import UUID
+
+from travel_partner.modules.sync.application.r1_2_b2_codec import (
+    validate_and_canonicalize_b2_command,
+)
+from travel_partner.modules.sync.application.r1_2_b3_codec import (
+    validate_and_canonicalize_b3_command,
+)
+from travel_partner.modules.sync.domain.entities import (
+    B3_SYNC_COMMAND_TYPES,
+    V3_SYNC_COMMAND_TYPES,
+    SyncCommandType,
+)
+
+B2_SYNC_COMMAND_TYPES = V3_SYNC_COMMAND_TYPES - B3_SYNC_COMMAND_TYPES
+
+data = json.loads(sys.stdin.read())
+failures = []
+canonicalized = []
+for idx, item in enumerate(data.get("commands", [])):
+    try:
+        cmd_type = SyncCommandType(item["command_type"])
+        entity_id = UUID(item["entity_id"])
+        base_version = item.get("base_version")
+        raw_payload = item.get("payload") if item.get("payload") is not None else {}
+        if cmd_type in B2_SYNC_COMMAND_TYPES:
+            out = validate_and_canonicalize_b2_command(
+                command_type=cmd_type,
+                entity_id=entity_id,
+                base_version=base_version,
+                raw_payload=raw_payload,
+            )
+        elif cmd_type in B3_SYNC_COMMAND_TYPES:
+            out = validate_and_canonicalize_b3_command(
+                command_type=cmd_type,
+                entity_id=entity_id,
+                base_version=base_version,
+                raw_payload=raw_payload,
+            )
+        else:
+            raise ValueError(f"Command {cmd_type.value} is neither B2 nor B3.")
+        canonicalized.append({"index": idx, "command_type": cmd_type.value, "canonical": out})
+    except Exception as exc:
+        detail = getattr(exc, "detail", None)
+        issues = getattr(exc, "validation_issues", None)
+        msg = f"{type(exc).__name__}: {exc}"
+        if detail or issues:
+            msg = f"{msg} | detail={detail} | issues={issues}"
+        failures.append(
+            {
+                "index": idx,
+                "command_type": str(item.get("command_type")),
+                "entity_id": str(item.get("entity_id")),
+                "error": msg,
+            }
+        )
+
+print(json.dumps({"failures": failures, "canonicalized": canonicalized}, default=str))
+`;
+
+const V3_CREATE_LIKE_COMMANDS = new Set([
+  "schedule.item.create",
+  "booking.upsert",
+  "lodging.upsert",
+  "checklist.item.create",
+]);
+
+/**
+ * Validates every captured R1.2-B2 / R1.2-B3 Sync v3 `PendingOperationRecord` directly against the
+ * real Python backend canonicalizers (`validate_and_canonicalize_b2_command` and
+ * `validate_and_canonicalize_b3_command` with `extra='forbid'`).
+ */
+export function assertAllV3PendingOperationsAcceptedByBackend(
+  ops: readonly PendingOperationRecord[]
+): ReadonlyArray<{
+  readonly index: number;
+  readonly command_type: string;
+  readonly canonical: Record<string, unknown>;
+}> {
+  const latestVersionByEntity = new Map<string, number>();
+  const wireCommands = ops.map((op) => {
+    const payload = JSON.parse(op.payloadJson) as Record<string, unknown>;
+    const entityKey = `${op.entityType}:${op.entityId}`;
+    let effectiveBaseVersion = op.baseVersion;
+    if (effectiveBaseVersion === null && !V3_CREATE_LIKE_COMMANDS.has(op.commandType)) {
+      const prior = latestVersionByEntity.get(entityKey);
+      if (prior !== undefined && prior >= 1) {
+        effectiveBaseVersion = prior;
+      }
+    }
+    if (effectiveBaseVersion !== null) {
+      latestVersionByEntity.set(entityKey, effectiveBaseVersion + 1);
+    } else if (V3_CREATE_LIKE_COMMANDS.has(op.commandType)) {
+      latestVersionByEntity.set(entityKey, 1);
+    }
+    return {
+      command_type: op.commandType,
+      entity_id: op.entityId,
+      base_version: effectiveBaseVersion,
+      payload,
+    };
+  });
+
+  const res = runBackendPythonJson<{
+    readonly failures: BackendCommandValidationFailure[];
+    readonly canonicalized: Array<{
+      readonly index: number;
+      readonly command_type: string;
+      readonly canonical: Record<string, unknown>;
+    }>;
+  }>(PYTHON_V3_B2_B3_VALIDATOR_SCRIPT, { commands: wireCommands });
+
+  expect(res.failures).toEqual([]);
+  return res.canonicalized;
+}
+
+const PYTHON_LIFECYCLE_PREVIEW_PARITY_SCRIPT = `
+import json
+import sys
+from datetime import UTC, date, datetime, time
+from uuid import UUID
+
+from travel_partner.modules.execution.domain.entities import StoredChecklistItem
+from travel_partner.modules.itinerary.domain.records import (
+    StoredBooking,
+    StoredMaterializedEvent,
+    StoredScheduleItem,
+    StoredTripLeg,
+    StoredTripLodging,
+    StoredTripPlan,
+)
+from travel_partner.modules.trips.domain.entities import Trip, TripMode, TripStatus
+from travel_partner.modules.trips.domain.lifecycle import (
+    compute_boundaries_impact,
+    compute_cancel_impact,
+)
+
+def parse_dt(val):
+    if not val:
+        return None
+    return datetime.fromisoformat(val.replace("Z", "+00:00")).astimezone(UTC)
+
+def parse_date(val):
+    return date.fromisoformat(val) if val else None
+
+def parse_time(val):
+    return time.fromisoformat(val) if val else None
+
+data = json.loads(sys.stdin.read())
+now = parse_dt(data["now_utc"])
+t_raw = data["trip"]
+trip = Trip(
+    id=UUID(t_raw["id"]),
+    owner_account_id=UUID("00000000-0000-4000-8000-000000000001"),
+    scope_id=t_raw.get("scope_id", f"trip:{t_raw['id']}"),
+    title=t_raw.get("title", "Trip"),
+    destination_summary=t_raw.get("destination_summary", "Tokyo"),
+    notes="",
+    base_currency=t_raw.get("base_currency", "JPY"),
+    currency_registry_version=t_raw.get("currency_registry_version", "iso4217-v1"),
+    expected_travelers=1,
+    mode=TripMode.SOLO,
+    status=TripStatus(t_raw["status"]),
+    start_at_utc=parse_dt(t_raw.get("start_at_utc")),
+    end_at_utc=parse_dt(t_raw.get("end_at_utc")),
+    start_timezone=t_raw.get("start_timezone"),
+    end_timezone=t_raw.get("end_timezone"),
+    version=int(t_raw["version"]),
+    created_at=now,
+    updated_at=now,
+    deleted_at=None,
+)
+
+plan_raw = data.get("plan")
+plan = None
+owner_id = UUID("00000000-0000-4000-8000-000000000001")
+if plan_raw is not None:
+    plan_uuid = UUID(plan_raw["id"])
+    legs = tuple(
+        StoredTripLeg(
+            id=UUID(lg.get("id", "00000000-0000-4000-8000-000000000010")),
+            plan_id=plan_uuid,
+            leg_key=lg["leg_key"],
+            position=int(lg.get("sort_order", 0)),
+            city_code=lg["city_code"],
+            country_code=lg.get("country_code", "JP"),
+            timezone=lg["timezone"],
+            start_day=int(lg["start_day"]),
+            end_day=int(lg["end_day"]),
+            nights=max(0, int(lg["end_day"]) - int(lg["start_day"])),
+            started=False,
+            estimated_minor=None,
+            source_stop_key=None,
+            transport_settings_json=lg.get("transport_settings", {}),
+        )
+        for lg in plan_raw.get("legs", [])
+    )
+    mats = tuple(
+        StoredMaterializedEvent(
+            item_id=ev["item_id"],
+            title=ev.get("title", ev["item_id"]),
+            time_basis=ev.get("time_basis", "FIXED_LOCAL"),
+            day_index=ev.get("day_index"),
+            local_date=ev.get("local_date"),
+            local_time=ev.get("local_time"),
+            iana_timezone=ev["iana_timezone"],
+            utc_instant=ev.get("utc_instant"),
+            offset_at_confirmation_seconds=ev.get("offset_at_confirmation_seconds"),
+            fold=ev.get("fold"),
+            disambiguation=ev.get("disambiguation"),
+            nonexistent_policy=ev.get("nonexistent_policy"),
+            duration_minutes=ev.get("duration_minutes"),
+            is_hard_booking=bool(ev.get("is_hard_booking", False)),
+            tzdb_version=ev.get("tzdb_version", "2025b"),
+        )
+        for ev in plan_raw.get("materialized_events", [])
+    )
+    plan = StoredTripPlan(
+        id=plan_uuid,
+        trip_id=trip.id,
+        scope_id=trip.scope_id,
+        owner_account_id=owner_id,
+        plan_revision=int(plan_raw["plan_revision"]),
+        plan_revision_id=f"plan:{plan_uuid}:rev:{int(plan_raw['plan_revision'])}",
+        rule_set_version="execution-rules/v1",
+        total_days=int(plan_raw.get("total_days", 5)),
+        expected_travelers=1,
+        start_boundary=None,
+        end_boundary=None,
+        day_budget_contexts=(),
+        wishlist_place_ids=(),
+        bookings=(),
+        schedule_items=(),
+        source_candidate_route_id=None,
+        created_at=now,
+        updated_at=now,
+        legs=legs,
+        inter_leg_transits=(),
+        boundary_transits=(),
+        day_trips=(),
+        needs_review=(),
+        materialized_events=mats,
+    )
+
+fallback_plan_id = plan.id if plan else UUID("00000000-0000-4000-8000-000000000099")
+bookings = [
+    StoredBooking(
+        id=UUID(b["id"]),
+        plan_id=fallback_plan_id,
+        trip_id=trip.id,
+        scope_id=trip.scope_id,
+        owner_account_id=owner_id,
+        booking_key=b["booking_key"],
+        sort_order=int(b.get("sort_order", 0)),
+        title=b["title"],
+        is_hard_booking=bool(b.get("is_hard_booking", True)),
+        target_kind=b["target_kind"],
+        target_id=b["target_id"],
+        scheduled_day=b.get("scheduled_day"),
+        status=b.get("status", "ACTIVE"),
+        time_basis=b.get("time_basis", "FIXED_INSTANT"),
+        start_utc=parse_dt(b.get("start_utc")),
+        end_utc=parse_dt(b.get("end_utc")),
+        local_date=parse_date(b.get("local_date")),
+        local_time=parse_time(b.get("local_time")),
+        iana_timezone=b.get("iana_timezone"),
+        offset_seconds=b.get("offset_seconds"),
+        fold=b.get("fold"),
+        ambiguous_policy=b.get("ambiguous_policy"),
+        nonexistent_policy=b.get("nonexistent_policy"),
+        tzdb_version=b.get("tzdb_version"),
+        duration_minutes=b.get("duration_minutes"),
+        check_in_buffer_minutes=int(b.get("check_in_buffer_minutes", 0)),
+        provider_name=b.get("provider_name", ""),
+        confirmation_ref_redacted=b.get("confirmation_ref_redacted"),
+        confirmation_ref_encrypted_or_redacted=None,
+        source_amount_minor=int(b["source_amount_minor"]) if b.get("source_amount_minor") is not None else None,
+        source_currency=b.get("source_currency"),
+        converted_trip_minor=int(b["converted_trip_minor"]) if b.get("converted_trip_minor") is not None else None,
+        trip_currency=b.get("trip_currency", trip.base_currency),
+        fx_snapshot_id=None,
+        linked_estimate_key=None,
+        free_cancellation_deadline_utc=parse_dt(b.get("free_cancellation_deadline_utc")),
+        place_id=None,
+        notes="",
+        version=int(b["version"]),
+        deleted_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    for b in data.get("bookings", [])
+]
+
+items = [
+    StoredScheduleItem(
+        id=UUID(s["id"]),
+        plan_id=fallback_plan_id,
+        trip_id=trip.id,
+        scope_id=trip.scope_id,
+        owner_account_id=owner_id,
+        item_key=s["item_key"],
+        sort_order=int(s.get("sort_order", 0)),
+        leg_key=s.get("leg_key"),
+        day_trip_key=s.get("day_trip_key"),
+        title=s["title"],
+        kind=s.get("kind", "SINGLE_PLACE"),
+        fixity=s.get("fixity", "FLEXIBLE"),
+        plan_status=s.get("plan_status", "SCHEDULED"),
+        execution_status=s.get("execution_status", "PLANNED"),
+        day_index=s.get("day_index"),
+        start_minute=int(s.get("start_minute", 540)),
+        end_minute=int(s.get("end_minute", 600)),
+        time_basis=s.get("time_basis", "FIXED_LOCAL"),
+        start_utc=parse_dt(s.get("start_utc")),
+        end_utc=parse_dt(s.get("end_utc")),
+        local_date=parse_date(s.get("local_date")),
+        local_time=parse_time(s.get("local_time")),
+        iana_timezone=s.get("iana_timezone"),
+        offset_seconds=s.get("offset_seconds"),
+        fold=s.get("fold"),
+        ambiguous_policy=s.get("ambiguous_policy"),
+        nonexistent_policy=s.get("nonexistent_policy"),
+        tzdb_version=s.get("tzdb_version"),
+        duration_minutes=int(s.get("duration_minutes", 60)),
+        booking_id=UUID(s["booking_id"]) if s.get("booking_id") else None,
+        booking_key=s.get("booking_key"),
+        place_id=None,
+        legacy_place_key=None,
+        child_place_ids=(),
+        participants=(),
+        meals_included=(),
+        is_meal=False,
+        is_must_go=False,
+        indoor_suitable=None,
+        dismissed_warnings=(),
+        segment_transport=None,
+        notes="",
+        version=int(s["version"]),
+        deleted_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    for s in data.get("schedule_items", [])
+]
+
+lodgings = [
+    StoredTripLodging(
+        id=UUID(lg["id"]),
+        plan_id=fallback_plan_id,
+        trip_id=trip.id,
+        scope_id=trip.scope_id,
+        owner_account_id=owner_id,
+        leg_key=lg["leg_key"],
+        name=lg["name"],
+        address="",
+        latitude=None,
+        longitude=None,
+        check_in_local_date=date.fromisoformat(lg["check_in_local_date"]),
+        check_in_local_time=parse_time(lg.get("check_in_local_time")),
+        check_out_local_date=date.fromisoformat(lg["check_out_local_date"]),
+        check_out_local_time=parse_time(lg.get("check_out_local_time")),
+        iana_timezone=lg["iana_timezone"],
+        occupants=1,
+        estimated_minor=None,
+        booking_id=UUID(lg["booking_id"]) if lg.get("booking_id") else None,
+        notes="",
+        version=int(lg["version"]),
+        deleted_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    for lg in data.get("lodgings", [])
+]
+
+checklists = [
+    StoredChecklistItem(
+        id=UUID(c["id"]),
+        trip_id=trip.id,
+        scope_id=trip.scope_id,
+        owner_account_id=owner_id,
+        title=c["title"],
+        status=c.get("status", "NOT_STARTED"),
+        phase=c.get("phase", "OTHER"),
+        due_date=parse_date(c.get("due_date")),
+        notes="",
+        linked_place_id=None,
+        linked_booking_id=None,
+        version=int(c["version"]),
+        deleted_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    for c in data.get("checklist_items", [])
+]
+
+mode = data["mode"]
+if mode == "cancel":
+    impact = compute_cancel_impact(
+        trip=trip,
+        bookings=bookings,
+        schedule_items=items,
+        checklist_items=checklists,
+        budget=None,
+        now=now,
+    )
+    print(json.dumps(impact.to_serialized_dict()))
+else:
+    prop = data["proposed"]
+    provided = set(prop.keys())
+    impact = compute_boundaries_impact(
+        trip=trip,
+        plan=plan,
+        bookings=bookings,
+        schedule_items=items,
+        lodgings=lodgings,
+        new_start_at_utc=parse_dt(prop.get("start_at_utc")) if "start_at_utc" in provided else trip.start_at_utc,
+        new_end_at_utc=parse_dt(prop.get("end_at_utc")) if "end_at_utc" in provided else trip.end_at_utc,
+        new_start_timezone=prop.get("start_timezone") if "start_timezone" in provided else trip.start_timezone,
+        new_end_timezone=prop.get("end_timezone") if "end_timezone" in provided else trip.end_timezone,
+        now=now,
+    )
+    print(json.dumps(impact.to_serialized_dict()))
+`;
+
+/**
+ * Computes authoritative Python `compute_cancel_impact` or `compute_boundaries_impact` for
+ * byte-for-byte `preview_input_hash` and blocking-reason parity tests against TS adapters.
+ */
+export function computeBackendLifecycleImpact(params: {
+  readonly mode: "cancel" | "boundaries";
+  readonly nowUtc: string;
+  readonly trip: Record<string, unknown>;
+  readonly plan?: Record<string, unknown> | null;
+  readonly bookings?: ReadonlyArray<Record<string, unknown>>;
+  readonly scheduleItems?: ReadonlyArray<Record<string, unknown>>;
+  readonly lodgings?: ReadonlyArray<Record<string, unknown>>;
+  readonly checklistItems?: ReadonlyArray<Record<string, unknown>>;
+  readonly proposed?: Record<string, unknown>;
+}): Record<string, unknown> {
+  return runBackendPythonJson<Record<string, unknown>>(PYTHON_LIFECYCLE_PREVIEW_PARITY_SCRIPT, {
+    mode: params.mode,
+    now_utc: params.nowUtc,
+    trip: params.trip,
+    plan: params.plan ?? null,
+    bookings: params.bookings ?? [],
+    schedule_items: params.scheduleItems ?? [],
+    lodgings: params.lodgings ?? [],
+    checklist_items: params.checklistItems ?? [],
+    proposed: params.proposed ?? {},
+  });
+}
