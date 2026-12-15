@@ -3,6 +3,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 
 import { ProtectedRouteGate } from "@/features/auth/components/ProtectedRouteGate";
 import { TripOverviewScreen } from "@/features/trips/screens/TripOverviewScreen";
+import { navigateTripDestination } from "@/shared/navigation/b51Nav";
 
 export default function TripOverviewRoute(): React.JSX.Element {
   const router = useRouter();
@@ -25,6 +26,9 @@ export default function TripOverviewRoute(): React.JSX.Element {
         onOpenSyncDetails={() => router.push(`/trips/${encodedTripId}/more/sync`)}
         onOpenConflict={(operationId) =>
           router.push(`/trips/conflict/${encodeURIComponent(operationId)}`)
+        }
+        onSelectTripNav={(destination) =>
+          navigateTripDestination(router, tripId, "overview", destination)
         }
       />
     </ProtectedRouteGate>

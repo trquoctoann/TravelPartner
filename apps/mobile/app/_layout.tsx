@@ -13,6 +13,9 @@ export default function RootLayout(): React.JSX.Element {
         <StatusBar style="dark" />
         <Stack>
           <Stack.Screen name="index" options={{ title: en.navigation.homeTitle }} />
+          <Stack.Screen name="saved" options={{ title: en.navigation.savedTitle }} />
+          <Stack.Screen name="profile" options={{ title: en.navigation.profileTitle }} />
+          <Stack.Screen name="more/sync" options={{ title: en.navigation.syncDetailsTitle }} />
           <Stack.Screen name="sign-in" options={{ title: en.navigation.signInTitle }} />
           <Stack.Screen name="sign-up" options={{ title: en.navigation.signUpTitle }} />
           <Stack.Screen
@@ -40,6 +43,22 @@ export default function RootLayout(): React.JSX.Element {
           <Stack.Screen
             name="trips/[tripId]/details"
             options={{ title: en.navigation.tripDetailTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/today"
+            options={{ title: en.navigation.tripTodayTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/money"
+            options={{ title: en.navigation.tripMoneyTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/more/index"
+            options={{ title: en.navigation.tripMoreTitle }}
+          />
+          <Stack.Screen
+            name="trips/[tripId]/more/sync"
+            options={{ title: en.navigation.syncDetailsTitle }}
           />
           <Stack.Screen
             name="trips/[tripId]/explore/index"

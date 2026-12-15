@@ -3,6 +3,7 @@ import { useRouter } from "expo-router";
 
 import { ProtectedRouteGate } from "@/features/auth/components/ProtectedRouteGate";
 import { TripsListScreen } from "@/features/trips/screens/TripsListScreen";
+import { navigateGlobalDestination } from "@/shared/navigation/b51Nav";
 
 export default function TripsIndexRoute(): React.JSX.Element {
   const router = useRouter();
@@ -13,6 +14,10 @@ export default function TripsIndexRoute(): React.JSX.Element {
         onOpenTrip={(tripId) => router.push(`/trips/${encodeURIComponent(tripId)}`)}
         onOpenConflict={(operationId) =>
           router.push(`/trips/conflict/${encodeURIComponent(operationId)}`)
+        }
+        onOpenSyncDetails={() => router.push("/more/sync")}
+        onSelectGlobalNav={(destination) =>
+          navigateGlobalDestination(router, "trips", destination)
         }
         onOpenAccountSessions={() => router.push("/account/sessions")}
         onOpenDiagnostics={() => router.push("/diagnostics")}
