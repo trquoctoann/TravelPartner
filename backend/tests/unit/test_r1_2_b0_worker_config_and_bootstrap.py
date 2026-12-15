@@ -151,6 +151,12 @@ async def test_worker_lifespan_cleans_up_resources_when_cancelled_during_initial
     async def _noop_validate(_engine: Any, *, expected_role: str) -> None:
         _ = expected_role
 
+    async def _noop_sync_schedules(
+        _sf: Any, *, enabled_schedules: Any, clock: Any
+    ) -> dict[str, bool]:
+        _ = (enabled_schedules, clock)
+        return {}
+
     async def _blocking_collect(_sf: Any, *, clock: Any, metrics: Any) -> None:
         _ = (clock, metrics)
         collection_started.set()
@@ -160,6 +166,7 @@ async def test_worker_lifespan_cleans_up_resources_when_cancelled_during_initial
         worker_bootstrap_mod, "create_async_db_engine", lambda *a, **k: _FakeEngine()
     )
     monkeypatch.setattr(worker_bootstrap_mod, "validate_worker_database_role", _noop_validate)
+    monkeypatch.setattr(worker_bootstrap_mod, "sync_worker_schedules", _noop_sync_schedules)
     monkeypatch.setattr(worker_bootstrap_mod, "create_session_factory", lambda _e: object())
     monkeypatch.setattr(worker_bootstrap_mod, "WorkerMetricsServer", _FakeMetricsServer)
     monkeypatch.setattr(
@@ -206,6 +213,12 @@ async def test_worker_lifespan_releases_real_metrics_port_and_allows_reentry_aft
     async def _noop_validate(_engine: Any, *, expected_role: str) -> None:
         _ = expected_role
 
+    async def _noop_sync_schedules(
+        _sf: Any, *, enabled_schedules: Any, clock: Any
+    ) -> dict[str, bool]:
+        _ = (enabled_schedules, clock)
+        return {}
+
     async def _collect(_sf: Any, *, clock: Any, metrics: Any) -> None:
         _ = (clock, metrics)
         if block_collection:
@@ -216,6 +229,7 @@ async def test_worker_lifespan_releases_real_metrics_port_and_allows_reentry_aft
         worker_bootstrap_mod, "create_async_db_engine", lambda *a, **k: _FakeEngine()
     )
     monkeypatch.setattr(worker_bootstrap_mod, "validate_worker_database_role", _noop_validate)
+    monkeypatch.setattr(worker_bootstrap_mod, "sync_worker_schedules", _noop_sync_schedules)
     monkeypatch.setattr(worker_bootstrap_mod, "create_session_factory", lambda _e: object())
     monkeypatch.setattr(worker_bootstrap_mod, "collect_worker_standing_snapshots", _collect)
 
@@ -278,10 +292,17 @@ async def test_worker_lifespan_cleans_up_engine_when_cancelled_during_metrics_se
     async def _noop_validate(_engine: Any, *, expected_role: str) -> None:
         _ = expected_role
 
+    async def _noop_sync_schedules(
+        _sf: Any, *, enabled_schedules: Any, clock: Any
+    ) -> dict[str, bool]:
+        _ = (enabled_schedules, clock)
+        return {}
+
     monkeypatch.setattr(
         worker_bootstrap_mod, "create_async_db_engine", lambda *a, **k: _FakeEngine()
     )
     monkeypatch.setattr(worker_bootstrap_mod, "validate_worker_database_role", _noop_validate)
+    monkeypatch.setattr(worker_bootstrap_mod, "sync_worker_schedules", _noop_sync_schedules)
     monkeypatch.setattr(worker_bootstrap_mod, "create_session_factory", lambda _e: object())
     monkeypatch.setattr(worker_bootstrap_mod, "WorkerMetricsServer", _BlockingMetricsServer)
 

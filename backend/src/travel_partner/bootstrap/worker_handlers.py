@@ -521,6 +521,7 @@ def register_production_worker_handlers(
         max_pages = settings.worker_tzdb_max_pages
         total_audited = 0
         total_findings = 0
+        total_superseded = 0
         pages_processed = 0
 
         for _ in range(max_pages):
@@ -553,6 +554,8 @@ def register_production_worker_handlers(
             # review intents and safe audit entries without mutating source trip_plans.
             now = clock.now().astimezone(UTC)
             checkpointed_in_page = 0
+            superseded_in_page = 0
+            recheck_limit = min(200, max(page_limit, len(candidates) * 2))
             async with SqlAlchemyUnitOfWork(
                 session_factory,
                 actor_context=DbActorContext.system("worker_tzdb_audit"),
@@ -560,7 +563,7 @@ def register_production_worker_handlers(
                 fresh_candidates = await list_plans_for_tzdb_audit(
                     uow.session,
                     current_tzdb_version=current_tzdb_version,
-                    limit=page_limit,
+                    limit=recheck_limit,
                 )
                 fresh_keys = {(c.plan_id, c.plan_revision) for c in fresh_candidates}
 
@@ -568,6 +571,8 @@ def register_production_worker_handlers(
                     key = (cand.plan_id, cand.plan_revision)
                     if key not in fresh_keys:
                         # Plan was superseded, deleted/terminalized, or already audited concurrently
+                        superseded_in_page += 1
+                        total_superseded += 1
                         continue
                     findings = findings_by_key[key]
                     outcome_label = "FINDINGS_RECORDED" if findings else "NO_FINDINGS"
@@ -675,11 +680,13 @@ def register_production_worker_handlers(
                 await uow.commit()
 
             pages_processed += 1
-            if checkpointed_in_page == 0 or len(candidates) < page_limit:
+            if (checkpointed_in_page == 0 and superseded_in_page == 0) or (
+                len(candidates) < page_limit and superseded_in_page == 0
+            ):
                 break
 
         # Enqueue bounded continuation if unaudited plans remain after max_pages.
-        if pages_processed >= max_pages and total_audited > 0:
+        if pages_processed >= max_pages and (total_audited > 0 or total_superseded > 0):
             now = clock.now().astimezone(UTC)
             async with SqlAlchemyUnitOfWork(
                 session_factory,
@@ -693,7 +700,7 @@ def register_production_worker_handlers(
                 if more:
                     cont_key = (
                         f"schedule:{JOB_TEMPORAL_TZDB_UPGRADE_AUDIT}:cont:"
-                        f"{current_tzdb_version}:{format_utc_iso_canonical(now)}:{more[0].plan_id}"
+                        f"{current_tzdb_version}:{more[0].plan_id}:rev{more[0].plan_revision}"
                     )[:255]
                     await enqueue_job_in_session(
                         uow.session,

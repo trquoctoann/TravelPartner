@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
+from typing import Any
 
 import pytest
 
+from travel_partner.bootstrap import worker as worker_bootstrap_mod
 from travel_partner.bootstrap.config import SettingsValidationError, load_worker_settings
 from travel_partner.bootstrap.worker import create_worker_runtime
 from travel_partner.bootstrap.worker_handlers import (
@@ -222,3 +225,55 @@ def test_b3_reconstruct_tzdb_events_strips_titles_and_audits_nondestructively() 
     assert by_id["flight-1"].kind == "FIXED_INSTANT_LOCAL_DISPLAY_SHIFT"
     assert by_id["flight-1"].new_utc_instant == by_id["flight-1"].old_utc_instant
     assert by_id["flight-1"].user_review_required is True
+
+
+@pytest.mark.asyncio
+async def test_b3_worker_lifespan_disposes_engine_when_cancelled_during_schedule_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling during B3 startup schedule sync must dispose DB engine cleanly."""
+    disposed = 0
+    sync_started = asyncio.Event()
+    never = asyncio.Event()
+
+    class _FakeEngine:
+        async def dispose(self) -> None:
+            nonlocal disposed
+            disposed += 1
+
+    async def _noop_validate(_engine: Any, *, expected_role: str) -> None:
+        _ = expected_role
+
+    async def _blocking_sync(_sf: Any, *, enabled_schedules: Any, clock: Any) -> dict[str, bool]:
+        _ = (enabled_schedules, clock)
+        sync_started.set()
+        await never.wait()
+        return {}
+
+    monkeypatch.setattr(
+        worker_bootstrap_mod, "create_async_db_engine", lambda *a, **k: _FakeEngine()
+    )
+    monkeypatch.setattr(worker_bootstrap_mod, "validate_worker_database_role", _noop_validate)
+    monkeypatch.setattr(worker_bootstrap_mod, "create_session_factory", lambda _e: object())
+    monkeypatch.setattr(worker_bootstrap_mod, "sync_worker_schedules", _blocking_sync)
+
+    ws = load_worker_settings(
+        env_file=None,
+        database_enabled=True,
+        database_url="postgresql+psycopg://tp_worker:pw@127.0.0.1:5432/travel_partner_test",
+        metrics_enabled=False,
+    )
+    runtime = create_worker_runtime(ws)
+
+    async def _enter() -> None:
+        async with runtime.lifespan():
+            raise AssertionError("lifespan must not yield after startup cancellation")
+
+    task = asyncio.create_task(_enter())
+    await asyncio.wait_for(sync_started.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert disposed == 1
+    assert runtime.resources is None

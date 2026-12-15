@@ -765,4 +765,11 @@ async def test_b0_job08_standing_metrics_over_500_trips_restart_persistence_and_
                 text("DELETE FROM public.accounts WHERE id = :aid"),
                 {"aid": acct_id},
             )
+            await conn.execute(
+                text(
+                    "UPDATE public.job_schedules "
+                    "SET enabled = false, last_run_at = NULL, lease_token = NULL, "
+                    "    lease_expires_at = NULL, payload_json = '{}'::jsonb"
+                )
+            )
         await mig_engine.dispose()

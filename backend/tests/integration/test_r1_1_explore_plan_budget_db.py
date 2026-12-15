@@ -60,6 +60,10 @@ async def _cleanup_all_tables(migrator_db_url: str) -> None:
     )
     try:
         async with mig_engine.begin() as conn:
+            for b3_tbl in ("tzdb_audit_checkpoints", "job_records", "outbox_messages"):
+                exists = await conn.scalar(text(f"SELECT to_regclass('public.{b3_tbl}')"))
+                if exists is not None:
+                    await conn.execute(text(f"DELETE FROM public.{b3_tbl}"))  # noqa: S608
             for b2_tbl in (
                 "budget_booking_commitments",
                 "checklist_items",

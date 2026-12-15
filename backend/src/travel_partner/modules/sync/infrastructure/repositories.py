@@ -55,6 +55,7 @@ from travel_partner.modules.sync.infrastructure.models import (
     Xid8Type,
 )
 from travel_partner.modules.trips.domain.entities import (
+    DEFAULT_ALERT_SETTINGS,
     MembershipStatus,
     Trip,
     TripMembership,
@@ -177,7 +178,11 @@ class SqlAlchemySyncDomainRepository:
                 end_timezone=trip.end_timezone,
                 start_at_utc=trip.start_at_utc,
                 end_at_utc=trip.end_at_utc,
-                alert_settings_json=canonicalize_alert_settings(trip.alert_settings),
+                alert_settings_json=(
+                    {}
+                    if canonicalize_alert_settings(trip.alert_settings) == DEFAULT_ALERT_SETTINGS
+                    else canonicalize_alert_settings(trip.alert_settings)
+                ),
                 version=trip.version,
                 deleted_at=trip.deleted_at,
                 created_at=trip.created_at,
@@ -229,7 +234,11 @@ class SqlAlchemySyncDomainRepository:
                 end_timezone=trip.end_timezone,
                 start_at_utc=trip.start_at_utc,
                 end_at_utc=trip.end_at_utc,
-                alert_settings_json=canonicalize_alert_settings(trip.alert_settings),
+                alert_settings_json=(
+                    {}
+                    if canonicalize_alert_settings(trip.alert_settings) == DEFAULT_ALERT_SETTINGS
+                    else canonicalize_alert_settings(trip.alert_settings)
+                ),
                 version=trip.version,
                 deleted_at=trip.deleted_at,
                 updated_at=trip.updated_at,

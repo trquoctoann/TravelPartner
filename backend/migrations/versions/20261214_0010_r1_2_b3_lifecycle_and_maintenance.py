@@ -378,7 +378,7 @@ def upgrade() -> None:
             """
             CREATE OR REPLACE FUNCTION public.worker_list_plans_for_tzdb_audit(
                 p_current_tzdb_version text,
-                p_limit integer DEFAULT 200
+                p_limit integer
             )
             RETURNS TABLE (
                 plan_id uuid,
@@ -472,7 +472,7 @@ def downgrade() -> None:
             """
             CREATE OR REPLACE FUNCTION public.worker_list_plans_for_tzdb_audit(
                 p_current_tzdb_version text,
-                p_limit integer DEFAULT 200
+                p_limit integer
             )
             RETURNS TABLE (
                 plan_id uuid,

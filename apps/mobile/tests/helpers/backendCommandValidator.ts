@@ -1438,6 +1438,10 @@ class _StubUoW:
         self.sync = _StubSync()
     async def record_audit(self, **kwargs):
         return None
+    async def enqueue_outbox(self, message):
+        return None
+    async def cancel_pending_outbox(self, **kwargs):
+        return 0
 
 async def _run():
     uow = _StubUoW(stored_plan)
