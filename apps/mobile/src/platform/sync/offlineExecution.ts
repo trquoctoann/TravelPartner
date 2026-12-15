@@ -16,6 +16,9 @@ import {
   convertMoneyTs,
   createFxSnapshotTs,
   createMoneyTs,
+  evaluateThreeViewBudgetTs,
+  formatMoneyDecimalTs,
+  MoneyDomainErrorTs,
   type RoundingMode,
 } from "../../domain/money";
 import { computeJcsSha256 } from "../../domain/route";
@@ -32,7 +35,9 @@ import {
   ExecutionDomainErrorTs,
   type ExecutionScheduleContextDto,
   type ExecutionScheduleItemDto,
+  type GeoPointDto,
   type LegExecutionContextDto,
+  type LocalTimeWindowDto,
   MAX_CONTINUOUS_DENSITY_HOURS,
   MAX_LONG_TRAVEL_MINUTES,
   MAX_SCHEDULE_ITEMS_PER_TRIP,
@@ -43,6 +48,7 @@ import {
   previewDisruptionRecoveryTs,
   previewRippleShiftTs,
   previewTransportSwitchTs,
+  resolveExecutionItemTs,
   type RippleShiftPreviewDto,
   type RippleShiftRequestDto,
   type ScheduleConflictEvaluationDto,
@@ -56,13 +62,16 @@ import {
 } from "../../domain/schedule";
 import {
   formatUtcIsoTs,
+  offsetSecondsAtUtcTs,
   parseStrictUtcIsoTs,
   probeLocalTimeTs,
   resolveLocalTimeTs,
+  TimeDomainErrorTs,
   utcMsToLocalWallPartsTs,
   validateIanaTimezoneTs,
 } from "../../domain/time";
-import { sha256HexPure } from "../security/primitives";
+import type { EncryptedSqliteAdapter } from "../database/sqlite";
+import { sha256HexPure, uuidV5Pure } from "../security/primitives";
 import {
   canonicalizeJson,
   canonicalizeTripAlertSettings,
@@ -80,10 +89,996 @@ import {
 } from "./syncStore";
 
 export const LIFECYCLE_RULE_SET_VERSION = "lifecycle-rules/v1";
-export const DEFAULT_LOCAL_TZDB_VERSION = "2025b";
+export const EXECUTION_BACKFILL_UUID_NAMESPACE = "6b8b4567-327b-5c9e-a731-1f8e2c9a4b01";
 export const EARLY_ACTIVATION_WINDOW_HOURS = 24;
 export const TRASH_RECOVERY_WINDOW_DAYS = 30;
 export const EARLY_ARRIVAL_TOLERANCE_HOURS = 24;
+
+const WEEKDAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
+const WEEKLY_RANGE_RE = /^\s*([0-2][0-9]):([0-5][0-9])\s*-\s*([0-2][0-9]):([0-5][0-9])\s*$/;
+const MEAL_VENUE_CATEGORIES = new Set([
+  "restaurant",
+  "cafe",
+  "food",
+  "dining",
+  "bakery",
+  "bar",
+]);
+const VALID_TIME_BASES = new Set(["FIXED_INSTANT", "FIXED_LOCAL", "RELATIVE_DAY"]);
+const VALID_AMBIGUOUS_POLICIES = new Set(["REJECT", "EARLIER", "LATER"]);
+const VALID_NONEXISTENT_POLICIES = new Set(["REJECT", "NEXT_VALID", "SHIFT_FORWARD"]);
+const UNKNOWN_RELATIVE_ONLY_TZDB_SENTINEL = "tzdb-relative-only-local";
+
+/**
+ * Deterministic RFC 4122 UUIDv5 matching backend `records.py:deterministic_schedule_item_uuid`.
+ */
+export function deterministicScheduleItemUuid(planId: string, itemKey: string): string {
+  return uuidV5Pure(EXECUTION_BACKFILL_UUID_NAMESPACE, `schedule_item:${planId}:${itemKey}`);
+}
+
+function assertTripNotDeleted(trip: VisibleTripView): void {
+  if (trip.deletedAt !== null && trip.deletedAt !== undefined) {
+    throw new ExecutionAdapterError("TRIP_DELETED", "Owning trip has been deleted.");
+  }
+}
+
+/**
+ * Enforces backend `_lock_trip_and_plan` (`r1_2_b2_handlers.py:281-298`): execution, schedule,
+ * booking, needs-review, and lodging mutations & previews require a non-deleted `PLANNING` or
+ * `ACTIVE` trip (`B4-F5`).
+ */
+function assertTripPlanningOrActive(trip: VisibleTripView): void {
+  assertTripNotDeleted(trip);
+  if (trip.status !== "PLANNING" && trip.status !== "ACTIVE") {
+    throw new ExecutionAdapterError(
+      "TRIP_NOT_IN_PLANNING_OR_ACTIVE_STATE",
+      `Execution command requires a trip in PLANNING or ACTIVE state (current: '${trip.status}').`
+    );
+  }
+}
+
+/**
+ * Enforces backend `r1_2_b3_handlers.py:1617`: warning settings updates require a non-deleted
+ * `EXPLORING`, `PLANNING`, or `ACTIVE` trip (`B4-F5`).
+ */
+function assertTripSettingsMutable(trip: VisibleTripView): void {
+  assertTripNotDeleted(trip);
+  if (trip.status !== "EXPLORING" && trip.status !== "PLANNING" && trip.status !== "ACTIVE") {
+    throw new ExecutionAdapterError(
+      "INVALID_STATE_TRANSITION",
+      `Cannot update warning settings for a trip in '${trip.status}' status.`
+    );
+  }
+}
+
+function normalizeCityKey(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function formatCoordCanonical(value: unknown): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const num =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && value.trim().length > 0
+        ? Number(value.trim())
+        : Number.NaN;
+  if (!Number.isFinite(num)) {
+    return null;
+  }
+  const formatted = num.toFixed(7).replace(/0+$/, "").replace(/\.$/, "");
+  if (formatted === "" || formatted === "-0") {
+    return "0";
+  }
+  return formatted;
+}
+
+function extractPlaceGeoPoint(placeWire: Readonly<Record<string, unknown>> | undefined): GeoPointDto | null {
+  if (!placeWire) {
+    return null;
+  }
+  const lat = formatCoordCanonical(placeWire.latitude);
+  const lon = formatCoordCanonical(placeWire.longitude);
+  if (lat === null || lon === null) {
+    return null;
+  }
+  return { lat, lon };
+}
+
+function parseDismissalEntry(raw: unknown): WarningDismissalDto | null {
+  if (typeof raw === "string") {
+    const parts = raw.split("|");
+    if (parts.length !== 3) {
+      return null;
+    }
+    const fp = parts[0]!.trim();
+    const code = parts[1]!.trim();
+    const hash = parts[2]!.trim();
+    if (!fp || !code || !hash) {
+      return null;
+    }
+    return {
+      finding_fingerprint: fp,
+      finding_code: code,
+      input_revision_hash: hash,
+    };
+  }
+  if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    if (
+      typeof rec.finding_fingerprint === "string" &&
+      rec.finding_fingerprint.trim().length > 0 &&
+      typeof rec.finding_code === "string" &&
+      rec.finding_code.trim().length > 0 &&
+      typeof rec.input_revision_hash === "string" &&
+      rec.input_revision_hash.trim().length > 0
+    ) {
+      return {
+        finding_fingerprint: rec.finding_fingerprint.trim(),
+        finding_code: rec.finding_code.trim(),
+        input_revision_hash: rec.input_revision_hash.trim(),
+      };
+    }
+  }
+  return null;
+}
+
+function parseWeeklyHoursRange(
+  rawVal: string
+): { readonly status: PlaceAvailabilityDto["status"]; readonly windows: LocalTimeWindowDto[] } {
+  const cleaned = rawVal.trim().toLowerCase();
+  if (cleaned === "closed" || cleaned === "off") {
+    return { status: "KNOWN_CLOSED_REGULAR", windows: [] };
+  }
+  if (cleaned === "24h" || cleaned === "24/7" || cleaned === "00:00-24:00") {
+    return { status: "KNOWN_OPEN", windows: [{ start_minute: 0, end_minute: 1440 }] };
+  }
+  const windows: LocalTimeWindowDto[] = [];
+  for (const segment of rawVal.split(",")) {
+    const match = WEEKLY_RANGE_RE.exec(segment);
+    if (!match) {
+      return { status: "UNKNOWN", windows: [] };
+    }
+    const sh = Number.parseInt(match[1]!, 10);
+    const sm = Number.parseInt(match[2]!, 10);
+    const eh = Number.parseInt(match[3]!, 10);
+    const em = Number.parseInt(match[4]!, 10);
+    const startMin = sh * 60 + sm;
+    let endMin = eh * 60 + em;
+    if (startMin >= 1440 || endMin > 1440) {
+      return { status: "UNKNOWN", windows: [] };
+    }
+    if (endMin <= startMin) {
+      endMin += 1440;
+    }
+    windows.push({ start_minute: startMin, end_minute: endMin });
+  }
+  if (windows.length === 0) {
+    return { status: "UNKNOWN", windows: [] };
+  }
+  windows.sort((a, b) =>
+    a.start_minute !== b.start_minute ? a.start_minute - b.start_minute : a.end_minute - b.end_minute
+  );
+  return { status: "KNOWN_OPEN", windows };
+}
+
+function weekdayIndexFromIsoDate(localDateStr: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(localDateStr.trim());
+  if (!match) {
+    return null;
+  }
+  const dt = new Date(
+    Date.UTC(
+      Number.parseInt(match[1]!, 10),
+      Number.parseInt(match[2]!, 10) - 1,
+      Number.parseInt(match[3]!, 10)
+    )
+  );
+  // JS getUTCDay(): 0=Sun..6=Sat -> Python weekday(): 0=Mon..6=Sun
+  return (dt.getUTCDay() + 6) % 7;
+}
+
+/**
+ * Exact TypeScript mirror of `execution_adapter.py:_extract_place_availability` (`B4-F1`).
+ */
+function extractPlaceAvailabilityLocal(
+  placeId: string,
+  placeWire: Readonly<Record<string, unknown>>,
+  localDateStr: string
+): PlaceAvailabilityDto | null {
+  const oh =
+    placeWire.opening_hours && typeof placeWire.opening_hours === "object"
+      ? (placeWire.opening_hours as Record<string, unknown>)
+      : null;
+  if (!oh) {
+    return null;
+  }
+  const loc = extractPlaceGeoPoint(placeWire);
+  const category = typeof placeWire.category === "string" ? placeWire.category.toLowerCase() : "";
+  const isMealVenue = MEAL_VENUE_CATEGORIES.has(category);
+
+  const peakWindows: LocalTimeWindowDto[] = [];
+  if (placeWire.peak_hours && typeof placeWire.peak_hours === "object") {
+    const rawPw = (placeWire.peak_hours as Record<string, unknown>).windows;
+    if (Array.isArray(rawPw)) {
+      for (const item of rawPw) {
+        if (item && typeof item === "object") {
+          const r = item as Record<string, unknown>;
+          if (
+            typeof r.start_minute === "number" &&
+            Number.isInteger(r.start_minute) &&
+            typeof r.end_minute === "number" &&
+            Number.isInteger(r.end_minute) &&
+            r.start_minute >= 0 &&
+            r.start_minute < 1440 &&
+            r.end_minute > r.start_minute &&
+            r.end_minute <= 2880
+          ) {
+            peakWindows.push({ start_minute: r.start_minute, end_minute: r.end_minute });
+          }
+        }
+      }
+      peakWindows.sort((a, b) =>
+        a.start_minute !== b.start_minute
+          ? a.start_minute - b.start_minute
+          : a.end_minute - b.end_minute
+      );
+    }
+  }
+
+  if (oh.is_24_7 === true) {
+    return {
+      place_id: placeId,
+      local_date: localDateStr,
+      status: "KNOWN_OPEN",
+      opening_windows: [{ start_minute: 0, end_minute: 1440 }],
+      previous_day_overnight_windows: [],
+      peak_windows: peakWindows,
+      location: loc,
+      is_meal_venue: isMealVenue,
+      indoor_suitable: true,
+    };
+  }
+
+  const weekly =
+    oh.weekly && typeof oh.weekly === "object" ? (oh.weekly as Record<string, unknown>) : null;
+  if (weekly) {
+    const wdIdx = weekdayIndexFromIsoDate(localDateStr);
+    if (wdIdx !== null) {
+      const dayKey = WEEKDAY_NAMES[wdIdx]!;
+      const dayVal = weekly[dayKey];
+      if (typeof dayVal === "string") {
+        const { status, windows } = parseWeeklyHoursRange(dayVal);
+        let prevOvernight: LocalTimeWindowDto[] = [];
+        const prevKey = WEEKDAY_NAMES[(wdIdx + 6) % 7]!;
+        const prevVal = weekly[prevKey];
+        if (typeof prevVal === "string") {
+          const prevParsed = parseWeeklyHoursRange(prevVal);
+          if (prevParsed.status === "KNOWN_OPEN") {
+            prevOvernight = prevParsed.windows.filter((w) => w.end_minute > 1440);
+          }
+        }
+        if (status !== "UNKNOWN") {
+          return {
+            place_id: placeId,
+            local_date: localDateStr,
+            status,
+            opening_windows: windows,
+            previous_day_overnight_windows: prevOvernight,
+            peak_windows: peakWindows,
+            location: loc,
+            is_meal_venue: isMealVenue,
+            indoor_suitable: true,
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Exact TypeScript mirror of `execution_adapter.py:_extract_wishlist_opening_overrides` (`B4-F1`).
+ */
+function extractWishlistOpeningOverridesLocal(
+  wishlistItems: readonly VisibleEntityOverlay[]
+): PlaceOpeningOverrideDto[] {
+  const overrides: PlaceOpeningOverrideDto[] = [];
+  for (const wl of wishlistItems) {
+    if (wl.data.deleted_at !== null && wl.data.deleted_at !== undefined) {
+      continue;
+    }
+    const ovRaw = wl.data.opening_hours_override;
+    if (!ovRaw || typeof ovRaw !== "object" || Array.isArray(ovRaw)) {
+      continue;
+    }
+    const ov = ovRaw as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(ov, "is_closed") && !Object.prototype.hasOwnProperty.call(ov, "windows")) {
+      continue;
+    }
+    const placeId = typeof wl.data.place_id === "string" ? wl.data.place_id.trim() : "";
+    if (!placeId) {
+      continue;
+    }
+    const reasonRaw = ov.reason ?? ov.note ?? "trip_wishlist_override";
+    const reason = String(reasonRaw ?? "").trim() || "trip_wishlist_override";
+    const isClosed = Boolean(ov.is_closed ?? false);
+    const localDateStr = String(ov.local_date ?? "*").trim() || "*";
+    if (localDateStr !== "*" && !/^\d{4}-\d{2}-\d{2}$/.test(localDateStr)) {
+      continue;
+    }
+    const windows: LocalTimeWindowDto[] = [];
+    if (Array.isArray(ov.windows)) {
+      for (const w of ov.windows) {
+        if (w && typeof w === "object") {
+          const rec = w as Record<string, unknown>;
+          if (
+            typeof rec.start_minute === "number" &&
+            Number.isInteger(rec.start_minute) &&
+            typeof rec.end_minute === "number" &&
+            Number.isInteger(rec.end_minute) &&
+            rec.start_minute >= 0 &&
+            rec.start_minute < 1440 &&
+            rec.end_minute > rec.start_minute &&
+            rec.end_minute <= 2880
+          ) {
+            windows.push({ start_minute: rec.start_minute, end_minute: rec.end_minute });
+          }
+        }
+      }
+      windows.sort((a, b) =>
+        a.start_minute !== b.start_minute
+          ? a.start_minute - b.start_minute
+          : a.end_minute - b.end_minute
+      );
+    }
+    if (!isClosed && windows.length === 0) {
+      continue;
+    }
+    overrides.push({
+      place_id: placeId,
+      local_date: localDateStr,
+      reason,
+      is_closed: isClosed,
+      windows,
+    });
+  }
+  return overrides;
+}
+
+function canonicalizePlaceAvailabilityForHash(pa: PlaceAvailabilityDto): Record<string, unknown> {
+  const sortWins = (ws: readonly LocalTimeWindowDto[] | undefined) =>
+    [...(ws ?? [])]
+      .sort((a, b) =>
+        a.start_minute !== b.start_minute
+          ? a.start_minute - b.start_minute
+          : a.end_minute - b.end_minute
+      )
+      .map((w) => ({ end_minute: w.end_minute, start_minute: w.start_minute }));
+  return {
+    indoor_suitable: pa.indoor_suitable ?? true,
+    is_meal_venue: pa.is_meal_venue ?? false,
+    local_date: pa.local_date,
+    location: pa.location ? { lat: pa.location.lat, lon: pa.location.lon } : null,
+    opening_windows: sortWins(pa.opening_windows),
+    peak_windows: sortWins(pa.peak_windows),
+    place_id: pa.place_id,
+    previous_day_overnight_windows: sortWins(pa.previous_day_overnight_windows),
+    status: pa.status,
+  };
+}
+
+function canonicalizeOpeningOverrideForHash(ov: PlaceOpeningOverrideDto): Record<string, unknown> {
+  const windows = [...(ov.windows ?? [])]
+    .sort((a, b) =>
+      a.start_minute !== b.start_minute
+        ? a.start_minute - b.start_minute
+        : a.end_minute - b.end_minute
+    )
+    .map((w) => ({ end_minute: w.end_minute, start_minute: w.start_minute }));
+  return {
+    is_closed: ov.is_closed ?? false,
+    local_date: ov.local_date,
+    place_id: ov.place_id,
+    reason: ov.reason,
+    windows,
+  };
+}
+
+function canonicalizeTravelEstimateForHash(te: TravelEstimateDto): Record<string, unknown> {
+  const fx = te.fx_snapshot
+    ? {
+        base_currency: te.fx_snapshot.base_currency,
+        currency_registry_version: te.fx_snapshot.currency_registry_version,
+        quote_currency: te.fx_snapshot.quote_currency,
+        rate: te.fx_snapshot.rate,
+        rounding_mode: te.fx_snapshot.rounding_mode,
+        snapshot_id: te.fx_snapshot.snapshot_id,
+      }
+    : null;
+  return {
+    backtracking_detected: te.backtracking_detected ?? null,
+    cost_currency: te.cost_currency ?? null,
+    cost_minor: te.cost_minor !== undefined && te.cost_minor !== null ? String(te.cost_minor) : null,
+    duration_minutes: te.duration_minutes ?? null,
+    from_item_id: te.from_item_id,
+    fx_snapshot: fx,
+    mode: te.mode,
+    source: te.source ?? "PROVIDER_ESTIMATE",
+    to_item_id: te.to_item_id,
+  };
+}
+
+/**
+ * Resolves the authoritative server `tzdb_version` from explicit caller input, synchronized dated
+ * entities (`schedule_items`, `bookings`, `trip_plan.materialized_events`), or persisted
+ * `sync_meta.server_tzdb_version`. Fails closed (`SERVER_TZDB_BASIS_UNAVAILABLE`) for execution
+ * previews/applies instead of fabricating a hardcoded TZDB version (`B4-F1`).
+ */
+export function resolveAuthoritativeTzdbVersion(params: {
+  readonly explicitTzdbVersion?: string | null;
+  readonly scheduleItems: readonly VisibleEntityOverlay[];
+  readonly bookings: readonly VisibleEntityOverlay[];
+  readonly planWire?: Readonly<Record<string, unknown>> | null;
+  readonly persistedServerTzdbVersion?: string | null;
+  readonly allowUnknownForConflictCheckOnly?: boolean;
+}): string {
+  const explicit = params.explicitTzdbVersion?.trim();
+  if (explicit) {
+    return explicit;
+  }
+  const sortedItems = [...params.scheduleItems].sort((a, b) =>
+    String(a.data.item_key ?? a.id).localeCompare(String(b.data.item_key ?? b.id))
+  );
+  for (const it of sortedItems) {
+    if (it.data.deleted_at !== null && it.data.deleted_at !== undefined) {
+      continue;
+    }
+    const raw = it.data.tzdb_version;
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      return raw.trim();
+    }
+  }
+  const sortedBookings = [...params.bookings].sort((a, b) =>
+    String(a.data.booking_key ?? a.id).localeCompare(String(b.data.booking_key ?? b.id))
+  );
+  for (const bk of sortedBookings) {
+    if (bk.data.deleted_at !== null && bk.data.deleted_at !== undefined) {
+      continue;
+    }
+    const raw = bk.data.tzdb_version;
+    if (typeof raw === "string" && raw.trim().length > 0) {
+      return raw.trim();
+    }
+  }
+  if (params.planWire && Array.isArray(params.planWire.materialized_events)) {
+    const sortedMat = [...params.planWire.materialized_events]
+      .filter((ev): ev is Record<string, unknown> => Boolean(ev && typeof ev === "object"))
+      .sort((a, b) => String(a.item_id ?? "").localeCompare(String(b.item_id ?? "")));
+    for (const ev of sortedMat) {
+      const raw = ev.tzdb_version;
+      if (typeof raw === "string" && raw.trim().length > 0) {
+        return raw.trim();
+      }
+    }
+  }
+  const persisted = params.persistedServerTzdbVersion?.trim();
+  if (persisted) {
+    return persisted;
+  }
+  if (params.allowUnknownForConflictCheckOnly) {
+    return UNKNOWN_RELATIVE_ONLY_TZDB_SENTINEL;
+  }
+  throw new ExecutionAdapterError(
+    "SERVER_TZDB_BASIS_UNAVAILABLE",
+    "Authoritative server tzdb_version is unavailable locally; sync dated records or run an online preview first."
+  );
+}
+
+interface ResolvedLocalTemporalFields {
+  readonly time_basis: "FIXED_INSTANT" | "FIXED_LOCAL" | "RELATIVE_DAY";
+  readonly start_utc: string | null;
+  readonly end_utc: string | null;
+  readonly local_date: string | null;
+  readonly local_time: string | null;
+  readonly iana_timezone: string;
+  readonly offset_seconds: number | null;
+  readonly fold: 0 | 1 | null;
+  readonly ambiguous_policy: "REJECT" | "EARLIER" | "LATER" | null;
+  readonly nonexistent_policy: "REJECT" | "NEXT_VALID" | "SHIFT_FORWARD" | null;
+  readonly tzdb_version: string | null;
+  readonly duration_minutes: number;
+  readonly start_minute: number;
+  readonly end_minute: number;
+}
+
+/**
+ * Exact TypeScript mirror of backend `r1_2_b2_codec.py:resolve_temporal_fields` (`B4-F2`).
+ * Computes authoritative derived UTC, offset, fold, and local parts for `FIXED_LOCAL` and
+ * `FIXED_INSTANT`, while keeping `RELATIVE_DAY` strictly undated.
+ */
+function resolveTemporalFieldsLocal(params: {
+  readonly timeBasis: unknown;
+  readonly startUtcRaw?: unknown;
+  readonly endUtcRaw?: unknown;
+  readonly localDateRaw?: unknown;
+  readonly localTimeRaw?: unknown;
+  readonly ianaTimezoneRaw?: unknown;
+  readonly ambiguousPolicyRaw?: unknown;
+  readonly nonexistentPolicyRaw?: unknown;
+  readonly durationMinutesRaw?: unknown;
+  readonly defaultTimezone: string;
+  readonly tzdbVersion: string | null;
+  readonly requireLocalTimeForRelative?: boolean;
+}): ResolvedLocalTemporalFields {
+  const tb = typeof params.timeBasis === "string" ? params.timeBasis : "";
+  if (!VALID_TIME_BASES.has(tb)) {
+    throw new ExecutionAdapterError("INVALID_TIME_BASIS", `Invalid time_basis '${String(params.timeBasis)}'.`);
+  }
+  const tzName =
+    typeof params.ianaTimezoneRaw === "string" && params.ianaTimezoneRaw.trim().length > 0
+      ? params.ianaTimezoneRaw.trim()
+      : params.defaultTimezone;
+  try {
+    validateIanaTimezoneTs(tzName);
+  } catch (err) {
+    throw new ExecutionAdapterError(
+      "INVALID_TIMEZONE",
+      err instanceof Error ? err.message : `Invalid IANA timezone '${tzName}'.`
+    );
+  }
+
+  if (tb === "FIXED_INSTANT") {
+    if (typeof params.startUtcRaw !== "string" || params.startUtcRaw.trim().length === 0) {
+      throw new ExecutionAdapterError("INVALID_TIME_VALUE", "FIXED_INSTANT requires start_utc.");
+    }
+    const startParsed = parseStrictUtcIsoTs(params.startUtcRaw, "INVALID_TIME_VALUE");
+    let endMs: number;
+    let dur: number;
+    if (typeof params.endUtcRaw === "string" && params.endUtcRaw.trim().length > 0) {
+      const endParsed = parseStrictUtcIsoTs(params.endUtcRaw, "INVALID_TIME_VALUE");
+      if (endParsed.utc_ms <= startParsed.utc_ms) {
+        throw new ExecutionAdapterError("INVALID_DURATION", "end_utc must be strictly after start_utc.");
+      }
+      endMs = endParsed.utc_ms;
+      dur = Math.max(1, Math.floor((endMs - startParsed.utc_ms) / 60_000));
+    } else if (
+      typeof params.durationMinutesRaw === "number" &&
+      Number.isInteger(params.durationMinutesRaw) &&
+      params.durationMinutesRaw >= 1 &&
+      params.durationMinutesRaw <= 10_080
+    ) {
+      dur = params.durationMinutesRaw;
+      endMs = startParsed.utc_ms + dur * 60_000;
+    } else {
+      throw new ExecutionAdapterError(
+        "INVALID_DURATION",
+        "FIXED_INSTANT requires end_utc or duration_minutes (1..10080)."
+      );
+    }
+    const wall = utcMsToLocalWallPartsTs(startParsed.utc_ms, tzName);
+    const offSec = offsetSecondsAtUtcTs(startParsed.utc_ms, tzName);
+    const probe = probeLocalTimeTs(wall.local_date, wall.local_time, tzName);
+    let fold: 0 | 1 = 0;
+    if (probe.status === "AMBIGUOUS_LOCAL_TIME" && probe.candidates.length === 2) {
+      fold = probe.candidates[1]!.utc_ms === startParsed.utc_ms ? 1 : 0;
+    }
+    const startMin = wall.hour * 60 + wall.minute;
+    const endMin = Math.min(2880, Math.max(startMin + 1, startMin + dur));
+    return {
+      time_basis: "FIXED_INSTANT",
+      start_utc: formatUtcIsoTs(startParsed.utc_ms),
+      end_utc: formatUtcIsoTs(endMs),
+      local_date: wall.local_date,
+      local_time: wall.local_time,
+      iana_timezone: tzName,
+      offset_seconds: offSec,
+      fold,
+      ambiguous_policy: null,
+      nonexistent_policy: null,
+      tzdb_version: params.tzdbVersion,
+      duration_minutes: dur,
+      start_minute: startMin,
+      end_minute: endMin,
+    };
+  }
+
+  if (tb === "FIXED_LOCAL") {
+    if (typeof params.localDateRaw !== "string" || typeof params.localTimeRaw !== "string") {
+      throw new ExecutionAdapterError(
+        "INVALID_TIME_VALUE",
+        "FIXED_LOCAL requires local_date and local_time."
+      );
+    }
+    const localDateStr = params.localDateRaw.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(localDateStr)) {
+      throw new ExecutionAdapterError("INVALID_ISO_DATE", `Invalid local_date '${localDateStr}'.`);
+    }
+    const normTime = normalizeTimeHms(params.localTimeRaw);
+    if (!normTime) {
+      throw new ExecutionAdapterError("INVALID_TIME_VALUE", `Invalid local_time '${String(params.localTimeRaw)}'.`);
+    }
+    const dur =
+      params.durationMinutesRaw !== undefined && params.durationMinutesRaw !== null
+        ? Number(params.durationMinutesRaw)
+        : 60;
+    if (!Number.isInteger(dur) || dur < 1 || dur > 10_080) {
+      throw new ExecutionAdapterError(
+        "INVALID_DURATION",
+        "duration_minutes must be an integer between 1 and 10080."
+      );
+    }
+    const ambRaw = params.ambiguousPolicyRaw ?? "REJECT";
+    const nonexRaw = params.nonexistentPolicyRaw ?? "REJECT";
+    if (typeof ambRaw !== "string" || !VALID_AMBIGUOUS_POLICIES.has(ambRaw)) {
+      throw new ExecutionAdapterError("INVALID_ENUM", `Invalid ambiguous_policy '${String(ambRaw)}'.`);
+    }
+    if (typeof nonexRaw !== "string" || !VALID_NONEXISTENT_POLICIES.has(nonexRaw)) {
+      throw new ExecutionAdapterError("INVALID_ENUM", `Invalid nonexistent_policy '${String(nonexRaw)}'.`);
+    }
+    const amb = ambRaw as "REJECT" | "EARLIER" | "LATER";
+    const nonex = nonexRaw as "REJECT" | "NEXT_VALID" | "SHIFT_FORWARD";
+    let resolved;
+    try {
+      resolved = resolveLocalTimeTs(localDateStr, normTime, tzName, {
+        ambiguous_policy: amb,
+        nonexistent_policy: nonex,
+      });
+    } catch (err) {
+      if (err instanceof TimeDomainErrorTs) {
+        throw new ExecutionAdapterError(err.code, err.message);
+      }
+      throw err;
+    }
+    const endMs = resolved.utc_ms + dur * 60_000;
+    const [hhStr, mmStr] = resolved.local_time.split(":");
+    const startMin = Number.parseInt(hhStr ?? "0", 10) * 60 + Number.parseInt(mmStr ?? "0", 10);
+    const endMin = Math.min(2880, Math.max(startMin + 1, startMin + dur));
+    return {
+      time_basis: "FIXED_LOCAL",
+      start_utc: resolved.utc_iso,
+      end_utc: formatUtcIsoTs(endMs),
+      local_date: resolved.local_date,
+      local_time: resolved.local_time,
+      iana_timezone: tzName,
+      offset_seconds: resolved.offset_seconds,
+      fold: resolved.fold,
+      ambiguous_policy: amb,
+      nonexistent_policy: nonex,
+      tzdb_version: params.tzdbVersion,
+      duration_minutes: dur,
+      start_minute: startMin,
+      end_minute: endMin,
+    };
+  }
+
+  // RELATIVE_DAY: strictly forbids fabricated UTC or calendar dates.
+  if (
+    (params.startUtcRaw !== undefined && params.startUtcRaw !== null) ||
+    (params.endUtcRaw !== undefined && params.endUtcRaw !== null) ||
+    (params.localDateRaw !== undefined && params.localDateRaw !== null)
+  ) {
+    throw new ExecutionAdapterError(
+      "INVALID_TIME_VALUE",
+      "RELATIVE_DAY items must not carry fabricated UTC instants or calendar dates."
+    );
+  }
+  let normRelTime: string | null = null;
+  if (params.localTimeRaw !== undefined && params.localTimeRaw !== null) {
+    normRelTime = normalizeTimeHms(params.localTimeRaw);
+    if (!normRelTime) {
+      throw new ExecutionAdapterError("INVALID_TIME_VALUE", `Invalid local_time '${String(params.localTimeRaw)}'.`);
+    }
+  } else if (params.requireLocalTimeForRelative) {
+    throw new ExecutionAdapterError("INVALID_TIME_VALUE", "RELATIVE_DAY requires local_time.");
+  }
+  const dur =
+    params.durationMinutesRaw !== undefined && params.durationMinutesRaw !== null
+      ? Number(params.durationMinutesRaw)
+      : 60;
+  if (!Number.isInteger(dur) || dur < 1 || dur > 1440) {
+    throw new ExecutionAdapterError(
+      "INVALID_DURATION",
+      "RELATIVE_DAY duration_minutes must be an integer between 1 and 1440."
+    );
+  }
+  let startMin = 540;
+  if (normRelTime) {
+    const [hhStr, mmStr] = normRelTime.split(":");
+    startMin = Number.parseInt(hhStr ?? "0", 10) * 60 + Number.parseInt(mmStr ?? "0", 10);
+  }
+  const endMin = Math.min(2880, Math.max(startMin + 1, startMin + dur));
+  return {
+    time_basis: "RELATIVE_DAY",
+    start_utc: null,
+    end_utc: null,
+    local_date: null,
+    local_time: normRelTime,
+    iana_timezone: tzName,
+    offset_seconds: null,
+    fold: null,
+    ambiguous_policy: null,
+    nonexistent_policy: null,
+    tzdb_version: null,
+    duration_minutes: dur,
+    start_minute: startMin,
+    end_minute: endMin,
+  };
+}
+
+/**
+ * Exact TypeScript mirror of backend `r1_2_b2_handlers.py:_validate_booking_target`.
+ */
+function validateBookingTargetLocal(params: {
+  readonly planWire: Readonly<Record<string, unknown>>;
+  readonly targetKind: string;
+  readonly targetId: string;
+  readonly scheduledDay: number | null;
+  readonly errorCode?: string;
+}): {
+  readonly legKey: string | null;
+  readonly dayTripKey: string | null;
+  readonly defaultTz: string;
+  readonly targetDayTrip: Record<string, unknown> | null;
+} {
+  const errCode = params.errorCode ?? "CROSS_SCOPE_REFERENCE";
+  const legs = readPlanLegs(params.planWire);
+  const legByKey = new Map<string, Record<string, unknown>>();
+  for (const lg of legs) {
+    legByKey.set(String(lg.leg_key ?? lg.leg_id ?? ""), lg);
+  }
+  const dayTrips = readPlanDayTrips(params.planWire);
+  const dtByKey = new Map<string, Record<string, unknown>>();
+  for (const dt of dayTrips) {
+    dtByKey.set(String(dt.day_trip_key ?? dt.day_trip_id ?? ""), dt);
+  }
+  const transits = readPlanInterLegTransits(params.planWire);
+  const trByKey = new Map<string, Record<string, unknown>>();
+  for (const tr of transits) {
+    trByKey.set(String(tr.transit_key ?? tr.transit_id ?? ""), tr);
+  }
+  const boundaryTransits = Array.isArray(params.planWire.boundary_transits)
+    ? params.planWire.boundary_transits
+        .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === "object"))
+    : [];
+  const btByKey = new Map<string, Record<string, unknown>>();
+  for (const bt of boundaryTransits) {
+    btByKey.set(String(bt.boundary_key ?? bt.transit_key ?? bt.transit_id ?? ""), bt);
+  }
+  const defaultTz =
+    legs.length > 0 && typeof legs[0]!.timezone === "string" ? legs[0]!.timezone : "UTC";
+
+  if (params.targetKind === "LEG") {
+    const leg = legByKey.get(params.targetId);
+    if (!leg) {
+      throw new ExecutionAdapterError(errCode, `Target leg '${params.targetId}' does not exist in TripPlan.`);
+    }
+    const startDay = typeof leg.start_day === "number" ? leg.start_day : 1;
+    const endDay = typeof leg.end_day === "number" ? leg.end_day : 1;
+    if (params.scheduledDay !== null && (params.scheduledDay < startDay || params.scheduledDay > endDay)) {
+      throw new ExecutionAdapterError(
+        errCode,
+        `scheduled_day=${params.scheduledDay} outside leg '${params.targetId}' (${startDay}..${endDay}).`
+      );
+    }
+    return {
+      legKey: String(leg.leg_key ?? leg.leg_id ?? ""),
+      dayTripKey: null,
+      defaultTz: typeof leg.timezone === "string" ? leg.timezone : defaultTz,
+      targetDayTrip: null,
+    };
+  }
+
+  if (params.targetKind === "DAY_TRIP") {
+    const dt = dtByKey.get(params.targetId);
+    const baseLegKey = dt ? String(dt.base_leg_key ?? dt.base_leg_id ?? "") : "";
+    const baseLeg = baseLegKey ? legByKey.get(baseLegKey) : undefined;
+    if (!dt || !baseLeg) {
+      throw new ExecutionAdapterError(
+        errCode,
+        `Target Day-Trip '${params.targetId}' does not exist in TripPlan.`
+      );
+    }
+    const dtDay = typeof dt.scheduled_day === "number" ? dt.scheduled_day : null;
+    if (dtDay === null) {
+      throw new ExecutionAdapterError(
+        "DAY_TRIP_UNSCHEDULED",
+        `Day-Trip '${params.targetId}' is not scheduled on any day in TripPlan.`,
+        { blockingReasons: errCode === "DAY_TRIP_UNSCHEDULED" ? ["DAY_TRIP_UNSCHEDULED"] : [errCode, "DAY_TRIP_UNSCHEDULED"] }
+      );
+    }
+    if (params.scheduledDay !== null && params.scheduledDay !== dtDay) {
+      throw new ExecutionAdapterError(
+        "DAY_TRIP_DAY_MISMATCH",
+        `scheduled_day=${params.scheduledDay} does not match Day-Trip '${params.targetId}' scheduled_day=${dtDay}.`,
+        { blockingReasons: errCode === "DAY_TRIP_DAY_MISMATCH" ? ["DAY_TRIP_DAY_MISMATCH"] : [errCode, "DAY_TRIP_DAY_MISMATCH"] }
+      );
+    }
+    return {
+      legKey: baseLegKey,
+      dayTripKey: String(dt.day_trip_key ?? dt.day_trip_id ?? ""),
+      defaultTz: typeof baseLeg.timezone === "string" ? baseLeg.timezone : defaultTz,
+      targetDayTrip: dt,
+    };
+  }
+
+  if (params.targetKind === "TRANSIT") {
+    const tr = trByKey.get(params.targetId);
+    if (!tr) {
+      throw new ExecutionAdapterError(
+        errCode,
+        `Target transit '${params.targetId}' does not exist in TripPlan.`
+      );
+    }
+    const fromLegKey = String(tr.from_leg_key ?? tr.from_leg_id ?? "");
+    const fromLeg = fromLegKey ? legByKey.get(fromLegKey) : undefined;
+    return {
+      legKey: fromLeg ? fromLegKey : null,
+      dayTripKey: null,
+      defaultTz: fromLeg && typeof fromLeg.timezone === "string" ? fromLeg.timezone : defaultTz,
+      targetDayTrip: null,
+    };
+  }
+
+  if (params.targetKind === "BOUNDARY_TRANSIT") {
+    const bt = btByKey.get(params.targetId);
+    if (!bt) {
+      throw new ExecutionAdapterError(
+        errCode,
+        `Target boundary transit '${params.targetId}' does not exist in TripPlan.`
+      );
+    }
+    const boundKind = String(bt.boundary_kind ?? bt.kind ?? "").toUpperCase();
+    const leg = boundKind === "START" ? legs[0] : legs[legs.length - 1];
+    return {
+      legKey: leg ? String(leg.leg_key ?? leg.leg_id ?? "") : null,
+      dayTripKey: null,
+      defaultTz: leg && typeof leg.timezone === "string" ? leg.timezone : defaultTz,
+      targetDayTrip: null,
+    };
+  }
+
+  throw new ExecutionAdapterError("INVALID_ENUM", `Invalid booking target_kind '${params.targetKind}'.`);
+}
+
+/**
+ * Recomputes authoritative three-view budget fields (`current_forecast_total_minor`,
+ * `confirmed_bookings_minor`, `unbooked_estimates_minor`, variance, progress, `forecast_revision`,
+ * `version`) matching backend `StoredTripBudgetState.to_sync_dto()` while keeping
+ * `initial_target_budget_*` and `actual_spending_total_*` strictly untouched (`B4-F3`).
+ */
+function recomputeTripBudgetWireWithCommitments(params: {
+  readonly budget: VisibleEntityOverlay;
+  readonly estimates: readonly Readonly<Record<string, unknown>>[];
+  readonly bookings: readonly Readonly<Record<string, unknown>>[];
+}): Record<string, unknown> {
+  const bData = params.budget.data;
+  const tripCurrency =
+    typeof bData.trip_currency === "string" && bData.trip_currency.length > 0
+      ? bData.trip_currency
+      : "USD";
+  const baselineStatus =
+    bData.initial_target_budget_status === "SET" ? ("SET" as const) : ("UNSET" as const);
+  const initialBaselineMinor =
+    typeof bData.initial_target_budget_minor === "string"
+      ? bData.initial_target_budget_minor
+      : typeof bData.initial_target_budget_minor === "number"
+        ? String(bData.initial_target_budget_minor)
+        : null;
+  const actualMinorBig = parseOptionalBigIntStr(bData.actual_spending_total_minor) ?? 0n;
+
+  const evalEstimates = params.estimates.map((est, idx) => ({
+    estimate_id: String(est.estimate_key ?? `est-${idx}`),
+    amount_minor_str: (
+      parseOptionalBigIntStr(est.converted_trip_minor ?? est.source_amount_minor) ?? 0n
+    ).toString(),
+    included_in_main_ticket: est.included_in_main_ticket === true,
+    is_active: est.is_active !== false,
+  }));
+
+  const evalBookings: Array<{
+    readonly booking_id: string;
+    readonly linked_estimate_id: string | null;
+    readonly amount_minor_str: string;
+    readonly status: "CONFIRMED" | "CANCELLED";
+  }> = [];
+  for (const bk of params.bookings) {
+    if (bk.deleted_at !== null && bk.deleted_at !== undefined) {
+      continue;
+    }
+    const convMinor = parseOptionalBigIntStr(bk.converted_trip_minor);
+    if (convMinor === null) {
+      continue;
+    }
+    const bkKey = String(bk.booking_key ?? bk.id ?? "");
+    const linkedEst =
+      typeof bk.linked_estimate_key === "string" && bk.linked_estimate_key.length > 0
+        ? bk.linked_estimate_key
+        : null;
+    evalBookings.push({
+      booking_id: bkKey,
+      linked_estimate_id: linkedEst,
+      amount_minor_str: convMinor.toString(),
+      status: bk.status === "CANCELLED" ? "CANCELLED" : "CONFIRMED",
+    });
+  }
+
+  const evalExpenses =
+    actualMinorBig !== 0n
+      ? [
+          {
+            expense_id: "__actual_net__",
+            entry_kind: actualMinorBig > 0n ? ("EXPENSE" as const) : ("REFUND" as const),
+            trip_amount_minor_str: actualMinorBig.toString(),
+            linked_booking_id: null,
+            deleted: false,
+          },
+        ]
+      : [];
+
+  let report;
+  try {
+    report = evaluateThreeViewBudgetTs({
+      trip_currency: tripCurrency,
+      baseline_status: baselineStatus,
+      initial_target_budget_minor_str: initialBaselineMinor,
+      estimates: evalEstimates,
+      bookings: evalBookings,
+      expenses: evalExpenses,
+    });
+  } catch (err) {
+    if (err instanceof MoneyDomainErrorTs) {
+      throw new ExecutionAdapterError(err.code, err.message);
+    }
+    throw err;
+  }
+
+  // Also compute exact confirmed_bookings_minor and unbooked_estimates_minor mirroring budget.py
+  const replacedSet = new Set<string>();
+  let confirmedMinor = 0n;
+  for (const bk of evalBookings) {
+    if (bk.status === "CONFIRMED") {
+      confirmedMinor += BigInt(bk.amount_minor_str);
+      if (bk.linked_estimate_id !== null) {
+        replacedSet.add(bk.linked_estimate_id);
+      }
+    }
+  }
+  let unbookedMinor = 0n;
+  for (const est of evalEstimates) {
+    if (est.is_active && !est.included_in_main_ticket && !replacedSet.has(est.estimate_id)) {
+      unbookedMinor += BigInt(est.amount_minor_str);
+    }
+  }
+  const forecastMinor = unbookedMinor + confirmedMinor;
+  const curForecastRev =
+    typeof bData.forecast_revision === "number" && Number.isInteger(bData.forecast_revision)
+      ? bData.forecast_revision
+      : 1;
+
+  return {
+    ...bData,
+    id: params.budget.id,
+    estimates: params.estimates,
+    forecast_revision: curForecastRev + 1,
+    current_forecast_total_minor: forecastMinor.toString(),
+    current_forecast_total_amount: formatMoneyDecimalTs(
+      createMoneyTs(forecastMinor, tripCurrency)
+    ),
+    unbooked_estimates_minor: unbookedMinor.toString(),
+    confirmed_bookings_minor: confirmedMinor.toString(),
+    alert_status: report.progressAlertStatus,
+    forecast_vs_baseline_delta_minor:
+      report.varianceForecastVsBaselineMinor !== null
+        ? report.varianceForecastVsBaselineMinor.toString()
+        : null,
+    progress_vs_forecast_bps:
+      report.progressVsForecastBps !== null ? Number(report.progressVsForecastBps) : null,
+    version: params.budget.version + 1,
+  };
+}
 
 export class ExecutionAdapterError extends Error {
   readonly code: string;
@@ -335,18 +1330,34 @@ export function buildLocalExecutionContext(params: {
   readonly manualTravelEstimates?: readonly TravelEstimateDto[];
   readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
   readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+  readonly preferredScopeLegId?: string | null;
   readonly deviceTimezone?: string;
-  readonly tzdbVersion?: string;
+  readonly tzdbVersion?: string | null;
+  readonly persistedServerTzdbVersion?: string | null;
+  readonly allowUnknownTzdbForConflictCheckOnly?: boolean;
 }): ExecutionScheduleContextDto {
   const planWire = params.plan.data;
   const rawLegs = readPlanLegs(planWire);
   const rawDayTrips = readPlanDayTrips(planWire);
   const rawTransits = readPlanInterLegTransits(planWire);
 
+  const tzdbVersion = resolveAuthoritativeTzdbVersion({
+    explicitTzdbVersion: params.tzdbVersion,
+    scheduleItems: params.scheduleItems,
+    bookings: params.bookings,
+    planWire,
+    persistedServerTzdbVersion: params.persistedServerTzdbVersion,
+    allowUnknownForConflictCheckOnly: params.allowUnknownTzdbForConflictCheckOnly,
+  });
+
   const dtByLeg = new Map<string, string[]>();
+  const allDtByKey = new Map<string, Record<string, unknown>>();
   for (const dt of rawDayTrips) {
     const baseLegKey = String(dt.base_leg_key ?? dt.base_leg_id ?? "");
     const dtKey = String(dt.day_trip_key ?? dt.day_trip_id ?? "");
+    if (dtKey) {
+      allDtByKey.set(dtKey, dt);
+    }
     if (baseLegKey && dtKey) {
       const arr = dtByLeg.get(baseLegKey) ?? [];
       arr.push(dtKey);
@@ -355,22 +1366,28 @@ export function buildLocalExecutionContext(params: {
   }
 
   const legTzByKey = new Map<string, string>();
+  const legByKey = new Map<string, LegExecutionContextDto>();
   const legs: LegExecutionContextDto[] = [];
   for (const lg of rawLegs) {
     const legKey = String(lg.leg_key ?? lg.leg_id ?? "");
     const tz = typeof lg.timezone === "string" && lg.timezone.length > 0 ? lg.timezone : "UTC";
     legTzByKey.set(legKey, tz);
     const ts = asRecord(lg.transport_settings_json ?? lg.transport_settings);
-    const rawDefMode = ts.default_transport_mode;
+    const rawDefMode = ts.default_transport_mode ?? ts.default_mode;
     const defaultMode: TransportMode =
       typeof rawDefMode === "string" && VALID_TRANSPORT_MODES.has(rawDefMode)
         ? (rawDefMode as TransportMode)
         : "PUBLIC_TRANSIT";
-    const maxWalk =
-      typeof ts.max_walk_minutes === "number" && Number.isInteger(ts.max_walk_minutes)
-        ? ts.max_walk_minutes
-        : 15;
-    legs.push({
+    const mwRaw = Object.prototype.hasOwnProperty.call(ts, "max_walk_minutes")
+      ? ts.max_walk_minutes
+      : 15;
+    const maxWalk: number | null =
+      typeof mwRaw === "number" && Number.isInteger(mwRaw) && mwRaw >= 5 && mwRaw <= 60
+        ? mwRaw
+        : mwRaw === null
+          ? null
+          : 15;
+    const legCtx: LegExecutionContextDto = {
       leg_id: legKey,
       city_code: String(lg.city_code ?? ""),
       country_code: String(lg.country_code ?? ""),
@@ -381,22 +1398,20 @@ export function buildLocalExecutionContext(params: {
       max_walk_minutes: maxWalk,
       prefer_door_to_door: Boolean(ts.prefer_door_to_door),
       day_trip_ids: [...(dtByLeg.get(legKey) ?? [])].sort(),
-    });
+    };
+    legByKey.set(legKey, legCtx);
+    legs.push(legCtx);
   }
+  const defaultTz = legs[0]?.iana_timezone ?? "UTC";
 
-  const activeItems = [...params.scheduleItems]
-    .filter((entry) => entry.data.deleted_at === null || entry.data.deleted_at === undefined)
-    .sort((a, b) => String(a.data.item_key ?? a.id).localeCompare(String(b.data.item_key ?? b.id)));
-
-  const activeBookings = [...params.bookings]
-    .filter(
-      (entry) =>
-        (entry.data.deleted_at === null || entry.data.deleted_at === undefined) &&
-        entry.data.status !== "CANCELLED"
-    )
-    .sort((a, b) =>
-      String(a.data.booking_key ?? a.id).localeCompare(String(b.data.booking_key ?? b.id))
-    );
+  // Match execution_adapter.py:1969-1975: active_bookings includes CANCELLED for booking_revisions,
+  // while included_bookings filters out CANCELLED and out-of-plan targets.
+  const activeBookings = [...params.bookings].filter(
+    (entry) => entry.data.deleted_at === null || entry.data.deleted_at === undefined
+  );
+  const activeItems = [...params.scheduleItems].filter(
+    (entry) => entry.data.deleted_at === null || entry.data.deleted_at === undefined
+  );
 
   const placesById = new Map<string, VisibleEntityOverlay>();
   for (const pl of params.places ?? []) {
@@ -405,24 +1420,59 @@ export function buildLocalExecutionContext(params: {
     }
   }
 
+  const bookingByUuid = new Map<string, VisibleEntityOverlay>();
+  const bookingByKey = new Map<string, VisibleEntityOverlay>();
+  const bookingRevisions: Record<string, number> = {};
+  for (const bkEntry of [...activeBookings].sort((a, b) =>
+    String(a.data.booking_key ?? a.id).localeCompare(String(b.data.booking_key ?? b.id))
+  )) {
+    const bkKey = String(bkEntry.data.booking_key ?? bkEntry.id);
+    bookingByUuid.set(bkEntry.id, bkEntry);
+    bookingByKey.set(bkKey, bkEntry);
+    bookingRevisions[bkKey] = Math.max(1, bkEntry.version);
+  }
+
   const bookingSnapshots: BookingSnapshotDto[] = [];
-  const bookingKeyById = new Map<string, string>();
-  for (const bkEntry of activeBookings) {
+  const includedBookingKeys = new Set<string>();
+  for (const bkEntry of [...activeBookings].sort((a, b) =>
+    String(a.data.booking_key ?? a.id).localeCompare(String(b.data.booking_key ?? b.id))
+  )) {
     const bk = bkEntry.data;
+    if (bk.status === "CANCELLED") {
+      continue;
+    }
+    const targetKind = (typeof bk.target_kind === "string"
+      ? bk.target_kind
+      : "LEG") as BookingSnapshotDto["target_kind"];
+    const targetId = String(bk.target_id ?? "");
+    if (targetKind === "LEG" && !legByKey.has(targetId)) {
+      continue;
+    }
+    if (targetKind === "DAY_TRIP") {
+      const dtBk = allDtByKey.get(targetId);
+      const dtBaseLeg = dtBk ? String(dtBk.base_leg_key ?? dtBk.base_leg_id ?? "") : "";
+      const dtSchedDay = dtBk && typeof dtBk.scheduled_day === "number" ? dtBk.scheduled_day : null;
+      const bkSchedDay = typeof bk.scheduled_day === "number" ? bk.scheduled_day : null;
+      if (
+        !dtBk ||
+        !legByKey.has(dtBaseLeg) ||
+        dtSchedDay === null ||
+        (bkSchedDay !== null && bkSchedDay !== dtSchedDay)
+      ) {
+        continue;
+      }
+    }
     const bkKey = String(bk.booking_key ?? bkEntry.id);
-    bookingKeyById.set(bkEntry.id, bkKey);
     const bkTz =
       typeof bk.iana_timezone === "string" && bk.iana_timezone.length > 0
         ? bk.iana_timezone
-        : params.trip.startTimezone ?? "UTC";
+        : (legTzByKey.get(targetId) ?? defaultTz);
     bookingSnapshots.push({
       booking_id: bkKey,
       title: String(bk.title ?? ""),
       is_hard_booking: bk.is_hard_booking !== false,
-      target_kind: (typeof bk.target_kind === "string"
-        ? bk.target_kind
-        : "LEG") as BookingSnapshotDto["target_kind"],
-      target_id: String(bk.target_id ?? ""),
+      target_kind: targetKind,
+      target_id: targetId,
       status: (typeof bk.status === "string"
         ? bk.status
         : "ACTIVE") as BookingSnapshotDto["status"],
@@ -430,8 +1480,8 @@ export function buildLocalExecutionContext(params: {
         ? bk.time_basis
         : "FIXED_LOCAL") as BookingSnapshotDto["time_basis"],
       iana_timezone: bkTz,
-      start_utc: typeof bk.start_utc === "string" ? bk.start_utc : null,
-      end_utc: typeof bk.end_utc === "string" ? bk.end_utc : null,
+      start_utc: typeof bk.start_utc === "string" ? formatUtcClean(bk.start_utc) : null,
+      end_utc: typeof bk.end_utc === "string" ? formatUtcClean(bk.end_utc) : null,
       local_date: typeof bk.local_date === "string" ? bk.local_date : null,
       local_time: normalizeTimeHms(bk.local_time),
       check_in_buffer_minutes:
@@ -439,91 +1489,129 @@ export function buildLocalExecutionContext(params: {
       tzdb_version: typeof bk.tzdb_version === "string" ? bk.tzdb_version : null,
       version: Math.max(1, bkEntry.version),
     });
+    includedBookingKeys.add(bkKey);
   }
 
   const b1Items: ExecutionScheduleItemDto[] = [];
-  const dismissals: WarningDismissalDto[] = [];
-  const segmentTransportInputs: Array<{ item_key: string; transport: unknown }> = [];
+  const includedItemKeys = new Set<string>();
+  const dismissalsMap = new Map<string, WarningDismissalDto>();
+  const placeDatesNeeded = new Set<string>();
   const itemRevisions: Record<string, number> = {};
-  const bookingRevisions: Record<string, number> = {};
 
-  for (const bkEntry of activeBookings) {
-    const bkKey = String(bkEntry.data.booking_key ?? bkEntry.id);
-    bookingRevisions[bkKey] = Math.max(1, bkEntry.version);
+  for (const itEntry of [...activeItems].sort((a, b) =>
+    String(a.data.item_key ?? a.id).localeCompare(String(b.data.item_key ?? b.id))
+  )) {
+    const itemKey = String(itEntry.data.item_key ?? itEntry.id);
+    itemRevisions[itemKey] = Math.max(1, itEntry.version);
   }
 
-  for (const itEntry of activeItems) {
+  const itemsSortedForBuild = [...activeItems].sort((a, b) => {
+    const sa = typeof a.data.sort_order === "number" ? a.data.sort_order : 0;
+    const sb = typeof b.data.sort_order === "number" ? b.data.sort_order : 0;
+    if (sa !== sb) {
+      return sa - sb;
+    }
+    return String(a.data.item_key ?? a.id).localeCompare(String(b.data.item_key ?? b.id));
+  });
+
+  for (const itEntry of itemsSortedForBuild) {
     const it = itEntry.data;
     const itemKey = String(it.item_key ?? itEntry.id);
-    itemRevisions[itemKey] = Math.max(1, itEntry.version);
+    const legKey = typeof it.leg_key === "string" ? it.leg_key : null;
+    const dayIndex = typeof it.day_index === "number" ? it.day_index : null;
+    if (!legKey || dayIndex === null) {
+      continue;
+    }
+    const legCtxOpt = legByKey.get(legKey);
+    if (!legCtxOpt) {
+      continue;
+    }
+    if (dayIndex < legCtxOpt.start_day || dayIndex > legCtxOpt.end_day) {
+      continue;
+    }
+    const dayTripKey = typeof it.day_trip_key === "string" ? it.day_trip_key : null;
+    if (dayTripKey !== null) {
+      const dtIt = allDtByKey.get(dayTripKey);
+      const dtBase = dtIt ? String(dtIt.base_leg_key ?? dtIt.base_leg_id ?? "") : "";
+      const dtDay = dtIt && typeof dtIt.scheduled_day === "number" ? dtIt.scheduled_day : null;
+      if (!dtIt || dtBase !== legKey || dtDay === null || dtDay !== dayIndex) {
+        continue;
+      }
+    }
 
-    const legKey = typeof it.leg_key === "string" ? it.leg_key : "";
-    const dayIndex = typeof it.day_index === "number" ? it.day_index : 1;
     const itTz =
       typeof it.iana_timezone === "string" && it.iana_timezone.length > 0
         ? it.iana_timezone
-        : legTzByKey.get(legKey) ?? params.trip.startTimezone ?? "UTC";
-    const segTr = it.segment_transport && typeof it.segment_transport === "object"
-      ? (it.segment_transport as Record<string, unknown>)
-      : null;
-    if (segTr !== null) {
-      segmentTransportInputs.push({ item_key: itemKey, transport: segTr });
+        : legCtxOpt.iana_timezone;
+
+    let linkedBk: VisibleEntityOverlay | undefined;
+    if (typeof it.booking_id === "string") {
+      linkedBk = bookingByUuid.get(it.booking_id);
     }
+    if (!linkedBk && typeof it.booking_key === "string") {
+      linkedBk = bookingByKey.get(it.booking_key);
+    }
+    let b1BookingId: string | null = null;
+    let checkInBuf = 0;
+    if (linkedBk) {
+      const lbkKey = String(linkedBk.data.booking_key ?? linkedBk.id);
+      if (includedBookingKeys.has(lbkKey)) {
+        b1BookingId = lbkKey;
+        checkInBuf =
+          typeof linkedBk.data.check_in_buffer_minutes === "number"
+            ? linkedBk.data.check_in_buffer_minutes
+            : 0;
+      }
+    }
+
+    const placeUuid = typeof it.place_id === "string" ? it.place_id : null;
+    const effectivePlaceRef =
+      placeUuid ?? (typeof it.legacy_place_key === "string" ? it.legacy_place_key : null);
+    const linkedPlace = placeUuid ? placesById.get(placeUuid)?.data : undefined;
+    const itemLoc = extractPlaceGeoPoint(linkedPlace);
+
+    const segTr =
+      it.segment_transport && typeof it.segment_transport === "object"
+        ? (it.segment_transport as Record<string, unknown>)
+        : null;
     const incomingMode =
       segTr && typeof segTr.mode === "string" && VALID_TRANSPORT_MODES.has(segTr.mode)
         ? (segTr.mode as TransportMode)
         : null;
 
-    if (Array.isArray(it.dismissed_warnings)) {
-      for (const dw of it.dismissed_warnings) {
-        if (dw && typeof dw === "object") {
-          const rec = dw as Record<string, unknown>;
-          if (
-            typeof rec.finding_fingerprint === "string" &&
-            typeof rec.finding_code === "string" &&
-            typeof rec.input_revision_hash === "string"
-          ) {
-            dismissals.push({
-              finding_fingerprint: rec.finding_fingerprint,
-              finding_code: rec.finding_code,
-              input_revision_hash: rec.input_revision_hash,
-            });
-          }
-        }
-      }
-    }
-
-    const placeId = typeof it.place_id === "string" ? it.place_id : null;
-    const placeObj = placeId ? placesById.get(placeId)?.data : undefined;
-    const placeLoc =
-      placeObj &&
-      typeof placeObj.latitude === "string" &&
-      typeof placeObj.longitude === "string"
-        ? { lat: placeObj.latitude, lon: placeObj.longitude }
-        : null;
-
-    // Only include items assigned to an active leg in B1 execution context
-    if (!legKey || !legTzByKey.has(legKey)) {
-      continue;
-    }
-
-    const linkedBookingId = typeof it.booking_id === "string" ? it.booking_id : null;
-    const linkedBookingKey = linkedBookingId
-      ? bookingKeyById.get(linkedBookingId) ?? linkedBookingId
-      : null;
-
     const timeBasis = (typeof it.time_basis === "string"
       ? it.time_basis
       : "RELATIVE_DAY") as ExecutionScheduleItemDto["time_basis"];
-    const normDate = typeof it.local_date === "string" ? it.local_date : null;
-    const normTime =
-      normalizeTimeHms(it.local_time) ??
-      (timeBasis === "RELATIVE_DAY"
-        ? (() => {
-            const sm = typeof it.start_minute === "number" ? Math.max(0, Math.min(1439, it.start_minute)) : 540;
-            return `${String(Math.floor(sm / 60)).padStart(2, "0")}:${String(sm % 60).padStart(2, "0")}:00`;
-          })()
-        : null);
+    let startUtcStr: string | null = null;
+    let endUtcStr: string | null = null;
+    let localDateStr: string | null = null;
+    let localTimeStr: string | null = null;
+
+    if (timeBasis === "FIXED_INSTANT") {
+      if (typeof it.start_utc !== "string" || typeof it.end_utc !== "string") {
+        continue;
+      }
+      startUtcStr = formatUtcClean(it.start_utc);
+      endUtcStr = formatUtcClean(it.end_utc);
+      localDateStr = typeof it.local_date === "string" ? it.local_date : null;
+      localTimeStr = normalizeTimeHms(it.local_time);
+    } else if (timeBasis === "FIXED_LOCAL") {
+      const normTime = normalizeTimeHms(it.local_time);
+      if (typeof it.local_date !== "string" || !normTime) {
+        continue;
+      }
+      localDateStr = it.local_date;
+      localTimeStr = normTime;
+    } else {
+      const normRel = normalizeTimeHms(it.local_time);
+      if (normRel) {
+        localTimeStr = normRel;
+      } else {
+        const sm =
+          typeof it.start_minute === "number" ? Math.max(0, Math.min(1439, it.start_minute)) : 540;
+        localTimeStr = `${String(Math.floor(sm / 60)).padStart(2, "0")}:${String(sm % 60).padStart(2, "0")}:00`;
+      }
+    }
 
     b1Items.push({
       item_id: itemKey,
@@ -537,17 +1625,17 @@ export function buildLocalExecutionContext(params: {
         ? it.plan_status
         : "SCHEDULED") as ExecutionScheduleItemDto["schedule_status"],
       leg_id: legKey,
+      day_trip_id: dayTripKey,
       day_index: dayIndex,
       time_basis: timeBasis,
       iana_timezone: itTz,
       duration_minutes: Math.max(1, typeof it.duration_minutes === "number" ? it.duration_minutes : 60),
-      day_trip_id: typeof it.day_trip_key === "string" ? it.day_trip_key : null,
-      start_utc: timeBasis === "FIXED_INSTANT" && typeof it.start_utc === "string" ? formatUtcClean(it.start_utc) : null,
-      end_utc: timeBasis === "FIXED_INSTANT" && typeof it.end_utc === "string" ? formatUtcClean(it.end_utc) : null,
-      original_local_date: timeBasis === "FIXED_INSTANT" ? normDate : null,
-      original_local_time: timeBasis === "FIXED_INSTANT" ? normTime : null,
-      local_date: timeBasis === "FIXED_LOCAL" ? normDate : null,
-      local_time: timeBasis !== "FIXED_INSTANT" ? normTime : null,
+      start_utc: startUtcStr,
+      end_utc: endUtcStr,
+      original_local_date: timeBasis === "FIXED_INSTANT" ? localDateStr : null,
+      original_local_time: timeBasis === "FIXED_INSTANT" ? localTimeStr : null,
+      local_date: timeBasis === "FIXED_LOCAL" ? localDateStr : null,
+      local_time: timeBasis !== "FIXED_INSTANT" ? localTimeStr : null,
       ambiguous_policy: (typeof it.ambiguous_policy === "string"
         ? it.ambiguous_policy
         : "REJECT") as ExecutionScheduleItemDto["ambiguous_policy"],
@@ -558,7 +1646,7 @@ export function buildLocalExecutionContext(params: {
       offset_at_confirmation_seconds:
         typeof it.offset_seconds === "number" ? it.offset_seconds : null,
       tzdb_version: typeof it.tzdb_version === "string" ? it.tzdb_version : null,
-      place_id: placeId,
+      place_id: effectivePlaceRef,
       child_place_ids: Array.isArray(it.child_place_ids)
         ? it.child_place_ids.filter((x): x is string => typeof x === "string")
         : [],
@@ -567,133 +1655,41 @@ export function buildLocalExecutionContext(params: {
         : Boolean(it.meals_included),
       is_meal: Boolean(it.is_meal),
       is_must_go: Boolean(it.is_must_go),
-      booking_id: linkedBookingKey,
-      check_in_buffer_minutes:
-        typeof it.check_in_buffer_minutes === "number" ? it.check_in_buffer_minutes : 0,
+      booking_id: b1BookingId,
+      check_in_buffer_minutes: checkInBuf,
       incoming_transport_mode: incomingMode,
-      location: placeLoc,
+      location: itemLoc,
       indoor_suitable: typeof it.indoor_suitable === "boolean" ? it.indoor_suitable : null,
       version: Math.max(1, itEntry.version),
     });
+    includedItemKeys.add(itemKey);
+
+    if (effectivePlaceRef !== null && localDateStr !== null) {
+      placeDatesNeeded.add(`${effectivePlaceRef}|${localDateStr}`);
+    }
+
+    if (Array.isArray(it.dismissed_warnings)) {
+      for (const rawDw of it.dismissed_warnings) {
+        const parsedDw = parseDismissalEntry(rawDw);
+        if (parsedDw) {
+          const dk = `${parsedDw.finding_fingerprint}|${parsedDw.finding_code}|${parsedDw.input_revision_hash}`;
+          dismissalsMap.set(dk, parsedDw);
+        }
+      }
+    }
   }
 
-  // Backup candidates from BACKUP wishlist items matched to owned Places & plan legs (matches execution_adapter.py)
-  const backupCandidates: BackupCandidateDto[] = [];
-  const activeWishlists = (params.wishlistItems ?? []).filter(
-    (w) => w.data.deleted_at === null || w.data.deleted_at === undefined
-  );
-  const seenBackupPlaceIds = new Set<string>();
-  const sortedBackupWishlists = activeWishlists
-    .filter((w) => w.data.priority === "BACKUP")
-    .sort((a, b) => String(a.data.place_id ?? "").localeCompare(String(b.data.place_id ?? "")));
-  for (const wl of sortedBackupWishlists) {
-    const placeId = typeof wl.data.place_id === "string" ? wl.data.place_id : null;
-    if (!placeId || seenBackupPlaceIds.has(placeId)) {
-      continue;
+  const dismissals = [...dismissalsMap.values()].sort((a, b) => {
+    if (a.finding_fingerprint !== b.finding_fingerprint) {
+      return a.finding_fingerprint.localeCompare(b.finding_fingerprint);
     }
-    const pl = placesById.get(placeId)?.data;
-    if (!pl) {
-      continue;
+    if (a.input_revision_hash !== b.input_revision_hash) {
+      return a.input_revision_hash.localeCompare(b.input_revision_hash);
     }
-    const cityKey = String(wl.data.city_key ?? pl.city_key ?? "").toLowerCase();
-    const matchedLeg =
-      legs.find((l) => l.city_code.toLowerCase() === cityKey) ?? legs[0];
-    if (!matchedLeg) {
-      continue;
-    }
-    const loc =
-      typeof pl.latitude === "string" && typeof pl.longitude === "string"
-        ? { lat: pl.latitude, lon: pl.longitude }
-        : null;
-    seenBackupPlaceIds.add(placeId);
-    backupCandidates.push({
-      place_id: placeId,
-      title: String(pl.display_name ?? placeId),
-      leg_id: matchedLeg.leg_id,
-      day_trip_id: null,
-      location: loc,
-      suggested_duration_minutes:
-        typeof pl.suggested_duration_minutes === "number" ? pl.suggested_duration_minutes : 60,
-      indoor_suitable: true,
-      is_must_go: false,
-    });
-  }
+    return a.finding_code.localeCompare(b.finding_code);
+  });
 
-  // Deterministic availability_revision & travel_estimates_revision matching execution_adapter.py
-  const manualAvailSorted = [...(params.manualPlaceAvailabilities ?? [])].sort((a, b) =>
-    `${a.place_id}|${a.local_date}`.localeCompare(`${b.place_id}|${b.local_date}`)
-  );
-  const manualOverridesSorted = [...(params.manualOpeningOverrides ?? [])].sort((a, b) =>
-    `${a.place_id}|${a.local_date}|${a.reason}`.localeCompare(
-      `${b.place_id}|${b.local_date}|${b.reason}`
-    )
-  );
-  const placeRevRows = [...placesById.values()]
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map((p) => ({ id: p.id, version: Math.max(1, p.version) }));
-  const wishlistRevRows = [...activeWishlists]
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map((w) => ({ id: w.id, version: Math.max(1, w.version) }));
-
-  const availHashInputs = {
-    manual_avail: manualAvailSorted,
-    manual_overrides: manualOverridesSorted,
-    places: placeRevRows,
-    wishlist: wishlistRevRows,
-  };
-  const availabilityRevision =
-    manualAvailSorted.length === 0 &&
-    manualOverridesSorted.length === 0 &&
-    placeRevRows.length === 0 &&
-    wishlistRevRows.length === 0
-      ? "avail:empty"
-      : `avail:${computeJcsSha256(availHashInputs).slice(0, 16)}`;
-
-  const transitHashRows = [...rawTransits]
-    .sort((a, b) => String(a.transit_key ?? "").localeCompare(String(b.transit_key ?? "")))
-    .map((tr) => ({
-      dur: typeof tr.estimated_duration_minutes === "number" ? tr.estimated_duration_minutes : null,
-      key: String(tr.transit_key ?? ""),
-      opt: typeof tr.selected_option_id === "string" ? tr.selected_option_id : null,
-      status: String(tr.status ?? "UNSPECIFIED"),
-    }));
-  const manualTravelSorted = [...(params.manualTravelEstimates ?? [])].sort((a, b) =>
-    `${a.from_item_id}|${a.to_item_id}|${a.mode}`.localeCompare(
-      `${b.from_item_id}|${b.to_item_id}|${b.mode}`
-    )
-  );
-  const travelHashInputs = {
-    inter_leg_transits: transitHashRows,
-    manual: manualTravelSorted,
-    segment_transport: segmentTransportInputs,
-  };
-  const travelEstimatesRevision =
-    transitHashRows.length === 0 &&
-    manualTravelSorted.length === 0 &&
-    segmentTransportInputs.length === 0
-      ? "travel:empty"
-      : `travel:${computeJcsSha256(travelHashInputs).slice(0, 16)}`;
-
-  const tripVer = Math.max(1, params.trip.version);
-  const planRev =
-    typeof planWire.plan_revision === "number" && planWire.plan_revision >= 1
-      ? planWire.plan_revision
-      : Math.max(1, params.plan.version);
-
-  const sourceRevisions: SourceRevisionsDto = {
-    trip_version: tripVer,
-    plan_revision: planRev,
-    settings_revision: tripVer,
-    item_revisions: itemRevisions,
-    booking_revisions: bookingRevisions,
-    availability_revision: availabilityRevision,
-    travel_estimates_revision: travelEstimatesRevision,
-  };
-
-  const warningSettings = canonicalizeTripAlertSettings(params.trip.alertSettings);
-
-  // Extract persisted segment_transport travel estimates referencing included items (parity with execution_adapter.py)
-  const includedItemKeys = new Set(b1Items.map((it) => it.item_id));
+  // Extract persisted segment_transport travel estimates referencing included items (parity with execution_adapter.py:2138-2189)
   const mergedTravelMap = new Map<string, TravelEstimateDto>();
   for (const itEntry of activeItems) {
     const it = itEntry.data;
@@ -739,6 +1735,11 @@ export function buildLocalExecutionContext(params: {
     };
     mergedTravelMap.set(`${te.from_item_id}|${te.to_item_id}|${te.mode}`, te);
   }
+  const manualTravelSorted = [...(params.manualTravelEstimates ?? [])].sort((a, b) =>
+    `${a.from_item_id}|${a.to_item_id}|${a.mode}`.localeCompare(
+      `${b.from_item_id}|${b.to_item_id}|${b.mode}`
+    )
+  );
   for (const mte of manualTravelSorted) {
     mergedTravelMap.set(`${mte.from_item_id}|${mte.to_item_id}|${mte.mode}`, mte);
   }
@@ -747,6 +1748,189 @@ export function buildLocalExecutionContext(params: {
       `${b.from_item_id}|${b.to_item_id}|${b.mode}`
     )
   );
+
+  // Merge PlaceAvailability (derived from owned Places + manual overrides, parity with execution_adapter.py:2191-2201)
+  const mergedAvailMap = new Map<string, PlaceAvailabilityDto>();
+  for (const pair of [...placeDatesNeeded].sort()) {
+    const sep = pair.lastIndexOf("|");
+    if (sep <= 0) {
+      continue;
+    }
+    const pid = pair.slice(0, sep);
+    const dStr = pair.slice(sep + 1);
+    const placeObj = placesById.get(pid)?.data;
+    if (!placeObj) {
+      continue;
+    }
+    const derivedPa = extractPlaceAvailabilityLocal(pid, placeObj, dStr);
+    if (derivedPa) {
+      mergedAvailMap.set(`${derivedPa.place_id}|${derivedPa.local_date}`, derivedPa);
+    }
+  }
+  const manualAvailSorted = [...(params.manualPlaceAvailabilities ?? [])].sort((a, b) =>
+    `${a.place_id}|${a.local_date}`.localeCompare(`${b.place_id}|${b.local_date}`)
+  );
+  for (const mpa of manualAvailSorted) {
+    mergedAvailMap.set(`${mpa.place_id}|${mpa.local_date}`, mpa);
+  }
+  const mergedAvailSorted = [...mergedAvailMap.values()].sort((a, b) =>
+    `${a.place_id}|${a.local_date}`.localeCompare(`${b.place_id}|${b.local_date}`)
+  );
+
+  // Merge PlaceOpeningOverride (wishlist overrides + manual overrides, parity with execution_adapter.py:2203-2208)
+  const activeWishlists = (params.wishlistItems ?? []).filter(
+    (w) => w.data.deleted_at === null || w.data.deleted_at === undefined
+  );
+  const mergedOverridesMap = new Map<string, PlaceOpeningOverrideDto>();
+  for (const wOv of extractWishlistOpeningOverridesLocal(activeWishlists)) {
+    mergedOverridesMap.set(`${wOv.place_id}|${wOv.local_date}`, wOv);
+  }
+  const manualOverridesSorted = [...(params.manualOpeningOverrides ?? [])].sort((a, b) =>
+    `${a.place_id}|${a.local_date}|${a.reason}`.localeCompare(
+      `${b.place_id}|${b.local_date}|${b.reason}`
+    )
+  );
+  for (const mOv of manualOverridesSorted) {
+    mergedOverridesMap.set(`${mOv.place_id}|${mOv.local_date}`, mOv);
+  }
+  const mergedOverridesSorted = [...mergedOverridesMap.values()].sort((a, b) =>
+    `${a.place_id}|${a.local_date}|${a.reason}`.localeCompare(
+      `${b.place_id}|${b.local_date}|${b.reason}`
+    )
+  );
+
+  // Backup candidates from BACKUP wishlist items matched to owned Places & plan legs (parity with execution_adapter.py:2210-2250)
+  const legKeysByCity = new Map<string, string[]>();
+  for (const lgCtx of legs) {
+    const ck = normalizeCityKey(lgCtx.city_code);
+    const list = legKeysByCity.get(ck) ?? [];
+    list.push(lgCtx.leg_id);
+    legKeysByCity.set(ck, list);
+  }
+
+  const backupCandidates: BackupCandidateDto[] = [];
+  const seenBackupPlaceIds = new Set<string>();
+  const sortedBackupWishlists = activeWishlists
+    .filter((w) => w.data.priority === "BACKUP")
+    .sort((a, b) => String(a.data.place_id ?? "").localeCompare(String(b.data.place_id ?? "")));
+  for (const wl of sortedBackupWishlists) {
+    const placeId = typeof wl.data.place_id === "string" ? wl.data.place_id : null;
+    if (!placeId || seenBackupPlaceIds.has(placeId)) {
+      continue;
+    }
+    const pl = placesById.get(placeId)?.data;
+    if (!pl) {
+      continue;
+    }
+    let candidateLegs: string[] = [];
+    const rawAssignments = wl.data.leg_assignments;
+    if (Array.isArray(rawAssignments)) {
+      for (const pair of rawAssignments) {
+        if (Array.isArray(pair) && typeof pair[0] === "string" && legByKey.has(pair[0]) && pair[1] !== "SCHEDULED") {
+          candidateLegs.push(pair[0]);
+        }
+      }
+    } else if (rawAssignments && typeof rawAssignments === "object") {
+      for (const [lk, status] of Object.entries(rawAssignments as Record<string, unknown>)) {
+        if (legByKey.has(lk) && status !== "SCHEDULED") {
+          candidateLegs.push(lk);
+        }
+      }
+    }
+    if (candidateLegs.length === 0) {
+      const cityKey = normalizeCityKey(String(wl.data.city_key ?? pl.city_key ?? ""));
+      candidateLegs = [...(legKeysByCity.get(cityKey) ?? [])];
+    }
+    if (candidateLegs.length === 0) {
+      continue;
+    }
+    const chosenLeg =
+      params.preferredScopeLegId && candidateLegs.includes(params.preferredScopeLegId)
+        ? params.preferredScopeLegId
+        : candidateLegs[0]!;
+    seenBackupPlaceIds.add(placeId);
+    backupCandidates.push({
+      place_id: placeId,
+      title: String(pl.display_name ?? placeId),
+      leg_id: chosenLeg,
+      day_trip_id: null,
+      location: extractPlaceGeoPoint(pl),
+      suggested_duration_minutes:
+        typeof pl.suggested_duration_minutes === "number" && pl.suggested_duration_minutes > 0
+          ? pl.suggested_duration_minutes
+          : 60,
+      indoor_suitable: true,
+      is_must_go: false,
+    });
+  }
+  backupCandidates.sort((a, b) => a.place_id.localeCompare(b.place_id));
+
+  // Deterministic availability_revision & travel_estimates_revision matching execution_adapter.py:2253-2318
+  const placeRevRows = [...placesById.values()]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((p) => ({ id: p.id, version: Math.max(1, p.version) }));
+  const wishlistRevRows = [...activeWishlists]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((w) => ({ id: w.id, version: Math.max(1, w.version) }));
+
+  const availHashInputs = {
+    manual_avail: manualAvailSorted.map(canonicalizePlaceAvailabilityForHash),
+    manual_overrides: manualOverridesSorted.map(canonicalizeOpeningOverrideForHash),
+    places: placeRevRows,
+    wishlist: wishlistRevRows,
+  };
+  const availabilityRevision =
+    availHashInputs.manual_avail.length === 0 &&
+    availHashInputs.manual_overrides.length === 0 &&
+    placeRevRows.length === 0 &&
+    wishlistRevRows.length === 0
+      ? "avail:empty"
+      : `avail:${computeJcsSha256(availHashInputs).slice(0, 16)}`;
+
+  const transitHashRows = [...rawTransits]
+    .sort((a, b) => String(a.transit_key ?? "").localeCompare(String(b.transit_key ?? "")))
+    .map((tr) => ({
+      dur: typeof tr.estimated_duration_minutes === "number" ? tr.estimated_duration_minutes : null,
+      key: String(tr.transit_key ?? ""),
+      opt: typeof tr.selected_option_id === "string" ? tr.selected_option_id : null,
+      status: String(tr.status ?? "UNSPECIFIED"),
+    }));
+  const segmentTransportInputs = [...activeItems]
+    .sort((a, b) => String(a.data.item_key ?? a.id).localeCompare(String(b.data.item_key ?? b.id)))
+    .filter((it) => it.data.segment_transport !== null && it.data.segment_transport !== undefined)
+    .map((it) => ({
+      item_key: String(it.data.item_key ?? it.id),
+      transport: it.data.segment_transport,
+    }));
+  const travelHashInputs = {
+    inter_leg_transits: transitHashRows,
+    manual: manualTravelSorted.map(canonicalizeTravelEstimateForHash),
+    segment_transport: segmentTransportInputs,
+  };
+  const travelEstimatesRevision =
+    transitHashRows.length === 0 &&
+    travelHashInputs.manual.length === 0 &&
+    segmentTransportInputs.length === 0
+      ? "travel:empty"
+      : `travel:${computeJcsSha256(travelHashInputs).slice(0, 16)}`;
+
+  const tripVer = Math.max(1, params.trip.version);
+  const planRev =
+    typeof planWire.plan_revision === "number" && planWire.plan_revision >= 1
+      ? planWire.plan_revision
+      : Math.max(1, params.plan.version);
+
+  const sourceRevisions: SourceRevisionsDto = {
+    trip_version: tripVer,
+    plan_revision: planRev,
+    settings_revision: tripVer,
+    item_revisions: itemRevisions,
+    booking_revisions: bookingRevisions,
+    availability_revision: availabilityRevision,
+    travel_estimates_revision: travelEstimatesRevision,
+  };
+
+  const warningSettings = canonicalizeTripAlertSettings(params.trip.alertSettings);
 
   return {
     trip_id: params.trip.id,
@@ -757,12 +1941,12 @@ export function buildLocalExecutionContext(params: {
     items: b1Items,
     bookings: bookingSnapshots,
     warning_settings: warningSettings,
-    place_availabilities: manualAvailSorted,
-    opening_overrides: manualOverridesSorted,
+    place_availabilities: mergedAvailSorted,
+    opening_overrides: mergedOverridesSorted,
     travel_estimates: mergedTravelSorted,
     dismissals,
     backup_candidates: backupCandidates,
-    tzdb_version: params.tzdbVersion ?? DEFAULT_LOCAL_TZDB_VERSION,
+    tzdb_version: tzdbVersion,
     device_timezone: params.deviceTimezone ?? "UTC",
   };
 }
@@ -1002,6 +2186,7 @@ function reconcileWishlistForPlaces(params: {
 
 function projectTransportSwitchBudgetEffect(params: {
   readonly budget: VisibleEntityOverlay | null;
+  readonly bookings: readonly VisibleEntityOverlay[];
   readonly fromItemId: string;
   readonly toItemId: string;
   readonly newCostTripMinorStr: string | null | undefined;
@@ -1076,30 +2261,12 @@ function projectTransportSwitchBudgetEffect(params: {
     });
   }
 
-  let forecastSum = 0n;
-  for (const est of updatedEstimates) {
-    if (est.is_active === false || est.included_in_main_ticket === true) {
-      continue;
-    }
-    const m = parseOptionalBigIntStr(est.converted_trip_minor ?? est.source_amount_minor);
-    if (m !== null) {
-      forecastSum += m;
-    }
-  }
-  const curForecastRev =
-    typeof params.budget.data.forecast_revision === "number"
-      ? params.budget.data.forecast_revision
-      : 1;
-
   // InitialTargetBaseline & actual_spending_total_minor are STRICTLY untouched!
-  return {
-    ...params.budget.data,
-    id: params.budget.id,
+  return recomputeTripBudgetWireWithCommitments({
+    budget: params.budget,
     estimates: updatedEstimates,
-    current_forecast_total_minor: forecastSum.toString(),
-    forecast_revision: curForecastRev + 1,
-    version: params.budget.version + 1,
-  };
+    bookings: params.bookings.map((b) => b.data),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -2086,30 +3253,47 @@ interface LocalTripBundle {
   readonly checklistItems: VisibleEntityOverlay[];
   readonly wishlistItems: VisibleEntityOverlay[];
   readonly places: VisibleEntityOverlay[];
+  readonly serverTzdbVersion: string | null;
 }
 
 async function loadReadyTripBundle(
   store: SyncStore,
   tripId: string,
-  includeTrashed = false
+  options?: {
+    readonly tx?: EncryptedSqliteAdapter;
+    readonly includeTrashed?: boolean;
+  }
 ): Promise<LocalTripBundle> {
-  await store.assertV3ReadyInTx(undefined, "readTripBundle");
+  const tx = options?.tx;
+  const includeTrashed = options?.includeTrashed ?? false;
+  await store.assertV3ReadyInTx(tx, "readTripBundle");
   const trips = includeTrashed
-    ? [...(await store.listVisibleTrips()), ...(await store.listTrashedTrips())]
-    : await store.listVisibleTrips();
+    ? [...(await store.listVisibleTrips(tx)), ...(await store.listTrashedTrips(tx))]
+    : await store.listVisibleTrips(tx);
   const trip = trips.find((t) => t.id === tripId);
   if (!trip) {
     throw new ExecutionAdapterError("TRIP_NOT_FOUND", `Trip '${tripId}' was not found locally.`);
   }
-  const [plan, budget, schedRes, bkRes, lgRes, clRes, wishlistItems, places] = await Promise.all([
-    store.getTripPlanForTrip(tripId),
-    store.getTripBudgetForTrip(tripId),
-    store.listScheduleItemsForTrip(tripId),
-    store.listBookingsForTrip(tripId),
-    store.listTripLodgingsForTrip(tripId),
-    store.listChecklistItemsForTrip(tripId),
-    store.listWishlistItemsForTrip(tripId),
-    store.listPlaces(),
+  const [
+    plan,
+    budget,
+    schedRes,
+    bkRes,
+    lgRes,
+    clRes,
+    wishlistItems,
+    places,
+    serverTzdbVersion,
+  ] = await Promise.all([
+    store.getTripPlanForTrip(tripId, tx),
+    store.getTripBudgetForTrip(tripId, tx),
+    store.listScheduleItemsForTrip(tripId, tx),
+    store.listBookingsForTrip(tripId, tx),
+    store.listTripLodgingsForTrip(tripId, tx),
+    store.listChecklistItemsForTrip(tripId, tx),
+    store.listWishlistItemsForTrip(tripId, tx),
+    store.listPlaces(tx),
+    store.getServerTzdbVersion(tx),
   ]);
   if (
     schedRes.availability !== "READY" ||
@@ -2117,7 +3301,7 @@ async function loadReadyTripBundle(
     lgRes.availability !== "READY" ||
     clRes.availability !== "READY"
   ) {
-    await store.assertV3ReadyInTx(undefined, "loadReadyTripBundle");
+    await store.assertV3ReadyInTx(tx, "loadReadyTripBundle");
   }
   return {
     trip,
@@ -2129,6 +3313,7 @@ async function loadReadyTripBundle(
     checklistItems: clRes.data ?? [],
     wishlistItems,
     places,
+    serverTzdbVersion,
   };
 }
 
@@ -2150,8 +3335,10 @@ export async function evaluateTripConflictsLocal(params: {
   readonly store: SyncStore;
   readonly tripId: string;
   readonly deviceTimezone?: string;
+  readonly tzdbVersion?: string;
 }): Promise<ScheduleConflictEvaluationDto> {
   const bundle = await loadReadyTripBundle(params.store, params.tripId);
+  assertTripPlanningOrActive(bundle.trip);
   const plan = requirePlan(bundle);
   const ctx = buildLocalExecutionContext({
     trip: bundle.trip,
@@ -2161,6 +3348,9 @@ export async function evaluateTripConflictsLocal(params: {
     places: bundle.places,
     wishlistItems: bundle.wishlistItems,
     deviceTimezone: params.deviceTimezone,
+    tzdbVersion: params.tzdbVersion,
+    persistedServerTzdbVersion: bundle.serverTzdbVersion,
+    allowUnknownTzdbForConflictCheckOnly: true,
   });
   return evaluateScheduleConflictsTs(ctx);
 }
@@ -2227,8 +3417,10 @@ export async function previewRippleShiftLocal(params: {
   readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
   readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
   readonly deviceTimezone?: string;
+  readonly tzdbVersion?: string;
 }): Promise<RippleShiftPreviewDto> {
   const bundle = await loadReadyTripBundle(params.store, params.tripId);
+  assertTripPlanningOrActive(bundle.trip);
   const plan = requirePlan(bundle);
   const ctx = buildLocalExecutionContext({
     trip: bundle.trip,
@@ -2241,6 +3433,8 @@ export async function previewRippleShiftLocal(params: {
     manualPlaceAvailabilities: params.manualPlaceAvailabilities,
     manualOpeningOverrides: params.manualOpeningOverrides,
     deviceTimezone: params.deviceTimezone,
+    tzdbVersion: params.tzdbVersion,
+    persistedServerTzdbVersion: bundle.serverTzdbVersion,
   });
   const preview = previewRippleShiftTs(ctx, params.request);
   return enforceDayTripReturnWindowOnPreview({
@@ -2258,8 +3452,10 @@ export async function previewDisruptionRecoveryLocal(params: {
   readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
   readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
   readonly deviceTimezone?: string;
+  readonly tzdbVersion?: string;
 }): Promise<DisruptionRecoveryPreviewDto> {
   const bundle = await loadReadyTripBundle(params.store, params.tripId);
+  assertTripPlanningOrActive(bundle.trip);
   const plan = requirePlan(bundle);
   const ctx = buildLocalExecutionContext({
     trip: bundle.trip,
@@ -2271,7 +3467,10 @@ export async function previewDisruptionRecoveryLocal(params: {
     manualTravelEstimates: params.manualTravelEstimates,
     manualPlaceAvailabilities: params.manualPlaceAvailabilities,
     manualOpeningOverrides: params.manualOpeningOverrides,
+    preferredScopeLegId: params.request.scope_leg_id,
     deviceTimezone: params.deviceTimezone,
+    tzdbVersion: params.tzdbVersion,
+    persistedServerTzdbVersion: bundle.serverTzdbVersion,
   });
   const preview = previewDisruptionRecoveryTs(ctx, params.request);
   return enforceDayTripReturnWindowOnPreview({
@@ -2290,8 +3489,10 @@ export async function previewTransportSwitchLocal(params: {
   readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
   readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
   readonly deviceTimezone?: string;
+  readonly tzdbVersion?: string;
 }): Promise<TransportSwitchPreviewDto> {
   const bundle = await loadReadyTripBundle(params.store, params.tripId);
+  assertTripPlanningOrActive(bundle.trip);
   const plan = requirePlan(bundle);
   const ctx = buildLocalExecutionContext({
     trip: bundle.trip,
@@ -2304,6 +3505,8 @@ export async function previewTransportSwitchLocal(params: {
     manualPlaceAvailabilities: params.manualPlaceAvailabilities,
     manualOpeningOverrides: params.manualOpeningOverrides,
     deviceTimezone: params.deviceTimezone,
+    tzdbVersion: params.tzdbVersion,
+    persistedServerTzdbVersion: bundle.serverTzdbVersion,
   });
   return previewTransportSwitchTs(ctx, params.request);
 }
@@ -2373,8 +3576,6 @@ export async function queueScheduleItemCreateOffline(params: {
   readonly onBeforeCommitInTx?: (tx: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => Promise<void>;
 }): Promise<LocalAtomicQueueResult<{ readonly conflicts: ScheduleConflictEvaluationDto }>> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const plan = requirePlan(bundle);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -2384,7 +3585,11 @@ export async function queueScheduleItemCreateOffline(params: {
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
     onBeforeCommitInTx: params.onBeforeCommitInTx,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const plan = requirePlan(bundle);
+
       if (bundle.scheduleItems.length >= MAX_SCHEDULE_ITEMS_PER_TRIP) {
         throw new ExecutionAdapterError(
           "SCHEDULE_ITEM_LIMIT_EXCEEDED",
@@ -2406,12 +3611,30 @@ export async function queueScheduleItemCreateOffline(params: {
       if (!leg) {
         throw new ExecutionAdapterError("LEG_NOT_FOUND", `Leg '${legKey}' not found in TripPlan.`);
       }
-      const ianaTz =
-        typeof params.payload.iana_timezone === "string"
-          ? params.payload.iana_timezone
-          : String(leg.timezone ?? "UTC");
-      const durationMin =
-        typeof params.payload.duration_minutes === "number" ? params.payload.duration_minutes : 60;
+      const defaultTz = String(leg.timezone ?? "UTC");
+      const observedTzdb = resolveAuthoritativeTzdbVersion({
+        scheduleItems: bundle.scheduleItems,
+        bookings: bundle.bookings,
+        planWire: plan.data,
+        persistedServerTzdbVersion: bundle.serverTzdbVersion,
+        allowUnknownForConflictCheckOnly: true,
+      });
+      const persistedTzdbForItem =
+        observedTzdb === UNKNOWN_RELATIVE_ONLY_TZDB_SENTINEL ? null : observedTzdb;
+
+      const temporal = resolveTemporalFieldsLocal({
+        timeBasis,
+        startUtcRaw: params.payload.start_utc,
+        endUtcRaw: params.payload.end_utc,
+        localDateRaw: params.payload.local_date,
+        localTimeRaw: params.payload.local_time,
+        ianaTimezoneRaw: params.payload.iana_timezone,
+        ambiguousPolicyRaw: params.payload.ambiguous_policy,
+        nonexistentPolicyRaw: params.payload.nonexistent_policy,
+        durationMinutesRaw: params.payload.duration_minutes,
+        defaultTimezone: defaultTz,
+        tzdbVersion: persistedTzdbForItem,
+      });
 
       validateDayTripScopeAndReturnWindowLocal({
         planWire: plan.data,
@@ -2419,19 +3642,16 @@ export async function queueScheduleItemCreateOffline(params: {
         dayTripKey:
           typeof params.payload.day_trip_key === "string" ? params.payload.day_trip_key : null,
         dayIndex,
-        timeBasis,
-        ianaTimezone: ianaTz,
-        localDate: typeof params.payload.local_date === "string" ? params.payload.local_date : null,
-        localTime: typeof params.payload.local_time === "string" ? params.payload.local_time : null,
-        startUtc: typeof params.payload.start_utc === "string" ? params.payload.start_utc : null,
-        endUtc: typeof params.payload.end_utc === "string" ? params.payload.end_utc : null,
-        durationMinutes: durationMin,
-        ambiguousPolicy: params.payload.ambiguous_policy as "REJECT" | "EARLIER" | "LATER" | undefined,
-        nonexistentPolicy: params.payload.nonexistent_policy as
-          | "REJECT"
-          | "NEXT_VALID"
-          | "SHIFT_FORWARD"
-          | undefined,
+        timeBasis: temporal.time_basis,
+        ianaTimezone: temporal.iana_timezone,
+        localDate: temporal.local_date,
+        localTime: temporal.local_time,
+        startUtc: temporal.start_utc,
+        endUtc: temporal.end_utc,
+        durationMinutes: temporal.duration_minutes,
+        ambiguousPolicy: temporal.ambiguous_policy ?? undefined,
+        nonexistentPolicy: temporal.nonexistent_policy ?? undefined,
+        fold: temporal.fold,
       });
 
       const itemKey =
@@ -2446,30 +3666,45 @@ export async function queueScheduleItemCreateOffline(params: {
         trip_id: params.tripId,
         scope_id: scopeId,
         item_key: itemKey,
+        sort_order: bundle.scheduleItems.length,
         title: String(params.payload.title ?? ""),
         kind: String(params.payload.kind ?? "SINGLE_PLACE"),
         fixity,
         leg_key: legKey,
         day_trip_key: params.payload.day_trip_key ?? null,
         day_index: dayIndex,
-        time_basis: timeBasis,
-        iana_timezone: ianaTz,
-        start_utc: params.payload.start_utc ?? null,
-        end_utc: params.payload.end_utc ?? null,
-        local_date: params.payload.local_date ?? null,
-        local_time: normalizeTimeHms(params.payload.local_time),
-        ambiguous_policy: params.payload.ambiguous_policy ?? "REJECT",
-        nonexistent_policy: params.payload.nonexistent_policy ?? "REJECT",
-        duration_minutes: durationMin,
+        start_minute: temporal.start_minute,
+        end_minute: temporal.end_minute,
+        time_basis: temporal.time_basis,
+        iana_timezone: temporal.iana_timezone,
+        start_utc: temporal.start_utc,
+        end_utc: temporal.end_utc,
+        local_date: temporal.local_date,
+        local_time: temporal.local_time,
+        offset_seconds: temporal.offset_seconds,
+        fold: temporal.fold,
+        ambiguous_policy: temporal.ambiguous_policy,
+        nonexistent_policy: temporal.nonexistent_policy,
+        tzdb_version: temporal.tzdb_version,
+        duration_minutes: temporal.duration_minutes,
+        booking_id: null,
+        booking_key: null,
         place_id: params.payload.place_id ?? null,
+        legacy_place_key: null,
         child_place_ids: Array.isArray(params.payload.child_place_ids)
           ? params.payload.child_place_ids
           : [],
-        meals_included: Boolean(params.payload.meals_included),
+        participants: Array.isArray(params.payload.participants)
+          ? params.payload.participants
+          : ["owner"],
+        meals_included: Array.isArray(params.payload.meals_included)
+          ? params.payload.meals_included
+          : [],
         is_meal: Boolean(params.payload.is_meal),
         is_must_go: Boolean(params.payload.is_must_go),
         indoor_suitable:
           typeof params.payload.indoor_suitable === "boolean" ? params.payload.indoor_suitable : null,
+        dismissed_warnings: [],
         notes: typeof params.payload.notes === "string" ? params.payload.notes : "",
         segment_transport: params.payload.segment_transport ?? null,
         plan_status: "SCHEDULED",
@@ -2498,6 +3733,8 @@ export async function queueScheduleItemCreateOffline(params: {
         bookings: bundle.bookings,
         places: bundle.places,
         wishlistItems: bundle.wishlistItems,
+        persistedServerTzdbVersion: bundle.serverTzdbVersion,
+        allowUnknownTzdbForConflictCheckOnly: true,
       });
       const conflicts = evaluateScheduleConflictsTs(proposedCtx);
       const redAffectingItem = conflicts.red_errors.filter((e) =>
@@ -2522,9 +3759,13 @@ export async function queueScheduleItemCreateOffline(params: {
           : [];
         prevReviews.push({
           entry_key: `item_review:${itemKey}:${String(nextPlanWire.plan_revision)}`,
+          source_kind: "SCHEDULE_ITEM",
+          source_id: itemKey,
           entity_kind: "SCHEDULE_ITEM",
           entity_id: params.itemId,
-          reason_codes: redAffectingItem.map((r) => r.code),
+          reason: redAffectingItem.map((r) => r.code).join(","),
+          original_target_id: legKey,
+          resolution_status: "OPEN",
           status: "OPEN",
         });
         nextPlanWire.needs_review = prevReviews;
@@ -2584,15 +3825,6 @@ export async function queueScheduleItemUpdateOffline(params: {
   readonly onBeforeCommitInTx?: (tx: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => Promise<void>;
 }): Promise<LocalAtomicQueueResult<{ readonly conflicts: ScheduleConflictEvaluationDto }>> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const plan = requirePlan(bundle);
-  const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
-  if (!existing) {
-    throw new ExecutionAdapterError(
-      "SCHEDULE_ITEM_NOT_FOUND",
-      `Schedule item '${params.itemId}' not found locally.`
-    );
-  }
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -2602,7 +3834,18 @@ export async function queueScheduleItemUpdateOffline(params: {
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
     onBeforeCommitInTx: params.onBeforeCommitInTx,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const plan = requirePlan(bundle);
+      const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
+      if (!existing) {
+        throw new ExecutionAdapterError(
+          "SCHEDULE_ITEM_NOT_FOUND",
+          `Schedule item '${params.itemId}' not found locally.`
+        );
+      }
+
       const metadataOnlyKeys = new Set(["notes", "dismissed_warnings"]);
       const patchKeys = Object.keys(params.patch);
       if (patchKeys.length === 0) {
@@ -2612,10 +3855,7 @@ export async function queueScheduleItemUpdateOffline(params: {
         );
       }
       const isExecutionOnlyPatch = patchKeys.every((k) => metadataOnlyKeys.has(k));
-      const structuralTimeKeys = new Set([
-        "leg_key",
-        "day_trip_key",
-        "day_index",
+      const temporalKeys = new Set([
         "time_basis",
         "start_utc",
         "end_utc",
@@ -2626,6 +3866,13 @@ export async function queueScheduleItemUpdateOffline(params: {
         "nonexistent_policy",
         "duration_minutes",
       ]);
+      const structuralTimeKeys = new Set([
+        "leg_key",
+        "day_trip_key",
+        "day_index",
+        ...temporalKeys,
+      ]);
+      const mutatesTemporal = patchKeys.some((k) => temporalKeys.has(k));
       const mutatesTimingOrScope = patchKeys.some((k) => structuralTimeKeys.has(k));
 
       if (existing.data.fixity === "HARD_BOOKING" && mutatesTimingOrScope) {
@@ -2635,25 +3882,96 @@ export async function queueScheduleItemUpdateOffline(params: {
         );
       }
 
+      const hasPatchKey = (k: string): boolean => Object.prototype.hasOwnProperty.call(params.patch, k);
       const mergedWire: Record<string, unknown> = {
         ...existing.data,
         ...params.patch,
         id: existing.id,
         version: existing.version + 1,
       };
-      if (Object.prototype.hasOwnProperty.call(params.patch, "local_time")) {
-        mergedWire.local_time = normalizeTimeHms(params.patch.local_time);
-      }
 
       const legKey = typeof mergedWire.leg_key === "string" ? mergedWire.leg_key : "";
       const dayIndex = typeof mergedWire.day_index === "number" ? mergedWire.day_index : null;
-      const timeBasis = String(mergedWire.time_basis ?? "RELATIVE_DAY");
       const legs = readPlanLegs(plan.data);
       const leg = legs.find((l) => String(l.leg_key ?? l.leg_id ?? "") === legKey);
+      const defaultTz = String(leg?.timezone ?? existing.data.iana_timezone ?? "UTC");
+
+      // Recompute authoritative derived temporal fields whenever any temporal field is patched (`B4-F2`)
+      if (mutatesTemporal) {
+        const nextBasis = String(
+          hasPatchKey("time_basis") ? params.patch.time_basis : (existing.data.time_basis ?? "RELATIVE_DAY")
+        );
+        const observedTzdb = resolveAuthoritativeTzdbVersion({
+          scheduleItems: bundle.scheduleItems,
+          bookings: bundle.bookings,
+          planWire: plan.data,
+          persistedServerTzdbVersion: bundle.serverTzdbVersion,
+          allowUnknownForConflictCheckOnly: true,
+        });
+        const tzdbForItem =
+          observedTzdb === UNKNOWN_RELATIVE_ONLY_TZDB_SENTINEL
+            ? (typeof existing.data.tzdb_version === "string" ? existing.data.tzdb_version : null)
+            : observedTzdb;
+
+        const resolved = resolveTemporalFieldsLocal({
+          timeBasis: nextBasis,
+          startUtcRaw: hasPatchKey("start_utc")
+            ? params.patch.start_utc
+            : nextBasis === "FIXED_INSTANT"
+              ? existing.data.start_utc
+              : null,
+          endUtcRaw: hasPatchKey("end_utc")
+            ? params.patch.end_utc
+            : nextBasis === "FIXED_INSTANT" && !hasPatchKey("duration_minutes")
+              ? existing.data.end_utc
+              : null,
+          localDateRaw: hasPatchKey("local_date")
+            ? params.patch.local_date
+            : nextBasis === "FIXED_LOCAL"
+              ? existing.data.local_date
+              : null,
+          localTimeRaw: hasPatchKey("local_time")
+            ? params.patch.local_time
+            : nextBasis !== "FIXED_INSTANT"
+              ? existing.data.local_time
+              : null,
+          ianaTimezoneRaw: hasPatchKey("iana_timezone")
+            ? params.patch.iana_timezone
+            : existing.data.iana_timezone,
+          ambiguousPolicyRaw: hasPatchKey("ambiguous_policy")
+            ? params.patch.ambiguous_policy
+            : existing.data.ambiguous_policy,
+          nonexistentPolicyRaw: hasPatchKey("nonexistent_policy")
+            ? params.patch.nonexistent_policy
+            : existing.data.nonexistent_policy,
+          durationMinutesRaw: hasPatchKey("duration_minutes")
+            ? params.patch.duration_minutes
+            : existing.data.duration_minutes,
+          defaultTimezone: defaultTz,
+          tzdbVersion: tzdbForItem,
+        });
+
+        mergedWire.time_basis = resolved.time_basis;
+        mergedWire.start_utc = resolved.start_utc;
+        mergedWire.end_utc = resolved.end_utc;
+        mergedWire.local_date = resolved.local_date;
+        mergedWire.local_time = resolved.local_time;
+        mergedWire.iana_timezone = resolved.iana_timezone;
+        mergedWire.offset_seconds = resolved.offset_seconds;
+        mergedWire.fold = resolved.fold;
+        mergedWire.ambiguous_policy = resolved.ambiguous_policy;
+        mergedWire.nonexistent_policy = resolved.nonexistent_policy;
+        mergedWire.tzdb_version = resolved.tzdb_version;
+        mergedWire.duration_minutes = resolved.duration_minutes;
+        mergedWire.start_minute = resolved.start_minute;
+        mergedWire.end_minute = resolved.end_minute;
+      }
+
+      const timeBasis = String(mergedWire.time_basis ?? "RELATIVE_DAY");
       const ianaTz =
         typeof mergedWire.iana_timezone === "string"
           ? mergedWire.iana_timezone
-          : String(leg?.timezone ?? "UTC");
+          : defaultTz;
 
       if (mutatesTimingOrScope && leg) {
         validateDayTripScopeAndReturnWindowLocal({
@@ -2676,6 +3994,7 @@ export async function queueScheduleItemUpdateOffline(params: {
             | "NEXT_VALID"
             | "SHIFT_FORWARD"
             | undefined,
+          fold: mergedWire.fold === 0 || mergedWire.fold === 1 ? mergedWire.fold : null,
         });
       }
 
@@ -2689,6 +4008,8 @@ export async function queueScheduleItemUpdateOffline(params: {
         bookings: bundle.bookings,
         places: bundle.places,
         wishlistItems: bundle.wishlistItems,
+        persistedServerTzdbVersion: bundle.serverTzdbVersion,
+        allowUnknownTzdbForConflictCheckOnly: true,
       });
       const conflicts = evaluateScheduleConflictsTs(proposedCtx);
       const itemKey = String(mergedWire.item_key ?? existing.id);
@@ -2780,15 +4101,6 @@ export async function queueScheduleItemDeleteOffline(params: {
   readonly onBeforeCommitInTx?: (tx: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => Promise<void>;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const plan = requirePlan(bundle);
-  const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
-  if (!existing) {
-    throw new ExecutionAdapterError(
-      "SCHEDULE_ITEM_NOT_FOUND",
-      `Schedule item '${params.itemId}' not found locally.`
-    );
-  }
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -2798,7 +4110,17 @@ export async function queueScheduleItemDeleteOffline(params: {
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
     onBeforeCommitInTx: params.onBeforeCommitInTx,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const plan = requirePlan(bundle);
+      const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
+      if (!existing) {
+        throw new ExecutionAdapterError(
+          "SCHEDULE_ITEM_NOT_FOUND",
+          `Schedule item '${params.itemId}' not found locally.`
+        );
+      }
       if (existing.data.fixity === "HARD_BOOKING") {
         throw new ExecutionAdapterError(
           "HARD_BOOKING_PROTECTED",
@@ -2849,14 +4171,6 @@ export async function queueScheduleItemSetStatusOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
-  if (!existing) {
-    throw new ExecutionAdapterError(
-      "SCHEDULE_ITEM_NOT_FOUND",
-      `Schedule item '${params.itemId}' not found locally.`
-    );
-  }
   const returnToBackup = params.returnToBackup ?? false;
   if (returnToBackup && params.executionStatus !== "SKIPPED") {
     throw new ExecutionAdapterError(
@@ -2872,7 +4186,17 @@ export async function queueScheduleItemSetStatusOffline(params: {
     entityId: params.itemId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
+      if (!existing) {
+        throw new ExecutionAdapterError(
+          "SCHEDULE_ITEM_NOT_FOUND",
+          `Schedule item '${params.itemId}' not found locally.`
+        );
+      }
+
       const updatedWire: Record<string, unknown> = {
         ...existing.data,
         id: existing.id,
@@ -2923,15 +4247,6 @@ export async function queueScheduleItemPinToggleOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const plan = requirePlan(bundle);
-  const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
-  if (!existing) {
-    throw new ExecutionAdapterError(
-      "SCHEDULE_ITEM_NOT_FOUND",
-      `Schedule item '${params.itemId}' not found locally.`
-    );
-  }
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -2940,7 +4255,17 @@ export async function queueScheduleItemPinToggleOffline(params: {
     entityId: params.itemId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const plan = requirePlan(bundle);
+      const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
+      if (!existing) {
+        throw new ExecutionAdapterError(
+          "SCHEDULE_ITEM_NOT_FOUND",
+          `Schedule item '${params.itemId}' not found locally.`
+        );
+      }
       if (existing.data.fixity === "HARD_BOOKING") {
         throw new ExecutionAdapterError(
           "HARD_BOOKING_PROTECTED",
@@ -2975,41 +4300,180 @@ export async function queueScheduleItemPinToggleOffline(params: {
   });
 }
 
+/**
+ * Exact TypeScript mirror of backend `execution_adapter.py:apply_b1_context_to_stored_items`
+ * (`B4-F2`). Resolves authoritative derived `start_utc`, `end_utc`, `offset_seconds`, `fold`,
+ * `start_minute`, `end_minute`, and `tzdb_version` for `FIXED_LOCAL` items via
+ * `resolveExecutionItemTs`, preserves confirmed `FIXED_INSTANT` timestamps, keeps `RELATIVE_DAY`
+ * undated, and emits ONLY items whose persisted fields actually changed.
+ */
 function projectMutatedB1ItemsToWire(params: {
   readonly originalItems: readonly VisibleEntityOverlay[];
   readonly updatedB1Items: readonly ExecutionScheduleItemDto[];
+  readonly bookings: readonly BookingSnapshotDto[];
+  readonly tzdbVersion: string;
 }): Record<string, unknown>[] {
   const origByKey = new Map<string, VisibleEntityOverlay>();
   for (const item of params.originalItems) {
     origByKey.set(String(item.data.item_key ?? item.id), item);
   }
+  const bookingById = new Map<string, BookingSnapshotDto>();
+  for (const bk of params.bookings) {
+    bookingById.set(bk.booking_id, bk);
+  }
+
   const mutated: Record<string, unknown>[] = [];
   for (const nextB1 of params.updatedB1Items) {
     const orig = origByKey.get(nextB1.item_id);
     if (!orig) {
       continue;
     }
-    const nextWire: Record<string, unknown> = {
+
+    const resolved = resolveExecutionItemTs(nextB1, bookingById);
+    let newLocalDate: string | null = null;
+    let newLocalTime: string | null = null;
+    let newStartUtc: string | null = null;
+    let newEndUtc: string | null = null;
+    let newOffset: number | null =
+      typeof nextB1.offset_at_confirmation_seconds === "number"
+        ? nextB1.offset_at_confirmation_seconds
+        : typeof orig.data.offset_seconds === "number"
+          ? orig.data.offset_seconds
+          : null;
+    let newFold: 0 | 1 | null =
+      nextB1.fold === 0 || nextB1.fold === 1
+        ? nextB1.fold
+        : orig.data.fold === 0 || orig.data.fold === 1
+          ? orig.data.fold
+          : null;
+    let newTzdb: string | null =
+      typeof nextB1.tzdb_version === "string"
+        ? nextB1.tzdb_version
+        : typeof orig.data.tzdb_version === "string"
+          ? orig.data.tzdb_version
+          : null;
+
+    if (nextB1.time_basis === "FIXED_INSTANT") {
+      newStartUtc = resolved.start_utc_iso;
+      newEndUtc = resolved.end_utc_iso;
+      newLocalDate =
+        nextB1.original_local_date ??
+        (typeof orig.data.local_date === "string" ? orig.data.local_date : null);
+      newLocalTime =
+        normalizeTimeHms(nextB1.original_local_time) ??
+        normalizeTimeHms(orig.data.local_time);
+    } else if (nextB1.time_basis === "FIXED_LOCAL") {
+      newLocalDate = nextB1.local_date ?? null;
+      newLocalTime = normalizeTimeHms(nextB1.local_time);
+      newStartUtc = resolved.start_utc_iso;
+      newEndUtc = resolved.end_utc_iso;
+      if (typeof resolved.offset_seconds === "number") {
+        newOffset = resolved.offset_seconds;
+      }
+      if (resolved.fold === 0 || resolved.fold === 1) {
+        newFold = resolved.fold;
+      }
+      newTzdb =
+        typeof nextB1.tzdb_version === "string" && nextB1.tzdb_version.length > 0
+          ? nextB1.tzdb_version
+          : params.tzdbVersion;
+    } else {
+      newLocalDate = null;
+      newStartUtc = null;
+      newEndUtc = null;
+      newOffset = null;
+      newFold = null;
+      newTzdb = null;
+      newLocalTime = normalizeTimeHms(nextB1.local_time);
+    }
+
+    const fallbackStartMin =
+      typeof orig.data.start_minute === "number"
+        ? Math.max(0, Math.min(1439, orig.data.start_minute))
+        : 540;
+    let newStartMin = fallbackStartMin;
+    if (newLocalTime) {
+      const [hhStr, mmStr] = newLocalTime.split(":");
+      newStartMin = Number.parseInt(hhStr ?? "0", 10) * 60 + Number.parseInt(mmStr ?? "0", 10);
+    }
+    const newEndMin = Math.min(2880, Math.max(newStartMin + 1, newStartMin + nextB1.duration_minutes));
+
+    const newDayTripKey =
+      orig.data.day_trip_key !== null &&
+      orig.data.day_trip_key !== undefined &&
+      nextB1.day_index !== orig.data.day_index
+        ? null
+        : (orig.data.day_trip_key ?? null);
+
+    let newSegmentTransport = orig.data.segment_transport ?? null;
+    if (nextB1.incoming_transport_mode) {
+      const currSt =
+        orig.data.segment_transport && typeof orig.data.segment_transport === "object"
+          ? (orig.data.segment_transport as Record<string, unknown>)
+          : null;
+      if (!currSt || currSt.mode !== nextB1.incoming_transport_mode) {
+        newSegmentTransport = {
+          ...(currSt ?? {}),
+          mode: nextB1.incoming_transport_mode,
+        };
+      }
+    }
+
+    const candidateFields: Record<string, unknown> = {
       ...orig.data,
       id: orig.id,
-      day_index: nextB1.day_index,
+      title: nextB1.title,
+      kind: nextB1.kind,
       plan_status: nextB1.schedule_status ?? orig.data.plan_status ?? "SCHEDULED",
       execution_status: nextB1.execution_status ?? orig.data.execution_status ?? "PLANNED",
-      start_utc: nextB1.start_utc ?? null,
-      end_utc: nextB1.end_utc ?? null,
-      local_date: nextB1.local_date ?? null,
-      local_time: nextB1.local_time ?? null,
+      day_trip_key: newDayTripKey,
+      day_index: nextB1.day_index,
+      start_minute: newStartMin,
+      end_minute: newEndMin,
+      time_basis: nextB1.time_basis,
+      start_utc: newStartUtc,
+      end_utc: newEndUtc,
+      local_date: newLocalDate,
+      local_time: newLocalTime,
+      iana_timezone: nextB1.iana_timezone,
+      offset_seconds: newOffset,
+      fold: newFold,
+      ambiguous_policy: nextB1.ambiguous_policy ?? orig.data.ambiguous_policy ?? null,
+      nonexistent_policy: nextB1.nonexistent_policy ?? orig.data.nonexistent_policy ?? null,
+      tzdb_version: newTzdb,
       duration_minutes: nextB1.duration_minutes,
-      ambiguous_policy: nextB1.ambiguous_policy ?? orig.data.ambiguous_policy ?? "REJECT",
-      nonexistent_policy: nextB1.nonexistent_policy ?? orig.data.nonexistent_policy ?? "REJECT",
-      fold: nextB1.fold ?? null,
-      offset_seconds: nextB1.offset_at_confirmation_seconds ?? null,
       place_id: nextB1.place_id ?? null,
-      title: nextB1.title,
-      version: orig.version + 1,
+      is_must_go: nextB1.is_must_go ?? Boolean(orig.data.is_must_go),
+      indoor_suitable:
+        nextB1.indoor_suitable !== undefined
+          ? nextB1.indoor_suitable
+          : (orig.data.indoor_suitable ?? null),
+      segment_transport: newSegmentTransport,
     };
-    if (canonicalizeJson(orig.data) !== canonicalizeJson({ ...nextWire, version: orig.version })) {
-      mutated.push(nextWire);
+
+    const origCompare: Record<string, unknown> = {
+      ...orig.data,
+      id: orig.id,
+      start_utc: typeof orig.data.start_utc === "string" ? formatUtcClean(orig.data.start_utc) : null,
+      end_utc: typeof orig.data.end_utc === "string" ? formatUtcClean(orig.data.end_utc) : null,
+      local_time: normalizeTimeHms(orig.data.local_time),
+      ambiguous_policy:
+        orig.data.ambiguous_policy ??
+        (nextB1.time_basis === "FIXED_LOCAL" ? "REJECT" : null),
+      nonexistent_policy:
+        orig.data.nonexistent_policy ??
+        (nextB1.time_basis === "FIXED_LOCAL" ? "REJECT" : null),
+    };
+    const nextCompare: Record<string, unknown> = {
+      ...candidateFields,
+      version: orig.data.version ?? orig.version,
+    };
+
+    if (canonicalizeJson(origCompare) !== canonicalizeJson(nextCompare)) {
+      mutated.push({
+        ...candidateFields,
+        version: orig.version + 1,
+      });
     }
   }
   return mutated;
@@ -3025,22 +4489,24 @@ export async function queueRippleShiftApplyOffline(params: {
   readonly manualTravelEstimates?: readonly TravelEstimateDto[];
   readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
   readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+  readonly tzdbVersion?: string;
   readonly clientCreatedAtIso: string;
   readonly onBeforeCommitInTx?: (tx: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => Promise<void>;
 }): Promise<LocalAtomicQueueResult<{ readonly preview: RippleShiftPreviewDto }>> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const plan = requirePlan(bundle);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
     commandType: "schedule.ripple_shift.apply",
     entityType: "trip_plan",
-    entityId: plan.id,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
     onBeforeCommitInTx: params.onBeforeCommitInTx,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const plan = requirePlan(bundle);
+
       const ctx = buildLocalExecutionContext({
         trip: bundle.trip,
         plan,
@@ -3051,6 +4517,8 @@ export async function queueRippleShiftApplyOffline(params: {
         manualTravelEstimates: params.manualTravelEstimates,
         manualPlaceAvailabilities: params.manualPlaceAvailabilities,
         manualOpeningOverrides: params.manualOpeningOverrides,
+        tzdbVersion: params.tzdbVersion,
+        persistedServerTzdbVersion: bundle.serverTzdbVersion,
       });
       const preview = previewRippleShiftTs(ctx, params.request);
       if (
@@ -3095,6 +4563,8 @@ export async function queueRippleShiftApplyOffline(params: {
       const mutatedItems = projectMutatedB1ItemsToWire({
         originalItems: bundle.scheduleItems,
         updatedB1Items: applied.updated_context.items,
+        bookings: applied.updated_context.bookings ?? [],
+        tzdbVersion: ctx.tzdb_version,
       });
       const backupReturnPlaces = applied.proposed_effects
         .filter((e) => e.effect_type === "BACKUP_RETURN" && typeof e.details.place_id === "string")
@@ -3127,6 +4597,7 @@ export async function queueRippleShiftApplyOffline(params: {
       });
 
       return {
+        entityId: plan.id,
         baseVersion: plan.version,
         payload: wirePayload,
         preimage: {
@@ -3159,20 +4630,22 @@ export async function queueDisruptionApplyOffline(params: {
   readonly manualTravelEstimates?: readonly TravelEstimateDto[];
   readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
   readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+  readonly tzdbVersion?: string;
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult<{ readonly preview: DisruptionRecoveryPreviewDto }>> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const plan = requirePlan(bundle);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
     commandType: "schedule.disruption.apply",
     entityType: "trip_plan",
-    entityId: plan.id,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const plan = requirePlan(bundle);
+
       const ctx = buildLocalExecutionContext({
         trip: bundle.trip,
         plan,
@@ -3183,6 +4656,9 @@ export async function queueDisruptionApplyOffline(params: {
         manualTravelEstimates: params.manualTravelEstimates,
         manualPlaceAvailabilities: params.manualPlaceAvailabilities,
         manualOpeningOverrides: params.manualOpeningOverrides,
+        preferredScopeLegId: params.request.scope_leg_id,
+        tzdbVersion: params.tzdbVersion,
+        persistedServerTzdbVersion: bundle.serverTzdbVersion,
       });
       const preview = previewDisruptionRecoveryTs(ctx, params.request);
       if (
@@ -3225,6 +4701,8 @@ export async function queueDisruptionApplyOffline(params: {
       const mutatedItems = projectMutatedB1ItemsToWire({
         originalItems: bundle.scheduleItems,
         updatedB1Items: applied.updated_context.items,
+        bookings: applied.updated_context.bookings ?? [],
+        tzdbVersion: ctx.tzdb_version,
       });
       const touchedPlaces: string[] = [];
       let returnedToBackup = false;
@@ -3269,6 +4747,7 @@ export async function queueDisruptionApplyOffline(params: {
       });
 
       return {
+        entityId: plan.id,
         baseVersion: plan.version,
         payload: wirePayload,
         preimage: {
@@ -3301,20 +4780,22 @@ export async function queueTransportSwitchOffline(params: {
   readonly manualTravelEstimates?: readonly TravelEstimateDto[];
   readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
   readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
+  readonly tzdbVersion?: string;
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult<{ readonly preview: TransportSwitchPreviewDto }>> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const plan = requirePlan(bundle);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
     commandType: "schedule.transport.switch",
     entityType: "trip_plan",
-    entityId: plan.id,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const plan = requirePlan(bundle);
+
       const ctx = buildLocalExecutionContext({
         trip: bundle.trip,
         plan,
@@ -3325,6 +4806,8 @@ export async function queueTransportSwitchOffline(params: {
         manualTravelEstimates: params.manualTravelEstimates,
         manualPlaceAvailabilities: params.manualPlaceAvailabilities,
         manualOpeningOverrides: params.manualOpeningOverrides,
+        tzdbVersion: params.tzdbVersion,
+        persistedServerTzdbVersion: bundle.serverTzdbVersion,
       });
       const preview = previewTransportSwitchTs(ctx, params.request);
       if (
@@ -3347,6 +4830,8 @@ export async function queueTransportSwitchOffline(params: {
       const mutatedItems = projectMutatedB1ItemsToWire({
         originalItems: bundle.scheduleItems,
         updatedB1Items: applied.updated_context.items,
+        bookings: applied.updated_context.bookings ?? [],
+        tzdbVersion: ctx.tzdb_version,
       });
 
       // Apply segment_transport update on to_item_id
@@ -3402,6 +4887,7 @@ export async function queueTransportSwitchOffline(params: {
       const updatedBudget = budgetEffect
         ? projectTransportSwitchBudgetEffect({
             budget: bundle.budget,
+            bookings: bundle.bookings,
             fromItemId: preview.from_item_id,
             toItemId: preview.to_item_id,
             newCostTripMinorStr: preview.new_cost_trip_minor_str,
@@ -3431,6 +4917,7 @@ export async function queueTransportSwitchOffline(params: {
       });
 
       return {
+        entityId: plan.id,
         baseVersion: plan.version,
         payload: wirePayload,
         preimage: {
@@ -3464,9 +4951,6 @@ export async function queueBookingUpsertOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const plan = requirePlan(bundle);
-  const existing = bundle.bookings.find((b) => b.id === params.bookingId);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -3475,71 +4959,157 @@ export async function queueBookingUpsertOffline(params: {
     entityId: params.bookingId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const plan = requirePlan(bundle);
+      const existing = bundle.bookings.find((b) => b.id === params.bookingId);
+
       const targetKind = String(params.payload.target_kind ?? "LEG");
       const targetId = String(params.payload.target_id ?? "");
       const isHard = params.payload.is_hard_booking !== false;
       const bookingKey =
-        typeof params.payload.booking_key === "string" && params.payload.booking_key.length > 0
-          ? params.payload.booking_key
-          : existing
-            ? String(existing.data.booking_key ?? existing.id)
+        existing
+          ? String(existing.data.booking_key ?? existing.id)
+          : typeof params.payload.booking_key === "string" && params.payload.booking_key.length > 0
+            ? params.payload.booking_key
             : params.bookingId;
+      const scheduledDay =
+        typeof params.payload.scheduled_day === "number" ? params.payload.scheduled_day : null;
 
-      if (targetKind === "DAY_TRIP") {
-        const dt = readPlanDayTrips(plan.data).find(
-          (d) => String(d.day_trip_key ?? d.day_trip_id ?? "") === targetId
-        );
-        const baseLegKey = String(dt?.base_leg_key ?? dt?.base_leg_id ?? "");
+      const { legKey, dayTripKey, defaultTz, targetDayTrip } = validateBookingTargetLocal({
+        planWire: plan.data,
+        targetKind,
+        targetId,
+        scheduledDay,
+      });
+
+      const observedTzdb = resolveAuthoritativeTzdbVersion({
+        scheduleItems: bundle.scheduleItems,
+        bookings: bundle.bookings,
+        planWire: plan.data,
+        persistedServerTzdbVersion: bundle.serverTzdbVersion,
+        allowUnknownForConflictCheckOnly: true,
+      });
+      const persistedTzdbForBooking =
+        observedTzdb === UNKNOWN_RELATIVE_ONLY_TZDB_SENTINEL ? null : observedTzdb;
+
+      const temporal = resolveTemporalFieldsLocal({
+        timeBasis: params.payload.time_basis ?? "FIXED_LOCAL",
+        startUtcRaw: params.payload.start_utc,
+        endUtcRaw: params.payload.end_utc,
+        localDateRaw: params.payload.local_date,
+        localTimeRaw: params.payload.local_time,
+        ianaTimezoneRaw: params.payload.iana_timezone,
+        ambiguousPolicyRaw: params.payload.ambiguous_policy,
+        nonexistentPolicyRaw: params.payload.nonexistent_policy,
+        durationMinutesRaw: params.payload.duration_minutes,
+        defaultTimezone: defaultTz,
+        tzdbVersion: persistedTzdbForBooking,
+      });
+
+      if (targetKind === "DAY_TRIP" && legKey) {
         validateDayTripScopeAndReturnWindowLocal({
           planWire: plan.data,
-          legKey: baseLegKey,
+          legKey,
           dayTripKey: targetId,
-          dayIndex: typeof params.payload.scheduled_day === "number" ? params.payload.scheduled_day : null,
-          timeBasis: String(params.payload.time_basis ?? "FIXED_LOCAL"),
-          ianaTimezone: String(params.payload.iana_timezone ?? "UTC"),
-          localDate: typeof params.payload.local_date === "string" ? params.payload.local_date : null,
-          localTime: typeof params.payload.local_time === "string" ? params.payload.local_time : null,
-          startUtc: typeof params.payload.start_utc === "string" ? params.payload.start_utc : null,
-          endUtc: typeof params.payload.end_utc === "string" ? params.payload.end_utc : null,
-          durationMinutes:
-            typeof params.payload.duration_minutes === "number" ? params.payload.duration_minutes : 60,
+          dayIndex: scheduledDay ?? (typeof targetDayTrip?.scheduled_day === "number" ? targetDayTrip.scheduled_day : null),
+          timeBasis: temporal.time_basis,
+          ianaTimezone: temporal.iana_timezone,
+          localDate: temporal.local_date,
+          localTime: temporal.local_time,
+          startUtc: temporal.start_utc,
+          endUtc: temporal.end_utc,
+          durationMinutes: temporal.duration_minutes,
+          ambiguousPolicy: temporal.ambiguous_policy ?? undefined,
+          nonexistentPolicy: temporal.nonexistent_policy ?? undefined,
+          fold: temporal.fold,
         });
       }
 
-      // Compute converted_trip_minor if priced
+      // Compute converted_trip_minor if priced & enforce included_in_main_ticket fail-closed guard (`B4-F3`)
       let convertedTripMinor: string | null = null;
       const srcMinor = parseOptionalBigIntStr(params.payload.source_amount_minor);
       const srcCurr =
         typeof params.payload.source_currency === "string"
           ? params.payload.source_currency.toUpperCase()
           : null;
+
+      if (targetKind === "TRANSIT" && srcMinor !== null && srcMinor > 0n) {
+        const targetTransit = readPlanInterLegTransits(plan.data).find(
+          (t) => String(t.transit_key ?? t.transit_id ?? "") === targetId
+        );
+        if (targetTransit && targetTransit.included_in_main_ticket === true) {
+          throw new ExecutionAdapterError(
+            "BOOKING_LINKED_TO_INCLUDED_TRANSIT",
+            `Transit '${targetId}' is marked included_in_main_ticket and cannot carry a separate priced booking.`
+          );
+        }
+      }
+
       if (srcMinor !== null && srcCurr) {
         if (srcCurr === bundle.trip.baseCurrency) {
           convertedTripMinor = srcMinor.toString();
         } else if (params.payload.fx_snapshot && typeof params.payload.fx_snapshot === "object") {
           const fx = params.payload.fx_snapshot as Record<string, unknown>;
-          const snap = createFxSnapshotTs({
-            snapshotId: String(fx.snapshot_key ?? "fx-bk"),
-            baseCurrency: srcCurr,
-            quoteCurrency: bundle.trip.baseCurrency,
-            rate: String(fx.rate ?? "1"),
-            roundingMode: (typeof fx.rounding_mode === "string"
-              ? fx.rounding_mode
-              : "ROUND_HALF_EVEN") as RoundingMode,
-          });
-          convertedTripMinor = convertMoneyTs(createMoneyTs(srcMinor, srcCurr), snap)
-            .converted.amountMinor.toString();
+          try {
+            const snap = createFxSnapshotTs({
+              snapshotId: String(fx.snapshot_key ?? "fx-bk"),
+              baseCurrency: srcCurr,
+              quoteCurrency: bundle.trip.baseCurrency,
+              rate: String(fx.rate ?? "1"),
+              roundingMode: (typeof fx.rounding_mode === "string"
+                ? fx.rounding_mode
+                : "ROUND_HALF_EVEN") as RoundingMode,
+            });
+            convertedTripMinor = convertMoneyTs(createMoneyTs(srcMinor, srcCurr), snap)
+              .converted.amountMinor.toString();
+          } catch (err) {
+            if (err instanceof MoneyDomainErrorTs) {
+              throw new ExecutionAdapterError(err.code, err.message);
+            }
+            throw err;
+          }
+        } else if (
+          existing &&
+          typeof params.payload.fx_snapshot_id === "string" &&
+          existing.data.fx_snapshot_id === params.payload.fx_snapshot_id &&
+          existing.data.source_currency === srcCurr &&
+          String(existing.data.source_amount_minor ?? "") === srcMinor.toString() &&
+          typeof existing.data.converted_trip_minor === "string"
+        ) {
+          convertedTripMinor = existing.data.converted_trip_minor;
+        } else if (typeof params.payload.fx_snapshot_id !== "string") {
+          throw new ExecutionAdapterError(
+            "FX_SNAPSHOT_REQUIRED",
+            `Foreign currency booking (${srcCurr} -> ${bundle.trip.baseCurrency}) requires fx_snapshot or fx_snapshot_id.`
+          );
         }
       }
 
+      const linkedEstimateKey =
+        typeof params.payload.linked_estimate_key === "string" &&
+        params.payload.linked_estimate_key.trim().length > 0
+          ? params.payload.linked_estimate_key.trim()
+          : null;
+
       // Redact confirmation_ref strictly — NEVER persist raw PNR in optimistic_effects or pre_image!
-      const redactedRef = redactConfirmationRef(
-        typeof params.payload.confirmation_ref === "string"
-          ? params.payload.confirmation_ref
-          : null
-      );
+      const hasConfRef = Object.prototype.hasOwnProperty.call(params.payload, "confirmation_ref");
+      const redactedRef = hasConfRef
+        ? redactConfirmationRef(
+            typeof params.payload.confirmation_ref === "string"
+              ? params.payload.confirmation_ref
+              : null
+          )
+        : (typeof existing?.data.confirmation_ref_redacted === "string"
+            ? existing.data.confirmation_ref_redacted
+            : null);
+
       const nextVersion = existing ? existing.version + 1 : 1;
+      const placeIdVal =
+        typeof params.payload.place_id === "string" ? params.payload.place_id : null;
+      const notesVal = typeof params.payload.notes === "string" ? params.payload.notes : "";
+
       const optimisticBooking: Record<string, unknown> = {
         ...(existing?.data ?? {}),
         id: params.bookingId,
@@ -3551,29 +5121,187 @@ export async function queueBookingUpsertOffline(params: {
         is_hard_booking: isHard,
         target_kind: targetKind,
         target_id: targetId,
-        scheduled_day: params.payload.scheduled_day ?? null,
-        time_basis: String(params.payload.time_basis ?? "FIXED_LOCAL"),
-        start_utc: params.payload.start_utc ?? null,
-        end_utc: params.payload.end_utc ?? null,
-        local_date: params.payload.local_date ?? null,
-        local_time: normalizeTimeHms(params.payload.local_time),
-        iana_timezone: String(params.payload.iana_timezone ?? "UTC"),
-        duration_minutes: params.payload.duration_minutes ?? null,
-        check_in_buffer_minutes: params.payload.check_in_buffer_minutes ?? 0,
-        provider_name: params.payload.provider_name ?? "",
+        scheduled_day: scheduledDay,
+        time_basis: temporal.time_basis,
+        start_utc: temporal.start_utc,
+        end_utc: temporal.end_utc,
+        local_date: temporal.local_date,
+        local_time: temporal.local_time,
+        iana_timezone: temporal.iana_timezone,
+        offset_seconds: temporal.offset_seconds,
+        fold: temporal.fold,
+        ambiguous_policy: temporal.ambiguous_policy,
+        nonexistent_policy: temporal.nonexistent_policy,
+        tzdb_version: temporal.tzdb_version,
+        duration_minutes: temporal.duration_minutes,
+        check_in_buffer_minutes:
+          typeof params.payload.check_in_buffer_minutes === "number"
+            ? params.payload.check_in_buffer_minutes
+            : 0,
+        provider_name: typeof params.payload.provider_name === "string" ? params.payload.provider_name : "",
         confirmation_ref_redacted: redactedRef,
         source_amount_minor: srcMinor !== null ? srcMinor.toString() : null,
         source_currency: srcCurr,
         converted_trip_minor: convertedTripMinor,
-        trip_currency: bundle.trip.baseCurrency,
+        trip_currency: convertedTripMinor !== null ? bundle.trip.baseCurrency : null,
+        linked_estimate_key: linkedEstimateKey,
         free_cancellation_deadline_utc: params.payload.free_cancellation_deadline_utc ?? null,
-        place_id: params.payload.place_id ?? null,
-        notes: params.payload.notes ?? "",
+        place_id: placeIdVal,
+        notes: notesVal,
         status: "ACTIVE",
         version: nextVersion,
       };
       // Explicitly strip raw confirmation_ref from optimistic cache projection
       delete optimisticBooking.confirmation_ref;
+
+      // Project financial commitment & three-view forecast impact BEFORE mutating (fail-closed, `B4-F3`)
+      let updatedBudgetWire: Record<string, unknown> | null = null;
+      if (bundle.budget && convertedTripMinor !== null) {
+        const nextBookingsForBudget = existing
+          ? bundle.bookings.map((b) => (b.id === existing.id ? optimisticBooking : b.data))
+          : [...bundle.bookings.map((b) => b.data), optimisticBooking];
+        const existingEstimates = Array.isArray(bundle.budget.data.estimates)
+          ? bundle.budget.data.estimates.map((e) => ({ ...asRecord(e) }))
+          : [];
+        updatedBudgetWire = recomputeTripBudgetWireWithCommitments({
+          budget: bundle.budget,
+          estimates: existingEstimates,
+          bookings: nextBookingsForBudget,
+        });
+      }
+
+      // Sync linked HARD_BOOKING schedule_item atomically matching r1_2_b2_handlers.py:3862-4084 (`B4-F3`)
+      const legs = readPlanLegs(plan.data);
+      const matchedLeg = legKey
+        ? legs.find((l) => String(l.leg_key ?? l.leg_id ?? "") === legKey)
+        : undefined;
+      let schedDayForItem = scheduledDay;
+      if (schedDayForItem === null && targetDayTrip && typeof targetDayTrip.scheduled_day === "number") {
+        schedDayForItem = targetDayTrip.scheduled_day;
+      }
+      if (schedDayForItem === null && matchedLeg && typeof matchedLeg.start_day === "number") {
+        schedDayForItem = matchedLeg.start_day;
+      }
+
+      const existingLinkedItem = bundle.scheduleItems.find(
+        (it) =>
+          it.data.booking_id === params.bookingId ||
+          (existing !== undefined && it.data.booking_key === existing.data.booking_key) ||
+          it.data.booking_key === bookingKey
+      );
+      const shouldSyncHardItem = isHard && legKey !== null && schedDayForItem !== null;
+      if (
+        shouldSyncHardItem &&
+        !existingLinkedItem &&
+        bundle.scheduleItems.length >= MAX_SCHEDULE_ITEMS_PER_TRIP
+      ) {
+        throw new ExecutionAdapterError(
+          "SCHEDULE_ITEM_LIMIT_EXCEEDED",
+          `Trip schedule already has ${bundle.scheduleItems.length} active items (limit ${MAX_SCHEDULE_ITEMS_PER_TRIP}).`
+        );
+      }
+
+      let linkedScheduleItemWire: Record<string, unknown> | null = null;
+      let wishlistUpdates: Record<string, unknown>[] = [];
+      if (shouldSyncHardItem) {
+        if (existingLinkedItem) {
+          linkedScheduleItemWire = {
+            ...existingLinkedItem.data,
+            id: existingLinkedItem.id,
+            leg_key: legKey,
+            day_trip_key: dayTripKey,
+            title: optimisticBooking.title,
+            fixity: "HARD_BOOKING",
+            plan_status: "SCHEDULED",
+            day_index: schedDayForItem,
+            start_minute: temporal.start_minute,
+            end_minute: temporal.end_minute,
+            time_basis: temporal.time_basis,
+            start_utc: temporal.start_utc,
+            end_utc: temporal.end_utc,
+            local_date: temporal.local_date,
+            local_time: temporal.local_time,
+            iana_timezone: temporal.iana_timezone,
+            offset_seconds: temporal.offset_seconds,
+            fold: temporal.fold,
+            ambiguous_policy: temporal.ambiguous_policy,
+            nonexistent_policy: temporal.nonexistent_policy,
+            tzdb_version: temporal.tzdb_version,
+            duration_minutes: temporal.duration_minutes,
+            booking_id: params.bookingId,
+            booking_key: bookingKey,
+            place_id: placeIdVal,
+            version: existingLinkedItem.version + 1,
+          };
+        } else {
+          const hbItemKey = `hb:${bookingKey}`;
+          const hbItemId = deterministicScheduleItemUuid(plan.id, hbItemKey);
+          linkedScheduleItemWire = {
+            id: hbItemId,
+            plan_id: plan.id,
+            trip_id: params.tripId,
+            scope_id: scopeId,
+            item_key: hbItemKey,
+            sort_order: bundle.scheduleItems.length,
+            leg_key: legKey,
+            day_trip_key: dayTripKey,
+            title: optimisticBooking.title,
+            kind: placeIdVal !== null ? "SINGLE_PLACE" : "FREE_REST",
+            fixity: "HARD_BOOKING",
+            plan_status: "SCHEDULED",
+            execution_status: "PLANNED",
+            day_index: schedDayForItem,
+            start_minute: temporal.start_minute,
+            end_minute: temporal.end_minute,
+            time_basis: temporal.time_basis,
+            start_utc: temporal.start_utc,
+            end_utc: temporal.end_utc,
+            local_date: temporal.local_date,
+            local_time: temporal.local_time,
+            iana_timezone: temporal.iana_timezone,
+            offset_seconds: temporal.offset_seconds,
+            fold: temporal.fold,
+            ambiguous_policy: temporal.ambiguous_policy,
+            nonexistent_policy: temporal.nonexistent_policy,
+            tzdb_version: temporal.tzdb_version,
+            duration_minutes: temporal.duration_minutes,
+            booking_id: params.bookingId,
+            booking_key: bookingKey,
+            place_id: placeIdVal,
+            legacy_place_key: null,
+            child_place_ids: [],
+            participants: ["owner"],
+            meals_included: [],
+            is_meal: false,
+            is_must_go: false,
+            indoor_suitable: null,
+            dismissed_warnings: [],
+            segment_transport: null,
+            notes: notesVal,
+            version: 1,
+          };
+        }
+
+        const touchedPlaces: string[] = [];
+        if (existingLinkedItem && typeof existingLinkedItem.data.place_id === "string") {
+          touchedPlaces.push(existingLinkedItem.data.place_id);
+        }
+        if (placeIdVal) {
+          touchedPlaces.push(placeIdVal);
+        }
+        if (touchedPlaces.length > 0) {
+          const survivingItems = existingLinkedItem
+            ? bundle.scheduleItems.map((it) =>
+                it.id === existingLinkedItem.id ? linkedScheduleItemWire! : it.data
+              )
+            : [...bundle.scheduleItems.map((it) => it.data), linkedScheduleItemWire];
+          wishlistUpdates = reconcileWishlistForPlaces({
+            placeIds: touchedPlaces,
+            survivingScheduleItems: survivingItems,
+            wishlistItems: bundle.wishlistItems,
+          });
+        }
+      }
 
       const wirePayload = buildCleanPayload({
         ...params.payload,
@@ -3592,9 +5320,17 @@ export async function queueBookingUpsertOffline(params: {
           baseRevision: existing ? existing.version : 0,
           ruleSetVersion: EXECUTION_RULE_SET_VERSION,
           previewInputHash: null,
-          preImage: { booking: existing?.data ?? null, plan_revision: plan.version },
+          preImage: {
+            booking: existing?.data ?? null,
+            schedule_item: existingLinkedItem?.data ?? null,
+            trip_budget: bundle.budget?.data ?? null,
+            plan_revision: plan.version,
+          },
           optimisticEffects: {
             bookings: [optimisticBooking],
+            ...(linkedScheduleItemWire ? { schedule_items: [linkedScheduleItemWire] } : {}),
+            ...(updatedBudgetWire ? { trip_budget: updatedBudgetWire } : {}),
+            ...(wishlistUpdates.length > 0 ? { wishlist_items: wishlistUpdates } : {}),
             trip_plan: bumpPlanWireRevision(plan.data),
           },
         },
@@ -3613,15 +5349,6 @@ export async function queueBookingCancelOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const plan = requirePlan(bundle);
-  const existing = bundle.bookings.find((b) => b.id === params.bookingId);
-  if (!existing) {
-    throw new ExecutionAdapterError(
-      "BOOKING_NOT_FOUND",
-      `Booking '${params.bookingId}' not found locally.`
-    );
-  }
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -3630,17 +5357,107 @@ export async function queueBookingCancelOffline(params: {
     entityId: params.bookingId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const plan = requirePlan(bundle);
+      const existing = bundle.bookings.find((b) => b.id === params.bookingId);
+      if (!existing) {
+        throw new ExecutionAdapterError(
+          "BOOKING_NOT_FOUND",
+          `Booking '${params.bookingId}' not found locally.`
+        );
+      }
+      if (existing.data.status === "CANCELLED") {
+        throw new ExecutionAdapterError(
+          "BOOKING_ALREADY_CANCELLED",
+          "Booking is already cancelled."
+        );
+      }
+
+      const bookingKey = String(existing.data.booking_key ?? existing.id);
       const removeLinked = params.removeLinkedScheduleItems ?? true;
-      const linkedItemIds = bundle.scheduleItems
-        .filter((s) => s.data.booking_id === existing.id)
-        .map((s) => s.id);
+      const linkedItems = bundle.scheduleItems.filter(
+        (s) => s.data.booking_id === existing.id || s.data.booking_key === bookingKey
+      );
       const cancelledBooking: Record<string, unknown> = {
         ...existing.data,
         id: existing.id,
         status: "CANCELLED",
         version: existing.version + 1,
       };
+
+      const deletedScheduleItemIds: string[] = [];
+      const unlinkedScheduleItems: Record<string, unknown>[] = [];
+      const touchedPlaces: string[] = [];
+
+      for (const it of linkedItems) {
+        if (typeof it.data.place_id === "string") {
+          touchedPlaces.push(it.data.place_id);
+        }
+        if (removeLinked) {
+          deletedScheduleItemIds.push(it.id);
+        } else {
+          unlinkedScheduleItems.push({
+            ...it.data,
+            id: it.id,
+            fixity: "FLEXIBLE",
+            plan_status: "UNSCHEDULED",
+            execution_status: "SKIPPED",
+            booking_id: null,
+            booking_key: null,
+            version: it.version + 1,
+          });
+        }
+      }
+
+      let wishlistUpdates: Record<string, unknown>[] = [];
+      if (touchedPlaces.length > 0) {
+        const deletedSet = new Set(deletedScheduleItemIds);
+        const unlinkedById = new Map(unlinkedScheduleItems.map((u) => [String(u.id), u]));
+        const surviving = bundle.scheduleItems
+          .filter((s) => !deletedSet.has(s.id))
+          .map((s) => unlinkedById.get(s.id) ?? s.data);
+        wishlistUpdates = reconcileWishlistForPlaces({
+          placeIds: touchedPlaces,
+          survivingScheduleItems: surviving,
+          wishlistItems: bundle.wishlistItems,
+        });
+      }
+
+      // Restore linked estimate fallback in CurrentForecast when cancelling a priced booking (`B4-F3`)
+      let updatedBudgetWire: Record<string, unknown> | null = null;
+      if (bundle.budget && parseOptionalBigIntStr(existing.data.converted_trip_minor) !== null) {
+        const nextBookingsForBudget = bundle.bookings.map((b) =>
+          b.id === existing.id ? cancelledBooking : b.data
+        );
+        const existingEstimates = Array.isArray(bundle.budget.data.estimates)
+          ? bundle.budget.data.estimates.map((e) => ({ ...asRecord(e) }))
+          : [];
+        updatedBudgetWire = recomputeTripBudgetWireWithCommitments({
+          budget: bundle.budget,
+          estimates: existingEstimates,
+          bookings: nextBookingsForBudget,
+        });
+      }
+
+      const nextPlanWire = bumpPlanWireRevision(plan.data);
+      if (Array.isArray(nextPlanWire.needs_review)) {
+        nextPlanWire.needs_review = nextPlanWire.needs_review.map((rawNr) => {
+          const nr = asRecord(rawNr);
+          const isOpen = nr.resolution_status === "OPEN" || nr.status === "OPEN";
+          if (isOpen && (nr.source_id === bookingKey || nr.entity_id === existing.id)) {
+            return {
+              ...nr,
+              resolution_status: "RESOLVED",
+              status: "RESOLVED",
+              resolved_at: params.clientCreatedAtIso,
+            };
+          }
+          return nr;
+        });
+      }
+
       return {
         baseVersion: existing.version,
         payload: buildCleanPayload({
@@ -3655,13 +5472,21 @@ export async function queueBookingCancelOffline(params: {
           baseRevision: existing.version,
           ruleSetVersion: EXECUTION_RULE_SET_VERSION,
           previewInputHash: null,
-          preImage: { booking: existing.data, plan_revision: plan.version },
+          preImage: {
+            booking: existing.data,
+            schedule_items: linkedItems.map((it) => it.data),
+            trip_budget: bundle.budget?.data ?? null,
+            plan_revision: plan.version,
+          },
           optimisticEffects: {
             bookings: [cancelledBooking],
-            ...(removeLinked && linkedItemIds.length > 0
-              ? { deleted_schedule_item_ids: linkedItemIds }
+            ...(deletedScheduleItemIds.length > 0
+              ? { deleted_schedule_item_ids: deletedScheduleItemIds }
               : {}),
-            trip_plan: bumpPlanWireRevision(plan.data),
+            ...(unlinkedScheduleItems.length > 0 ? { schedule_items: unlinkedScheduleItems } : {}),
+            ...(updatedBudgetWire ? { trip_budget: updatedBudgetWire } : {}),
+            ...(wishlistUpdates.length > 0 ? { wishlist_items: wishlistUpdates } : {}),
+            trip_plan: nextPlanWire,
           },
         },
       };
@@ -3682,23 +5507,280 @@ export async function queueNeedsReviewResolveOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const plan = requirePlan(bundle);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
     commandType: "needs_review.resolve",
     entityType: "trip_plan",
-    entityId: plan.id,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
-      const nextPlanWire = bumpPlanWireRevision(plan.data);
-      const prevReviews = Array.isArray(nextPlanWire.needs_review)
-        ? nextPlanWire.needs_review.map((r) => asRecord(r))
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const plan = requirePlan(bundle);
+
+      const prevReviews = Array.isArray(plan.data.needs_review)
+        ? plan.data.needs_review.map((r) => asRecord(r))
         : [];
+      const targetEntry = prevReviews.find(
+        (nr) =>
+          nr.entry_key === params.entryKey &&
+          (nr.resolution_status === "OPEN" || nr.status === "OPEN")
+      );
+      if (!targetEntry) {
+        throw new ExecutionAdapterError(
+          "NEEDS_REVIEW_ENTRY_NOT_FOUND",
+          `Open NeedsReview entry '${params.entryKey}' was not found.`
+        );
+      }
+
+      const sourceId = String(targetEntry.source_id ?? targetEntry.entity_id ?? "");
+      const targetBooking = bundle.bookings.find(
+        (b) =>
+          (b.data.deleted_at === null || b.data.deleted_at === undefined) &&
+          (String(b.data.booking_key ?? "") === sourceId || b.id === sourceId)
+      );
+
+      const updatedBookings: Record<string, unknown>[] = [];
+      const updatedItems: Record<string, unknown>[] = [];
+      const deletedItemIds: string[] = [];
+      let updatedBudgetWire: Record<string, unknown> | null = null;
+      const touchedPlaces: string[] = [];
+      const bu = params.bookingUpdates ?? {};
+
+      if (params.resolutionAction === "REATTACH" || params.resolutionAction === "EDIT") {
+        if (targetBooking) {
+          const newTk = String(
+            bu.target_kind ?? params.targetKind ?? targetBooking.data.target_kind ?? "LEG"
+          );
+          const newTid = String(
+            bu.target_id ?? params.targetId ?? targetBooking.data.target_id ?? ""
+          );
+          const hasBuDay = Object.prototype.hasOwnProperty.call(bu, "scheduled_day");
+          let newDay: number | null = hasBuDay
+            ? (typeof bu.scheduled_day === "number" ? bu.scheduled_day : null)
+            : params.scheduledDay !== undefined
+              ? params.scheduledDay
+              : (typeof targetBooking.data.scheduled_day === "number"
+                  ? targetBooking.data.scheduled_day
+                  : null);
+
+          const { legKey, dayTripKey, defaultTz, targetDayTrip } = validateBookingTargetLocal({
+            planWire: plan.data,
+            targetKind: newTk,
+            targetId: newTid,
+            scheduledDay: newDay,
+            errorCode: "HARD_BOOKING_REATTACH_INVALID",
+          });
+          if (newDay === null && targetDayTrip && typeof targetDayTrip.scheduled_day === "number") {
+            newDay = targetDayTrip.scheduled_day;
+          }
+
+          let temporalUpdates: Record<string, unknown> = {};
+          const temporalKeys = [
+            "time_basis",
+            "start_utc",
+            "end_utc",
+            "local_date",
+            "local_time",
+            "iana_timezone",
+            "ambiguous_policy",
+            "nonexistent_policy",
+            "duration_minutes",
+          ];
+          if (temporalKeys.some((k) => Object.prototype.hasOwnProperty.call(bu, k))) {
+            const tb = String(bu.time_basis ?? targetBooking.data.time_basis ?? "FIXED_LOCAL");
+            const observedTzdb = resolveAuthoritativeTzdbVersion({
+              scheduleItems: bundle.scheduleItems,
+              bookings: bundle.bookings,
+              planWire: plan.data,
+              persistedServerTzdbVersion: bundle.serverTzdbVersion,
+              allowUnknownForConflictCheckOnly: true,
+            });
+            const tzdbForBk =
+              observedTzdb === UNKNOWN_RELATIVE_ONLY_TZDB_SENTINEL
+                ? (typeof targetBooking.data.tzdb_version === "string"
+                    ? targetBooking.data.tzdb_version
+                    : null)
+                : observedTzdb;
+            const resolved = resolveTemporalFieldsLocal({
+              timeBasis: tb,
+              startUtcRaw: Object.prototype.hasOwnProperty.call(bu, "start_utc")
+                ? bu.start_utc
+                : tb === "FIXED_INSTANT"
+                  ? targetBooking.data.start_utc
+                  : null,
+              endUtcRaw: Object.prototype.hasOwnProperty.call(bu, "end_utc")
+                ? bu.end_utc
+                : tb === "FIXED_INSTANT" && !Object.prototype.hasOwnProperty.call(bu, "duration_minutes")
+                  ? targetBooking.data.end_utc
+                  : null,
+              localDateRaw: Object.prototype.hasOwnProperty.call(bu, "local_date")
+                ? bu.local_date
+                : tb === "FIXED_LOCAL"
+                  ? targetBooking.data.local_date
+                  : null,
+              localTimeRaw: Object.prototype.hasOwnProperty.call(bu, "local_time")
+                ? bu.local_time
+                : tb !== "FIXED_INSTANT"
+                  ? targetBooking.data.local_time
+                  : null,
+              ianaTimezoneRaw: bu.iana_timezone ?? targetBooking.data.iana_timezone,
+              ambiguousPolicyRaw: bu.ambiguous_policy ?? targetBooking.data.ambiguous_policy,
+              nonexistentPolicyRaw: bu.nonexistent_policy ?? targetBooking.data.nonexistent_policy,
+              durationMinutesRaw: bu.duration_minutes ?? targetBooking.data.duration_minutes,
+              defaultTimezone: defaultTz,
+              tzdbVersion: tzdbForBk,
+            });
+            temporalUpdates = {
+              time_basis: resolved.time_basis,
+              start_utc: resolved.start_utc,
+              end_utc: resolved.end_utc,
+              local_date: resolved.local_date,
+              local_time: resolved.local_time,
+              iana_timezone: resolved.iana_timezone,
+              offset_seconds: resolved.offset_seconds,
+              fold: resolved.fold,
+              ambiguous_policy: resolved.ambiguous_policy,
+              nonexistent_policy: resolved.nonexistent_policy,
+              tzdb_version: resolved.tzdb_version,
+              duration_minutes: resolved.duration_minutes,
+            };
+          }
+
+          const updatedBk: Record<string, unknown> = {
+            ...targetBooking.data,
+            ...temporalUpdates,
+            id: targetBooking.id,
+            title: typeof bu.title === "string" ? bu.title : targetBooking.data.title,
+            notes: typeof bu.notes === "string" ? bu.notes : targetBooking.data.notes,
+            target_kind: newTk,
+            target_id: newTid,
+            scheduled_day: newDay,
+            status: "ACTIVE",
+            version: targetBooking.version + 1,
+          };
+          updatedBookings.push(updatedBk);
+
+          const bkKey = String(targetBooking.data.booking_key ?? targetBooking.id);
+          for (const it of bundle.scheduleItems) {
+            if (it.data.booking_id === targetBooking.id || it.data.booking_key === bkKey) {
+              if (typeof it.data.place_id === "string") {
+                touchedPlaces.push(it.data.place_id);
+              }
+              updatedItems.push({
+                ...it.data,
+                ...temporalUpdates,
+                id: it.id,
+                leg_key: legKey,
+                day_trip_key: dayTripKey,
+                day_index: newDay ?? it.data.day_index ?? null,
+                title: updatedBk.title,
+                plan_status: "SCHEDULED",
+                version: it.version + 1,
+              });
+            }
+          }
+        } else {
+          const targetItem = bundle.scheduleItems.find(
+            (it) => String(it.data.item_key ?? "") === sourceId || it.id === sourceId
+          );
+          if (targetItem) {
+            if (typeof targetItem.data.place_id === "string") {
+              touchedPlaces.push(targetItem.data.place_id);
+            }
+            const newLeg = params.targetId ?? (typeof targetItem.data.leg_key === "string" ? targetItem.data.leg_key : null);
+            const newDayIdx =
+              params.scheduledDay !== undefined
+                ? params.scheduledDay
+                : (typeof targetItem.data.day_index === "number" ? targetItem.data.day_index : null);
+            updatedItems.push({
+              ...targetItem.data,
+              id: targetItem.id,
+              title: typeof bu.title === "string" ? bu.title : targetItem.data.title,
+              notes: typeof bu.notes === "string" ? bu.notes : targetItem.data.notes,
+              leg_key: newLeg,
+              day_index: newDayIdx,
+              plan_status: "SCHEDULED",
+              version: targetItem.version + 1,
+            });
+          }
+        }
+      } else {
+        // MARK_CANCELLED (`B4-F3`)
+        if (targetBooking) {
+          const cancelledBk: Record<string, unknown> = {
+            ...targetBooking.data,
+            id: targetBooking.id,
+            status: "CANCELLED",
+            version: targetBooking.version + 1,
+          };
+          updatedBookings.push(cancelledBk);
+          const bkKey = String(targetBooking.data.booking_key ?? targetBooking.id);
+          for (const it of bundle.scheduleItems) {
+            if (it.data.booking_id === targetBooking.id || it.data.booking_key === bkKey) {
+              if (typeof it.data.place_id === "string") {
+                touchedPlaces.push(it.data.place_id);
+              }
+              deletedItemIds.push(it.id);
+            }
+          }
+          if (bundle.budget && parseOptionalBigIntStr(targetBooking.data.converted_trip_minor) !== null) {
+            const nextBookingsForBudget = bundle.bookings.map((b) =>
+              b.id === targetBooking.id ? cancelledBk : b.data
+            );
+            const existingEstimates = Array.isArray(bundle.budget.data.estimates)
+              ? bundle.budget.data.estimates.map((e) => ({ ...asRecord(e) }))
+              : [];
+            updatedBudgetWire = recomputeTripBudgetWireWithCommitments({
+              budget: bundle.budget,
+              estimates: existingEstimates,
+              bookings: nextBookingsForBudget,
+            });
+          }
+        } else {
+          const targetItem = bundle.scheduleItems.find(
+            (it) => String(it.data.item_key ?? "") === sourceId || it.id === sourceId
+          );
+          if (targetItem) {
+            if (typeof targetItem.data.place_id === "string") {
+              touchedPlaces.push(targetItem.data.place_id);
+            }
+            updatedItems.push({
+              ...targetItem.data,
+              id: targetItem.id,
+              plan_status: "UNSCHEDULED",
+              execution_status: "SKIPPED",
+              version: targetItem.version + 1,
+            });
+          }
+        }
+      }
+
+      let wishlistUpdates: Record<string, unknown>[] = [];
+      if (touchedPlaces.length > 0) {
+        const deletedSet = new Set(deletedItemIds);
+        const updatedById = new Map(updatedItems.map((u) => [String(u.id), u]));
+        const surviving = bundle.scheduleItems
+          .filter((s) => !deletedSet.has(s.id))
+          .map((s) => updatedById.get(s.id) ?? s.data);
+        wishlistUpdates = reconcileWishlistForPlaces({
+          placeIds: touchedPlaces,
+          survivingScheduleItems: surviving,
+          wishlistItems: bundle.wishlistItems,
+        });
+      }
+
+      const nextPlanWire = bumpPlanWireRevision(plan.data);
       nextPlanWire.needs_review = prevReviews.map((entry) =>
-        entry.entry_key === params.entryKey ? { ...entry, status: "RESOLVED" } : entry
+        entry.entry_key === params.entryKey
+          ? {
+              ...entry,
+              resolution_status: "RESOLVED",
+              status: "RESOLVED",
+              resolved_at: params.clientCreatedAtIso,
+            }
+          : entry
       );
 
       const wirePayload = buildCleanPayload({
@@ -3711,15 +5793,25 @@ export async function queueNeedsReviewResolveOffline(params: {
       });
 
       return {
+        entityId: plan.id,
         baseVersion: plan.version,
         payload: wirePayload,
         preimage: {
           baseRevision: plan.version,
           ruleSetVersion: EXECUTION_RULE_SET_VERSION,
           previewInputHash: null,
-          preImage: { trip_plan: plan.data },
+          preImage: {
+            trip_plan: plan.data,
+            booking: targetBooking?.data ?? null,
+            trip_budget: bundle.budget?.data ?? null,
+          },
           optimisticEffects: {
             trip_plan: nextPlanWire,
+            ...(updatedBookings.length > 0 ? { bookings: updatedBookings } : {}),
+            ...(updatedItems.length > 0 ? { schedule_items: updatedItems } : {}),
+            ...(deletedItemIds.length > 0 ? { deleted_schedule_item_ids: deletedItemIds } : {}),
+            ...(updatedBudgetWire ? { trip_budget: updatedBudgetWire } : {}),
+            ...(wishlistUpdates.length > 0 ? { wishlist_items: wishlistUpdates } : {}),
           },
         },
       };
@@ -3736,9 +5828,6 @@ export async function queueLodgingUpsertOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const plan = requirePlan(bundle);
-  const existing = bundle.lodgings.find((l) => l.id === params.lodgingId);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -3747,7 +5836,12 @@ export async function queueLodgingUpsertOffline(params: {
     entityId: params.lodgingId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const plan = requirePlan(bundle);
+      const existing = bundle.lodgings.find((l) => l.id === params.lodgingId);
+
       const ciDate = String(params.payload.check_in_local_date ?? "");
       const coDate = String(params.payload.check_out_local_date ?? "");
       if (!ciDate || !coDate || coDate < ciDate) {
@@ -3796,14 +5890,6 @@ export async function queueLodgingDeleteOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const existing = bundle.lodgings.find((l) => l.id === params.lodgingId);
-  if (!existing) {
-    throw new ExecutionAdapterError(
-      "LODGING_NOT_FOUND",
-      `Lodging '${params.lodgingId}' not found locally.`
-    );
-  }
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
     commandType: "lodging.delete",
@@ -3811,19 +5897,30 @@ export async function queueLodgingDeleteOffline(params: {
     entityId: params.lodgingId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => ({
-      baseVersion: existing.version,
-      payload: {},
-      preimage: {
-        baseRevision: existing.version,
-        ruleSetVersion: EXECUTION_RULE_SET_VERSION,
-        previewInputHash: null,
-        preImage: { trip_lodging: existing.data },
-        optimisticEffects: {
-          deleted_trip_lodging_ids: [existing.id],
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripPlanningOrActive(bundle.trip);
+      const existing = bundle.lodgings.find((l) => l.id === params.lodgingId);
+      if (!existing) {
+        throw new ExecutionAdapterError(
+          "LODGING_NOT_FOUND",
+          `Lodging '${params.lodgingId}' not found locally.`
+        );
+      }
+      return {
+        baseVersion: existing.version,
+        payload: {},
+        preimage: {
+          baseRevision: existing.version,
+          ruleSetVersion: EXECUTION_RULE_SET_VERSION,
+          previewInputHash: null,
+          preImage: { trip_lodging: existing.data },
+          optimisticEffects: {
+            deleted_trip_lodging_ids: [existing.id],
+          },
         },
-      },
-    }),
+      };
+    },
   });
 }
 
@@ -3841,7 +5938,6 @@ export async function queueChecklistItemCreateOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  await loadReadyTripBundle(params.store, params.tripId);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -3850,7 +5946,9 @@ export async function queueChecklistItemCreateOffline(params: {
     entityId: params.checklistItemId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripNotDeleted(bundle.trip);
       const title = params.title.trim();
       if (!title) {
         throw new ExecutionAdapterError("INVALID_TITLE", "Checklist item title cannot be empty.");
@@ -3904,14 +6002,6 @@ export async function queueChecklistItemUpdateOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const existing = bundle.checklistItems.find((c) => c.id === params.checklistItemId);
-  if (!existing) {
-    throw new ExecutionAdapterError(
-      "CHECKLIST_ITEM_NOT_FOUND",
-      `Checklist item '${params.checklistItemId}' not found locally.`
-    );
-  }
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
     commandType: "checklist.item.update",
@@ -3919,7 +6009,16 @@ export async function queueChecklistItemUpdateOffline(params: {
     entityId: params.checklistItemId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripNotDeleted(bundle.trip);
+      const existing = bundle.checklistItems.find((c) => c.id === params.checklistItemId);
+      if (!existing) {
+        throw new ExecutionAdapterError(
+          "CHECKLIST_ITEM_NOT_FOUND",
+          `Checklist item '${params.checklistItemId}' not found locally.`
+        );
+      }
       if (Object.keys(params.patch).length === 0) {
         throw new ExecutionAdapterError(
           "EMPTY_UPDATE",
@@ -3958,14 +6057,6 @@ export async function queueChecklistItemSetStatusOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const existing = bundle.checklistItems.find((c) => c.id === params.checklistItemId);
-  if (!existing) {
-    throw new ExecutionAdapterError(
-      "CHECKLIST_ITEM_NOT_FOUND",
-      `Checklist item '${params.checklistItemId}' not found locally.`
-    );
-  }
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
     commandType: "checklist.item.set_status",
@@ -3973,26 +6064,37 @@ export async function queueChecklistItemSetStatusOffline(params: {
     entityId: params.checklistItemId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => ({
-      baseVersion: existing.version,
-      payload: { status: params.status },
-      preimage: {
-        baseRevision: existing.version,
-        ruleSetVersion: EXECUTION_RULE_SET_VERSION,
-        previewInputHash: null,
-        preImage: { checklist_item: existing.data },
-        optimisticEffects: {
-          checklist_items: [
-            {
-              ...existing.data,
-              id: existing.id,
-              status: params.status,
-              version: existing.version + 1,
-            },
-          ],
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripNotDeleted(bundle.trip);
+      const existing = bundle.checklistItems.find((c) => c.id === params.checklistItemId);
+      if (!existing) {
+        throw new ExecutionAdapterError(
+          "CHECKLIST_ITEM_NOT_FOUND",
+          `Checklist item '${params.checklistItemId}' not found locally.`
+        );
+      }
+      return {
+        baseVersion: existing.version,
+        payload: { status: params.status },
+        preimage: {
+          baseRevision: existing.version,
+          ruleSetVersion: EXECUTION_RULE_SET_VERSION,
+          previewInputHash: null,
+          preImage: { checklist_item: existing.data },
+          optimisticEffects: {
+            checklist_items: [
+              {
+                ...existing.data,
+                id: existing.id,
+                status: params.status,
+                version: existing.version + 1,
+              },
+            ],
+          },
         },
-      },
-    }),
+      };
+    },
   });
 }
 
@@ -4004,14 +6106,6 @@ export async function queueChecklistItemDeleteOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
-  const existing = bundle.checklistItems.find((c) => c.id === params.checklistItemId);
-  if (!existing) {
-    throw new ExecutionAdapterError(
-      "CHECKLIST_ITEM_NOT_FOUND",
-      `Checklist item '${params.checklistItemId}' not found locally.`
-    );
-  }
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
     commandType: "checklist.item.delete",
@@ -4019,19 +6113,30 @@ export async function queueChecklistItemDeleteOffline(params: {
     entityId: params.checklistItemId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => ({
-      baseVersion: existing.version,
-      payload: {},
-      preimage: {
-        baseRevision: existing.version,
-        ruleSetVersion: EXECUTION_RULE_SET_VERSION,
-        previewInputHash: null,
-        preImage: { checklist_item: existing.data },
-        optimisticEffects: {
-          deleted_checklist_item_ids: [existing.id],
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripNotDeleted(bundle.trip);
+      const existing = bundle.checklistItems.find((c) => c.id === params.checklistItemId);
+      if (!existing) {
+        throw new ExecutionAdapterError(
+          "CHECKLIST_ITEM_NOT_FOUND",
+          `Checklist item '${params.checklistItemId}' not found locally.`
+        );
+      }
+      return {
+        baseVersion: existing.version,
+        payload: {},
+        preimage: {
+          baseRevision: existing.version,
+          ruleSetVersion: EXECUTION_RULE_SET_VERSION,
+          previewInputHash: null,
+          preImage: { checklist_item: existing.data },
+          optimisticEffects: {
+            deleted_checklist_item_ids: [existing.id],
+          },
         },
-      },
-    }),
+      };
+    },
   });
 }
 
@@ -4047,7 +6152,6 @@ export async function queueTripActivateOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -4056,7 +6160,9 @@ export async function queueTripActivateOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripNotDeleted(bundle.trip);
       validateManualActivateLocal({ trip: bundle.trip, clock: params.clock });
       return {
         baseVersion: bundle.trip.version,
@@ -4083,7 +6189,6 @@ export async function queueTripCompleteOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -4092,7 +6197,9 @@ export async function queueTripCompleteOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripNotDeleted(bundle.trip);
       if (!params.confirmComplete) {
         throw new ExecutionAdapterError(
           "CONFIRMATION_REQUIRED",
@@ -4129,7 +6236,6 @@ export async function queueTripCancelOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult<{ readonly impact: LocalTripCancelImpact }>> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -4138,7 +6244,9 @@ export async function queueTripCancelOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripNotDeleted(bundle.trip);
       if (!params.confirmCancel) {
         throw new ExecutionAdapterError(
           "CONFIRMATION_REQUIRED",
@@ -4200,7 +6308,6 @@ export async function queueTripArchiveOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -4209,7 +6316,9 @@ export async function queueTripArchiveOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripNotDeleted(bundle.trip);
       validateTripArchiveLocal(bundle.trip);
       return {
         baseVersion: bundle.trip.version,
@@ -4240,7 +6349,6 @@ export async function queueTripRestoreOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId, true);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -4249,7 +6357,11 @@ export async function queueTripRestoreOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, {
+        tx,
+        includeTrashed: true,
+      });
       const { restoredStatus } = validateTripRestoreLocal({
         trip: bundle.trip,
         restoreKind: params.restoreKind,
@@ -4298,7 +6410,6 @@ export async function queueTripUpdateBoundariesOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult<{ readonly impact: LocalTripBoundariesImpact }>> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -4307,7 +6418,9 @@ export async function queueTripUpdateBoundariesOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripNotDeleted(bundle.trip);
       const providedFields = new Set(Object.keys(params.proposed));
       if (providedFields.size === 0) {
         throw new ExecutionAdapterError(
@@ -4429,7 +6542,6 @@ export async function queueTripSettingsUpdateOffline(params: {
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult<{ readonly alertSettings: CanonicalTripAlertSettings }>> {
   const scopeId = tripScopeId(params.tripId);
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
 
   return params.store.queueExecutionCommandAtomically({
     operationId: params.operationId,
@@ -4438,7 +6550,9 @@ export async function queueTripSettingsUpdateOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async () => {
+    prepareInTx: async (tx) => {
+      const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      assertTripSettingsMutable(bundle.trip);
       const { merged } = applyWarningSettingsPatchLocal({
         current: bundle.trip.alertSettings,
         patch: params.patch,

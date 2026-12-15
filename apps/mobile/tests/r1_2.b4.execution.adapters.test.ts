@@ -1604,8 +1604,11 @@ describe("R1.2-B4 Stage D — Atomic Execution & Lifecycle Adapters", () => {
       const segLine = estimates.find((l) => l.estimate_key === expectedSegKey);
       expect(segLine).toBeDefined();
       expect(segLine?.converted_trip_minor).toBe("2500");
-      // Planned food (20000) + carved local transit (3000 - 500 = 2500) + new segtr taxi (2500) = 25000!
-      expect(budgetAfter?.data.current_forecast_total_minor).toBe("25000");
+      // Unbooked estimates: food (20000) + carved local transit (3000 - 500 = 2500) + new segtr taxi (2500) = 25000;
+      // Confirmed booking (bk-shinkansen) = 15000; combined CurrentForecast = 40000!
+      expect(budgetAfter?.data.unbooked_estimates_minor).toBe("25000");
+      expect(budgetAfter?.data.confirmed_bookings_minor).toBe("15000");
+      expect(budgetAfter?.data.current_forecast_total_minor).toBe("40000");
     } finally {
       await db2.closeAsync();
     }

@@ -2295,6 +2295,15 @@ export function AppProviders({
       );
       if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
         await enterLockedProtectedState();
+      } else if (
+        outcome.ok &&
+        attachSeq === runtimeAttachmentSeqRef.current &&
+        activeStorageRef.current &&
+        typeof (outcome.data as unknown as Record<string, unknown>)?.tzdb_version === "string"
+      ) {
+        await activeStorageRef.current.store.setServerTzdbVersion(
+          String((outcome.data as unknown as Record<string, unknown>).tzdb_version)
+        );
       }
       const stale =
         previewSeq !== previewSeqRef.current ||
@@ -2315,6 +2324,15 @@ export function AppProviders({
       );
       if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
         await enterLockedProtectedState();
+      } else if (
+        outcome.ok &&
+        attachSeq === runtimeAttachmentSeqRef.current &&
+        activeStorageRef.current &&
+        typeof (outcome.data as unknown as Record<string, unknown>)?.tzdb_version === "string"
+      ) {
+        await activeStorageRef.current.store.setServerTzdbVersion(
+          String((outcome.data as unknown as Record<string, unknown>).tzdb_version)
+        );
       }
       const stale =
         previewSeq !== previewSeqRef.current ||
@@ -2335,6 +2353,15 @@ export function AppProviders({
       );
       if (!outcome.ok && outcome.outcome === "LOCKED_REAUTH_REQUIRED") {
         await enterLockedProtectedState();
+      } else if (
+        outcome.ok &&
+        attachSeq === runtimeAttachmentSeqRef.current &&
+        activeStorageRef.current &&
+        typeof (outcome.data as unknown as Record<string, unknown>)?.tzdb_version === "string"
+      ) {
+        await activeStorageRef.current.store.setServerTzdbVersion(
+          String((outcome.data as unknown as Record<string, unknown>).tzdb_version)
+        );
       }
       const stale =
         previewSeq !== previewSeqRef.current ||

@@ -2501,6 +2501,52 @@ export class SyncStore {
     await tx.runAsync("DELETE FROM sync_meta WHERE key = ?", key);
   }
 
+  async getServerTzdbVersion(tx: EncryptedSqliteAdapter = this.db): Promise<string | null> {
+    const raw = await this.getMeta("server_tzdb_version", tx);
+    return raw && raw.trim().length > 0 ? raw.trim() : null;
+  }
+
+  async setServerTzdbVersion(
+    tzdbVersion: string,
+    tx?: EncryptedSqliteAdapter
+  ): Promise<void> {
+    const trimmed = tzdbVersion.trim();
+    if (!trimmed) {
+      return;
+    }
+    if (tx) {
+      await this.setMeta("server_tzdb_version", trimmed, tx);
+    } else {
+      await this.db.withTransactionAsync(async (conn) => {
+        await this.setMeta("server_tzdb_version", trimmed, conn);
+      });
+    }
+  }
+
+  private extractObservedTzdbVersion(
+    entityType: string,
+    payload: Readonly<Record<string, unknown>> | null | undefined
+  ): string | null {
+    if (!payload || typeof payload !== "object") {
+      return null;
+    }
+    if (entityType === "schedule_item" || entityType === "booking") {
+      const raw = payload.tzdb_version;
+      return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+    }
+    if (entityType === "trip_plan" && Array.isArray(payload.materialized_events)) {
+      for (const ev of payload.materialized_events) {
+        if (ev && typeof ev === "object") {
+          const raw = (ev as Record<string, unknown>).tzdb_version;
+          if (typeof raw === "string" && raw.trim().length > 0) {
+            return raw.trim();
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   async getCursor(tx: EncryptedSqliteAdapter = this.db): Promise<string> {
     return (await this.getMeta("cursor", tx)) ?? ZERO_CURSOR;
   }
@@ -2685,8 +2731,10 @@ export class SyncStore {
     });
   }
 
-  async getAccountProfile(): Promise<LocalAccountProfile | null> {
-    const row = await this.db.getFirstAsync<RawAccountProfileRow>(
+  async getAccountProfile(
+    tx: EncryptedSqliteAdapter = this.db
+  ): Promise<LocalAccountProfile | null> {
+    const row = await tx.getFirstAsync<RawAccountProfileRow>(
       "SELECT account_id, display_name, preferred_locale, preferred_currency, home_timezone, " +
         "session_epoch, current_session_id, version, updated_at " +
         "FROM account_profile LIMIT 1"
@@ -3012,11 +3060,12 @@ export class SyncStore {
     readonly operationId: string;
     readonly commandType: SyncCommandType;
     readonly entityType?: SyncEntityType;
-    readonly entityId: string;
+    readonly entityId?: string;
     readonly scopeId: string;
     readonly clientCreatedAtIso: string;
     readonly syncProtocolVersion?: 2 | 3;
     readonly prepareInTx: (tx: EncryptedSqliteAdapter) => Promise<{
+      readonly entityId?: string;
       readonly baseVersion: number | null;
       readonly payload: Record<string, unknown>;
       readonly preimage: {
@@ -3058,6 +3107,28 @@ export class SyncStore {
       }
 
       const prepared = await params.prepareInTx(tx);
+      const resolvedEntityId = prepared.entityId ?? params.entityId;
+      if (!resolvedEntityId) {
+        throw new Error(`Atomic execution command ${params.commandType} requires an entityId.`);
+      }
+
+      let effectiveBaseVersion = prepared.baseVersion;
+      if (
+        effectiveBaseVersion !== null &&
+        effectiveBaseVersion > 0 &&
+        !STRUCTURAL_HASH_BOUND_COMMANDS.has(params.commandType)
+      ) {
+        const priorSameEntity = await tx.getFirstAsync<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM pending_operations WHERE entity_type = ? AND entity_id = ?",
+          entityType,
+          resolvedEntityId
+        );
+        if ((priorSameEntity?.cnt ?? 0) > 0) {
+          // Defer base_version binding until the earlier pending op on this entity ACKs or is
+          // discarded so `rebaseNextPendingOpInTx` binds the exact server committedVersion.
+          effectiveBaseVersion = null;
+        }
+      }
 
       await tx.runAsync(
         "INSERT INTO local_execution_preimages " +
@@ -3068,7 +3139,7 @@ export class SyncStore {
         params.operationId,
         params.commandType,
         entityType,
-        params.entityId,
+        resolvedEntityId,
         params.scopeId,
         Math.max(0, prepared.preimage.baseRevision),
         prepared.preimage.ruleSetVersion,
@@ -3086,11 +3157,11 @@ export class SyncStore {
           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')",
         params.operationId,
         entityType,
-        params.entityId,
+        resolvedEntityId,
         params.scopeId,
         params.commandType,
         protocolVer,
-        prepared.baseVersion,
+        effectiveBaseVersion,
         JSON.stringify(prepared.payload),
         params.clientCreatedAtIso
       );
@@ -3217,11 +3288,45 @@ export class SyncStore {
     return row ? mapTripClockProgressionRow(row) : null;
   }
 
+  /**
+   * Atomically persists a monotonic offline trip clock progression latch ONLY if the trip's
+   * entitlement scope is active/unlocked and the trip itself still exists non-deleted at a
+   * compatible basis inside the same `BEGIN IMMEDIATE` transaction (`B4-F6`).
+   */
   async saveTripClockProgression(
     record: PersistedTripClockProgressionRecord,
     tx?: EncryptedSqliteAdapter
-  ): Promise<void> {
-    const write = async (conn: EncryptedSqliteAdapter): Promise<void> => {
+  ): Promise<{
+    readonly saved: boolean;
+    readonly reason?: "SCOPE_REVOKED_OR_LOCKED" | "TRIP_PURGED_OR_DELETED" | "STALE_TRIP_BASIS";
+  }> {
+    const write = async (
+      conn: EncryptedSqliteAdapter
+    ): Promise<{
+      readonly saved: boolean;
+      readonly reason?: "SCOPE_REVOKED_OR_LOCKED" | "TRIP_PURGED_OR_DELETED" | "STALE_TRIP_BASIS";
+    }> => {
+      const scopeRow = await conn.getFirstAsync<{ status: string; key_locked: number }>(
+        "SELECT status, key_locked FROM entitlement_scopes WHERE scope_id = ?",
+        record.scopeId
+      );
+      if (scopeRow && (scopeRow.status !== "ACTIVE" || scopeRow.key_locked !== 0)) {
+        return { saved: false, reason: "SCOPE_REVOKED_OR_LOCKED" };
+      }
+
+      const liveTrip = await this.getVisibleTrip(record.tripId, conn);
+      if (!liveTrip || liveTrip.scopeId !== record.scopeId || liveTrip.deletedAt !== null) {
+        return { saved: false, reason: "TRIP_PURGED_OR_DELETED" };
+      }
+      if (
+        liveTrip.version !== record.basisTripVersion ||
+        liveTrip.status !== record.basisStoredStatus ||
+        (liveTrip.startAtUtc ?? null) !== record.basisStartAtUtc ||
+        (liveTrip.endAtUtc ?? null) !== record.basisEndAtUtc
+      ) {
+        return { saved: false, reason: "STALE_TRIP_BASIS" };
+      }
+
       await conn.runAsync(
         "INSERT INTO trip_clock_progressions " +
           "(trip_id, scope_id, highest_effective_state, basis_trip_version, basis_stored_status, " +
@@ -3246,12 +3351,26 @@ export class SyncStore {
         record.basisEvaluatedAtUtc,
         record.updatedAt
       );
+      return { saved: true };
     };
     if (tx) {
-      await write(tx);
-    } else {
-      await this.db.withTransactionAsync(write);
+      return write(tx);
     }
+    return this.db.withTransactionAsync(write);
+  }
+
+  /**
+   * Atomically updates the trusted clock anchor and clears all offline progression latches in a
+   * single `BEGIN IMMEDIATE` transaction so authoritative server time reconnect corrections never
+   * interleave with stale progression state.
+   */
+  async saveTrustedClockAnchorAndClearProgressions(
+    record: PersistedClockAnchorRecord
+  ): Promise<void> {
+    await this.db.withTransactionAsync(async (tx) => {
+      await this.saveTrustedClockAnchor(record, tx);
+      await this.clearAllTripClockProgressions(tx);
+    });
   }
 
   async deleteTripClockProgression(tripId: string, tx?: EncryptedSqliteAdapter): Promise<void> {
@@ -4225,8 +4344,10 @@ export class SyncStore {
     return row ? mapPreimageRow(row) : null;
   }
 
-  async listAllPendingOperations(): Promise<PendingOperationRecord[]> {
-    const rows = await this.db.getAllAsync<RawPendingRow>(
+  async listAllPendingOperations(
+    tx: EncryptedSqliteAdapter = this.db
+  ): Promise<PendingOperationRecord[]> {
+    const rows = await tx.getAllAsync<RawPendingRow>(
       `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations ORDER BY seq ASC`
     );
     return rows.map(mapPendingRow);
@@ -4896,8 +5017,11 @@ export class SyncStore {
     );
   }
 
-  async isScopeAccessible(scopeId: string): Promise<boolean> {
-    const row = await this.db.getFirstAsync<{ status: string; key_locked: number }>(
+  async isScopeAccessible(
+    scopeId: string,
+    tx: EncryptedSqliteAdapter = this.db
+  ): Promise<boolean> {
+    const row = await tx.getFirstAsync<{ status: string; key_locked: number }>(
       "SELECT status, key_locked FROM entitlement_scopes WHERE scope_id = ?",
       scopeId
     );
@@ -4933,8 +5057,10 @@ export class SyncStore {
     );
   }
 
-  async listRawServerTrips(): Promise<TripResponseDto[]> {
-    const rows = await this.db.getAllAsync<RawServerTripRow>(
+  async listRawServerTrips(
+    tx: EncryptedSqliteAdapter = this.db
+  ): Promise<TripResponseDto[]> {
+    const rows = await tx.getAllAsync<RawServerTripRow>(
       "SELECT id, scope_id, mode, status, previous_status, alert_settings_json, " +
         "title, destination_summary, notes, base_currency, " +
         "currency_registry_version, expected_travelers, start_timezone, end_timezone, " +
@@ -5743,6 +5869,10 @@ export class SyncStore {
       readonly fallbackTimestamp: string;
     }
   ): Promise<void> {
+    const observedTzdb = this.extractObservedTzdbVersion(params.entityType, params.snapshot);
+    if (observedTzdb) {
+      await this.setMeta("server_tzdb_version", observedTzdb, tx);
+    }
     if (params.entityType === "trip") {
       if (isTripPayload(params.snapshot)) {
         await this.upsertServerTripInTx(tx, normalizeServerTrip(params.snapshot));
@@ -7412,6 +7542,37 @@ export class SyncStore {
         await this.setMeta("synced_protocol_version", String(snapshot.protocol_version), tx);
         await this.setMeta("protocol_upgrade_resync_required", "0", tx);
       }
+
+      // Persist authoritative server tzdb_version observed from synced dated entities (`B4-F1`).
+      let observedSnapshotTzdb: string | null = null;
+      for (const s of snapshot.schedule_items ?? []) {
+        const tzdb = this.extractObservedTzdbVersion("schedule_item", s);
+        if (tzdb) {
+          observedSnapshotTzdb = tzdb;
+          break;
+        }
+      }
+      if (!observedSnapshotTzdb) {
+        for (const b of snapshot.bookings ?? []) {
+          const tzdb = this.extractObservedTzdbVersion("booking", b);
+          if (tzdb) {
+            observedSnapshotTzdb = tzdb;
+            break;
+          }
+        }
+      }
+      if (!observedSnapshotTzdb) {
+        for (const p of snapshot.trip_plans ?? []) {
+          const tzdb = this.extractObservedTzdbVersion("trip_plan", p);
+          if (tzdb) {
+            observedSnapshotTzdb = tzdb;
+            break;
+          }
+        }
+      }
+      if (observedSnapshotTzdb) {
+        await this.setMeta("server_tzdb_version", observedSnapshotTzdb, tx);
+      }
       return revokedIds;
     });
 
@@ -8162,21 +8323,25 @@ export class SyncStore {
     };
   }
 
-  private async buildOfflineOriginTripPlanOverlay(offlineOrigin: {
-    readonly planId: string;
-    readonly scopeId: string;
-    readonly originOp: PendingOperationRecord;
-    readonly baseWire: Record<string, unknown>;
-    readonly reconciledTargetsByOpId: ReadonlyMap<string, ReadonlySet<string>>;
-  }): Promise<VisibleEntityOverlay> {
-    const [pendingOps, latestPostOriginPreimage] = await Promise.all([
-      this.listAllPendingOperations(),
-      this.findLatestUnreconciledPreimageInTx(this.db, {
+  private async buildOfflineOriginTripPlanOverlay(
+    offlineOrigin: {
+      readonly planId: string;
+      readonly scopeId: string;
+      readonly originOp: PendingOperationRecord;
+      readonly baseWire: Record<string, unknown>;
+      readonly reconciledTargetsByOpId: ReadonlyMap<string, ReadonlySet<string>>;
+    },
+    tx: EncryptedSqliteAdapter = this.db
+  ): Promise<VisibleEntityOverlay> {
+    const [pendingOps, latestPostOriginPreimage, execPreimages] = await Promise.all([
+      this.listAllPendingOperations(tx),
+      this.findLatestUnreconciledPreimageInTx(tx, {
         entityType: "trip_plan",
         entityId: offlineOrigin.planId,
         reconciledTargetsByOpId: offlineOrigin.reconciledTargetsByOpId,
         minSeqExclusive: offlineOrigin.originOp.seq,
       }),
+      this.loadPendingExecutionPreimagesInTx(tx, offlineOrigin.scopeId),
     ]);
     const planTargetKey = `trip_plan:${offlineOrigin.planId}`;
     const planOps = pendingOps.filter(
@@ -8191,10 +8356,18 @@ export class SyncStore {
     const baseData = latestPostOriginPreimage
       ? (parseJsonRecord(latestPostOriginPreimage.optimistic_image_json) ?? offlineOrigin.baseWire)
       : offlineOrigin.baseWire;
-    const data = this.applyPendingTripPlanNonStructuralOverlay(
+    const afterSeq = Math.max(latestPostOriginPreimage?.seq ?? 0, offlineOrigin.originOp.seq);
+    const afterNonStructural = this.applyPendingTripPlanNonStructuralOverlay(
       baseData,
       unreconciledPlanOps,
-      Math.max(latestPostOriginPreimage?.seq ?? 0, offlineOrigin.originOp.seq)
+      afterSeq
+    );
+    const { wire: data, applied: hasExecOverlay } = this.applyExecutionPlanEffectsOverlay(
+      afterNonStructural,
+      offlineOrigin.planId,
+      execPreimages,
+      offlineOrigin.reconciledTargetsByOpId,
+      afterSeq
     );
     return {
       id: offlineOrigin.planId,
@@ -8202,26 +8375,29 @@ export class SyncStore {
       entityType: "trip_plan",
       version: readEntityVersionFromSnapshot("trip_plan", data) ?? 1,
       data,
-      hasOptimisticStructuralOverlay: latestPostOriginPreimage !== null,
+      hasOptimisticStructuralOverlay: latestPostOriginPreimage !== null || hasExecOverlay,
       ...computeEntitySyncBadge(planOps),
     };
   }
 
-  async getTripPlanForTrip(tripId: string): Promise<VisibleEntityOverlay | null> {
+  async getTripPlanForTrip(
+    tripId: string,
+    tx: EncryptedSqliteAdapter = this.db
+  ): Promise<VisibleEntityOverlay | null> {
     const scopeId = tripScopeId(tripId);
-    if (!(await this.isScopeAccessible(scopeId))) {
+    if (!(await this.isScopeAccessible(scopeId, tx))) {
       return null;
     }
 
     // Prioritize an active pending `trip.start_known_route` or `trip.finalize_route`
     // (including re-finalization onto a cached server TripPlan) before reading the cached
     // server row directly, using the cached server plan as reconciliation input.
-    const offlineOrigin = await this.resolvePendingOfflinePlanInTx(this.db, { tripId });
+    const offlineOrigin = await this.resolvePendingOfflinePlanInTx(tx, { tripId });
     if (offlineOrigin) {
-      return this.buildOfflineOriginTripPlanOverlay(offlineOrigin);
+      return this.buildOfflineOriginTripPlanOverlay(offlineOrigin, tx);
     }
 
-    const row = await this.db.getFirstAsync<{
+    const row = await tx.getFirstAsync<{
       id: string;
       scope_id: string;
       plan_revision: number;
@@ -8231,23 +8407,26 @@ export class SyncStore {
       tripId
     );
     if (row) {
-      return this.getTripPlan(row.id);
+      return this.getTripPlan(row.id, tx);
     }
     return null;
   }
 
-  async getTripPlan(planId: string): Promise<VisibleEntityOverlay | null> {
+  async getTripPlan(
+    planId: string,
+    tx: EncryptedSqliteAdapter = this.db
+  ): Promise<VisibleEntityOverlay | null> {
     // Prioritize an active pending lifecycle finalization / re-finalization consistently
     // with `getTripPlanForTrip` and `getEffectiveTripPlanWireInTx`.
-    const offlineOrigin = await this.resolvePendingOfflinePlanInTx(this.db, { planId });
+    const offlineOrigin = await this.resolvePendingOfflinePlanInTx(tx, { planId });
     if (offlineOrigin) {
-      if (!(await this.isScopeAccessible(offlineOrigin.scopeId))) {
+      if (!(await this.isScopeAccessible(offlineOrigin.scopeId, tx))) {
         return null;
       }
-      return this.buildOfflineOriginTripPlanOverlay(offlineOrigin);
+      return this.buildOfflineOriginTripPlanOverlay(offlineOrigin, tx);
     }
 
-    const row = await this.db.getFirstAsync<{
+    const row = await tx.getFirstAsync<{
       id: string;
       scope_id: string;
       plan_revision: number;
@@ -8259,15 +8438,15 @@ export class SyncStore {
     if (!row) {
       return null;
     }
-    if (!(await this.isScopeAccessible(row.scope_id))) {
+    if (!(await this.isScopeAccessible(row.scope_id, tx))) {
       return null;
     }
     const [pendingOps, reconciledTargetsByOpId, execPreimages] = await Promise.all([
-      this.listAllPendingOperations(),
-      this.loadReconciledTargetsByOpIdInTx(this.db, row.scope_id),
-      this.loadPendingExecutionPreimagesInTx(this.db, row.scope_id),
+      this.listAllPendingOperations(tx),
+      this.loadReconciledTargetsByOpIdInTx(tx, row.scope_id),
+      this.loadPendingExecutionPreimagesInTx(tx, row.scope_id),
     ]);
-    const latestPreimage = await this.findLatestUnreconciledPreimageInTx(this.db, {
+    const latestPreimage = await this.findLatestUnreconciledPreimageInTx(tx, {
       entityType: "trip_plan",
       entityId: planId,
       reconciledTargetsByOpId,
@@ -8314,13 +8493,16 @@ export class SyncStore {
     };
   }
 
-  async getTripBudgetForTrip(tripId: string): Promise<VisibleEntityOverlay | null> {
+  async getTripBudgetForTrip(
+    tripId: string,
+    tx: EncryptedSqliteAdapter = this.db
+  ): Promise<VisibleEntityOverlay | null> {
     const scopeId = tripScopeId(tripId);
-    if (!(await this.isScopeAccessible(scopeId))) {
+    if (!(await this.isScopeAccessible(scopeId, tx))) {
       return null;
     }
     const [row, pendingOps, tripRow, offlinePlan] = await Promise.all([
-      this.db.getFirstAsync<{
+      tx.getFirstAsync<{
         id: string;
         scope_id: string;
         version: number;
@@ -8329,12 +8511,12 @@ export class SyncStore {
         "SELECT id, scope_id, version, payload_json FROM server_trip_budgets WHERE trip_id = ? LIMIT 1",
         tripId
       ),
-      this.listAllPendingOperations(),
-      this.db.getFirstAsync<{ base_currency: string }>(
+      this.listAllPendingOperations(tx),
+      tx.getFirstAsync<{ base_currency: string }>(
         "SELECT base_currency FROM server_trips WHERE id = ?",
         tripId
       ),
-      this.resolvePendingOfflinePlanInTx(this.db, { tripId }),
+      this.resolvePendingOfflinePlanInTx(tx, { tripId }),
     ]);
 
     // Prioritize an active pending lifecycle finalization / re-finalization over the cached
@@ -8352,7 +8534,7 @@ export class SyncStore {
       const resolvedCurrency =
         offlinePlan.tripCurrency ??
         tripRow?.base_currency ??
-        (await this.resolveTripCurrencyInTx(this.db, tripId, pendingOps));
+        (await this.resolveTripCurrencyInTx(tx, tripId, pendingOps));
       const allBudgetOps = pendingOps.filter(
         (op) =>
           op.entityType === "trip_budget" &&
@@ -8436,7 +8618,37 @@ export class SyncStore {
       const postOriginBudgetOps = allBudgetOps.filter(
         (op) => op.seq > offlinePlan.originOp.seq
       );
-      const data = this.applyPendingBudgetOverlay(currentBudgetWire ?? {}, postOriginBudgetOps);
+      let data = this.applyPendingBudgetOverlay(currentBudgetWire ?? {}, postOriginBudgetOps);
+      const execPreimages = await this.loadPendingExecutionPreimagesInTx(tx, scopeId);
+      let hasExecBudgetOverlay = false;
+      const budgetTouchingExecOps: PendingOperationRecord[] = [];
+      for (const entry of execPreimages) {
+        if (entry.seq <= offlinePlan.originOp.seq) {
+          continue;
+        }
+        const budgetEffect = entry.preimage.optimisticEffects.trip_budget;
+        if (!budgetEffect || typeof budgetEffect !== "object") {
+          continue;
+        }
+        budgetTouchingExecOps.push(entry.op);
+        if (
+          entry.op.status === "PENDING" &&
+          !isTargetReconciledForOp(
+            offlinePlan.reconciledTargetsByOpId,
+            entry.op.operationId,
+            budgetTargetKey
+          )
+        ) {
+          data = { ...data, ...budgetEffect };
+          hasExecBudgetOverlay = true;
+        }
+      }
+      const combinedBadgeOps = [
+        ...badgeOps,
+        ...budgetTouchingExecOps.filter(
+          (execOp) => !badgeOps.some((e) => e.operationId === execOp.operationId)
+        ),
+      ];
       return {
         id: budgetId,
         scopeId,
@@ -8444,8 +8656,8 @@ export class SyncStore {
         version:
           readEntityVersionFromSnapshot("trip_budget", data) ?? (row ? row.version + 1 : 1),
         data,
-        hasOptimisticStructuralOverlay: false,
-        ...computeEntitySyncBadge(badgeOps),
+        hasOptimisticStructuralOverlay: hasExecBudgetOverlay,
+        ...computeEntitySyncBadge(combinedBadgeOps),
       };
     }
 
@@ -8481,7 +8693,7 @@ export class SyncStore {
       const isFinalize = originOp.commandType === "trip.finalize_route";
       const resolvedCurrency =
         tripRow?.base_currency ??
-        (await this.resolveTripCurrencyInTx(this.db, tripId, pendingOps));
+        (await this.resolveTripCurrencyInTx(tx, tripId, pendingOps));
       const baseData: Record<string, unknown> = {
         id: budgetId,
         trip_id: tripId,
@@ -8508,8 +8720,8 @@ export class SyncStore {
       };
     }
     const [reconciledTargetsByOpId, execPreimages] = await Promise.all([
-      this.loadReconciledTargetsByOpIdInTx(this.db, row.scope_id),
-      this.loadPendingExecutionPreimagesInTx(this.db, row.scope_id),
+      this.loadReconciledTargetsByOpIdInTx(tx, row.scope_id),
+      this.loadPendingExecutionPreimagesInTx(tx, row.scope_id),
     ]);
     const budgetTargetKey = `trip_budget:${row.id}`;
     const entityOps = pendingOps.filter(
@@ -8553,12 +8765,12 @@ export class SyncStore {
     };
   }
 
-  async listPlaces(): Promise<VisibleEntityOverlay[]> {
+  async listPlaces(tx: EncryptedSqliteAdapter = this.db): Promise<VisibleEntityOverlay[]> {
     const [rows, pendingOps] = await Promise.all([
-      this.db.getAllAsync<{ id: string; version: number; payload_json: string }>(
+      tx.getAllAsync<{ id: string; version: number; payload_json: string }>(
         "SELECT id, version, payload_json FROM server_places WHERE deleted_at IS NULL ORDER BY id ASC"
       ),
-      this.listAllPendingOperations(),
+      this.listAllPendingOperations(tx),
     ]);
     const seenIds = new Set<string>();
     const results: VisibleEntityOverlay[] = rows.map((row) => {
@@ -8639,20 +8851,23 @@ export class SyncStore {
     return results;
   }
 
-  async listWishlistItemsForTrip(tripId: string): Promise<VisibleEntityOverlay[]> {
+  async listWishlistItemsForTrip(
+    tripId: string,
+    tx: EncryptedSqliteAdapter = this.db
+  ): Promise<VisibleEntityOverlay[]> {
     const scopeId = tripScopeId(tripId);
-    if (!(await this.isScopeAccessible(scopeId))) {
+    if (!(await this.isScopeAccessible(scopeId, tx))) {
       return [];
     }
     const [rows, pendingOps, reconciledTargetsByOpId, execPreimages] = await Promise.all([
-      this.db.getAllAsync<RawPayloadCacheRow>(
+      tx.getAllAsync<RawPayloadCacheRow>(
         "SELECT id, scope_id, version, deleted_at, payload_json FROM server_wishlist_items " +
           "WHERE trip_id = ? AND deleted_at IS NULL ORDER BY id ASC",
         tripId
       ),
-      this.listAllPendingOperations(),
-      this.loadReconciledTargetsByOpIdInTx(this.db, scopeId),
-      this.loadPendingExecutionPreimagesInTx(this.db, scopeId),
+      this.listAllPendingOperations(tx),
+      this.loadReconciledTargetsByOpIdInTx(tx, scopeId),
+      this.loadPendingExecutionPreimagesInTx(tx, scopeId),
     ]);
     const execWishlistEffectsById = new Map<
       string,
@@ -9184,17 +9399,20 @@ export class SyncStore {
    * enforcing blocking badge precedence `Conflict > Sync failed > Pending sync > Synced`, sorted
    * by `updated_at DESC, id ASC`.
    */
-  private async computeTripViews(includeDeletedOnly: boolean): Promise<VisibleTripView[]> {
-    const profile = await this.getAccountProfile();
+  private async computeTripViews(
+    includeDeletedOnly: boolean,
+    tx: EncryptedSqliteAdapter = this.db
+  ): Promise<VisibleTripView[]> {
+    const profile = await this.getAccountProfile(tx);
     const defaultCurrency = profile?.preferredCurrency ?? "USD";
-    const scopes = await this.listScopes();
+    const scopes = await this.listScopes(tx);
     const revokedScopes = new Set(
       scopes.filter((s) => s.status === "REVOKED" || s.key_locked === 1).map((s) => s.scope_id)
     );
     const [serverTrips, pendingOps, allExecPreimageRows] = await Promise.all([
-      this.listRawServerTrips(),
-      this.listAllPendingOperations(),
-      this.db.getAllAsync<RawExecutionPreimageRow>(
+      this.listRawServerTrips(tx),
+      this.listAllPendingOperations(tx),
+      tx.getAllAsync<RawExecutionPreimageRow>(
         "SELECT operation_id, command_type, entity_type, entity_id, scope_id, base_revision, " +
           "rule_set_version, preview_input_hash, pre_image_json, optimistic_effects_json, " +
           "dependency_meta_json, created_at FROM local_execution_preimages"
@@ -9519,16 +9737,19 @@ export class SyncStore {
       .map(({ deleted: _deleted, ...view }) => view);
   }
 
-  async listVisibleTrips(): Promise<VisibleTripView[]> {
-    return this.computeTripViews(false);
+  async listVisibleTrips(tx: EncryptedSqliteAdapter = this.db): Promise<VisibleTripView[]> {
+    return this.computeTripViews(false, tx);
   }
 
-  async listTrashedTrips(): Promise<VisibleTripView[]> {
-    return this.computeTripViews(true);
+  async listTrashedTrips(tx: EncryptedSqliteAdapter = this.db): Promise<VisibleTripView[]> {
+    return this.computeTripViews(true, tx);
   }
 
-  async getVisibleTrip(tripId: string): Promise<VisibleTripView | null> {
-    const all = await this.listVisibleTrips();
+  async getVisibleTrip(
+    tripId: string,
+    tx: EncryptedSqliteAdapter = this.db
+  ): Promise<VisibleTripView | null> {
+    const all = await this.listVisibleTrips(tx);
     return all.find((item) => item.id === tripId) ?? null;
   }
 }

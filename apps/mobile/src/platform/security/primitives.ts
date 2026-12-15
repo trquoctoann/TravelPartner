@@ -253,3 +253,112 @@ export function sha256BytesPure(input: Uint8Array | string): Uint8Array {
 export function sha256HexPure(input: Uint8Array | string): string {
   return bytesToHex(sha256BytesPure(input));
 }
+
+function rotl32(value: number, bits: number): number {
+  return ((value << bits) | (value >>> (32 - bits))) >>> 0;
+}
+
+/**
+ * Pure-TypeScript, Hermes-safe FIPS 180-4 SHA-1 used strictly for RFC 4122 UUIDv5 deterministic
+ * entity identifiers (matching backend `uuid.uuid5` byte-for-byte; never used for security hashing).
+ */
+export function sha1BytesPure(input: Uint8Array | string): Uint8Array {
+  const data = typeof input === "string" ? utf8Encode(input) : input;
+  const bitLenHi = Math.floor((data.length * 8) / 0x100000000);
+  const bitLenLo = (data.length * 8) >>> 0;
+
+  const paddedLen = Math.ceil((data.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(data);
+  padded[data.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, bitLenHi, false);
+  view.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0 = 0x67452301;
+  let h1 = 0xefcdab89;
+  let h2 = 0x98badcfe;
+  let h3 = 0x10325476;
+  let h4 = 0xc3d2e1f0;
+
+  const w = new Uint32Array(80);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 80; i += 1) {
+      w[i] = rotl32((w[i - 3]! ^ w[i - 8]! ^ w[i - 14]! ^ w[i - 16]!) >>> 0, 1);
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+
+    for (let i = 0; i < 80; i += 1) {
+      let f: number;
+      let k: number;
+      if (i < 20) {
+        f = ((b & c) | (~b & d)) >>> 0;
+        k = 0x5a827999;
+      } else if (i < 40) {
+        f = (b ^ c ^ d) >>> 0;
+        k = 0x6ed9eba1;
+      } else if (i < 60) {
+        f = ((b & c) | (b & d) | (c & d)) >>> 0;
+        k = 0x8f1bbcdc;
+      } else {
+        f = (b ^ c ^ d) >>> 0;
+        k = 0xca62c1d6;
+      }
+      const temp = (rotl32(a, 5) + f + e + k + (w[i] ?? 0)) >>> 0;
+      e = d;
+      d = c;
+      c = rotl32(b, 30);
+      b = a;
+      a = temp;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+  }
+
+  const out = new Uint8Array(20);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, h0, false);
+  outView.setUint32(4, h1, false);
+  outView.setUint32(8, h2, false);
+  outView.setUint32(12, h3, false);
+  outView.setUint32(16, h4, false);
+  return out;
+}
+
+/**
+ * Pure-TypeScript RFC 4122 §4.3 UUIDv5 (SHA-1 namespace + UTF-8 name), matching Python `uuid.uuid5`.
+ */
+export function uuidV5Pure(namespaceUuid: string, name: string): string {
+  const nsHex = namespaceUuid.replace(/-/g, "").toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(nsHex)) {
+    throw new Error(`Invalid UUIDv5 namespace: ${namespaceUuid}`);
+  }
+  const nsBytes = new Uint8Array(16);
+  for (let i = 0; i < 16; i += 1) {
+    nsBytes[i] = Number.parseInt(nsHex.slice(i * 2, i * 2 + 2), 16);
+  }
+  const nameBytes = utf8Encode(name);
+  const combined = new Uint8Array(16 + nameBytes.length);
+  combined.set(nsBytes, 0);
+  combined.set(nameBytes, 16);
+
+  const digest = sha1BytesPure(combined);
+  const bytes = digest.slice(0, 16);
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50; // Version 5
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80; // RFC 4122 variant
+  const hex = bytesToHex(bytes);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
