@@ -27,7 +27,11 @@ export type SyncEntityType =
   | "trip_plan"
   | "trip_budget"
   | "place"
-  | "wishlist_item";
+  | "wishlist_item"
+  | "booking"
+  | "schedule_item"
+  | "trip_lodging"
+  | "checklist_item";
 export type AffectedEntityAckResponseDto = Omit<
   components["schemas"]["AffectedEntityAckResponse"],
   "entity_type"
@@ -79,12 +83,35 @@ export type RoutingEstimateRequestDto = components["schemas"]["RoutingEstimateRe
 export type RouteDurationEstimateResponseDto =
   components["schemas"]["RouteDurationEstimateResponse"];
 export type RoutingEstimateResponseDto = components["schemas"]["RoutingEstimateResponse"];
+export type TripWarningSettingsResponseDto =
+  components["schemas"]["TripWarningSettingsResponse"];
+export type TripScheduleResponseDto = components["schemas"]["TripScheduleResponse"];
+export type TripBookingsResponseDto = components["schemas"]["TripBookingsResponse"];
+export type TripLodgingsResponseDto = components["schemas"]["TripLodgingsResponse"];
+export type TripChecklistResponseDto = components["schemas"]["TripChecklistResponse"];
+export type TripConflictsResponseDto = components["schemas"]["TripConflictsResponse"];
+export type TripTodayResponseDto = components["schemas"]["TripTodayResponse"];
+export type ExecutionPreviewRequestDto = components["schemas"]["ExecutionPreviewRequest"];
+export type RippleShiftPreviewResponseDto = components["schemas"]["RippleShiftPreviewResponse"];
+export type DisruptionRecoveryPreviewResponseDto =
+  components["schemas"]["DisruptionRecoveryPreviewResponse"];
+export type TransportSwitchPreviewResponseDto =
+  components["schemas"]["TransportSwitchPreviewResponse"];
+export type TripCancelPreviewResponseDto = components["schemas"]["TripCancelPreviewResponse"];
+export type TripBoundariesPreviewRequestDto = components["schemas"]["TripBoundariesPreviewRequest"];
+export type TripBoundariesPreviewResponseDto =
+  components["schemas"]["TripBoundariesPreviewResponse"];
 
 export interface ServerBundleDto {
   readonly trip?: TripResponseDto | null;
   readonly candidate_route?: Record<string, unknown> | null;
   readonly trip_plan?: Record<string, unknown> | null;
   readonly trip_budget?: Record<string, unknown> | null;
+  readonly bookings?: readonly Record<string, unknown>[] | null;
+  readonly schedule_items?: readonly Record<string, unknown>[] | null;
+  readonly trip_lodgings?: readonly Record<string, unknown>[] | null;
+  readonly checklist_items?: readonly Record<string, unknown>[] | null;
+  readonly wishlist_items?: readonly Record<string, unknown>[] | null;
 }
 
 const VALID_SYNC_ENTITY_TYPES: ReadonlySet<string> = new Set<SyncEntityType>([
@@ -94,6 +121,10 @@ const VALID_SYNC_ENTITY_TYPES: ReadonlySet<string> = new Set<SyncEntityType>([
   "trip_budget",
   "place",
   "wishlist_item",
+  "booking",
+  "schedule_item",
+  "trip_lodging",
+  "checklist_item",
 ]);
 
 export function isSyncEntityType(value: unknown): value is SyncEntityType {
@@ -528,8 +559,11 @@ export function isSyncSnapshotPayload(value: unknown): value is SyncSnapshotResp
   if (!isPlainRecord(value)) {
     return false;
   }
-  return (
-    typeof value.protocol_version === "number" &&
+  const protocolVersion = value.protocol_version;
+  if (typeof protocolVersion !== "number" || !Number.isInteger(protocolVersion)) {
+    return false;
+  }
+  const baseValid =
     typeof value.snapshot_cursor === "string" &&
     typeof value.latest_control_cursor === "string" &&
     Array.isArray(value.authorized_scopes) &&
@@ -545,9 +579,40 @@ export function isSyncSnapshotPayload(value: unknown): value is SyncSnapshotResp
     isOptionalRecordArray(value.places) &&
     isOptionalRecordArray(value.wishlist_items) &&
     isOptionalTombstoneArray(value.wishlist_item_tombstones) &&
+    isOptionalRecordArray(value.bookings) &&
+    isOptionalTombstoneArray(value.booking_tombstones) &&
+    isOptionalRecordArray(value.schedule_items) &&
+    isOptionalTombstoneArray(value.schedule_item_tombstones) &&
+    isOptionalRecordArray(value.trip_lodgings) &&
+    isOptionalTombstoneArray(value.trip_lodging_tombstones) &&
+    isOptionalRecordArray(value.checklist_items) &&
+    isOptionalTombstoneArray(value.checklist_item_tombstones) &&
     typeof value.checksum_sha256 === "string" &&
-    typeof value.generated_at === "string"
-  );
+    typeof value.generated_at === "string";
+
+  if (!baseValid) {
+    return false;
+  }
+  if (protocolVersion >= 3) {
+    return (
+      Array.isArray(value.candidate_routes) &&
+      Array.isArray(value.candidate_route_tombstones) &&
+      Array.isArray(value.trip_plans) &&
+      Array.isArray(value.trip_budgets) &&
+      Array.isArray(value.places) &&
+      Array.isArray(value.wishlist_items) &&
+      Array.isArray(value.wishlist_item_tombstones) &&
+      Array.isArray(value.bookings) &&
+      Array.isArray(value.booking_tombstones) &&
+      Array.isArray(value.schedule_items) &&
+      Array.isArray(value.schedule_item_tombstones) &&
+      Array.isArray(value.trip_lodgings) &&
+      Array.isArray(value.trip_lodging_tombstones) &&
+      Array.isArray(value.checklist_items) &&
+      Array.isArray(value.checklist_item_tombstones)
+    );
+  }
+  return true;
 }
 
 export function isPlaceSearchPayload(value: unknown): value is PlaceSearchResponseDto {
@@ -640,6 +705,169 @@ export function isMaterializationPreviewPayload(
     typeof value.preview_token === "string" &&
     typeof value.can_apply_directly === "boolean" &&
     Array.isArray(value.items)
+  );
+}
+
+export function isTripSchedulePayload(value: unknown): value is TripScheduleResponseDto {
+  return (
+    isPlainRecord(value) &&
+    typeof value.trip_id === "string" &&
+    typeof value.plan_id === "string" &&
+    typeof value.scope_id === "string" &&
+    typeof value.trip_state === "string" &&
+    typeof value.plan_revision === "number" &&
+    Array.isArray(value.items) &&
+    isPlainRecord(value.source_revisions)
+  );
+}
+
+export function isTripBookingsPayload(value: unknown): value is TripBookingsResponseDto {
+  return (
+    isPlainRecord(value) &&
+    typeof value.trip_id === "string" &&
+    typeof value.plan_id === "string" &&
+    typeof value.scope_id === "string" &&
+    typeof value.plan_revision === "number" &&
+    Array.isArray(value.bookings) &&
+    Array.isArray(value.needs_review)
+  );
+}
+
+export function isTripLodgingsPayload(value: unknown): value is TripLodgingsResponseDto {
+  return (
+    isPlainRecord(value) &&
+    typeof value.trip_id === "string" &&
+    typeof value.plan_id === "string" &&
+    typeof value.scope_id === "string" &&
+    typeof value.plan_revision === "number" &&
+    Array.isArray(value.lodgings)
+  );
+}
+
+export function isTripChecklistPayload(value: unknown): value is TripChecklistResponseDto {
+  return (
+    isPlainRecord(value) &&
+    typeof value.trip_id === "string" &&
+    typeof value.scope_id === "string" &&
+    Array.isArray(value.items)
+  );
+}
+
+export function isTripConflictsPayload(value: unknown): value is TripConflictsResponseDto {
+  return (
+    isPlainRecord(value) &&
+    typeof value.trip_id === "string" &&
+    typeof value.plan_id === "string" &&
+    typeof value.plan_revision === "number" &&
+    typeof value.rule_set_version === "string" &&
+    typeof value.tzdb_version === "string" &&
+    Array.isArray(value.ordered_item_ids) &&
+    Array.isArray(value.red_errors) &&
+    Array.isArray(value.yellow_warnings) &&
+    Array.isArray(value.dismissed_warnings) &&
+    Array.isArray(value.diagnostics) &&
+    isPlainRecord(value.source_revisions)
+  );
+}
+
+export function isTripTodayPayload(value: unknown): value is TripTodayResponseDto {
+  return (
+    isPlainRecord(value) &&
+    typeof value.trip_id === "string" &&
+    typeof value.scope_id === "string" &&
+    typeof value.stored_trip_state === "string" &&
+    typeof value.effective_trip_state === "string" &&
+    typeof value.evaluated_at_utc === "string" &&
+    typeof value.device_timezone === "string" &&
+    typeof value.tzdb_version === "string" &&
+    Array.isArray(value.ordered_items) &&
+    Array.isArray(value.timezone_dividers)
+  );
+}
+
+export function isRippleShiftPreviewPayload(
+  value: unknown
+): value is RippleShiftPreviewResponseDto {
+  return (
+    isPlainRecord(value) &&
+    typeof value.trip_id === "string" &&
+    typeof value.plan_id === "string" &&
+    typeof value.base_plan_revision === "number" &&
+    typeof value.rule_set_version === "string" &&
+    typeof value.preview_input_hash === "string" &&
+    typeof value.preview_token === "string" &&
+    typeof value.expires_at_utc === "string" &&
+    typeof value.can_apply === "boolean" &&
+    Array.isArray(value.blocking_reason_codes)
+  );
+}
+
+export function isDisruptionRecoveryPreviewPayload(
+  value: unknown
+): value is DisruptionRecoveryPreviewResponseDto {
+  return (
+    isPlainRecord(value) &&
+    typeof value.trip_id === "string" &&
+    typeof value.plan_id === "string" &&
+    typeof value.base_plan_revision === "number" &&
+    typeof value.rule_set_version === "string" &&
+    typeof value.preview_input_hash === "string" &&
+    typeof value.preview_token === "string" &&
+    typeof value.expires_at_utc === "string" &&
+    typeof value.can_apply === "boolean" &&
+    Array.isArray(value.blocking_reason_codes)
+  );
+}
+
+export function isTransportSwitchPreviewPayload(
+  value: unknown
+): value is TransportSwitchPreviewResponseDto {
+  return (
+    isPlainRecord(value) &&
+    typeof value.trip_id === "string" &&
+    typeof value.plan_id === "string" &&
+    typeof value.base_plan_revision === "number" &&
+    typeof value.rule_set_version === "string" &&
+    typeof value.preview_input_hash === "string" &&
+    typeof value.preview_token === "string" &&
+    typeof value.expires_at_utc === "string" &&
+    typeof value.can_apply === "boolean" &&
+    Array.isArray(value.blocking_reason_codes)
+  );
+}
+
+export function isTripCancelPreviewPayload(value: unknown): value is TripCancelPreviewResponseDto {
+  return (
+    isPlainRecord(value) &&
+    typeof value.trip_id === "string" &&
+    typeof value.trip_version === "number" &&
+    typeof value.current_status === "string" &&
+    typeof value.rule_set_version === "string" &&
+    typeof value.preview_input_hash === "string" &&
+    typeof value.preview_token === "string" &&
+    typeof value.expires_at_utc === "string" &&
+    typeof value.can_apply === "boolean" &&
+    typeof value.requires_hard_booking_acknowledgement === "boolean" &&
+    Array.isArray(value.active_hard_booking_ids)
+  );
+}
+
+export function isTripBoundariesPreviewPayload(
+  value: unknown
+): value is TripBoundariesPreviewResponseDto {
+  return (
+    isPlainRecord(value) &&
+    typeof value.trip_id === "string" &&
+    typeof value.trip_version === "number" &&
+    typeof value.current_status === "string" &&
+    typeof value.rule_set_version === "string" &&
+    typeof value.preview_input_hash === "string" &&
+    typeof value.preview_token === "string" &&
+    typeof value.expires_at_utc === "string" &&
+    typeof value.can_apply === "boolean" &&
+    typeof value.requires_hard_booking_confirmation === "boolean" &&
+    typeof value.requires_schedule_item_decision === "boolean" &&
+    Array.isArray(value.blocking_reasons)
   );
 }
 

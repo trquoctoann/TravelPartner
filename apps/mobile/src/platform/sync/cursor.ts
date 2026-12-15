@@ -14,8 +14,70 @@ import { sha256HexPure } from "../security/primitives";
 
 export const ZERO_CURSOR = "0:0";
 export const ZERO_CURSOR_V2 = "v2:0:0";
+export const ZERO_CURSOR_V3 = "v3:0:0";
 export const SYNC_CURSOR_RE = /^(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})$/;
 export const V2_SYNC_CURSOR_RE = /^v2:(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})$/;
+export const V3_SYNC_CURSOR_RE = /^v3:(0|[1-9][0-9]{0,19}):(0|[1-9][0-9]{0,19})$/;
+
+export interface CanonicalTripAlertSettings {
+  readonly backtracking_enabled: boolean;
+  readonly continuous_density_enabled: boolean;
+  readonly continuous_density_hours: number;
+  readonly long_travel_enabled: boolean;
+  readonly long_travel_minutes: number;
+  readonly missing_meal_enabled: boolean;
+  readonly peak_overlap_enabled: boolean;
+}
+
+export const DEFAULT_TRIP_ALERT_SETTINGS: CanonicalTripAlertSettings = {
+  backtracking_enabled: true,
+  continuous_density_enabled: true,
+  continuous_density_hours: 6,
+  long_travel_enabled: true,
+  long_travel_minutes: 90,
+  missing_meal_enabled: true,
+  peak_overlap_enabled: true,
+};
+
+export function canonicalizeTripAlertSettings(raw: unknown): CanonicalTripAlertSettings {
+  const base = { ...DEFAULT_TRIP_ALERT_SETTINGS };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return base;
+  }
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.backtracking_enabled === "boolean") {
+    base.backtracking_enabled = rec.backtracking_enabled;
+  }
+  if (typeof rec.continuous_density_enabled === "boolean") {
+    base.continuous_density_enabled = rec.continuous_density_enabled;
+  }
+  if (typeof rec.long_travel_enabled === "boolean") {
+    base.long_travel_enabled = rec.long_travel_enabled;
+  }
+  if (typeof rec.missing_meal_enabled === "boolean") {
+    base.missing_meal_enabled = rec.missing_meal_enabled;
+  }
+  if (typeof rec.peak_overlap_enabled === "boolean") {
+    base.peak_overlap_enabled = rec.peak_overlap_enabled;
+  }
+  if (
+    typeof rec.long_travel_minutes === "number" &&
+    Number.isInteger(rec.long_travel_minutes) &&
+    rec.long_travel_minutes >= 15 &&
+    rec.long_travel_minutes <= 300
+  ) {
+    base.long_travel_minutes = rec.long_travel_minutes;
+  }
+  if (
+    typeof rec.continuous_density_hours === "number" &&
+    Number.isInteger(rec.continuous_density_hours) &&
+    rec.continuous_density_hours >= 2 &&
+    rec.continuous_density_hours <= 12
+  ) {
+    base.continuous_density_hours = rec.continuous_density_hours;
+  }
+  return base;
+}
 
 const MAX_XID8 = (1n << 64n) - 1n;
 const MAX_INT64 = (1n << 63n) - 1n;
@@ -63,15 +125,29 @@ export function isValidV2Cursor(cursor: string): boolean {
   return xid <= MAX_XID8 && seq <= MAX_INT64;
 }
 
+export function isValidV3Cursor(cursor: string): boolean {
+  const match = V3_SYNC_CURSOR_RE.exec(cursor.trim());
+  if (!match) {
+    return false;
+  }
+  const xid = BigInt(match[1]!);
+  const seq = BigInt(match[2]!);
+  return xid <= MAX_XID8 && seq <= MAX_INT64;
+}
+
 export function isValidCursor(cursor: string): boolean {
-  return isValidBareCursor(cursor) || isValidV2Cursor(cursor);
+  return isValidBareCursor(cursor) || isValidV2Cursor(cursor) || isValidV3Cursor(cursor);
 }
 
 export function isValidCursorForProtocol(cursor: string, protocolVersion: number): boolean {
+  const cleaned = cursor.trim();
   if (protocolVersion <= 1) {
-    return isValidBareCursor(cursor);
+    return isValidBareCursor(cleaned);
   }
-  return isValidV2Cursor(cursor) || cursor.trim() === ZERO_CURSOR;
+  if (protocolVersion === 2) {
+    return isValidV2Cursor(cleaned) || cleaned === ZERO_CURSOR;
+  }
+  return isValidV3Cursor(cleaned) || cleaned === ZERO_CURSOR || cleaned === ZERO_CURSOR_V2;
 }
 
 export function isNonZeroBareV1Cursor(cursor: string): boolean {
@@ -82,13 +158,36 @@ export function isNonZeroBareV1Cursor(cursor: string): boolean {
   return xid > 0n || seq > 0n;
 }
 
+export function isNonZeroV2Cursor(cursor: string): boolean {
+  if (!isValidV2Cursor(cursor)) {
+    return false;
+  }
+  const [xid, seq] = parseCursorTuple(cursor);
+  return xid > 0n || seq > 0n;
+}
+
+/**
+ * Returns true when `cursor` is a non-zero v1 (`<xid>:<seq>`) or non-zero v2 (`v2:<xid>:<seq>`)
+ * domain cursor that MUST trigger a verified Sync v3 snapshot resync rather than relabeling or
+ * polling `changes?protocol_version=3`.
+ */
+export function isNonZeroPreV3Cursor(cursor: string): boolean {
+  return isNonZeroBareV1Cursor(cursor) || isNonZeroV2Cursor(cursor);
+}
+
 export function zeroCursorForProtocol(protocolVersion: number): string {
-  return protocolVersion >= 2 ? ZERO_CURSOR_V2 : ZERO_CURSOR;
+  if (protocolVersion >= 3) {
+    return ZERO_CURSOR_V3;
+  }
+  return protocolVersion === 2 ? ZERO_CURSOR_V2 : ZERO_CURSOR;
 }
 
 export function parseCursorTuple(cursor: string): readonly [bigint, bigint] {
   const cleaned = cursor.trim();
-  const match = SYNC_CURSOR_RE.exec(cleaned) ?? V2_SYNC_CURSOR_RE.exec(cleaned);
+  const match =
+    SYNC_CURSOR_RE.exec(cleaned) ??
+    V2_SYNC_CURSOR_RE.exec(cleaned) ??
+    V3_SYNC_CURSOR_RE.exec(cleaned);
   if (!match) {
     throw new Error(`Invalid sync cursor token: ${cursor}`);
   }
@@ -164,6 +263,16 @@ function normalizeTripForChecksum(item: TripResponseDto): Record<string, unknown
     title: item.title,
     updated_at: item.updated_at,
     version: item.version,
+  };
+}
+
+function normalizeTripForChecksumV3(item: TripResponseDto): Record<string, unknown> {
+  return {
+    ...normalizeTripForChecksum(item),
+    previous_status: item.previous_status ?? null,
+    alert_settings: canonicalizeTripAlertSettings(
+      item.alert_settings as Readonly<Record<string, unknown>> | null | undefined
+    ),
   };
 }
 
@@ -246,7 +355,71 @@ export function computeSnapshotChecksumV2(snapshot: {
 }
 
 /**
- * Computes the appropriate RFC 8785 JCS SHA-256 checksum for a v1 or v2 consistent snapshot.
+ * Computes the exact 20-key RFC 8785 JCS SHA-256 digest matching FastAPI's
+ * `compute_snapshot_checksum_v3` across all R1.2 normalized collections & tombstones.
+ */
+export function computeSnapshotChecksumV3(snapshot: {
+  readonly snapshot_cursor: string;
+  readonly authorized_scopes: readonly AuthorizedScopeResponseDto[];
+  readonly items: readonly TripResponseDto[];
+  readonly tombstones?: readonly TripTombstoneResponseDto[];
+  readonly candidate_routes?: readonly Record<string, unknown>[] | null;
+  readonly candidate_route_tombstones?: readonly TripTombstoneResponseDto[] | null;
+  readonly trip_plans?: readonly Record<string, unknown>[] | null;
+  readonly trip_budgets?: readonly Record<string, unknown>[] | null;
+  readonly places?: readonly Record<string, unknown>[] | null;
+  readonly wishlist_items?: readonly Record<string, unknown>[] | null;
+  readonly wishlist_item_tombstones?: readonly TripTombstoneResponseDto[] | null;
+  readonly bookings?: readonly Record<string, unknown>[] | null;
+  readonly booking_tombstones?: readonly TripTombstoneResponseDto[] | null;
+  readonly schedule_items?: readonly Record<string, unknown>[] | null;
+  readonly schedule_item_tombstones?: readonly TripTombstoneResponseDto[] | null;
+  readonly trip_lodgings?: readonly Record<string, unknown>[] | null;
+  readonly trip_lodging_tombstones?: readonly TripTombstoneResponseDto[] | null;
+  readonly checklist_items?: readonly Record<string, unknown>[] | null;
+  readonly checklist_item_tombstones?: readonly TripTombstoneResponseDto[] | null;
+}): string {
+  const canonical = canonicalizeJson({
+    authorized_scopes: snapshot.authorized_scopes.map((scope) => ({
+      key_epoch: scope.key_epoch,
+      scope_id: scope.scope_id,
+      scope_version: scope.scope_version,
+    })),
+    booking_tombstones: (snapshot.booking_tombstones ?? []).map(normalizeTombstoneForChecksum),
+    bookings: snapshot.bookings ?? [],
+    candidate_route_tombstones: (snapshot.candidate_route_tombstones ?? []).map(
+      normalizeTombstoneForChecksum
+    ),
+    candidate_routes: snapshot.candidate_routes ?? [],
+    checklist_item_tombstones: (snapshot.checklist_item_tombstones ?? []).map(
+      normalizeTombstoneForChecksum
+    ),
+    checklist_items: snapshot.checklist_items ?? [],
+    items: snapshot.items.map(normalizeTripForChecksumV3),
+    places: snapshot.places ?? [],
+    protocol_version: 3,
+    schedule_item_tombstones: (snapshot.schedule_item_tombstones ?? []).map(
+      normalizeTombstoneForChecksum
+    ),
+    schedule_items: snapshot.schedule_items ?? [],
+    snapshot_cursor: snapshot.snapshot_cursor,
+    tombstones: (snapshot.tombstones ?? []).map(normalizeTombstoneForChecksum),
+    trip_budgets: snapshot.trip_budgets ?? [],
+    trip_lodging_tombstones: (snapshot.trip_lodging_tombstones ?? []).map(
+      normalizeTombstoneForChecksum
+    ),
+    trip_lodgings: snapshot.trip_lodgings ?? [],
+    trip_plans: snapshot.trip_plans ?? [],
+    wishlist_item_tombstones: (snapshot.wishlist_item_tombstones ?? []).map(
+      normalizeTombstoneForChecksum
+    ),
+    wishlist_items: snapshot.wishlist_items ?? [],
+  });
+  return sha256HexPure(canonical);
+}
+
+/**
+ * Computes the appropriate RFC 8785 JCS SHA-256 checksum for a v1, v2, or v3 consistent snapshot.
  */
 export function computeSnapshotChecksumForSnapshot(snapshot: {
   readonly protocol_version?: number;
@@ -261,11 +434,26 @@ export function computeSnapshotChecksumForSnapshot(snapshot: {
   readonly places?: readonly Record<string, unknown>[] | null;
   readonly wishlist_items?: readonly Record<string, unknown>[] | null;
   readonly wishlist_item_tombstones?: readonly TripTombstoneResponseDto[] | null;
+  readonly bookings?: readonly Record<string, unknown>[] | null;
+  readonly booking_tombstones?: readonly TripTombstoneResponseDto[] | null;
+  readonly schedule_items?: readonly Record<string, unknown>[] | null;
+  readonly schedule_item_tombstones?: readonly TripTombstoneResponseDto[] | null;
+  readonly trip_lodgings?: readonly Record<string, unknown>[] | null;
+  readonly trip_lodging_tombstones?: readonly TripTombstoneResponseDto[] | null;
+  readonly checklist_items?: readonly Record<string, unknown>[] | null;
+  readonly checklist_item_tombstones?: readonly TripTombstoneResponseDto[] | null;
 }): string {
-  if ((snapshot.protocol_version ?? 1) >= 2) {
+  const version = snapshot.protocol_version ?? 1;
+  if (version === 3) {
+    return computeSnapshotChecksumV3(snapshot);
+  }
+  if (version === 2) {
     return computeSnapshotChecksumV2(snapshot);
   }
-  return computeSnapshotChecksum(snapshot);
+  if (version === 1) {
+    return computeSnapshotChecksum(snapshot);
+  }
+  throw new SyncChecksumError(`Unsupported snapshot protocol_version: ${String(version)}`);
 }
 
 /**
