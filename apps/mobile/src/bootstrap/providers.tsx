@@ -95,6 +95,16 @@ import {
   type SyncCycleResult,
   type SyncOnceOptions,
 } from "../platform/sync/syncCoordinator";
+import {
+  createNativeRuntimeClockPort,
+  type RuntimeClockPort,
+} from "../platform/time/nativeClockBridge";
+import {
+  type LocalTodayProjection,
+  type OfflineEffectiveTripStateResult,
+  type TrustedClockEvaluation,
+  TrustedClockService,
+} from "../platform/time/trustedClock";
 import type {
   DisruptionRecoveryPreviewDto,
   DisruptionRecoveryRequestDto,
@@ -583,6 +593,17 @@ export interface AppRuntimeContextValue {
     readonly skipAutoSync?: boolean;
   }) => Promise<LocalAtomicQueueResult<{ readonly alertSettings: CanonicalTripAlertSettings }>>;
 
+  // R1.2-B4 trusted clock & read-only offline effective state / Today projection
+  readonly evaluateTrustedClockNow: () => Promise<TrustedClockEvaluation | null>;
+  readonly evaluateTripEffectiveStateLocalFirst: (
+    tripId: string,
+    deviceTimezone?: string
+  ) => Promise<OfflineEffectiveTripStateResult>;
+  readonly loadTripTodayLocalFirst: (
+    tripId: string,
+    deviceTimezone?: string
+  ) => Promise<V3ScopedReadResult<LocalTodayProjection>>;
+
   // R1.1 authorized transient online endpoints (strictly non-domain-cache queries/previews)
   readonly searchPlacesOnline: (
     query: SearchPlacesQuery
@@ -679,6 +700,7 @@ export interface AppProvidersProps {
   ) => Promise<void>;
   readonly deviceLabel?: string;
   readonly inspectHardwareKeystore?: () => Promise<HardwareKeystoreCapabilityReport>;
+  readonly clockPort?: RuntimeClockPort;
 }
 
 export function AppProviders({
@@ -698,6 +720,7 @@ export function AppProviders({
   wipeAccountStorage: wipeAccountStorageOverride,
   deviceLabel,
   inspectHardwareKeystore: inspectHardwareKeystoreOverride,
+  clockPort: clockPortOverride,
 }: AppProvidersProps): React.JSX.Element {
   const [defaultQueryClient] = useState(
     () =>
@@ -738,6 +761,10 @@ export function AppProviders({
   const inspectHardwareKeystore = useMemo<() => Promise<HardwareKeystoreCapabilityReport>>(
     () => inspectHardwareKeystoreOverride ?? (() => inspectAndroidHardwareKeystore()),
     [inspectHardwareKeystoreOverride]
+  );
+  const clockPort = useMemo<RuntimeClockPort>(
+    () => clockPortOverride ?? createNativeRuntimeClockPort(),
+    [clockPortOverride]
   );
 
   const authClient = useMemo(
@@ -853,6 +880,7 @@ export function AppProviders({
   const mountedRef = useRef(true);
   const activeStorageRef = useRef<OpenedAccountStorage | null>(null);
   const syncCoordinatorRef = useRef<SyncCoordinator | null>(null);
+  const trustedClockRef = useRef<TrustedClockService | null>(null);
   const triggerDetachRef = useRef<{ detach(): void } | null>(null);
 
   useEffect(() => {
@@ -863,6 +891,8 @@ export function AppProviders({
       cancelPendingRetry();
       triggerDetachRef.current?.detach();
       triggerDetachRef.current = null;
+      trustedClockRef.current?.dispose();
+      trustedClockRef.current = null;
       const active = activeStorageRef.current;
       activeStorageRef.current = null;
       syncCoordinatorRef.current = null;
@@ -897,6 +927,8 @@ export function AppProviders({
     cancelPendingRetry();
     triggerDetachRef.current?.detach();
     triggerDetachRef.current = null;
+    trustedClockRef.current?.dispose();
+    trustedClockRef.current = null;
     syncCoordinatorRef.current = null;
     const current = activeStorageRef.current;
     activeStorageRef.current = null;
@@ -1100,6 +1132,13 @@ export function AppProviders({
         throw new Error("AuthSessionManager is not initialized.");
       }
 
+      const clockService = new TrustedClockService({
+        store: opened.store,
+        clockPort,
+        accountId: opened.accountId,
+      });
+      trustedClockRef.current = clockService;
+
       const coordinator = new SyncCoordinator({
         apiClient,
         authSessionManager: manager,
@@ -1110,6 +1149,16 @@ export function AppProviders({
           if (opened.vault.isUnlocked()) {
             await opened.vault.wipeScope(scopeId);
           }
+        },
+        onAuthoritativeServerTime: async ({ serverTimeUtc, source }) => {
+          if (
+            attachmentSeq !== runtimeAttachmentSeqRef.current ||
+            clockService.isDisposed() ||
+            activeStorageRef.current !== opened
+          ) {
+            return;
+          }
+          await clockService.recordAuthoritativeServerTime({ serverTimeUtc, source });
         },
       });
       syncCoordinatorRef.current = coordinator;
@@ -1135,6 +1184,7 @@ export function AppProviders({
     [
       apiClient,
       applySyncCycleResult,
+      clockPort,
       closeActiveStorage,
       connectivityMonitor,
       mintUuidV4,
@@ -2782,10 +2832,15 @@ export function AppProviders({
     }) => {
       const active = requireUnlockedStorage();
       const operationId = await mintUuidV4();
-      const effectiveClock: ClockTrustSnapshot = params.clock ?? {
-        anchorState: "UNANCHORED_OFFLINE",
-        trustedNowUtcIso: new Date().toISOString(),
-      };
+      const clockService = trustedClockRef.current;
+      const effectiveClock: ClockTrustSnapshot =
+        params.clock ??
+        (clockService
+          ? await clockService.getClockTrustSnapshot()
+          : {
+              anchorState: "UNANCHORED_OFFLINE",
+              trustedNowUtcIso: new Date().toISOString(),
+            });
       const res = await queueTripActivateOffline({
         store: active.store,
         operationId,
@@ -2945,6 +3000,67 @@ export function AppProviders({
       return res;
     },
     [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+  );
+
+  const evaluateTrustedClockNow = useCallback(async (): Promise<TrustedClockEvaluation | null> => {
+    const clockService = trustedClockRef.current;
+    if (!clockService || clockService.isDisposed()) {
+      return null;
+    }
+    return clockService.evaluateClockNow();
+  }, []);
+
+  const evaluateTripEffectiveStateLocalFirst = useCallback(
+    async (
+      tripId: string,
+      deviceTimezone?: string
+    ): Promise<OfflineEffectiveTripStateResult> => {
+      const active = requireUnlockedStorage();
+      const clockService = trustedClockRef.current;
+      if (!clockService || clockService.isDisposed()) {
+        throw new Error("Trusted clock service is not initialized.");
+      }
+      const visibleTrips = await active.store.listVisibleTrips();
+      const trip = visibleTrips.find((t) => t.id === tripId);
+      if (!trip) {
+        throw new Error(`Trip '${tripId}' was not found locally.`);
+      }
+      return clockService.evaluateTripEffectiveState(trip, { deviceTimezone });
+    },
+    [requireUnlockedStorage]
+  );
+
+  const loadTripTodayLocalFirst = useCallback(
+    async (
+      tripId: string,
+      deviceTimezone?: string
+    ): Promise<V3ScopedReadResult<LocalTodayProjection>> => {
+      const active = requireUnlockedStorage();
+      const clockService = trustedClockRef.current;
+      if (!clockService || clockService.isDisposed()) {
+        return { availability: "V3_BOOTSTRAP_REQUIRED", data: null };
+      }
+      const [visibleTrips, plan, schedRes] = await Promise.all([
+        active.store.listVisibleTrips(),
+        active.store.getTripPlanForTrip(tripId),
+        active.store.listScheduleItemsForTrip(tripId),
+      ]);
+      if (schedRes.availability !== "READY") {
+        return schedRes;
+      }
+      const trip = visibleTrips.find((t) => t.id === tripId);
+      if (!trip) {
+        throw new Error(`Trip '${tripId}' was not found locally.`);
+      }
+      const projection = await clockService.buildLocalTodayProjection({
+        trip,
+        plan,
+        scheduleItems: schedRes.data,
+        deviceTimezone,
+      });
+      return { availability: "READY", data: projection };
+    },
+    [requireUnlockedStorage]
   );
 
   const searchPlacesOnline = useCallback(
@@ -3154,6 +3270,9 @@ export function AppProviders({
       queueTripRestoreLocalFirst,
       queueTripUpdateBoundariesLocalFirst,
       queueTripSettingsUpdateLocalFirst,
+      evaluateTrustedClockNow,
+      evaluateTripEffectiveStateLocalFirst,
+      loadTripTodayLocalFirst,
       searchPlacesOnline,
       reverseGeocodeOnline,
       estimateTransitDurationOnline,
@@ -3264,6 +3383,9 @@ export function AppProviders({
       queueTripRestoreLocalFirst,
       queueTripUpdateBoundariesLocalFirst,
       queueTripSettingsUpdateLocalFirst,
+      evaluateTrustedClockNow,
+      evaluateTripEffectiveStateLocalFirst,
+      loadTripTodayLocalFirst,
       searchPlacesOnline,
       reverseGeocodeOnline,
       estimateTransitDurationOnline,
