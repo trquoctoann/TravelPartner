@@ -1647,3 +1647,292 @@ async def test_b3_f3_boundary_shift_reconciles_schedule_and_materialized() -> No
                 for nr in updated_plan.needs_review
             )
             assert v_plan >= 1
+
+
+@pytest.mark.asyncio
+async def test_b3_f5_materialized_done_history_preserved_across_boundary_apply() -> None:
+    """B3-F5 API regression: materialized past-DONE history stays immutable alongside controls."""
+    now = datetime(2026, 12, 15, 9, 0, 0, tzinfo=UTC)
+    clock = _MutableClock(now)
+
+    with _running_ec_jwks() as (jwks, priv):
+        store, app = _build_full_app(clock, jwks)  # type: ignore[arg-type]
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client,
+        ):
+            tok, _ = await _bootstrap_user(client, priv, jwks.issuer, sub="solo-b3-f5", now=now)
+
+            # --- 1. Exact reviewer repro: materialized past-DONE item alone ---
+            t1_id, p1_id, _v1, _, leg1 = await _create_planning_trip_with_plan(
+                client,
+                tok,
+                now=now,
+                start_at_utc=datetime(2026, 12, 15, 0, 0, 0, tzinfo=UTC),
+                end_at_utc=datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC),
+            )
+            done_id = uuid4()
+            r_done_create = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f5-done-create",
+                command_type="schedule.item.create",
+                entity_id=done_id,
+                now=now,
+                payload={
+                    "trip_id": str(t1_id),
+                    "item_key": "dated-flex",
+                    "title": "Completed Day 1 Visit",
+                    "kind": "FREE_REST",
+                    "fixity": "FLEXIBLE",
+                    "leg_key": leg1,
+                    "day_index": 1,
+                    "time_basis": "FIXED_LOCAL",
+                    "local_date": "2026-12-15",
+                    "local_time": "16:30:00",
+                    "iana_timezone": "Asia/Tokyo",
+                    "duration_minutes": 30,
+                },
+            )
+            assert r_done_create.status_code == 201, r_done_create.text
+            r_mp1 = await client.post(
+                f"/api/v1/trips/{t1_id}/dates/materialize/preview",
+                json={"trip_start_date": "2026-12-15"},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_mp1.status_code == 200, r_mp1.text
+            mp1 = r_mp1.json()
+            r_ma1 = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f5-mat-1",
+                command_type="plan.dates.materialize",
+                entity_id=p1_id,
+                base_version=store.r1_1.plans[p1_id].plan_revision,
+                now=now,
+                payload={
+                    "trip_start_date": "2026-12-15",
+                    "rule_set_version": mp1["rule_set_version"],
+                    "preview_input_hash": mp1["preview_input_hash"],
+                    "preview_token": mp1["preview_token"],
+                    "resolutions": {},
+                },
+            )
+            assert r_ma1.status_code == 200, r_ma1.text
+            v_done_before_status = store.r1_1.schedule_items[done_id].version
+            r_mark_done = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f5-mark-done",
+                command_type="schedule.item.set_status",
+                entity_id=done_id,
+                base_version=v_done_before_status,
+                now=now,
+                payload={"execution_status": "DONE"},
+            )
+            assert r_mark_done.status_code == 200, r_mark_done.text
+            v_done_after_mark = store.r1_1.schedule_items[done_id].version
+            p1_rev_before = store.r1_1.plans[p1_id].plan_revision
+            v_t1 = store.trips[t1_id].version
+
+            r_bp1 = await client.post(
+                f"/api/v1/trips/{t1_id}/boundaries/preview",
+                json={"start_at_utc": "2026-12-16T07:00:00Z"},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_bp1.status_code == 200, r_bp1.text
+            bp1 = r_bp1.json()
+            assert bp1["can_apply"] is True
+            assert bp1["requires_schedule_item_decision"] is False
+            assert bp1["out_of_range_schedule_item_ids"] == []
+            assert bp1["affected_materialized_event_ids"] == []
+
+            # Apply succeeds WITHOUT parking decision and leaves DONE history 100% untouched!
+            r_ap1 = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f5-apply-1",
+                command_type="trip.update_boundaries",
+                entity_id=t1_id,
+                base_version=v_t1,
+                now=now,
+                payload={
+                    "start_at_utc": "2026-12-16T07:00:00Z",
+                    "rule_set_version": bp1["rule_set_version"],
+                    "preview_input_hash": bp1["preview_input_hash"],
+                    "preview_token": bp1["preview_token"],
+                },
+            )
+            assert r_ap1.status_code == 200, r_ap1.text
+            assert [a["entity_type"] for a in r_ap1.json()["affected_entities"]] == ["trip"]
+            done_after = store.r1_1.schedule_items[done_id]
+            assert done_after.plan_status == "SCHEDULED"
+            assert done_after.execution_status == "DONE"
+            assert done_after.day_index == 1
+            assert done_after.version == v_done_after_mark
+            assert done_after.start_utc == datetime(2026, 12, 15, 7, 30, 0, tzinfo=UTC)
+            assert store.r1_1.plans[p1_id].plan_revision == p1_rev_before
+            assert any(
+                ev.item_id == "dated-flex" for ev in store.r1_1.plans[p1_id].materialized_events
+            )
+            assert store.r1_1.plans[p1_id].needs_review == ()
+
+            # --- 2. Mixed trip: materialized past-DONE + future-PLANNED + Day-3 + future HB ---
+            t2_id, p2_id, _v2, _, leg2 = await _create_planning_trip_with_plan(
+                client,
+                tok,
+                now=now,
+                start_at_utc=datetime(2026, 12, 15, 0, 0, 0, tzinfo=UTC),
+                end_at_utc=datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC),
+            )
+            m_done_id = uuid4()
+            m_future_id = uuid4()
+            m_stay_id = uuid4()
+            for op_s, eid, ikey, ldate, ltime, d_idx, dur in (
+                ("done", m_done_id, "mix-done", "2026-12-15", "16:30:00", 1, 30),
+                ("fut", m_future_id, "mix-future", "2026-12-15", "20:00:00", 1, 30),
+                ("stay", m_stay_id, "mix-stay", "2026-12-17", "11:00:00", 3, 60),
+            ):
+                r_c = await _post_cmd(
+                    client,
+                    tok,
+                    op_id=f"op-f5-mix-{op_s}",
+                    command_type="schedule.item.create",
+                    entity_id=eid,
+                    now=now,
+                    payload={
+                        "trip_id": str(t2_id),
+                        "item_key": ikey,
+                        "title": f"Item {op_s}",
+                        "kind": "FREE_REST",
+                        "fixity": "FLEXIBLE",
+                        "leg_key": leg2,
+                        "day_index": d_idx,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": ldate,
+                        "local_time": ltime,
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": dur,
+                    },
+                )
+                assert r_c.status_code == 201, r_c.text
+
+            hb_id = uuid4()
+            r_hb = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f5-mix-hb",
+                command_type="booking.upsert",
+                entity_id=hb_id,
+                now=now,
+                payload={
+                    "trip_id": str(t2_id),
+                    "booking_key": "mix-hb-day4",
+                    "title": "Protected Day 4 Flight",
+                    "target_kind": "LEG",
+                    "target_id": leg2,
+                    "is_hard_booking": True,
+                    "scheduled_day": 4,
+                    "time_basis": "FIXED_INSTANT",
+                    "start_utc": "2026-12-18T01:00:00Z",
+                    "end_utc": "2026-12-18T02:00:00Z",
+                    "iana_timezone": "Asia/Tokyo",
+                },
+            )
+            assert r_hb.status_code == 201, r_hb.text
+
+            r_mp2 = await client.post(
+                f"/api/v1/trips/{t2_id}/dates/materialize/preview",
+                json={"trip_start_date": "2026-12-15"},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_mp2.status_code == 200, r_mp2.text
+            mp2 = r_mp2.json()
+            r_ma2 = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f5-mat-2",
+                command_type="plan.dates.materialize",
+                entity_id=p2_id,
+                base_version=store.r1_1.plans[p2_id].plan_revision,
+                now=now,
+                payload={
+                    "trip_start_date": "2026-12-15",
+                    "rule_set_version": mp2["rule_set_version"],
+                    "preview_input_hash": mp2["preview_input_hash"],
+                    "preview_token": mp2["preview_token"],
+                    "resolutions": {},
+                },
+            )
+            assert r_ma2.status_code == 200, r_ma2.text
+
+            r_md = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f5-mix-mark-done",
+                command_type="schedule.item.set_status",
+                entity_id=m_done_id,
+                base_version=store.r1_1.schedule_items[m_done_id].version,
+                now=now,
+                payload={"execution_status": "DONE"},
+            )
+            assert r_md.status_code == 200, r_md.text
+            m_done_ver = store.r1_1.schedule_items[m_done_id].version
+            m_stay_ver = store.r1_1.schedule_items[m_stay_id].version
+            v_t2 = store.trips[t2_id].version
+
+            r_bp2 = await client.post(
+                f"/api/v1/trips/{t2_id}/boundaries/preview",
+                json={"start_at_utc": "2026-12-16T07:00:00Z"},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            assert r_bp2.status_code == 200, r_bp2.text
+            bp2 = r_bp2.json()
+            assert bp2["requires_schedule_item_decision"] is True
+            assert bp2["out_of_range_schedule_item_ids"] == [str(m_future_id)]
+            assert bp2["affected_materialized_event_ids"] == ["mix-future"]
+
+            # Confirming PARK_NEEDS_REVIEW parks ONLY mix-future and preserves mix-done immutably!
+            r_ap2 = await _post_cmd(
+                client,
+                tok,
+                op_id="op-f5-apply-2",
+                command_type="trip.update_boundaries",
+                entity_id=t2_id,
+                base_version=v_t2,
+                now=now,
+                payload={
+                    "start_at_utc": "2026-12-16T07:00:00Z",
+                    "rule_set_version": bp2["rule_set_version"],
+                    "preview_input_hash": bp2["preview_input_hash"],
+                    "preview_token": bp2["preview_token"],
+                    "out_of_range_schedule_decision": "PARK_NEEDS_REVIEW",
+                },
+            )
+            assert r_ap2.status_code == 200, r_ap2.text
+            affected_ids = {a["entity_id"] for a in r_ap2.json()["affected_entities"]}
+            assert str(m_future_id) in affected_ids
+            assert str(m_done_id) not in affected_ids
+            assert str(m_stay_id) not in affected_ids
+
+            assert store.r1_1.schedule_items[m_future_id].plan_status == "NEEDS_REVIEW"
+            assert store.r1_1.schedule_items[m_future_id].day_index is None
+
+            assert store.r1_1.schedule_items[m_done_id].plan_status == "SCHEDULED"
+            assert store.r1_1.schedule_items[m_done_id].execution_status == "DONE"
+            assert store.r1_1.schedule_items[m_done_id].day_index == 1
+            assert store.r1_1.schedule_items[m_done_id].version == m_done_ver
+
+            assert store.r1_1.schedule_items[m_stay_id].plan_status == "SCHEDULED"
+            assert store.r1_1.schedule_items[m_stay_id].day_index == 3
+            assert store.r1_1.schedule_items[m_stay_id].version == m_stay_ver
+
+            mat_ids2 = {ev.item_id for ev in store.r1_1.plans[p2_id].materialized_events}
+            assert "mix-future" not in mat_ids2
+            assert "mix-done" in mat_ids2
+            assert "mix-stay" in mat_ids2
+            nr_sources = [nr.source_id for nr in store.r1_1.plans[p2_id].needs_review]
+            assert nr_sources == ["mix-future"]

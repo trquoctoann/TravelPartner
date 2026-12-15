@@ -51,6 +51,7 @@ from travel_partner.modules.trips.domain.lifecycle import (
     apply_warning_settings_patch,
     compute_boundaries_impact,
     compute_cancel_impact,
+    is_completed_history_schedule_item,
     validate_manual_activate,
     validate_manual_complete,
     validate_trip_archive,
@@ -327,13 +328,37 @@ async def _reconcile_out_of_range_entities_for_boundary_shift(
         return 0, 0
 
     hb_event_ids: set[str] = set()
+    preserved_history_event_ids: set[str] = set()
+    mat_end_by_item_id: dict[str, datetime] = {}
+    for ev in plan.materialized_events:
+        if ev.utc_instant is not None:
+            ev_s = datetime.fromisoformat(ev.utc_instant.replace("Z", "+00:00")).astimezone(UTC)
+            mat_end_by_item_id[ev.item_id] = ev_s + timedelta(
+                minutes=max(0, ev.duration_minutes or 0)
+            )
+    now_utc = now.astimezone(UTC)
+
     for bk in bookings:
         if bk.deleted_at is None and bk.status != "CANCELLED" and bk.is_hard_booking:
             hb_event_ids.add(bk.booking_key)
     for si in schedule_items:
-        if si.deleted_at is None and si.fixity == "HARD_BOOKING":
+        if si.deleted_at is not None:
+            continue
+        if si.fixity == "HARD_BOOKING":
             hb_event_ids.add(si.item_key)
             hb_event_ids.add(str(si.id))
+        si_end_utc: datetime | None = None
+        if si.end_utc is not None:
+            si_end_utc = si.end_utc.astimezone(UTC)
+        elif si.start_utc is not None:
+            si_end_utc = si.start_utc.astimezone(UTC) + timedelta(
+                minutes=max(0, si.duration_minutes)
+            )
+        elif si.item_key in mat_end_by_item_id:
+            si_end_utc = mat_end_by_item_id[si.item_key]
+        if is_completed_history_schedule_item(si, end_utc=si_end_utc, now_utc=now_utc):
+            preserved_history_event_ids.add(si.item_key)
+            preserved_history_event_ids.add(str(si.id))
 
     parked_bk_ids: set[UUID] = set()
     parked_bk_keys: set[str] = set()
@@ -381,6 +406,10 @@ async def _reconcile_out_of_range_entities_for_boundary_shift(
 
     for si in schedule_items:
         if si.deleted_at is not None:
+            continue
+        # Defense-in-depth (B3-F5): completed execution history (DONE ordinary items and past
+        # DONE HardBookings) is immutable and can never be parked by boundary reconciliation.
+        if str(si.id) in preserved_history_event_ids or si.item_key in preserved_history_event_ids:
             continue
         is_hb_target = bool(target_hb_set) and (
             si.item_key in target_hb_set
@@ -514,7 +543,11 @@ async def _reconcile_out_of_range_entities_for_boundary_shift(
     if park_ordinary_items and plan.materialized_events:
         stale_non_hb_ids: set[str] = set()
         for ev in plan.materialized_events:
-            if ev.is_hard_booking or ev.item_id in hb_event_ids:
+            if (
+                ev.is_hard_booking
+                or ev.item_id in hb_event_ids
+                or ev.item_id in preserved_history_event_ids
+            ):
                 continue
             if ev.item_id in affected_mat_set or ev.item_id in parked_ordinary_item_keys:
                 stale_non_hb_ids.add(ev.item_id)

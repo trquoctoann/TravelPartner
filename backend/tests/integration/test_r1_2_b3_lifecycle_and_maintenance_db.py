@@ -3350,3 +3350,582 @@ async def test_b3_f4_tzdb_audit_for_share_closes_post_recheck_race_pg17(
         await mig_engine.dispose()
         await worker_engine.dispose()
         await _cleanup_b3_and_all(migrator_db_url)
+
+
+@pytest.mark.asyncio
+async def test_b3_f5_materialized_done_history_preserved_and_controls_pg17(
+    app_db_url: str,
+    migrator_db_url: str,
+) -> None:
+    """Real PG17 B3-F5 regression: materialized past-DONE history + controls + mixed parking."""
+    assert _run_alembic(migrator_db_url, "upgrade", "head").returncode == 0
+    await _cleanup_b3_and_all(migrator_db_url)
+
+    now = datetime(2026, 12, 15, 9, 0, 0, tzinfo=UTC)
+    clock = _SettableClock(now)
+    mig_engine = create_async_db_engine(
+        migrator_db_url, pool_size=4, max_overflow=0, connect_timeout_seconds=3.0
+    )
+
+    try:
+        with _running_ec_jwks() as (jwks, priv):
+            settings = load_app_settings(
+                env_file=None,
+                database_enabled=True,
+                database_url=app_db_url,
+                auth_enabled=True,
+                auth_issuer=jwks.issuer,
+                auth_audience=("authenticated",),
+                auth_jwks_url=jwks.jwks_url,
+                auth_algorithms=(AuthAlgorithm.ES256,),
+                booking_ref_encryption_key=_TEST_KEY_HEX,
+            )
+            app = create_app(settings, clock=clock)
+            tok = _sign_es256(
+                priv,
+                issuer=jwks.issuer,
+                subject="pg-b3-f5-user",
+                session_id="pg-b3-f5-sess",
+                iat=now,
+                exp=now + timedelta(hours=2),
+            )
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                    base_url="http://testserver",
+                ) as client,
+            ):
+                await _bootstrap_user(
+                    client, token=tok, device_id="dev-b3-f5", display_name="F5 History User"
+                )
+
+                # --- 1. Exact reviewer repro: materialized past-DONE item alone ---
+                t1_id, p1_id, _v1, _, leg1 = await _create_b3_planning_trip(
+                    client,
+                    tok,
+                    now=now,
+                    prefix="f5mat",
+                    start_at_utc=datetime(2026, 12, 15, 0, 0, 0, tzinfo=UTC),
+                    end_at_utc=datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC),
+                )
+                done1_id = uuid4()
+                r_d1 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f5pg-d1-create",
+                    command_type="schedule.item.create",
+                    entity_id=done1_id,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(t1_id),
+                        "item_key": "dated-flex",
+                        "title": "Past Completed Day 1",
+                        "kind": "FREE_REST",
+                        "fixity": "FLEXIBLE",
+                        "leg_key": leg1,
+                        "day_index": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-15",
+                        "local_time": "16:30:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 30,
+                    },
+                )
+                assert r_d1.status_code == 201, r_d1.text
+                v_p1 = next(
+                    a["committed_version"]
+                    for a in r_d1.json()["affected_entities"]
+                    if a["entity_type"] == "trip_plan"
+                )
+                r_mp1 = await client.post(
+                    f"/api/v1/trips/{t1_id}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-12-15"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert r_mp1.status_code == 200, r_mp1.text
+                mp1 = r_mp1.json()
+                r_ma1 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f5pg-mat-1",
+                    command_type="plan.dates.materialize",
+                    entity_id=p1_id,
+                    base_version=v_p1,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_start_date": "2026-12-15",
+                        "rule_set_version": mp1["rule_set_version"],
+                        "preview_input_hash": mp1["preview_input_hash"],
+                        "preview_token": mp1["preview_token"],
+                        "resolutions": {},
+                    },
+                )
+                assert r_ma1.status_code == 200, r_ma1.text
+                v_t1 = next(
+                    a["committed_version"]
+                    for a in r_ma1.json()["affected_entities"]
+                    if a["entity_type"] == "trip"
+                )
+                async with mig_engine.connect() as conn:
+                    d1_ver_pre = int(
+                        await conn.scalar(
+                            text("SELECT version FROM public.schedule_items WHERE id = :sid"),
+                            {"sid": done1_id},
+                        )
+                    )
+                r_mark1 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f5pg-d1-done",
+                    command_type="schedule.item.set_status",
+                    entity_id=done1_id,
+                    base_version=d1_ver_pre,
+                    now=now,
+                    protocol_version=3,
+                    payload={"execution_status": "DONE"},
+                )
+                assert r_mark1.status_code == 200, r_mark1.text
+                d1_ver_done = int(r_mark1.json()["version"])
+                async with mig_engine.connect() as conn:
+                    p1_rev_before = int(
+                        await conn.scalar(
+                            text("SELECT plan_revision FROM public.trip_plans WHERE id = :pid"),
+                            {"pid": p1_id},
+                        )
+                    )
+
+                r_bp1 = await client.post(
+                    f"/api/v1/trips/{t1_id}/boundaries/preview",
+                    json={"start_at_utc": "2026-12-16T07:00:00Z"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert r_bp1.status_code == 200, r_bp1.text
+                bp1 = r_bp1.json()
+                assert bp1["can_apply"] is True
+                assert bp1["requires_schedule_item_decision"] is False
+                assert bp1["out_of_range_schedule_item_ids"] == []
+                assert bp1["affected_materialized_event_ids"] == []
+
+                r_ap1 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f5pg-apply-1",
+                    command_type="trip.update_boundaries",
+                    entity_id=t1_id,
+                    base_version=v_t1,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "start_at_utc": "2026-12-16T07:00:00Z",
+                        "rule_set_version": bp1["rule_set_version"],
+                        "preview_input_hash": bp1["preview_input_hash"],
+                        "preview_token": bp1["preview_token"],
+                    },
+                )
+                assert r_ap1.status_code == 200, r_ap1.text
+                assert [a["entity_type"] for a in r_ap1.json()["affected_entities"]] == ["trip"]
+
+                async with mig_engine.connect() as conn:
+                    row_d1 = (
+                        await conn.execute(
+                            text(
+                                "SELECT plan_status, execution_status, day_index, version, "
+                                "       local_date::text "
+                                "FROM public.schedule_items WHERE id = :sid"
+                            ),
+                            {"sid": done1_id},
+                        )
+                    ).one()
+                    assert row_d1 == ("SCHEDULED", "DONE", 1, d1_ver_done, "2026-12-15")
+                    p1_row = (
+                        await conn.execute(
+                            text(
+                                "SELECT plan_revision, materialized_events_json, "
+                                "       schedule_items_json "
+                                "FROM public.trip_plans WHERE id = :pid"
+                            ),
+                            {"pid": p1_id},
+                        )
+                    ).one()
+                    assert int(p1_row[0]) == p1_rev_before
+                    assert any(ev["item_id"] == "dated-flex" for ev in p1_row[1])
+                    assert any(
+                        it["item_id"] == "dated-flex"
+                        and it["status"] == "SCHEDULED"
+                        and it["day_index"] == 1
+                        for it in p1_row[2]
+                    )
+                    assert (
+                        await conn.scalar(
+                            text(
+                                "SELECT count(*) FROM public.needs_review_entries "
+                                "WHERE plan_id = :pid"
+                            ),
+                            {"pid": p1_id},
+                        )
+                        == 0
+                    )
+
+                # --- 2. No-materialization control: past-DONE FIXED_LOCAL preserved identically ---
+                t_ctrl, p_ctrl, v_t_ctrl, _, leg_ctrl = await _create_b3_planning_trip(
+                    client,
+                    tok,
+                    now=now,
+                    prefix="f5ctrl",
+                    start_at_utc=datetime(2026, 12, 15, 0, 0, 0, tzinfo=UTC),
+                    end_at_utc=datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC),
+                )
+                ctrl_id = uuid4()
+                r_c_cr = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f5pg-ctrl-create",
+                    command_type="schedule.item.create",
+                    entity_id=ctrl_id,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(t_ctrl),
+                        "item_key": "unmat-done",
+                        "title": "Non-materialized Done",
+                        "kind": "FREE_REST",
+                        "fixity": "FLEXIBLE",
+                        "leg_key": leg_ctrl,
+                        "day_index": 1,
+                        "time_basis": "FIXED_LOCAL",
+                        "local_date": "2026-12-15",
+                        "local_time": "16:30:00",
+                        "iana_timezone": "Asia/Tokyo",
+                        "duration_minutes": 30,
+                    },
+                )
+                assert r_c_cr.status_code == 201, r_c_cr.text
+                r_c_dn = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f5pg-ctrl-done",
+                    command_type="schedule.item.set_status",
+                    entity_id=ctrl_id,
+                    base_version=int(r_c_cr.json()["version"]),
+                    now=now,
+                    protocol_version=3,
+                    payload={"execution_status": "DONE"},
+                )
+                assert r_c_dn.status_code == 200, r_c_dn.text
+                ctrl_ver_done = int(r_c_dn.json()["version"])
+
+                r_bpc = await client.post(
+                    f"/api/v1/trips/{t_ctrl}/boundaries/preview",
+                    json={"start_at_utc": "2026-12-16T07:00:00Z"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert r_bpc.status_code == 200
+                bpc = r_bpc.json()
+                assert bpc["requires_schedule_item_decision"] is False
+                r_apc = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f5pg-ctrl-apply",
+                    command_type="trip.update_boundaries",
+                    entity_id=t_ctrl,
+                    base_version=v_t_ctrl,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "start_at_utc": "2026-12-16T07:00:00Z",
+                        "rule_set_version": bpc["rule_set_version"],
+                        "preview_input_hash": bpc["preview_input_hash"],
+                        "preview_token": bpc["preview_token"],
+                    },
+                )
+                assert r_apc.status_code == 200, r_apc.text
+                async with mig_engine.connect() as conn:
+                    row_ctrl = (
+                        await conn.execute(
+                            text(
+                                "SELECT plan_status, execution_status, day_index, version "
+                                "FROM public.schedule_items WHERE id = :sid"
+                            ),
+                            {"sid": ctrl_id},
+                        )
+                    ).one()
+                    assert row_ctrl == ("SCHEDULED", "DONE", 1, ctrl_ver_done)
+                    assert (
+                        await conn.scalar(
+                            text(
+                                "SELECT count(*) FROM public.needs_review_entries "
+                                "WHERE plan_id = :pid"
+                            ),
+                            {"pid": p_ctrl},
+                        )
+                        == 0
+                    )
+
+                # --- 3. Mixed PG17 trip: past-DONE + future-PLANNED + Day-3 + future HB ---
+                t_mix, p_mix, _v_mix, _, leg_mix = await _create_b3_planning_trip(
+                    client,
+                    tok,
+                    now=now,
+                    prefix="f5mix",
+                    start_at_utc=datetime(2026, 12, 15, 0, 0, 0, tzinfo=UTC),
+                    end_at_utc=datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC),
+                )
+                mix_done_id = uuid4()
+                mix_fut_id = uuid4()
+                mix_stay_id = uuid4()
+                v_p_mix = 1
+                for tag, eid, ikey, ldate, ltime, didx, dur in (
+                    ("done", mix_done_id, "mix-done", "2026-12-15", "16:30:00", 1, 30),
+                    ("fut", mix_fut_id, "mix-future", "2026-12-15", "20:00:00", 1, 30),
+                    ("stay", mix_stay_id, "mix-stay", "2026-12-17", "11:00:00", 3, 60),
+                ):
+                    r_mc = await _post_cmd(
+                        client,
+                        tok,
+                        op_id=f"f5pg-mix-{tag}",
+                        command_type="schedule.item.create",
+                        entity_id=eid,
+                        now=now,
+                        protocol_version=3,
+                        payload={
+                            "trip_id": str(t_mix),
+                            "item_key": ikey,
+                            "title": f"Mix {tag}",
+                            "kind": "FREE_REST",
+                            "fixity": "FLEXIBLE",
+                            "leg_key": leg_mix,
+                            "day_index": didx,
+                            "time_basis": "FIXED_LOCAL",
+                            "local_date": ldate,
+                            "local_time": ltime,
+                            "iana_timezone": "Asia/Tokyo",
+                            "duration_minutes": dur,
+                        },
+                    )
+                    assert r_mc.status_code == 201, r_mc.text
+                    v_p_mix = next(
+                        a["committed_version"]
+                        for a in r_mc.json()["affected_entities"]
+                        if a["entity_type"] == "trip_plan"
+                    )
+
+                mix_hb_id = uuid4()
+                r_mhb = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f5pg-mix-hb",
+                    command_type="booking.upsert",
+                    entity_id=mix_hb_id,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_id": str(t_mix),
+                        "booking_key": "mix-hb-18",
+                        "title": "Future HardBooking",
+                        "is_hard_booking": True,
+                        "target_kind": "LEG",
+                        "target_id": leg_mix,
+                        "scheduled_day": 4,
+                        "time_basis": "FIXED_INSTANT",
+                        "start_utc": "2026-12-18T01:00:00Z",
+                        "end_utc": "2026-12-18T02:00:00Z",
+                        "iana_timezone": "Asia/Tokyo",
+                    },
+                )
+                assert r_mhb.status_code == 201, r_mhb.text
+                v_p_mix = next(
+                    a["committed_version"]
+                    for a in r_mhb.json()["affected_entities"]
+                    if a["entity_type"] == "trip_plan"
+                )
+
+                r_mpm = await client.post(
+                    f"/api/v1/trips/{t_mix}/dates/materialize/preview",
+                    json={"trip_start_date": "2026-12-15"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert r_mpm.status_code == 200
+                mpm = r_mpm.json()
+                r_mam = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f5pg-mix-mat",
+                    command_type="plan.dates.materialize",
+                    entity_id=p_mix,
+                    base_version=v_p_mix,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "trip_start_date": "2026-12-15",
+                        "rule_set_version": mpm["rule_set_version"],
+                        "preview_input_hash": mpm["preview_input_hash"],
+                        "preview_token": mpm["preview_token"],
+                        "resolutions": {},
+                    },
+                )
+                assert r_mam.status_code == 200, r_mam.text
+                v_t_mix = next(
+                    a["committed_version"]
+                    for a in r_mam.json()["affected_entities"]
+                    if a["entity_type"] == "trip"
+                )
+
+                async with mig_engine.connect() as conn:
+                    md_ver_pre = int(
+                        await conn.scalar(
+                            text("SELECT version FROM public.schedule_items WHERE id = :sid"),
+                            {"sid": mix_done_id},
+                        )
+                    )
+                    ms_ver_pre = int(
+                        await conn.scalar(
+                            text("SELECT version FROM public.schedule_items WHERE id = :sid"),
+                            {"sid": mix_stay_id},
+                        )
+                    )
+                r_md_dn = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f5pg-mix-done-set",
+                    command_type="schedule.item.set_status",
+                    entity_id=mix_done_id,
+                    base_version=md_ver_pre,
+                    now=now,
+                    protocol_version=3,
+                    payload={"execution_status": "DONE"},
+                )
+                assert r_md_dn.status_code == 200, r_md_dn.text
+                md_ver_done = int(r_md_dn.json()["version"])
+
+                r_bpm = await client.post(
+                    f"/api/v1/trips/{t_mix}/boundaries/preview",
+                    json={"start_at_utc": "2026-12-16T07:00:00Z"},
+                    headers={"Authorization": f"Bearer {tok}"},
+                )
+                assert r_bpm.status_code == 200, r_bpm.text
+                bpm = r_bpm.json()
+                assert bpm["requires_schedule_item_decision"] is True
+                assert bpm["out_of_range_schedule_item_ids"] == [str(mix_fut_id)]
+                assert bpm["affected_materialized_event_ids"] == ["mix-future"]
+
+                # Missing decision rejects with 422 and zero writes!
+                r_mix_422 = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f5pg-mix-no-dec",
+                    command_type="trip.update_boundaries",
+                    entity_id=t_mix,
+                    base_version=v_t_mix,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "start_at_utc": "2026-12-16T07:00:00Z",
+                        "rule_set_version": bpm["rule_set_version"],
+                        "preview_input_hash": bpm["preview_input_hash"],
+                        "preview_token": bpm["preview_token"],
+                    },
+                )
+                assert r_mix_422.status_code == 422
+                assert "SCHEDULE_IMPACT_DECISION_REQUIRED" in r_mix_422.json()["blocking_reasons"]
+
+                # Confirmed PARK_NEEDS_REVIEW parks ONLY mix-future; DONE, stay, and HB intact!
+                r_mix_ok = await _post_cmd(
+                    client,
+                    tok,
+                    op_id="f5pg-mix-park",
+                    command_type="trip.update_boundaries",
+                    entity_id=t_mix,
+                    base_version=v_t_mix,
+                    now=now,
+                    protocol_version=3,
+                    payload={
+                        "start_at_utc": "2026-12-16T07:00:00Z",
+                        "rule_set_version": bpm["rule_set_version"],
+                        "preview_input_hash": bpm["preview_input_hash"],
+                        "preview_token": bpm["preview_token"],
+                        "out_of_range_schedule_decision": "PARK_NEEDS_REVIEW",
+                    },
+                )
+                assert r_mix_ok.status_code == 200, r_mix_ok.text
+                ack_ids = {a["entity_id"] for a in r_mix_ok.json()["affected_entities"]}
+                assert str(mix_fut_id) in ack_ids
+                assert str(mix_done_id) not in ack_ids
+                assert str(mix_stay_id) not in ack_ids
+
+                async with mig_engine.connect() as conn:
+                    assert (
+                        await conn.execute(
+                            text(
+                                "SELECT plan_status, day_index FROM public.schedule_items "
+                                "WHERE id = :sid"
+                            ),
+                            {"sid": mix_fut_id},
+                        )
+                    ).one() == ("NEEDS_REVIEW", None)
+                    assert (
+                        await conn.execute(
+                            text(
+                                "SELECT plan_status, execution_status, day_index, version "
+                                "FROM public.schedule_items WHERE id = :sid"
+                            ),
+                            {"sid": mix_done_id},
+                        )
+                    ).one() == ("SCHEDULED", "DONE", 1, md_ver_done)
+                    assert (
+                        await conn.execute(
+                            text(
+                                "SELECT plan_status, day_index, version "
+                                "FROM public.schedule_items WHERE id = :sid"
+                            ),
+                            {"sid": mix_stay_id},
+                        )
+                    ).one() == ("SCHEDULED", 3, ms_ver_pre)
+
+                    mix_mat_json = await conn.scalar(
+                        text(
+                            "SELECT materialized_events_json FROM public.trip_plans WHERE id = :pid"
+                        ),
+                        {"pid": p_mix},
+                    )
+                    mix_mat_ids = {ev["item_id"] for ev in mix_mat_json}
+                    assert "mix-future" not in mix_mat_ids
+                    assert "mix-done" in mix_mat_ids
+                    assert "mix-stay" in mix_mat_ids
+
+                    nr_rows: list[str] = [
+                        str(r[0])
+                        for r in (
+                            await conn.execute(
+                                text(
+                                    "SELECT source_id FROM public.needs_review_entries "
+                                    "WHERE plan_id = :pid AND resolution_status = 'OPEN'"
+                                ),
+                                {"pid": p_mix},
+                            )
+                        ).all()
+                    ]
+                    assert nr_rows == ["mix-future"]
+
+                    # Verify sync_changes parity: mix-future emitted; mix-done NOT emitted!
+                    sc_ids: set[str] = {
+                        str(r[0])
+                        for r in (
+                            await conn.execute(
+                                text(
+                                    "SELECT entity_id::text FROM public.sync_changes "
+                                    "WHERE origin_operation_id = 'f5pg-mix-park'"
+                                )
+                            )
+                        ).all()
+                    }
+                    assert str(mix_fut_id) in sc_ids
+                    assert str(t_mix) in sc_ids
+                    assert str(p_mix) in sc_ids
+                    assert str(mix_done_id) not in sc_ids
+                    assert str(mix_stay_id) not in sc_ids
+    finally:
+        await mig_engine.dispose()
+        await _cleanup_b3_and_all(migrator_db_url)

@@ -1168,3 +1168,148 @@ def test_b3_f3_ordinary_schedule_item_decision_and_unlinked_lodging_guard() -> N
                 "out_of_range_schedule_decision": "DELETE_ALL",
             },
         )
+
+
+def test_b3_f5_materialized_done_history_preserved_in_boundary_preview() -> None:
+    """B3-F5 regression: materialized DONE history never triggers parking or stripping."""
+    now = datetime(2026, 12, 15, 9, 0, 0, tzinfo=UTC)
+    orig_start = datetime(2026, 12, 15, 0, 0, 0, tzinfo=UTC)
+    orig_end = datetime(2026, 12, 19, 12, 0, 0, tzinfo=UTC)
+    new_start = datetime(2026, 12, 16, 7, 0, 0, tzinfo=UTC)
+    trip = _make_trip(status=TripStatus.PLANNING, start_at_utc=orig_start, end_at_utc=orig_end)
+
+    mat_done_ev = StoredMaterializedEvent(
+        item_id="dated-done",
+        title="Arrival Lunch",
+        day_index=1,
+        time_basis="FIXED_LOCAL",
+        local_date="2026-12-15",
+        local_time="16:30:00",
+        iana_timezone="Asia/Tokyo",
+        utc_instant="2026-12-15T07:30:00Z",
+        offset_at_confirmation_seconds=32400,
+        fold=0,
+        disambiguation="EARLIER",
+        nonexistent_policy="NEXT_VALID",
+        tzdb_version="2026a",
+        duration_minutes=30,
+        is_hard_booking=False,
+    )
+    mat_future_ev = StoredMaterializedEvent(
+        item_id="dated-future",
+        title="Evening Walk",
+        day_index=1,
+        time_basis="FIXED_LOCAL",
+        local_date="2026-12-15",
+        local_time="20:00:00",
+        iana_timezone="Asia/Tokyo",
+        utc_instant="2026-12-15T11:00:00Z",
+        offset_at_confirmation_seconds=32400,
+        fold=0,
+        disambiguation="EARLIER",
+        nonexistent_policy="NEXT_VALID",
+        tzdb_version="2026a",
+        duration_minutes=30,
+        is_hard_booking=False,
+    )
+    plan_done_only = _make_plan(trip, materialized_events=(mat_done_ev,))
+    done_si = StoredScheduleItem(
+        id=uuid4(),
+        trip_id=trip.id,
+        plan_id=plan_done_only.id,
+        scope_id=trip.scope_id,
+        owner_account_id=trip.owner_account_id,
+        item_key="dated-done",
+        title="Arrival Lunch",
+        kind="FREE_REST",
+        fixity="FLEXIBLE",
+        plan_status="SCHEDULED",
+        execution_status="DONE",
+        leg_key="leg-tokyo",
+        day_trip_key=None,
+        day_index=1,
+        start_minute=990,
+        end_minute=1020,
+        time_basis="FIXED_LOCAL",
+        start_utc=datetime(2026, 12, 15, 7, 30, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 12, 15, 8, 0, 0, tzinfo=UTC),
+        local_date=date(2026, 12, 15),
+        local_time=time(16, 30, 0),
+        iana_timezone="Asia/Tokyo",
+        offset_seconds=32400,
+        fold=0,
+        ambiguous_policy="EARLIER",
+        nonexistent_policy="NEXT_VALID",
+        tzdb_version="2026a",
+        duration_minutes=30,
+        booking_id=None,
+        booking_key=None,
+        place_id=None,
+        legacy_place_key=None,
+        is_must_go=False,
+        indoor_suitable=True,
+        segment_transport=None,
+        participants=(),
+        notes="",
+        sort_order=0,
+        child_place_ids=(),
+        meals_included=(),
+        is_meal=False,
+        dismissed_warnings=(),
+        version=2,
+        deleted_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+
+    # 1. Materialized past-DONE item alone: zero schedule/materialized impact, no decision required!
+    imp_done = compute_boundaries_impact(
+        trip=trip,
+        plan=plan_done_only,
+        bookings=(),
+        schedule_items=(done_si,),
+        lodgings=(),
+        new_start_at_utc=new_start,
+        new_end_at_utc=orig_end,
+        new_start_timezone=trip.start_timezone,
+        new_end_timezone=trip.end_timezone,
+        now=now,
+    )
+    assert imp_done.can_apply is True
+    assert imp_done.requires_schedule_item_decision is False
+    assert imp_done.out_of_range_schedule_item_ids == ()
+    assert imp_done.affected_materialized_event_ids == ()
+
+    # 2. Mixed with future-PLANNED materialized item: ONLY future item flagged, DONE preserved!
+    plan_mixed = _make_plan(trip, materialized_events=(mat_done_ev, mat_future_ev))
+    future_si = replace(
+        done_si,
+        id=uuid4(),
+        plan_id=plan_mixed.id,
+        item_key="dated-future",
+        title="Evening Walk",
+        execution_status="PLANNED",
+        start_minute=1200,
+        end_minute=1230,
+        start_utc=datetime(2026, 12, 15, 11, 0, 0, tzinfo=UTC),
+        end_utc=datetime(2026, 12, 15, 11, 30, 0, tzinfo=UTC),
+        local_time=time(20, 0, 0),
+        version=1,
+    )
+    done_si_mixed = replace(done_si, plan_id=plan_mixed.id)
+    imp_mixed = compute_boundaries_impact(
+        trip=trip,
+        plan=plan_mixed,
+        bookings=(),
+        schedule_items=(done_si_mixed, future_si),
+        lodgings=(),
+        new_start_at_utc=new_start,
+        new_end_at_utc=orig_end,
+        new_start_timezone=trip.start_timezone,
+        new_end_timezone=trip.end_timezone,
+        now=now,
+    )
+    assert imp_mixed.can_apply is True
+    assert imp_mixed.requires_schedule_item_decision is True
+    assert imp_mixed.out_of_range_schedule_item_ids == (str(future_si.id),)
+    assert imp_mixed.affected_materialized_event_ids == ("dated-future",)

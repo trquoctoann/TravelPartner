@@ -852,6 +852,28 @@ def _compute_lifecycle_effect(
     return "NONE"
 
 
+def is_completed_history_schedule_item(
+    item: StoredScheduleItem,
+    *,
+    end_utc: datetime | None = None,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Return True iff `item` is immutable completed execution history (B1 / B3-F5).
+
+    - Ordinary (`FLEXIBLE` / `PINNED`) `DONE` items are always historical and immutable:
+      they must never be parked into `NEEDS_REVIEW`, cleared of `day_index`, or stripped
+      of materialized provenance by a boundary update.
+    - `HARD_BOOKING` items remain protected in the future even when marked `DONE` (B3-F2);
+      only already-past (`end_utc <= now_utc`) `DONE` HardBooking items qualify as completed
+      history.
+    """
+    if item.deleted_at is not None or item.execution_status != "DONE":
+        return False
+    if item.fixity != "HARD_BOOKING":
+        return True
+    return end_utc is not None and now_utc is not None and end_utc <= now_utc
+
+
 def compute_boundaries_impact(
     *,
     trip: Trip,
@@ -905,6 +927,7 @@ def compute_boundaries_impact(
     affected_mat_ids: set[str] = set()
     ordinary_affected_mat_ids: set[str] = set()
     hb_event_ids: set[str] = set()
+    preserved_history_event_ids: set[str] = set()
 
     if trip.status == TripStatus.ACTIVE:
         if prop_bounds.start_at_utc != cur_bounds.start_at_utc or (
@@ -998,6 +1021,23 @@ def compute_boundaries_impact(
                 day_date, time(23, 59, 59), default_tz, tz_provider=tz_provider
             )
 
+        # Past DONE HardBookings (hb_end <= now_utc and every linked item DONE) are immutable
+        # completed history (B3-F5); future ACTIVE HardBookings remain strictly protected (B3-F2).
+        if (
+            linked_sis
+            and hb_end is not None
+            and hb_end <= now_utc
+            and all(
+                is_completed_history_schedule_item(si, end_utc=hb_end, now_utc=now_utc)
+                for si in linked_sis
+            )
+        ):
+            preserved_history_event_ids.add(bk.booking_key)
+            for si in linked_sis:
+                preserved_history_event_ids.add(si.item_key)
+                preserved_history_event_ids.add(str(si.id))
+            continue
+
         # Early-arrival START boundary transit allowance (up to 24h before new_start_at_utc).
         is_start_boundary_transit = (
             bk.target_kind == "BOUNDARY_TRANSIT" and bt_kind_by_id.get(bk.target_id) == "START"
@@ -1055,17 +1095,24 @@ def compute_boundaries_impact(
                 out_of_range_item_ids.add(str(si.id))
 
     # 2. Evaluate unlinked HARD_BOOKING and ordinary schedule_items.
-    #    - Unlinked HARD_BOOKING items are NEVER exempted by SKIPPED/DONE execution status (B3-F2).
+    #    - Unlinked future HARD_BOOKING items are NEVER exempted by SKIPPED/DONE status (B3-F2).
+    #    - Completed history (`DONE` ordinary items and past `DONE` HardBookings) is preserved
+    #      immutably across both schedule items and materialized_events (B3-F5).
     #    - Ordinary (FLEXIBLE / PINNED) items already parked in NEEDS_REVIEW with day_index=None
-    #      are not re-flagged; past completed history (DONE with si_end <= now_utc) is preserved.
+    #      are not re-flagged.
     for si in sorted(active_items, key=lambda s: (s.item_key, str(s.id))):
         if si.id in covered_item_ids:
             continue
         if si.fixity == "HARD_BOOKING":
             hb_event_ids.add(si.item_key)
             hb_event_ids.add(str(si.id))
-        elif si.plan_status == "NEEDS_REVIEW" and si.day_index is None:
-            continue
+        else:
+            if is_completed_history_schedule_item(si, now_utc=now_utc):
+                preserved_history_event_ids.add(si.item_key)
+                preserved_history_event_ids.add(str(si.id))
+                continue
+            if si.plan_status == "NEEDS_REVIEW" and si.day_index is None:
+                continue
 
         si_start: datetime | None = None
         si_end: datetime | None = None
@@ -1112,12 +1159,9 @@ def compute_boundaries_impact(
             )
             si_end = si_start + timedelta(minutes=dur_m)
 
-        if (
-            si.fixity != "HARD_BOOKING"
-            and si.execution_status == "DONE"
-            and si_end is not None
-            and si_end <= now_utc
-        ):
+        if is_completed_history_schedule_item(si, end_utc=si_end, now_utc=now_utc):
+            preserved_history_event_ids.add(si.item_key)
+            preserved_history_event_ids.add(str(si.id))
             continue
 
         unplaced_si_blocks = (
@@ -1181,10 +1225,10 @@ def compute_boundaries_impact(
     if lodging_out_of_range:
         blocking_reasons.append("LODGING_OUTSIDE_TRIP_BOUNDARIES")
 
-    # 4. Evaluate materialized_events affected by boundary shifts.
+    # 4. Evaluate materialized_events affected by boundary shifts (excluding DONE history).
     if plan is not None:
         for ev in sorted(plan.materialized_events, key=lambda e: e.item_id):
-            if ev.utc_instant is None:
+            if ev.utc_instant is None or ev.item_id in preserved_history_event_ids:
                 continue
             ev_start = datetime.fromisoformat(ev.utc_instant.replace("Z", "+00:00")).astimezone(UTC)
             ev_end = ev_start + timedelta(minutes=max(0, ev.duration_minutes or 0))
@@ -1286,6 +1330,7 @@ __all__ = [
     "build_warning_settings_from_trip",
     "compute_boundaries_impact",
     "compute_cancel_impact",
+    "is_completed_history_schedule_item",
     "validate_manual_activate",
     "validate_manual_complete",
     "validate_trip_archive",
