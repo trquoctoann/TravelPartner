@@ -23,6 +23,8 @@ export default function TripOverviewRoute(): React.JSX.Element {
         onOpenToday={() => router.push(`/trips/${encodedTripId}/today`)}
         onOpenMoney={() => router.push(`/trips/${encodedTripId}/money`)}
         onOpenMore={() => router.push(`/trips/${encodedTripId}/more`)}
+        onOpenReview={() => router.push(`/trips/${encodedTripId}/records/review`)}
+        onOpenLifecycle={() => router.push(`/trips/${encodedTripId}/lifecycle`)}
         onOpenSyncDetails={() => router.push(`/trips/${encodedTripId}/more/sync`)}
         onOpenConflict={(operationId) =>
           router.push(`/trips/conflict/${encodeURIComponent(operationId)}`)

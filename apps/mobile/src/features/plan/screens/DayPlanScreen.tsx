@@ -32,7 +32,8 @@ export function DayPlanScreen({ tripId }: {
       <ScalableText>{`${d.local_time ?? "Time not set"} · ${d.duration_minutes ?? "Duration unknown"}${d.duration_minutes ? " min" : ""} · ${d.iana_timezone ?? "Timezone unknown"}`}</ScalableText>
       <ScalableText>{itemContext && plan ? contextLabel(plan, { ...itemContext, dayTripKey: typeof d.day_trip_key === "string" ? d.day_trip_key : undefined }) : "Visit unavailable"}</ScalableText>
       <ScalableText>{`${d.time_basis ?? "Time basis unknown"} · ${d.plan_status ?? ""} · ${d.execution_status ?? ""}${protectedItem ? " · Protected booking" : d.fixity === "PINNED" ? " · Pinned" : ""}`}</ScalableText>
-      {protectedItem ? <ScalableText>Use the existing protected-record review and planning tools for this booking.</ScalableText> : writable && itemContext && <ActionButton testID={`day-edit-${item.id}`} label={d.local_time ? "Edit day or time" : "Choose a time"} variant="secondary" onPress={() => router.push(`${base}/plan/activity?${contextParams({ ...itemContext, dayTripKey: typeof d.day_trip_key === "string" ? d.day_trip_key : undefined })}&itemId=${encodeURIComponent(item.id)}&returnTo=plan`)}/>}
+      <ActionButton testID={`day-execution-${item.id}`} label="Activity details & execution" variant="secondary" onPress={() => router.push(`${base}/execution/activity?itemId=${encodeURIComponent(item.id)}&returnTo=plan`)}/>
+      {protectedItem ? <ActionButton testID={`day-booking-${item.id}`} label="Protected booking details" variant="secondary" onPress={() => router.push(d.booking_id ? `${base}/records/booking?recordId=${encodeURIComponent(String(d.booking_id))}` : `${base}/records/bookings`)}/> : writable && itemContext && d.kind !== "COMPOSITE_TOUR" && <ActionButton testID={`day-edit-${item.id}`} label={d.local_time ? "Edit day or time" : "Choose a time"} variant="secondary" onPress={() => router.push(`${base}/plan/activity?${contextParams({ ...itemContext, dayTripKey: typeof d.day_trip_key === "string" ? d.day_trip_key : undefined })}&itemId=${encodeURIComponent(item.id)}&returnTo=plan`)}/>}
     </SectionCard>;
     };
     if (!trip)
@@ -66,6 +67,7 @@ export function DayPlanScreen({ tripId }: {
         {writable && <>
           <ActionButton testID="day-add-place" label="Add a place" onPress={() => { rememberDay(accountId, tripId, current); router.push(`${base}/plan/choose-place?${contextParams(current)}`); }}/>
           <ActionButton testID="day-add-rest" label="Add free time or rest" variant="secondary" onPress={() => router.push(`${base}/plan/activity?${contextParams(current)}&returnTo=plan`)}/>
+          <ActionButton testID="day-add-tour" label="Record a manual tour" variant="secondary" onPress={() => router.push(`${base}/execution/tour?${contextParams(current)}`)}/>
         </>}
       </>}
     </>}

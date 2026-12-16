@@ -179,10 +179,10 @@ function describeQueuedOperations(
         statusLabel: "Needs review",
         statusTone: "warning",
         dependencyDetail: isV3
-          ? "Saved on this device. A server update changed this item; dedicated Sync v3 re-preview recovery arrives in the next slice."
+          ? "Saved on this device. Review this specific change against current authorized source and renew its decisions."
           : "Saved on this device. Review this conflict to keep your draft or adopt the server version.",
         isV3Conflict: isV3,
-        canOpenSupportedConflict: !isV3,
+        canOpenSupportedConflict: true,
       };
     }
 
@@ -553,7 +553,7 @@ export function SyncDetailsScreen({
                     softBreak
                     style={[styles.opIdText, { fontSize: metrics.captionFontSize }]}
                   >
-                    {`Operation: ${entry.op.operationId}`}
+                    {`Saved change ${entry.op.seq}`}
                   </ScalableText>
                   {entry.canOpenSupportedConflict && onOpenConflict ? (
                     <ActionButton
@@ -571,12 +571,12 @@ export function SyncDetailsScreen({
                       <ScalableText
                         style={[styles.v3NoticeTitle, { fontSize: metrics.captionFontSize }]}
                       >
-                        {t("b51.syncV3UnavailableTitle")}
+                        Review this saved change
                       </ScalableText>
                       <ScalableText
                         style={[styles.metaText, { fontSize: metrics.captionFontSize }]}
                       >
-                        {t("b51.syncV3UnavailableBody")}
+                        Open its task editor to inspect current source, keep the draft or discard only the identified local intent. Reapply requires current authorized server data.
                       </ScalableText>
                     </View>
                   ) : null}

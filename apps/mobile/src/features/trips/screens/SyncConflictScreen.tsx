@@ -3,6 +3,7 @@ import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
 import { useAppRuntime } from "@/bootstrap/providers";
+import { ExecutionRecoveryScreen } from "@/features/execution/screens/ExecutionRecoveryScreen";
 import {
   isMaterializationRepreviewConflict,
   MaterializationConflictScreen,
@@ -63,12 +64,14 @@ export interface SyncConflictScreenProps {
   readonly operationId: string;
   readonly onResolved?: () => void;
   readonly onBack?: () => void;
+  readonly onV3Resolved?: (tripId: string) => void;
 }
 
 export function SyncConflictScreen({
   operationId,
   onResolved,
   onBack,
+  onV3Resolved,
 }: SyncConflictScreenProps): React.JSX.Element {
   const { t } = useTranslation();
   const metrics = useAdaptiveFontLayout();
@@ -77,6 +80,7 @@ export function SyncConflictScreen({
     accountProfile,
     localDataRevision,
     conflicts,
+    trips,
     loadPendingOperation,
     resolveConflictKeepServer,
     resolveConflictKeepLocalAsNewEdit,
@@ -96,6 +100,14 @@ export function SyncConflictScreen({
     operation: null,
   });
   const loadSeqRef = useRef(0);
+  const v3Return = useRef<{ operationId: string; tripId: string; accountId: string | null } | null>(null);
+  useEffect(() => {
+    const intent = v3Return.current;
+    if (!conflict && intent?.operationId === operationId && intent.accountId === accountId && sessionPhase === "AUTHENTICATED" && trips.some(t => t.id === intent.tripId)) {
+      v3Return.current = null;
+      onV3Resolved?.(intent.tripId);
+    }
+  }, [conflict, operationId, accountId, sessionPhase, trips, onV3Resolved]);
 
   const hasConflict = Boolean(conflict);
   const needsPendingOpLookup = Boolean(
@@ -176,62 +188,9 @@ export function SyncConflictScreen({
   // Guard Sync v3 conflicts so they are NEVER misrouted into R1.1 StructurePreview / Materialization
   // or trip-only Keep Local / Keep Server resolution flows.
   if (isV3Operation) {
-    const commandLabel = resolvedOp
-      ? humanizeCode(resolvedOp.commandType)
-      : humanizeCode(conflict.entityType);
-    return (
-      <AdaptiveScreenContainer testID="sync-v3-conflict-screen">
-        <View style={styles.headerBlock}>
-          <ScalableText
-            accessibilityRole="header"
-            style={[
-              styles.heading,
-              { fontSize: metrics.isLargeFont ? metrics.headingFontSize : typography.title },
-            ]}
-          >
-            {t("b51.syncV3UnavailableTitle")}
-          </ScalableText>
-          <ScalableText style={[styles.subtitle, { fontSize: metrics.subheadingFontSize }]}>
-            {t("b51.syncV3UnavailableBody")}
-          </ScalableText>
-        </View>
-
-        <StateBanner
-          testID="sync-v3-conflict-boundary-banner"
-          tone="warning"
-          title="Local draft preserved safely"
-          message="This Sync v3 conflict will not be sent to older R1.1 structure screens or overwritten automatically."
-        />
-
-        <SectionCard title="Preserved conflict details" testID="sync-v3-conflict-details-card">
-          <ScalableText style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
-            {`Change type: ${commandLabel}`}
-          </ScalableText>
-          <ScalableText softBreak style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
-            {`Operation: ${conflict.operationId}`}
-          </ScalableText>
-          {conflict.serverVersion !== null ? (
-            <ScalableText style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
-              {`${t("conflicts.versionLabel")}: ${conflict.serverVersion}`}
-            </ScalableText>
-          ) : null}
-          {conflict.blockingReasons.length > 0 ? (
-            <ScalableText softBreak style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
-              {`Reason: ${conflict.blockingReasons.map(humanizeCode).join(" · ")}`}
-            </ScalableText>
-          ) : null}
-        </SectionCard>
-
-        {onBack ? (
-          <ActionButton
-            testID="sync-v3-conflict-back-button"
-            variant="secondary"
-            label={t("common.back")}
-            onPress={onBack}
-          />
-        ) : null}
-      </AdaptiveScreenContainer>
-    );
+    const tripId = extractTripIdFromScopeId(conflict.scopeId);
+    if (tripId) v3Return.current = { operationId, tripId, accountId };
+    return <ExecutionRecoveryScreen operationId={operationId} onBack={onBack}/>;
   }
 
   if (conflict.conflictKind === "REPREVIEW_REQUIRED") {

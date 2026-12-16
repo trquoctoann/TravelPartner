@@ -17,6 +17,7 @@ export default function SyncConflictRoute(): React.JSX.Element {
         operationId={operationId}
         onResolved={() => router.replace("/")}
         onBack={() => router.back()}
+        onV3Resolved={(tripId) => router.replace(`/trips/${encodeURIComponent(tripId)}/more/sync`)}
       />
     </ProtectedRouteGate>
   );

@@ -24,6 +24,7 @@ export interface TripMoreScreenProps {
   readonly onOpenExplore?: () => void;
   readonly onOpenAccountSessions?: () => void;
   readonly onOpenDiagnostics?: () => void;
+  readonly onOpenExecutionTool?: (path: string) => void;
   readonly onSelectTripNav?: (destination: TripNavDestination) => void;
 }
 
@@ -42,6 +43,7 @@ export function TripMoreScreen({
   onOpenExplore,
   onOpenAccountSessions,
   onOpenDiagnostics,
+  onOpenExecutionTool,
   onSelectTripNav,
 }: TripMoreScreenProps): React.JSX.Element {
   const { t } = useTranslation();
@@ -135,6 +137,9 @@ export function TripMoreScreen({
           ) : null}
         </SectionCard>
 
+        {onOpenExecutionTool && <SectionCard title="Execution & records" testID="more-execution-tools">
+          {[["records/bookings", "Bookings"], ["records/lodgings", "Lodging segments"], ["records/review", "Records needing review"], ["checklist", "Checklist & due tasks"], ["settings", "Trip alert preferences"], ["lifecycle", "Trip lifecycle"], ["boundaries", "Trip boundaries"], ["trash", "Restore from Trash"]].map(([path, title]) => <ActionRow key={path} testID={`more-tool-${path}`} title={title!} onPress={() => onOpenExecutionTool(path!)}/>)}
+        </SectionCard>}
         <SectionCard title="Account & device" testID="trip-more-account-card">
           {onOpenAccountSessions ? (
             <ActionRow

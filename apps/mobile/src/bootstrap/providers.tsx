@@ -127,6 +127,10 @@ import {
   type LocalTripBoundariesImpact,
   type LocalTripCancelImpact,
   evaluateTripConflictsLocal,
+  loadExecutionRecoveryEditor,
+  previewExecutionEditorIntent,
+  reapplyExecutionEditorIntent,
+  type ExecutionEditorIntent,
   previewDisruptionRecoveryLocal,
   previewRippleShiftLocal,
   previewTransportSwitchLocal,
@@ -354,6 +358,11 @@ export interface AppRuntimeContextValue {
   }) => Promise<void>;
   readonly resolveRepreviewDiscardLocalFirst: (operationId: string) => Promise<void>;
 
+  readonly loadExecutionRecoveryEditorLocalFirst: (operationId: string) => ReturnType<typeof loadExecutionRecoveryEditor>;
+  readonly previewExecutionEditorLocalFirst: (params: { tripId: string; intent: ExecutionEditorIntent; operationId?: string }) => ReturnType<typeof previewExecutionEditorIntent>;
+  readonly queueReviewedRecordLocalFirst: (params: { tripId: string; intent: ExecutionEditorIntent; expectedSourceKey: string; onLocalCommit?: () => void }) => Promise<unknown>;
+  readonly reapplyExecutionEditorLocalFirst: (params: { tripId: string; operationId: string; intent: ExecutionEditorIntent; expectedSourceKey: string; onLocalCommit?: () => void }) => Promise<void>;
+
   // R1.2-B4 single-authority normalized local reads, local/online previews & atomic adapters
   readonly getV3BootstrapStatus: () => Promise<V3BootstrapStatus>;
   readonly loadTripScheduleItems: (
@@ -377,6 +386,7 @@ export interface AppRuntimeContextValue {
   ) => Promise<ScheduleConflictEvaluationDto>;
   readonly previewRippleShiftLocalFirst: (params: {
     readonly tripId: string;
+    readonly recoveryOperationId?: string;
     readonly request: RippleShiftRequestDto;
     readonly manualTravelEstimates?: readonly TravelEstimateDto[];
     readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
@@ -385,6 +395,7 @@ export interface AppRuntimeContextValue {
   }) => Promise<{ readonly stale: boolean; readonly preview: RippleShiftPreviewDto }>;
   readonly previewDisruptionRecoveryLocalFirst: (params: {
     readonly tripId: string;
+    readonly recoveryOperationId?: string;
     readonly request: DisruptionRecoveryRequestDto;
     readonly manualTravelEstimates?: readonly TravelEstimateDto[];
     readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
@@ -393,6 +404,7 @@ export interface AppRuntimeContextValue {
   }) => Promise<{ readonly stale: boolean; readonly preview: DisruptionRecoveryPreviewDto }>;
   readonly previewTransportSwitchLocalFirst: (params: {
     readonly tripId: string;
+    readonly recoveryOperationId?: string;
     readonly request: TransportSwitchRequestDto;
     readonly manualTravelEstimates?: readonly TravelEstimateDto[];
     readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
@@ -401,7 +413,8 @@ export interface AppRuntimeContextValue {
   }) => Promise<{ readonly stale: boolean; readonly preview: TransportSwitchPreviewDto }>;
   readonly previewTripCancelLocalFirst: (
     tripId: string,
-    nowUtcIso?: string
+    nowUtcIso?: string,
+    recoveryOperationId?: string
   ) => Promise<{ readonly stale: boolean; readonly impact: LocalTripCancelImpact }>;
   readonly previewTripBoundariesLocalFirst: (
     tripId: string,
@@ -411,7 +424,8 @@ export interface AppRuntimeContextValue {
       readonly start_timezone?: string | null;
       readonly end_timezone?: string | null;
     },
-    nowUtcIso?: string
+    nowUtcIso?: string,
+    recoveryOperationId?: string
   ) => Promise<{ readonly stale: boolean; readonly impact: LocalTripBoundariesImpact }>;
   readonly previewRippleShiftOnline: (
     tripId: string,
@@ -441,6 +455,7 @@ export interface AppRuntimeContextValue {
     readonly expectedSourceKey?: string;
     readonly payload: Readonly<Record<string, unknown>>;
     readonly skipAutoSync?: boolean;
+    readonly onLocalCommit?: () => void;
   }) => Promise<LocalAtomicQueueResult<{ readonly conflicts: ScheduleConflictEvaluationDto }>>;
   readonly previewScheduleItemUpdateLocalFirst: (params: {
     readonly tripId: string; readonly itemId: string; readonly patch: Readonly<Record<string, unknown>>;
@@ -483,6 +498,7 @@ export interface AppRuntimeContextValue {
     readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
     readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
     readonly skipAutoSync?: boolean;
+    readonly onLocalCommit?: () => void;
   }) => Promise<LocalAtomicQueueResult<{ readonly preview: RippleShiftPreviewDto }>>;
   readonly queueDisruptionApplyLocalFirst: (params: {
     readonly tripId: string;
@@ -493,6 +509,7 @@ export interface AppRuntimeContextValue {
     readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
     readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
     readonly skipAutoSync?: boolean;
+    readonly onLocalCommit?: () => void;
   }) => Promise<LocalAtomicQueueResult<{ readonly preview: DisruptionRecoveryPreviewDto }>>;
   readonly queueTransportSwitchLocalFirst: (params: {
     readonly tripId: string;
@@ -503,6 +520,7 @@ export interface AppRuntimeContextValue {
     readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
     readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
     readonly skipAutoSync?: boolean;
+    readonly onLocalCommit?: () => void;
   }) => Promise<LocalAtomicQueueResult<{ readonly preview: TransportSwitchPreviewDto }>>;
   readonly queueBookingUpsertLocalFirst: (params: {
     readonly tripId: string;
@@ -2079,7 +2097,10 @@ export function AppProviders({
       if (!active) {
         throw new Error("Encrypted account storage is not unlocked.");
       }
-      await active.store.resolveRepreviewDiscard(operationId);
+      await active.store.resolveRepreviewDiscard(operationId, { onBeforeCommitInTx: async () => {
+        if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Discard session changed before commit.");
+      } });
+      if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Discard attachment changed.");
       await refreshLocalTrips();
       if (!isOfflineRef.current) {
         void syncNow({ trigger: "mutation" }).catch(() => undefined);
@@ -2205,6 +2226,11 @@ export function AppProviders({
     return active;
   }, []);
 
+  const executionCommitGuard = useCallback((active: OpenedAccountStorage, tripId: string) => async (tx: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => {
+    const accessible = await active.store.isScopeAccessible(tripScopeId(tripId), tx);
+    if (!accessible || activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Execution access or session changed before final commit.");
+  }, []);
+
   const finalizeExecutionMutation = useCallback(
     async (skipAutoSync?: boolean): Promise<void> => {
       await refreshLocalTrips();
@@ -2230,6 +2256,7 @@ export function AppProviders({
   const previewRippleShiftLocalFirst = useCallback(
     async (params: {
       readonly tripId: string;
+      readonly recoveryOperationId?: string;
       readonly request: RippleShiftRequestDto;
       readonly manualTravelEstimates?: readonly TravelEstimateDto[];
       readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
@@ -2240,10 +2267,15 @@ export function AppProviders({
       const previewSeq = (previewSeqRef.current += 1);
       const attachSeq = runtimeAttachmentSeqRef.current;
       const revStart = localDataRevisionRef.current;
-      const preview = await previewRippleShiftLocal({
+      const evaluate = (tx?: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => previewRippleShiftLocal({
+        tx,
         store: active.store,
         ...params,
       });
+      const preview = params.recoveryOperationId ? await active.store.withExecutionRecoveryBasis(params.recoveryOperationId, async (op, tx) => {
+        if (op.scopeId !== tripScopeId(params.tripId)) throw new ScopeAccessRevokedError("Recovery trip scope changed.");
+        return evaluate(tx);
+      }) : await evaluate();
       const stale =
         previewSeq !== previewSeqRef.current ||
         attachSeq !== runtimeAttachmentSeqRef.current ||
@@ -2256,6 +2288,7 @@ export function AppProviders({
   const previewDisruptionRecoveryLocalFirst = useCallback(
     async (params: {
       readonly tripId: string;
+      readonly recoveryOperationId?: string;
       readonly request: DisruptionRecoveryRequestDto;
       readonly manualTravelEstimates?: readonly TravelEstimateDto[];
       readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
@@ -2266,10 +2299,15 @@ export function AppProviders({
       const previewSeq = (previewSeqRef.current += 1);
       const attachSeq = runtimeAttachmentSeqRef.current;
       const revStart = localDataRevisionRef.current;
-      const preview = await previewDisruptionRecoveryLocal({
+      const evaluate = (tx?: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => previewDisruptionRecoveryLocal({
+        tx,
         store: active.store,
         ...params,
       });
+      const preview = params.recoveryOperationId ? await active.store.withExecutionRecoveryBasis(params.recoveryOperationId, async (op, tx) => {
+        if (op.scopeId !== tripScopeId(params.tripId)) throw new ScopeAccessRevokedError("Recovery trip scope changed.");
+        return evaluate(tx);
+      }) : await evaluate();
       const stale =
         previewSeq !== previewSeqRef.current ||
         attachSeq !== runtimeAttachmentSeqRef.current ||
@@ -2282,6 +2320,7 @@ export function AppProviders({
   const previewTransportSwitchLocalFirst = useCallback(
     async (params: {
       readonly tripId: string;
+      readonly recoveryOperationId?: string;
       readonly request: TransportSwitchRequestDto;
       readonly manualTravelEstimates?: readonly TravelEstimateDto[];
       readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
@@ -2292,10 +2331,15 @@ export function AppProviders({
       const previewSeq = (previewSeqRef.current += 1);
       const attachSeq = runtimeAttachmentSeqRef.current;
       const revStart = localDataRevisionRef.current;
-      const preview = await previewTransportSwitchLocal({
+      const evaluate = (tx?: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => previewTransportSwitchLocal({
+        tx,
         store: active.store,
         ...params,
       });
+      const preview = params.recoveryOperationId ? await active.store.withExecutionRecoveryBasis(params.recoveryOperationId, async (op, tx) => {
+        if (op.scopeId !== tripScopeId(params.tripId)) throw new ScopeAccessRevokedError("Recovery trip scope changed.");
+        return evaluate(tx);
+      }) : await evaluate();
       const stale =
         previewSeq !== previewSeqRef.current ||
         attachSeq !== runtimeAttachmentSeqRef.current ||
@@ -2305,27 +2349,42 @@ export function AppProviders({
     [requireUnlockedStorage]
   );
 
+  const requireTrustedTripNow = useCallback(async () => {
+    const service = trustedClockRef.current;
+    if (!service || service.isDisposed()) throw new ExecutionAdapterError("TRUSTED_TIME_REQUIRED", "Reconnect for current trusted trip time.");
+    const snapshot = await service.getClockTrustSnapshot();
+    if (snapshot.anchorState !== "ANCHORED") throw new ExecutionAdapterError("TRUSTED_TIME_REQUIRED", "Reconnect for current trusted trip time. Saved data remains available.");
+    return snapshot.trustedNowUtcIso;
+  }, []);
+
   const previewTripCancelLocalFirst = useCallback(
     async (
       tripId: string,
-      nowUtcIso?: string
+      nowUtcIso?: string,
+      recoveryOperationId?: string
     ): Promise<{ readonly stale: boolean; readonly impact: LocalTripCancelImpact }> => {
       const active = requireUnlockedStorage();
       const previewSeq = (previewSeqRef.current += 1);
       const attachSeq = runtimeAttachmentSeqRef.current;
       const revStart = localDataRevisionRef.current;
-      const impact = await previewTripCancelLocal({
+      const currentNow = nowUtcIso ?? await requireTrustedTripNow();
+      const evaluate = (tx?: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => previewTripCancelLocal({
+        tx,
         store: active.store,
         tripId,
-        nowUtcIso: nowUtcIso ?? new Date().toISOString(),
+        nowUtcIso: currentNow,
       });
+      const impact = recoveryOperationId ? await active.store.withExecutionRecoveryBasis(recoveryOperationId, (op, tx) => {
+        if (op.scopeId !== tripScopeId(tripId) || op.commandType !== "trip.cancel") throw new ScopeAccessRevokedError("This identified change no longer matches the lifecycle editor.");
+        return evaluate(tx);
+      }) : await evaluate();
       const stale =
         previewSeq !== previewSeqRef.current ||
         attachSeq !== runtimeAttachmentSeqRef.current ||
         revStart !== localDataRevisionRef.current;
       return { stale, impact };
     },
-    [requireUnlockedStorage]
+    [requireUnlockedStorage, requireTrustedTripNow]
   );
 
   const previewTripBoundariesLocalFirst = useCallback(
@@ -2337,25 +2396,32 @@ export function AppProviders({
         readonly start_timezone?: string | null;
         readonly end_timezone?: string | null;
       },
-      nowUtcIso?: string
+      nowUtcIso?: string,
+      recoveryOperationId?: string
     ): Promise<{ readonly stale: boolean; readonly impact: LocalTripBoundariesImpact }> => {
       const active = requireUnlockedStorage();
       const previewSeq = (previewSeqRef.current += 1);
       const attachSeq = runtimeAttachmentSeqRef.current;
       const revStart = localDataRevisionRef.current;
-      const impact = await previewTripBoundariesLocal({
+      const currentNow = nowUtcIso ?? await requireTrustedTripNow();
+      const evaluate = (tx?: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => previewTripBoundariesLocal({
+        tx,
         store: active.store,
         tripId,
         proposed,
-        nowUtcIso: nowUtcIso ?? new Date().toISOString(),
+        nowUtcIso: currentNow,
       });
+      const impact = recoveryOperationId ? await active.store.withExecutionRecoveryBasis(recoveryOperationId, (op, tx) => {
+        if (op.scopeId !== tripScopeId(tripId) || op.commandType !== "trip.update_boundaries") throw new ScopeAccessRevokedError("This identified change no longer matches the lifecycle editor.");
+        return evaluate(tx);
+      }) : await evaluate();
       const stale =
         previewSeq !== previewSeqRef.current ||
         attachSeq !== runtimeAttachmentSeqRef.current ||
         revStart !== localDataRevisionRef.current;
       return { stale, impact };
     },
-    [requireUnlockedStorage]
+    [requireUnlockedStorage, requireTrustedTripNow]
   );
 
   const previewRippleShiftOnline = useCallback(
@@ -2504,6 +2570,7 @@ export function AppProviders({
     readonly expectedSourceKey?: string;
       readonly payload: Readonly<Record<string, unknown>>;
       readonly skipAutoSync?: boolean;
+      readonly onLocalCommit?: () => void;
     }) => {
       const active = requireUnlockedStorage();
       const operationId = await mintUuidV4();
@@ -2517,11 +2584,13 @@ export function AppProviders({
         payload: params.payload,
         expectedSourceKey: params.expectedSourceKey,
         clientCreatedAtIso: new Date().toISOString(),
+        onBeforeCommitInTx: executionCommitGuard(active, params.tripId),
       });
+      params.onLocalCommit?.();
       await finalizeExecutionMutation(params.skipAutoSync);
       return res;
     },
-    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+    [executionCommitGuard, finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
   );
 
   const previewScheduleItemUpdateLocalFirst = useCallback(async (params: {
@@ -2599,6 +2668,7 @@ export function AppProviders({
     }) => {
       const active = requireUnlockedStorage();
       const operationId = await mintUuidV4();
+      if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Execution attachment changed before save.");
       const res = await queueScheduleItemSetStatusOffline({
         store: active.store,
         operationId,
@@ -2607,11 +2677,12 @@ export function AppProviders({
         executionStatus: params.executionStatus,
         returnToBackup: params.returnToBackup,
         clientCreatedAtIso: new Date().toISOString(),
+        onBeforeCommitInTx: executionCommitGuard(active, params.tripId),
       });
       await finalizeExecutionMutation(params.skipAutoSync);
       return res;
     },
-    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+    [executionCommitGuard, finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
   );
 
   const queueScheduleItemPinToggleLocalFirst = useCallback(
@@ -2624,6 +2695,7 @@ export function AppProviders({
     }) => {
       const active = requireUnlockedStorage();
       const operationId = await mintUuidV4();
+      if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Execution attachment changed before save.");
       const res = await queueScheduleItemPinToggleOffline({
         store: active.store,
         operationId,
@@ -2632,11 +2704,12 @@ export function AppProviders({
         expectedItemData: params.expectedItemData,
         pinned: params.pinned,
         clientCreatedAtIso: new Date().toISOString(),
+        onBeforeCommitInTx: executionCommitGuard(active, params.tripId),
       });
       await finalizeExecutionMutation(params.skipAutoSync);
       return res;
     },
-    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+    [executionCommitGuard, finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
   );
 
   const queueRippleShiftApplyLocalFirst = useCallback(
@@ -2649,9 +2722,11 @@ export function AppProviders({
       readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
       readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
       readonly skipAutoSync?: boolean;
+      readonly onLocalCommit?: () => void;
     }) => {
       const active = requireUnlockedStorage();
       const operationId = await mintUuidV4();
+      if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Execution attachment changed before save.");
       const res = await queueRippleShiftApplyOffline({
         store: active.store,
         operationId,
@@ -2663,11 +2738,13 @@ export function AppProviders({
         manualPlaceAvailabilities: params.manualPlaceAvailabilities,
         manualOpeningOverrides: params.manualOpeningOverrides,
         clientCreatedAtIso: new Date().toISOString(),
+        onBeforeCommitInTx: executionCommitGuard(active, params.tripId),
       });
+      params.onLocalCommit?.();
       await finalizeExecutionMutation(params.skipAutoSync);
       return res;
     },
-    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+    [executionCommitGuard, finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
   );
 
   const queueDisruptionApplyLocalFirst = useCallback(
@@ -2680,9 +2757,11 @@ export function AppProviders({
       readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
       readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
       readonly skipAutoSync?: boolean;
+      readonly onLocalCommit?: () => void;
     }) => {
       const active = requireUnlockedStorage();
       const operationId = await mintUuidV4();
+      if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Execution attachment changed before save.");
       const res = await queueDisruptionApplyOffline({
         store: active.store,
         operationId,
@@ -2694,11 +2773,13 @@ export function AppProviders({
         manualPlaceAvailabilities: params.manualPlaceAvailabilities,
         manualOpeningOverrides: params.manualOpeningOverrides,
         clientCreatedAtIso: new Date().toISOString(),
+        onBeforeCommitInTx: executionCommitGuard(active, params.tripId),
       });
+      params.onLocalCommit?.();
       await finalizeExecutionMutation(params.skipAutoSync);
       return res;
     },
-    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+    [executionCommitGuard, finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
   );
 
   const queueTransportSwitchLocalFirst = useCallback(
@@ -2711,9 +2792,11 @@ export function AppProviders({
       readonly manualPlaceAvailabilities?: readonly PlaceAvailabilityDto[];
       readonly manualOpeningOverrides?: readonly PlaceOpeningOverrideDto[];
       readonly skipAutoSync?: boolean;
+      readonly onLocalCommit?: () => void;
     }) => {
       const active = requireUnlockedStorage();
       const operationId = await mintUuidV4();
+      if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Execution attachment changed before save.");
       const res = await queueTransportSwitchOffline({
         store: active.store,
         operationId,
@@ -2725,11 +2808,13 @@ export function AppProviders({
         manualPlaceAvailabilities: params.manualPlaceAvailabilities,
         manualOpeningOverrides: params.manualOpeningOverrides,
         clientCreatedAtIso: new Date().toISOString(),
+        onBeforeCommitInTx: executionCommitGuard(active, params.tripId),
       });
+      params.onLocalCommit?.();
       await finalizeExecutionMutation(params.skipAutoSync);
       return res;
     },
-    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+    [executionCommitGuard, finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
   );
 
   const queueBookingUpsertLocalFirst = useCallback(
@@ -2923,6 +3008,7 @@ export function AppProviders({
     }) => {
       const active = requireUnlockedStorage();
       const operationId = await mintUuidV4();
+      if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Execution attachment changed before save.");
       const res = await queueChecklistItemSetStatusOffline({
         store: active.store,
         operationId,
@@ -2930,11 +3016,12 @@ export function AppProviders({
         checklistItemId: params.checklistItemId,
         status: params.status,
         clientCreatedAtIso: new Date().toISOString(),
+        onBeforeCommitInTx: executionCommitGuard(active, params.tripId),
       });
       await finalizeExecutionMutation(params.skipAutoSync);
       return res;
     },
-    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+    [executionCommitGuard, finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
   );
 
   const queueChecklistItemDeleteLocalFirst = useCallback(
@@ -3029,7 +3116,7 @@ export function AppProviders({
         acknowledgeActiveHardBookings: params.acknowledgeActiveHardBookings,
         expectedPreviewInputHash: params.expectedPreviewInputHash,
         previewToken: params.previewToken,
-        nowUtcIso: params.nowUtcIso ?? new Date().toISOString(),
+        nowUtcIso: params.nowUtcIso ?? await requireTrustedTripNow(),
         clientCreatedAtIso: new Date().toISOString(),
       });
       await finalizeExecutionMutation(params.skipAutoSync);
@@ -3063,18 +3150,20 @@ export function AppProviders({
     }) => {
       const active = requireUnlockedStorage();
       const operationId = await mintUuidV4();
+      if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Execution attachment changed before save.");
       const res = await queueTripRestoreOffline({
         store: active.store,
         operationId,
         tripId: params.tripId,
         restoreKind: params.restoreKind,
-        nowUtcIso: params.nowUtcIso ?? new Date().toISOString(),
+        nowUtcIso: params.nowUtcIso ?? (params.restoreKind === "TRASH" ? await requireTrustedTripNow() : undefined),
         clientCreatedAtIso: new Date().toISOString(),
+        onBeforeCommitInTx: executionCommitGuard(active, params.tripId),
       });
       await finalizeExecutionMutation(params.skipAutoSync);
       return res;
     },
-    [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
+    [executionCommitGuard, finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
   );
 
   const queueTripUpdateBoundariesLocalFirst = useCallback(
@@ -3104,7 +3193,7 @@ export function AppProviders({
         outOfRangeScheduleDecision: params.outOfRangeScheduleDecision,
         expectedPreviewInputHash: params.expectedPreviewInputHash,
         previewToken: params.previewToken,
-        nowUtcIso: params.nowUtcIso ?? new Date().toISOString(),
+        nowUtcIso: params.nowUtcIso ?? await requireTrustedTripNow(),
         clientCreatedAtIso: new Date().toISOString(),
       });
       await finalizeExecutionMutation(params.skipAutoSync);
@@ -3135,6 +3224,82 @@ export function AppProviders({
     },
     [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
   );
+
+  const loadExecutionRecoveryEditorLocalFirst = useCallback(async (operationId: string) => {
+    const active = requireUnlockedStorage(); const revision = localDataRevisionRef.current;
+    const result = await loadExecutionRecoveryEditor(active.store, operationId);
+    const accessible = await active.store.isScopeAccessible(result.operation.scopeId!);
+    if (!accessible || activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Recovery access changed while loading.");
+    if (revision !== localDataRevisionRef.current) throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Current recovery source changed. Reopen this change.");
+    return result;
+  }, [requireUnlockedStorage]);
+  const editorClock = useCallback(async (commandType: string, payload?: Readonly<Record<string, unknown>>) => {
+    if (commandType === "trip.restore" && payload?.restore_kind === "ARCHIVE") return undefined;
+    if (!["trip.activate", "trip.cancel", "trip.restore", "trip.update_boundaries"].includes(commandType)) return undefined;
+    const service = trustedClockRef.current;
+    if (!service || service.isDisposed()) throw new ExecutionAdapterError("TRUSTED_TIME_REQUIRED", "Reconnect for current trusted trip time.");
+    const clock = await service.getClockTrustSnapshot();
+    if (clock.anchorState !== "ANCHORED") throw new ExecutionAdapterError("TRUSTED_TIME_REQUIRED", "Reconnect for current trusted trip time. Your draft is retained.");
+    return clock;
+  }, []);
+  const previewExecutionEditorLocalFirst = useCallback(async (params: { tripId: string; intent: ExecutionEditorIntent; operationId?: string }) => {
+    const active = requireUnlockedStorage(); const revision = localDataRevisionRef.current;
+    const clock = await editorClock(params.intent.commandType, params.intent.payload);
+    if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Session changed while preparing this editor.");
+    const result = await previewExecutionEditorIntent({ ...params, store: active.store, clock, clientCreatedAtIso: new Date().toISOString() });
+    const accessible = await active.store.isScopeAccessible(tripScopeId(params.tripId));
+    if (!accessible || activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Access changed while preparing this editor.");
+    if (revision !== localDataRevisionRef.current) throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved source changed. Review again.");
+    return result;
+  }, [editorClock, requireUnlockedStorage]);
+  const queueReviewedRecordLocalFirst = useCallback(async (params: { tripId: string; intent: ExecutionEditorIntent; expectedSourceKey: string; onLocalCommit?: () => void }) => {
+    const active = requireUnlockedStorage(); const operationId = await mintUuidV4(); const clock = await editorClock(params.intent.commandType, params.intent.payload);
+    if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Session changed before saving this record.");
+    const onBeforeCommitInTx = async (tx: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => {
+      const accessible = await active.store.isScopeAccessible(tripScopeId(params.tripId), tx);
+      if (!accessible || activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Access or attachment changed before record commit.");
+    };
+    const common = { store: active.store, tripId: params.tripId, operationId, expectedSourceKey: params.expectedSourceKey, clientCreatedAtIso: new Date().toISOString(), onBeforeCommitInTx };
+    const p = params.intent.payload; const id = params.intent.entityId;
+    let result: unknown;
+    switch (params.intent.commandType) {
+      case "booking.upsert": result = await queueBookingUpsertOffline({ ...common, bookingId: id, payload: p }); break;
+      case "booking.cancel": result = await queueBookingCancelOffline({ ...common, bookingId: id, reason: typeof p.reason === "string" ? p.reason : undefined, removeLinkedScheduleItems: p.remove_linked_schedule_items === true }); break;
+      case "lodging.upsert": result = await queueLodgingUpsertOffline({ ...common, lodgingId: id, payload: p }); break;
+      case "lodging.delete": result = await queueLodgingDeleteOffline({ ...common, lodgingId: id }); break;
+      case "needs_review.resolve": result = await queueNeedsReviewResolveOffline({ ...common, entryKey: String(p.entry_key), resolutionAction: p.resolution_action as "REATTACH" | "EDIT" | "MARK_CANCELLED", targetKind: p.target_kind as "LEG", targetId: p.target_id as string | undefined, scheduledDay: p.scheduled_day as number | null | undefined, bookingUpdates: p.booking_updates as Record<string, unknown> | undefined }); break;
+      case "checklist.item.create": result = await queueChecklistItemCreateOffline({ ...common, checklistItemId: id, title: String(p.title), phase: p.phase as "OTHER", dueDate: p.due_date as string | null, notes: p.notes as string, linkedPlaceId: p.linked_place_id as string | null, linkedBookingId: p.linked_booking_id as string | null }); break;
+      case "checklist.item.delete": result = await queueChecklistItemDeleteOffline({ ...common, checklistItemId: id }); break;
+      case "checklist.item.update": result = await queueChecklistItemUpdateOffline({ ...common, checklistItemId: id, patch: p }); break;
+      case "trip.settings.update": result = await queueTripSettingsUpdateOffline({ ...common, patch: Object.fromEntries(Object.entries(p).filter(([k]) => k !== "reset_to_defaults")), resetToDefaults: p.reset_to_defaults === true }); break;
+      case "trip.activate": { if (!clock) throw new Error("Current trusted time unavailable."); result = await queueTripActivateOffline({ ...common, clock }); break; }
+      case "trip.complete": result = await queueTripCompleteOffline({ ...common, confirmComplete: p.confirm_complete === true }); break;
+      case "trip.cancel": { if (!clock) throw new Error("Current trusted time unavailable."); result = await queueTripCancelOffline({ ...common, confirmCancel: p.confirm_cancel === true, acknowledgeActiveHardBookings: p.acknowledge_active_hard_bookings === true, nowUtcIso: clock.trustedNowUtcIso }); break; }
+      case "trip.archive": result = await queueTripArchiveOffline(common); break;
+      case "trip.restore": { if (!clock && p.restore_kind === "TRASH") throw new Error("Current trusted time unavailable."); result = await queueTripRestoreOffline({ ...common, restoreKind: p.restore_kind as "ARCHIVE" | "TRASH", nowUtcIso: clock?.trustedNowUtcIso }); break; }
+      case "trip.update_boundaries": { if (!clock) throw new Error("Current trusted time unavailable."); result = await queueTripUpdateBoundariesOffline({ ...common, proposed: p, confirmHardBookingImpact: p.confirm_hard_booking_impact === true, outOfRangeScheduleDecision: p.out_of_range_schedule_decision as "PARK_NEEDS_REVIEW" | null, nowUtcIso: clock.trustedNowUtcIso }); break; }
+      default: throw new ExecutionAdapterError("EDITOR_NOT_SUPPORTED", "Use the dedicated execution adapter for this task.");
+    }
+    params.onLocalCommit?.();
+    if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Session changed while saving.");
+    await finalizeExecutionMutation(); return result;
+  }, [editorClock, finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]);
+  const reapplyExecutionEditorLocalFirst = useCallback(async (params: { tripId: string; operationId: string; intent: ExecutionEditorIntent; expectedSourceKey: string; onLocalCommit?: () => void }) => {
+    const active = requireUnlockedStorage();
+    if (isOfflineRef.current) throw new ExecutionAdapterError("LATEST_SOURCE_UNAVAILABLE", "Reconnect to obtain current authorized server data. Keep this draft while offline.");
+    const refreshed = await syncNow({ force: true, trigger: "manual" });
+    if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Session changed while refreshing recovery.");
+    if (!refreshed || refreshed.status !== "OK" || refreshed.hasMore) throw new ExecutionAdapterError("LATEST_SOURCE_UNAVAILABLE", "Current authorized server data could not finish loading. Keep the draft and try again.");
+    const replacementOperationId = await mintUuidV4(); const clock = await editorClock(params.intent.commandType, params.intent.payload);
+    if (activeStorageRef.current !== active || isOfflineRef.current) throw new ScopeAccessRevokedError("Recovery access or connection changed.");
+    await reapplyExecutionEditorIntent({ ...params, store: active.store, replacementOperationId, clock, clientCreatedAtIso: new Date().toISOString(), onBeforeCommitInTx: async tx => {
+      const accessible = await active.store.isScopeAccessible(tripScopeId(params.tripId), tx);
+      if (!accessible || activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Recovery access changed before commit.");
+    } });
+    params.onLocalCommit?.();
+    if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Recovery session changed.");
+    await finalizeExecutionMutation();
+  }, [editorClock, finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage, syncNow]);
 
   const evaluateTrustedClockNow = useCallback(async (): Promise<TrustedClockEvaluation | null> => {
     const attachSeq = runtimeAttachmentSeqRef.current;
@@ -3436,6 +3601,10 @@ export function AppProviders({
       queueTripRestoreLocalFirst,
       queueTripUpdateBoundariesLocalFirst,
       queueTripSettingsUpdateLocalFirst,
+      loadExecutionRecoveryEditorLocalFirst,
+      previewExecutionEditorLocalFirst,
+      queueReviewedRecordLocalFirst,
+      reapplyExecutionEditorLocalFirst,
       evaluateTrustedClockNow,
       evaluateTripEffectiveStateLocalFirst,
       loadTripTodayLocalFirst,
@@ -3552,6 +3721,10 @@ export function AppProviders({
       queueTripRestoreLocalFirst,
       queueTripUpdateBoundariesLocalFirst,
       queueTripSettingsUpdateLocalFirst,
+      loadExecutionRecoveryEditorLocalFirst,
+      previewExecutionEditorLocalFirst,
+      queueReviewedRecordLocalFirst,
+      reapplyExecutionEditorLocalFirst,
       evaluateTrustedClockNow,
       evaluateTripEffectiveStateLocalFirst,
       loadTripTodayLocalFirst,

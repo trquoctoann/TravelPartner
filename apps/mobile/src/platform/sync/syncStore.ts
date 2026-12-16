@@ -2306,7 +2306,28 @@ function computeEntitySyncBadge(
 }
 
 export class SyncStore {
+  // Scoped to one serialized transaction; recovery previews exclude their own and following
+  // local effects, without deleting or rewriting any intent or the independent queue.
+  private readonly executionRecoveryCutoffs = new WeakMap<EncryptedSqliteAdapter, { scopeId: string; seq: number }>();
   constructor(private readonly db: EncryptedSqliteAdapter) {}
+
+  async withExecutionRecoveryBasis<T>(operationId: string,
+    prepare: (operation: PendingOperationRecord, tx: EncryptedSqliteAdapter) => Promise<T>,
+    transaction?: EncryptedSqliteAdapter): Promise<T> {
+    const run = async (tx: EncryptedSqliteAdapter) => {
+      await this.assertV3ReadyInTx(tx, "executionRecovery");
+      const row = await tx.getFirstAsync<RawPendingRow>(`SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations WHERE operation_id = ?`, operationId);
+      if (!row || row.status !== "CONFLICT" || !V3_SYNC_COMMAND_TYPES.has(row.command_type) || !row.scope_id) throw new Error("This saved change is no longer an open execution conflict.");
+      if (!await this.isScopeAccessibleInTx(tx, row.scope_id)) throw new Error("Access to this trip was removed.");
+      this.executionRecoveryCutoffs.set(tx, { scopeId: row.scope_id, seq: row.seq });
+      try {
+        const result = await prepare(mapPendingRow(row), tx);
+        if (!await this.isScopeAccessibleInTx(tx, row.scope_id)) throw new Error("Access changed while reviewing this change.");
+        return result;
+      } finally { this.executionRecoveryCutoffs.delete(tx); }
+    };
+    return transaction ? run(transaction) : this.db.withTransactionAsync(run);
+  }
 
   private async readSqliteSequenceInTx(
     tx: EncryptedSqliteAdapter,
@@ -3173,10 +3194,6 @@ export class SyncStore {
         params.clientCreatedAtIso
       );
 
-      if (params.onBeforeCommitInTx) {
-        await params.onBeforeCommitInTx(tx);
-      }
-
       const [insertedOp, insertedPreimage] = await Promise.all([
         tx.getFirstAsync<RawPendingRow>(
           `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations WHERE operation_id = ?`,
@@ -3193,6 +3210,8 @@ export class SyncStore {
         throw new Error(`Failed to persist atomic execution operation ${params.commandType}.`);
       }
 
+      if (params.onBeforeCommitInTx) await params.onBeforeCommitInTx(tx);
+
       return {
         operation: mapPendingRow(insertedOp),
         preimage: mapExecutionPreimageRow(insertedPreimage),
@@ -3201,8 +3220,8 @@ export class SyncStore {
     });
   }
 
-  async getExecutionPreimage(operationId: string): Promise<ExecutionPreimageRecord | null> {
-    const row = await this.db.getFirstAsync<RawExecutionPreimageRow>(
+  async getExecutionPreimage(operationId: string, tx: EncryptedSqliteAdapter = this.db): Promise<ExecutionPreimageRecord | null> {
+    const row = await tx.getFirstAsync<RawExecutionPreimageRow>(
       "SELECT operation_id, command_type, entity_type, entity_id, scope_id, base_revision, " +
         "rule_set_version, preview_input_hash, pre_image_json, optimistic_effects_json, " +
         "dependency_meta_json, created_at FROM local_execution_preimages WHERE operation_id = ?",
@@ -3508,7 +3527,8 @@ export class SyncStore {
     const rows = await tx.getAllAsync<RawPendingRow>(
       `SELECT ${PENDING_SELECT_COLUMNS} FROM pending_operations ORDER BY seq ASC`
     );
-    return rows.map(mapPendingRow);
+    const cutoff = this.executionRecoveryCutoffs.get(tx);
+    return rows.filter(row => !cutoff || row.scope_id !== cutoff.scopeId || row.seq < cutoff.seq).map(mapPendingRow);
   }
 
   private async findLatestUnreconciledPreimageInTx(
@@ -3983,7 +4003,8 @@ export class SyncStore {
         "WHERE p.scope_id = ? ORDER BY o.seq ASC",
       scopeId
     );
-    return rows.map((row) => ({
+    const cutoff = this.executionRecoveryCutoffs.get(tx);
+    return rows.filter(row => !cutoff || row.scope_id !== cutoff.scopeId || row.op_seq < cutoff.seq).map((row) => ({
       seq: row.op_seq,
       op: {
         seq: row.op_seq,
@@ -4530,7 +4551,7 @@ export class SyncStore {
    * server state, marks the conflict `DISCARDED`, removes the pending op, and rebases any
    * downstream non-structural `PENDING` op on the same `(entity_type, entity_id)`.
    */
-  async resolveRepreviewDiscard(operationId: string): Promise<void> {
+  async resolveRepreviewDiscard(operationId: string, options?: { onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void> }): Promise<void> {
     await this.db.withTransactionAsync(async (tx) => {
       const conflict = await tx.getFirstAsync<RawConflictRow>(
         `SELECT ${CONFLICT_SELECT_COLUMNS} FROM sync_conflicts WHERE operation_id = ?`,
@@ -4539,6 +4560,8 @@ export class SyncStore {
       if (!conflict) {
         return;
       }
+      const pendingScope = await tx.getFirstAsync<{ scope_id: string | null }>("SELECT scope_id FROM pending_operations WHERE operation_id = ?", operationId);
+      if (pendingScope?.scope_id && !await this.isScopeAccessibleInTx(tx, pendingScope.scope_id)) throw new Error("Access to this saved change was removed.");
       await tx.runAsync(
         "UPDATE sync_conflicts SET resolution_status = 'DISCARDED' WHERE operation_id = ?",
         operationId
@@ -4571,6 +4594,8 @@ export class SyncStore {
           serverVersion
         );
       }
+      if (pendingScope?.scope_id && !await this.isScopeAccessibleInTx(tx, pendingScope.scope_id)) throw new Error("Access changed before discard committed.");
+      if (options?.onBeforeCommitInTx) await options.onBeforeCommitInTx(tx);
     });
   }
 
@@ -4661,6 +4686,15 @@ export class SyncStore {
     readonly updatedPayload?: Readonly<Record<string, unknown>>;
     readonly updatedExecutionPreImage?: Readonly<Record<string, unknown>>;
     readonly updatedExecutionOptimisticEffects?: ExecutionOptimisticEffects;
+    readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+    readonly prepareExecutionInTx?: (operation: PendingOperationRecord, tx: EncryptedSqliteAdapter) => Promise<{
+      readonly updatedPayload: Readonly<Record<string, unknown>>;
+      readonly updatedBaseVersion: number;
+      readonly updatedRuleSetVersion: string;
+      readonly updatedPreviewInputHash?: string;
+      readonly updatedExecutionPreImage: Readonly<Record<string, unknown>>;
+      readonly updatedExecutionOptimisticEffects: ExecutionOptimisticEffects;
+    }>;
   }): Promise<PendingOperationRecord> {
     return this.db.withTransactionAsync(async (tx) => {
       const conflict = await tx.getFirstAsync<RawConflictRow>(
@@ -4676,6 +4710,12 @@ export class SyncStore {
       );
       if (!existingOp) {
         throw new Error(`Conflicted pending operation missing: ${params.operationId}.`);
+      }
+
+      if (params.prepareExecutionInTx) {
+        const preparation = params.prepareExecutionInTx;
+        const prepared = await this.withExecutionRecoveryBasis(params.operationId, preparation, tx);
+        params = { ...params, ...prepared };
       }
 
       const oldPayload = parseJsonRecord(existingOp.payload_json) ?? {};
@@ -5013,6 +5053,7 @@ export class SyncStore {
       if (!updated) {
         throw new Error("Failed to read updated pending operation after repreview reapply.");
       }
+      if (params.onBeforeCommitInTx) await params.onBeforeCommitInTx(tx);
       return mapPendingRow(updated);
     });
   }

@@ -51,6 +51,8 @@ export interface TripOverviewScreenProps {
   readonly onOpenToday?: () => void;
   readonly onOpenMoney?: () => void;
   readonly onOpenMore?: () => void;
+  readonly onOpenReview?: () => void;
+  readonly onOpenLifecycle?: () => void;
   readonly onOpenSyncDetails?: () => void;
   readonly onOpenConflict?: (operationId: string) => void;
   readonly onSelectTripNav?: (destination: TripNavDestination) => void;
@@ -236,6 +238,8 @@ export function TripOverviewScreen({
   onOpenToday,
   onOpenMoney,
   onOpenMore,
+  onOpenReview,
+  onOpenLifecycle,
   onOpenSyncDetails,
   onOpenConflict,
   onSelectTripNav,
@@ -815,6 +819,7 @@ export function TripOverviewScreen({
             <ScalableText style={[styles.reviewNoticeText, { fontSize: metrics.captionFontSize }]}>
               {`${safeLoaded.openNeedsReviewCount} itinerary ${safeLoaded.openNeedsReviewCount === 1 ? "record needs" : "records need"} review in your plan.`}
             </ScalableText>
+            {onOpenReview && <ActionButton testID="overview-open-review" label="Review affected records" variant="secondary" onPress={onOpenReview}/>}
           </View>
         ) : null}
 
@@ -860,6 +865,7 @@ export function TripOverviewScreen({
               onPress={onOpenToday}
             />
           ) : null}
+          {onOpenLifecycle && <ActionRow testID="overview-lifecycle" title="Trip lifecycle & boundaries" subtitle="Explicit status changes, protected records and current trusted time" onPress={onOpenLifecycle}/>}
           {onOpenDetails ? (
             <ActionRow
               testID="trip-overview-row-details"

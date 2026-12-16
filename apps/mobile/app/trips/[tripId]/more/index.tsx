@@ -22,6 +22,7 @@ export default function TripMoreRoute(): React.JSX.Element {
         onOpenExplore={() => router.push(`/trips/${encodedTripId}/explore`)}
         onOpenAccountSessions={() => router.push("/account/sessions")}
         onOpenDiagnostics={() => router.push("/diagnostics")}
+        onOpenExecutionTool={(path) => router.push(`/trips/${encodedTripId}/${path}`)}
         onSelectTripNav={(destination) =>
           navigateTripDestination(router, tripId, "more", destination)
         }

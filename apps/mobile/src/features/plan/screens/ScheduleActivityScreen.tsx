@@ -62,7 +62,7 @@ export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId
     const context = draft?.context ?? initialContext;
     const validContext = Boolean(context && plan && data?.plan && contextIsCurrent(plan, data.plan.id, context));
     const writable = trip?.status === "PLANNING" || trip?.status === "ACTIVE";
-    const protectedItem = item?.data.fixity === "HARD_BOOKING" || Boolean(item?.data.booking_id) || item?.data.execution_status === "DONE";
+    const protectedItem = item?.data.kind === "COMPOSITE_TOUR" || item?.data.fixity === "HARD_BOOKING" || Boolean(item?.data.booking_id) || item?.data.execution_status === "DONE";
     const selectedLeg = plan?.legs.find(l => l.legKey === context?.legKey);
     const timezone = draft?.timezone ?? contextTimezone(data?.plan?.data, context, place);
     const activeKey = `${accountId}:${runtime.sessionPhase}:${tripId}:${draftKey}`;

@@ -3,6 +3,7 @@ import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
 import { useAppRuntime } from "@/bootstrap/providers";
+import { TodayFacts } from "@/features/execution/TodayFacts";
 import { humanizeCode, StatusChip } from "@/features/r1_1/shared";
 import {
   formatClockTrustNote,
@@ -33,6 +34,8 @@ export interface TripTodayScreenProps {
   readonly onBack?: () => void;
   readonly onOpenPlan?: () => void;
   readonly onOpenSyncDetails?: () => void;
+  readonly onOpenActivity?: (itemId: string) => void;
+  readonly onOpenChecklist?: () => void;
   readonly onSelectTripNav?: (destination: TripNavDestination) => void;
 }
 
@@ -115,6 +118,8 @@ export function TripTodayScreen({
   onBack,
   onOpenPlan,
   onOpenSyncDetails,
+  onOpenActivity,
+  onOpenChecklist,
   onSelectTripNav,
 }: TripTodayScreenProps): React.JSX.Element {
   const { t } = useTranslation();
@@ -267,13 +272,13 @@ export function TripTodayScreen({
               label={formatTripPhaseLabel(effectivePhase)}
               tone={tripPhaseChipTone(effectivePhase)}
             />
-            <StatusChip testID="today-readonly-chip" label="Read-only" tone="neutral" />
+            <StatusChip testID="today-readonly-chip" label={onOpenActivity && ["PLANNING", "ACTIVE"].includes(trip.status) ? "Explicit actions only" : "Read-only"} tone="neutral" />
           </View>
         </View>
 
         <View testID="today-readonly-note" style={styles.softNotice}>
           <ScalableText style={[styles.noticeText, { fontSize: metrics.captionFontSize }]}>
-            {t("b51.todayReadOnlyNote")}
+            Opening Today never changes your trip or activity status. Saved work remains on this device until sync confirms it.
           </ScalableText>
         </View>
 
@@ -362,7 +367,10 @@ export function TripTodayScreen({
               </SectionCard>
             ) : (
               <View style={styles.timelineList} testID="today-timeline-list">
-                {projection.orderedItems.map((item) => {
+                {(["Current and upcoming", "Needs review", "Unscheduled and deferred", "Done and skipped history"] as const).map(group => {
+                  const groupFor = (item: LocalTodayOrderedItem) => ["DONE", "SKIPPED"].includes(item.executionStatus) ? "Done and skipped history" : item.planStatus === "NEEDS_REVIEW" ? "Needs review" : item.planStatus === "UNSCHEDULED" ? "Unscheduled and deferred" : "Current and upcoming";
+                  const items = projection.orderedItems.filter(i => groupFor(i) === group);
+                  return items.length ? <View key={group}><ScalableText accessibilityRole="header">{group}</ScalableText>{items.map((item) => {
                   const divider = dividersByBeforeId.get(item.id);
                   const timing = formatTodayItemTiming(item);
                   const isFixed = item.fixity.trim().toUpperCase() === "FIXED";
@@ -425,15 +433,19 @@ export function TripTodayScreen({
                         >
                           {timing.secondaryBasis}
                         </ScalableText>
+                        <ScalableText>{`Day ${item.dayIndex ?? "unassigned"} · ${item.legKey ?? "Visit unavailable"}`}</ScalableText>
+                        {onOpenActivity && <ActionButton testID={`today-open-${item.id}`} label="Activity details & actions" variant="secondary" onPress={() => onOpenActivity(item.id)}/>}
                       </SectionCard>
                     </View>
                   );
-                })}
+                })}</View> : null; })}
               </View>
             )}
           </>
         ) : null}
       </View>
+
+      {onOpenChecklist && <><TodayFacts tripId={tripId}/><ActionButton label="Checklist & due tasks" variant="secondary" onPress={onOpenChecklist}/></>}
 
       <View style={styles.footerBlock}>
         {onOpenSyncDetails ? (

@@ -35,6 +35,7 @@ export interface TripsListScreenProps {
   readonly onOpenTrip?: (tripId: string) => void;
   readonly onOpenConflict?: (operationId: string) => void;
   readonly onOpenSyncDetails?: () => void;
+  readonly onOpenTrash?: () => void;
   readonly onSelectGlobalNav?: (destination: GlobalNavDestination) => void;
   readonly onOpenAccountSessions?: () => void;
   readonly onOpenDiagnostics?: () => void;
@@ -125,6 +126,7 @@ export function TripsListScreen({
   onOpenTrip,
   onOpenConflict,
   onOpenSyncDetails,
+  onOpenTrash,
   onSelectGlobalNav,
   onOpenSignIn,
 }: TripsListScreenProps): React.JSX.Element {
@@ -252,6 +254,7 @@ export function TripsListScreen({
       </View>
 
       <View style={styles.footerBlock}>
+        {onOpenTrash && <ActionButton testID="trips-open-trash" label="Restore from Trash" variant="secondary" onPress={onOpenTrash}/>}
         {onOpenSyncDetails ? (
           <SyncStatusLine
             testID="trips-sync-status-line"

@@ -2413,7 +2413,7 @@ export function validateTripArchiveLocal(trip: VisibleTripView): void {
 export function validateTripRestoreLocal(params: {
   readonly trip: VisibleTripView;
   readonly restoreKind: "ARCHIVE" | "TRASH";
-  readonly nowUtcIso: string;
+  readonly nowUtcIso?: string;
 }): { readonly restoredStatus: VisibleTripView["status"] } {
   if (params.restoreKind === "ARCHIVE") {
     if (params.trip.deletedAt) {
@@ -2437,6 +2437,7 @@ export function validateTripRestoreLocal(params: {
       "Trip is not in Trash; use restore_kind='ARCHIVE' for archived trips."
     );
   }
+  if (!params.nowUtcIso) throw new ExecutionAdapterError("TRUSTED_TIME_REQUIRED", "Trash restore requires current trusted time.");
   const deletedMs = parseStrictUtcIsoTs(params.trip.deletedAt, "INVALID_DELETED_AT").utc_ms;
   const nowMs = parseStrictUtcIsoTs(params.nowUtcIso, "INVALID_NOW_UTC").utc_ms;
   const cutoffMs = deletedMs + TRASH_RECOVERY_WINDOW_DAYS * 86_400_000;
@@ -3285,6 +3286,14 @@ async function loadReadyTripBundle(
   };
 }
 
+function executionBundleSourceKey(bundle: LocalTripBundle): string {
+  return computeJcsSha256({ trip: bundle.trip, plan: bundle.plan?.data ?? null,
+    items: bundle.scheduleItems.map(e => e.data), bookings: bundle.bookings.map(e => e.data),
+    lodgings: bundle.lodgings.map(e => e.data), checklist: bundle.checklistItems.map(e => e.data),
+    budget: bundle.budget?.data ?? null, places: bundle.places.map(e => e.data),
+    wishlist: bundle.wishlistItems.map(e => e.data), tzdb: bundle.serverTzdbVersion });
+}
+
 function requirePlan(bundle: LocalTripBundle): VisibleEntityOverlay {
   if (!bundle.plan) {
     throw new ExecutionAdapterError(
@@ -3379,6 +3388,7 @@ function enforceDayTripReturnWindowOnPreview<
 
 export async function previewRippleShiftLocal(params: {
   readonly store: SyncStore;
+  readonly tx?: EncryptedSqliteAdapter;
   readonly tripId: string;
   readonly request: RippleShiftRequestDto;
   readonly manualTravelEstimates?: readonly TravelEstimateDto[];
@@ -3387,7 +3397,7 @@ export async function previewRippleShiftLocal(params: {
   readonly deviceTimezone?: string;
   readonly tzdbVersion?: string;
 }): Promise<RippleShiftPreviewDto> {
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
+  const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx: params.tx });
   assertTripPlanningOrActive(bundle.trip);
   const plan = requirePlan(bundle);
   const ctx = buildLocalExecutionContext({
@@ -3414,6 +3424,7 @@ export async function previewRippleShiftLocal(params: {
 
 export async function previewDisruptionRecoveryLocal(params: {
   readonly store: SyncStore;
+  readonly tx?: EncryptedSqliteAdapter;
   readonly tripId: string;
   readonly request: DisruptionRecoveryRequestDto;
   readonly manualTravelEstimates?: readonly TravelEstimateDto[];
@@ -3422,7 +3433,7 @@ export async function previewDisruptionRecoveryLocal(params: {
   readonly deviceTimezone?: string;
   readonly tzdbVersion?: string;
 }): Promise<DisruptionRecoveryPreviewDto> {
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
+  const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx: params.tx });
   assertTripPlanningOrActive(bundle.trip);
   const plan = requirePlan(bundle);
   const ctx = buildLocalExecutionContext({
@@ -3451,6 +3462,7 @@ export async function previewDisruptionRecoveryLocal(params: {
 
 export async function previewTransportSwitchLocal(params: {
   readonly store: SyncStore;
+  readonly tx?: EncryptedSqliteAdapter;
   readonly tripId: string;
   readonly request: TransportSwitchRequestDto;
   readonly manualTravelEstimates?: readonly TravelEstimateDto[];
@@ -3459,7 +3471,7 @@ export async function previewTransportSwitchLocal(params: {
   readonly deviceTimezone?: string;
   readonly tzdbVersion?: string;
 }): Promise<TransportSwitchPreviewDto> {
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
+  const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx: params.tx });
   assertTripPlanningOrActive(bundle.trip);
   const plan = requirePlan(bundle);
   const ctx = buildLocalExecutionContext({
@@ -3481,10 +3493,11 @@ export async function previewTransportSwitchLocal(params: {
 
 export async function previewTripCancelLocal(params: {
   readonly store: SyncStore;
+  readonly tx?: EncryptedSqliteAdapter;
   readonly tripId: string;
   readonly nowUtcIso: string;
 }): Promise<LocalTripCancelImpact> {
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
+  const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx: params.tx });
   return computeCancelImpactLocal({
     trip: bundle.trip,
     bookings: bundle.bookings,
@@ -3497,6 +3510,7 @@ export async function previewTripCancelLocal(params: {
 
 export async function previewTripBoundariesLocal(params: {
   readonly store: SyncStore;
+  readonly tx?: EncryptedSqliteAdapter;
   readonly tripId: string;
   readonly proposed: {
     readonly start_at_utc?: string | null;
@@ -3506,7 +3520,7 @@ export async function previewTripBoundariesLocal(params: {
   };
   readonly nowUtcIso: string;
 }): Promise<LocalTripBoundariesImpact> {
-  const bundle = await loadReadyTripBundle(params.store, params.tripId);
+  const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx: params.tx });
   const providedFields = new Set(Object.keys(params.proposed));
   return computeBoundariesImpactLocal({
     trip: bundle.trip,
@@ -4082,6 +4096,7 @@ export async function queueScheduleItemDeleteOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly expectedSourceKey?: string;
   readonly itemId: string;
   readonly expectedItemData?: Readonly<Record<string,unknown>>;
   readonly returnToBackup?: boolean;
@@ -4098,8 +4113,15 @@ export async function queueScheduleItemDeleteOffline(params: {
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
     onBeforeCommitInTx: params.onBeforeCommitInTx,
-    prepareInTx: async (tx) => {
+    prepareInTx: (tx) => prepareScheduleItemDeleteOffline(params, tx),
+  });
+}
+
+async function prepareScheduleItemDeleteOffline(params: Parameters<typeof queueScheduleItemDeleteOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
       const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
@@ -4148,14 +4170,15 @@ export async function queueScheduleItemDeleteOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueScheduleItemSetStatusOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly itemId: string;
   readonly executionStatus: "PLANNED" | "DONE" | "SKIPPED";
   readonly returnToBackup?: boolean;
@@ -4177,8 +4200,18 @@ export async function queueScheduleItemSetStatusOffline(params: {
     entityId: params.itemId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareScheduleItemSetStatusOffline(params, tx),
+  });
+}
+
+async function prepareScheduleItemSetStatusOffline(params: Parameters<typeof queueScheduleItemSetStatusOffline>[0], tx?: EncryptedSqliteAdapter) {
+      const returnToBackup = params.returnToBackup ?? false;
+      if (returnToBackup && params.executionStatus !== "SKIPPED") throw new ExecutionAdapterError("INVALID_RETURN_TO_BACKUP", "Only a skipped activity may return to Backup.");
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripPlanningOrActive(bundle.trip);
       const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
       if (!existing) {
@@ -4225,14 +4258,15 @@ export async function queueScheduleItemSetStatusOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueScheduleItemPinToggleOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly itemId: string;
   readonly expectedItemData?: Readonly<Record<string,unknown>>;
   readonly pinned: boolean;
@@ -4247,8 +4281,16 @@ export async function queueScheduleItemPinToggleOffline(params: {
     entityId: params.itemId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareScheduleItemPinToggleOffline(params, tx),
+  });
+}
+
+async function prepareScheduleItemPinToggleOffline(params: Parameters<typeof queueScheduleItemPinToggleOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
       const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
@@ -4291,9 +4333,8 @@ export async function queueScheduleItemPinToggleOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 /**
  * Exact TypeScript mirror of backend `execution_adapter.py:apply_b1_context_to_stored_items`
@@ -4478,6 +4519,7 @@ export async function queueRippleShiftApplyOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly expectedSourceKey?: string;
   readonly request: RippleShiftRequestDto;
   readonly expectedPreviewInputHash?: string;
   readonly previewToken?: string | null;
@@ -4497,8 +4539,15 @@ export async function queueRippleShiftApplyOffline(params: {
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
     onBeforeCommitInTx: params.onBeforeCommitInTx,
-    prepareInTx: async (tx) => {
+    prepareInTx: (tx) => prepareRippleShiftApplyOffline(params, tx),
+  });
+}
+
+async function prepareRippleShiftApplyOffline(params: Parameters<typeof queueRippleShiftApplyOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
 
@@ -4611,14 +4660,15 @@ export async function queueRippleShiftApplyOffline(params: {
         },
         extra: { preview },
       };
-    },
-  });
 }
+
 
 export async function queueDisruptionApplyOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly request: DisruptionRecoveryRequestDto;
   readonly expectedPreviewInputHash?: string;
   readonly previewToken?: string | null;
@@ -4636,8 +4686,16 @@ export async function queueDisruptionApplyOffline(params: {
     entityType: "trip_plan",
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareDisruptionApplyOffline(params, tx),
+  });
+}
+
+async function prepareDisruptionApplyOffline(params: Parameters<typeof queueDisruptionApplyOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
 
@@ -4761,14 +4819,15 @@ export async function queueDisruptionApplyOffline(params: {
         },
         extra: { preview },
       };
-    },
-  });
 }
+
 
 export async function queueTransportSwitchOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly request: TransportSwitchRequestDto;
   readonly expectedPreviewInputHash?: string;
   readonly previewToken?: string | null;
@@ -4786,8 +4845,16 @@ export async function queueTransportSwitchOffline(params: {
     entityType: "trip_plan",
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareTransportSwitchOffline(params, tx),
+  });
+}
+
+async function prepareTransportSwitchOffline(params: Parameters<typeof queueTransportSwitchOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
 
@@ -4933,14 +5000,15 @@ export async function queueTransportSwitchOffline(params: {
         },
         extra: { preview },
       };
-    },
-  });
 }
+
 
 export async function queueBookingUpsertOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly bookingId: string;
   readonly payload: Readonly<Record<string, unknown>>;
   readonly clientCreatedAtIso: string;
@@ -4954,8 +5022,17 @@ export async function queueBookingUpsertOffline(params: {
     entityId: params.bookingId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareBookingUpsertOffline(params, tx),
+  });
+}
+
+async function prepareBookingUpsertOffline(params: Parameters<typeof queueBookingUpsertOffline>[0], tx?: EncryptedSqliteAdapter) {
+      const scopeId = tripScopeId(params.tripId);
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
       const existing = bundle.bookings.find((b) => b.id === params.bookingId);
@@ -5330,14 +5407,15 @@ export async function queueBookingUpsertOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueBookingCancelOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly bookingId: string;
   readonly reason?: string;
   readonly removeLinkedScheduleItems?: boolean;
@@ -5352,8 +5430,16 @@ export async function queueBookingCancelOffline(params: {
     entityId: params.bookingId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareBookingCancelOffline(params, tx),
+  });
+}
+
+async function prepareBookingCancelOffline(params: Parameters<typeof queueBookingCancelOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
       const existing = bundle.bookings.find((b) => b.id === params.bookingId);
@@ -5485,14 +5571,15 @@ export async function queueBookingCancelOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueNeedsReviewResolveOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly entryKey: string;
   readonly resolutionAction: "REATTACH" | "EDIT" | "MARK_CANCELLED";
   readonly targetKind?: "LEG" | "TRANSIT" | "BOUNDARY_TRANSIT" | "DAY_TRIP";
@@ -5509,8 +5596,16 @@ export async function queueNeedsReviewResolveOffline(params: {
     entityType: "trip_plan",
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareNeedsReviewResolveOffline(params, tx),
+  });
+}
+
+async function prepareNeedsReviewResolveOffline(params: Parameters<typeof queueNeedsReviewResolveOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
 
@@ -5810,14 +5905,15 @@ export async function queueNeedsReviewResolveOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueLodgingUpsertOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly lodgingId: string;
   readonly payload: Readonly<Record<string, unknown>>;
   readonly clientCreatedAtIso: string;
@@ -5831,8 +5927,17 @@ export async function queueLodgingUpsertOffline(params: {
     entityId: params.lodgingId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareLodgingUpsertOffline(params, tx),
+  });
+}
+
+async function prepareLodgingUpsertOffline(params: Parameters<typeof queueLodgingUpsertOffline>[0], tx?: EncryptedSqliteAdapter) {
+      const scopeId = tripScopeId(params.tripId);
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
       const existing = bundle.lodgings.find((l) => l.id === params.lodgingId);
@@ -5873,14 +5978,15 @@ export async function queueLodgingUpsertOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueLodgingDeleteOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly lodgingId: string;
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
@@ -5892,8 +5998,16 @@ export async function queueLodgingDeleteOffline(params: {
     entityId: params.lodgingId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareLodgingDeleteOffline(params, tx),
+  });
+}
+
+async function prepareLodgingDeleteOffline(params: Parameters<typeof queueLodgingDeleteOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripPlanningOrActive(bundle.trip);
       const existing = bundle.lodgings.find((l) => l.id === params.lodgingId);
       if (!existing) {
@@ -5915,14 +6029,15 @@ export async function queueLodgingDeleteOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueChecklistItemCreateOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly checklistItemId: string;
   readonly title: string;
   readonly phase?: "BEFORE_DEPARTURE" | "PACKING" | "DOCUMENTS" | "ON_TRIP" | "OTHER";
@@ -5941,8 +6056,17 @@ export async function queueChecklistItemCreateOffline(params: {
     entityId: params.checklistItemId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareChecklistItemCreateOffline(params, tx),
+  });
+}
+
+async function prepareChecklistItemCreateOffline(params: Parameters<typeof queueChecklistItemCreateOffline>[0], tx?: EncryptedSqliteAdapter) {
+      const scopeId = tripScopeId(params.tripId);
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripNotDeleted(bundle.trip);
       const title = params.title.trim();
       if (!title) {
@@ -5984,14 +6108,15 @@ export async function queueChecklistItemCreateOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueChecklistItemUpdateOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly checklistItemId: string;
   readonly patch: Readonly<Record<string, unknown>>;
   readonly clientCreatedAtIso: string;
@@ -6004,8 +6129,16 @@ export async function queueChecklistItemUpdateOffline(params: {
     entityId: params.checklistItemId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareChecklistItemUpdateOffline(params, tx),
+  });
+}
+
+async function prepareChecklistItemUpdateOffline(params: Parameters<typeof queueChecklistItemUpdateOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripNotDeleted(bundle.trip);
       const existing = bundle.checklistItems.find((c) => c.id === params.checklistItemId);
       if (!existing) {
@@ -6039,14 +6172,15 @@ export async function queueChecklistItemUpdateOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueChecklistItemSetStatusOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly checklistItemId: string;
   readonly status: "NOT_STARTED" | "IN_PROGRESS" | "DONE" | "SKIPPED";
   readonly clientCreatedAtIso: string;
@@ -6059,8 +6193,16 @@ export async function queueChecklistItemSetStatusOffline(params: {
     entityId: params.checklistItemId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareChecklistItemSetStatusOffline(params, tx),
+  });
+}
+
+async function prepareChecklistItemSetStatusOffline(params: Parameters<typeof queueChecklistItemSetStatusOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripNotDeleted(bundle.trip);
       const existing = bundle.checklistItems.find((c) => c.id === params.checklistItemId);
       if (!existing) {
@@ -6089,14 +6231,15 @@ export async function queueChecklistItemSetStatusOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueChecklistItemDeleteOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly checklistItemId: string;
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
@@ -6108,8 +6251,16 @@ export async function queueChecklistItemDeleteOffline(params: {
     entityId: params.checklistItemId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareChecklistItemDeleteOffline(params, tx),
+  });
+}
+
+async function prepareChecklistItemDeleteOffline(params: Parameters<typeof queueChecklistItemDeleteOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripNotDeleted(bundle.trip);
       const existing = bundle.checklistItems.find((c) => c.id === params.checklistItemId);
       if (!existing) {
@@ -6131,9 +6282,8 @@ export async function queueChecklistItemDeleteOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 // ---------------------------------------------------------------------------
 // 8. All 7 R1.2-B3 Atomic Local Lifecycle Queue Adapters
@@ -6143,6 +6293,8 @@ export async function queueTripActivateOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly clock: ClockTrustSnapshot;
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
@@ -6155,8 +6307,16 @@ export async function queueTripActivateOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareTripActivateOffline(params, tx),
+  });
+}
+
+async function prepareTripActivateOffline(params: Parameters<typeof queueTripActivateOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripNotDeleted(bundle.trip);
       validateManualActivateLocal({ trip: bundle.trip, clock: params.clock });
       return {
@@ -6172,14 +6332,15 @@ export async function queueTripActivateOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueTripCompleteOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly confirmComplete: boolean;
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
@@ -6192,8 +6353,16 @@ export async function queueTripCompleteOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareTripCompleteOffline(params, tx),
+  });
+}
+
+async function prepareTripCompleteOffline(params: Parameters<typeof queueTripCompleteOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripNotDeleted(bundle.trip);
       if (!params.confirmComplete) {
         throw new ExecutionAdapterError(
@@ -6215,14 +6384,15 @@ export async function queueTripCompleteOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueTripCancelOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly confirmCancel: boolean;
   readonly acknowledgeActiveHardBookings?: boolean;
   readonly expectedPreviewInputHash?: string;
@@ -6239,8 +6409,16 @@ export async function queueTripCancelOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareTripCancelOffline(params, tx),
+  });
+}
+
+async function prepareTripCancelOffline(params: Parameters<typeof queueTripCancelOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripNotDeleted(bundle.trip);
       if (!params.confirmCancel) {
         throw new ExecutionAdapterError(
@@ -6292,14 +6470,15 @@ export async function queueTripCancelOffline(params: {
         },
         extra: { impact },
       };
-    },
-  });
 }
+
 
 export async function queueTripArchiveOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
@@ -6311,8 +6490,16 @@ export async function queueTripArchiveOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareTripArchiveOffline(params, tx),
+  });
+}
+
+async function prepareTripArchiveOffline(params: Parameters<typeof queueTripArchiveOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripNotDeleted(bundle.trip);
       validateTripArchiveLocal(bundle.trip);
       return {
@@ -6331,16 +6518,17 @@ export async function queueTripArchiveOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueTripRestoreOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly restoreKind: "ARCHIVE" | "TRASH";
-  readonly nowUtcIso: string;
+  readonly nowUtcIso?: string;
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
   const scopeId = tripScopeId(params.tripId);
@@ -6352,11 +6540,19 @@ export async function queueTripRestoreOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareTripRestoreOffline(params, tx),
+  });
+}
+
+async function prepareTripRestoreOffline(params: Parameters<typeof queueTripRestoreOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, {
         tx,
         includeTrashed: true,
       });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       const { restoredStatus } = validateTripRestoreLocal({
         trip: bundle.trip,
         restoreKind: params.restoreKind,
@@ -6383,14 +6579,15 @@ export async function queueTripRestoreOffline(params: {
           },
         },
       };
-    },
-  });
 }
+
 
 export async function queueTripUpdateBoundariesOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly proposed: {
     readonly start_at_utc?: string | null;
     readonly end_at_utc?: string | null;
@@ -6413,8 +6610,16 @@ export async function queueTripUpdateBoundariesOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareTripUpdateBoundariesOffline(params, tx),
+  });
+}
+
+async function prepareTripUpdateBoundariesOffline(params: Parameters<typeof queueTripUpdateBoundariesOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripNotDeleted(bundle.trip);
       const providedFields = new Set(Object.keys(params.proposed));
       if (providedFields.size === 0) {
@@ -6524,14 +6729,15 @@ export async function queueTripUpdateBoundariesOffline(params: {
         },
         extra: { impact },
       };
-    },
-  });
 }
+
 
 export async function queueTripSettingsUpdateOffline(params: {
   readonly store: SyncStore;
   readonly operationId: string;
   readonly tripId: string;
+  readonly onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void>;
+  readonly expectedSourceKey?: string;
   readonly patch: Readonly<Record<string, unknown>>;
   readonly resetToDefaults?: boolean;
   readonly clientCreatedAtIso: string;
@@ -6545,8 +6751,16 @@ export async function queueTripSettingsUpdateOffline(params: {
     entityId: params.tripId,
     scopeId,
     clientCreatedAtIso: params.clientCreatedAtIso,
-    prepareInTx: async (tx) => {
+    onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareInTx: (tx) => prepareTripSettingsUpdateOffline(params, tx),
+  });
+}
+
+async function prepareTripSettingsUpdateOffline(params: Parameters<typeof queueTripSettingsUpdateOffline>[0], tx?: EncryptedSqliteAdapter) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
+      if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(bundle)) {
+        throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "Saved records changed. Review the current source and renew decisions.");
+      }
       assertTripSettingsMutable(bundle.trip);
       const { merged } = applyWarningSettingsPatchLocal({
         current: bundle.trip.alertSettings,
@@ -6570,8 +6784,93 @@ export async function queueTripSettingsUpdateOffline(params: {
         },
         extra: { alertSettings: merged },
       };
-    },
+}
+
+
+export { ExecutionDomainErrorTs };
+
+/** Whitelisted semantic intent; callers never supply prepared images, hashes or queue IDs. */
+export interface ExecutionEditorIntent {
+  readonly commandType: PendingOperationRecord["commandType"];
+  readonly entityId: string;
+  readonly payload: Readonly<Record<string, unknown>>;
+}
+interface PreparedEditorIntent {
+  readonly entityId?: string;
+  readonly baseVersion: number | null;
+  readonly payload: Readonly<Record<string, unknown>>;
+  readonly preimage: { readonly baseRevision: number; readonly ruleSetVersion: string; readonly previewInputHash: string | null; readonly preImage: Readonly<Record<string, unknown>>; readonly optimisticEffects: ExecutionOptimisticEffects };
+  readonly extra?: unknown;
+}
+async function prepareEditorIntent(params: { store: SyncStore; tripId: string; intent: ExecutionEditorIntent; clock?: ClockTrustSnapshot; clientCreatedAtIso: string; expectedSourceKey?: string }, tx?: EncryptedSqliteAdapter): Promise<PreparedEditorIntent> {
+  const { intent } = params; const p = Object.fromEntries(Object.entries(intent.payload).filter(([key]) => !["expected_versions", "preview_input_hash", "preview_token", "rule_set_version"].includes(key)));
+  const basis = await loadReadyTripBundle(params.store, params.tripId, { tx, includeTrashed: intent.commandType === "trip.restore" });
+  if (params.expectedSourceKey && params.expectedSourceKey !== executionBundleSourceKey(basis)) throw new ExecutionAdapterError("STALE_EXECUTION_DRAFT", "The current authorized source changed. Renew the review.");
+  const common = { store: params.store, tripId: params.tripId, operationId: "preparation-only", clientCreatedAtIso: params.clientCreatedAtIso, expectedSourceKey: params.expectedSourceKey };
+  const manual = { manualTravelEstimates: p.manual_travel_estimates as readonly TravelEstimateDto[] | undefined, manualPlaceAvailabilities: p.manual_place_availabilities as readonly PlaceAvailabilityDto[] | undefined, manualOpeningOverrides: p.manual_opening_overrides as readonly PlaceOpeningOverrideDto[] | undefined };
+  const trustedNow = () => { if (!params.clock || params.clock.anchorState !== "ANCHORED") throw new ExecutionAdapterError("TRUSTED_TIME_REQUIRED", "Reconnect to obtain current trusted trip time. Saved data and your draft remain available."); return params.clock.trustedNowUtcIso; };
+  switch (intent.commandType) {
+    case "schedule.item.create": return prepareScheduleItemCreate({ ...common, expectedSourceKey: undefined, itemId: intent.entityId, payload: p }, tx);
+    case "schedule.item.update": return prepareScheduleItemUpdate({ ...common, expectedSourceKey: undefined, itemId: intent.entityId, patch: p }, tx);
+    case "schedule.item.delete": return prepareScheduleItemDeleteOffline({ ...common, itemId: intent.entityId, returnToBackup: p.return_to_backup === true }, tx);
+    case "schedule.item.set_status": return prepareScheduleItemSetStatusOffline({ ...common, itemId: intent.entityId, executionStatus: p.execution_status as "PLANNED" | "DONE" | "SKIPPED", returnToBackup: p.return_to_backup === true }, tx);
+    case "schedule.item.pin_toggle": return prepareScheduleItemPinToggleOffline({ ...common, itemId: intent.entityId, pinned: p.pinned === true }, tx);
+    case "schedule.ripple_shift.apply": return prepareRippleShiftApplyOffline({ ...common, ...manual, request: p.request as unknown as RippleShiftRequestDto }, tx);
+    case "schedule.disruption.apply": return prepareDisruptionApplyOffline({ ...common, ...manual, request: p.request as unknown as DisruptionRecoveryRequestDto }, tx);
+    case "schedule.transport.switch": return prepareTransportSwitchOffline({ ...common, ...manual, request: p.request as unknown as TransportSwitchRequestDto }, tx);
+    case "booking.upsert": return prepareBookingUpsertOffline({ ...common, bookingId: intent.entityId, payload: p }, tx);
+    case "booking.cancel": return prepareBookingCancelOffline({ ...common, bookingId: intent.entityId, reason: typeof p.reason === "string" ? p.reason : undefined, removeLinkedScheduleItems: p.remove_linked_schedule_items === true }, tx);
+    case "needs_review.resolve": return prepareNeedsReviewResolveOffline({ ...common, entryKey: textFrom(p.entry_key), resolutionAction: p.resolution_action as "REATTACH" | "EDIT" | "MARK_CANCELLED", targetKind: p.target_kind as "LEG" | "TRANSIT" | "BOUNDARY_TRANSIT" | "DAY_TRIP" | undefined, targetId: typeof p.target_id === "string" ? p.target_id : undefined, scheduledDay: p.scheduled_day as number | null | undefined, bookingUpdates: p.booking_updates as Record<string, unknown> | undefined }, tx);
+    case "lodging.upsert": return prepareLodgingUpsertOffline({ ...common, lodgingId: intent.entityId, payload: p }, tx);
+    case "lodging.delete": return prepareLodgingDeleteOffline({ ...common, lodgingId: intent.entityId }, tx);
+    case "checklist.item.create": return prepareChecklistItemCreateOffline({ ...common, checklistItemId: intent.entityId, title: textFrom(p.title), phase: p.phase as "OTHER", dueDate: p.due_date as string | null | undefined, notes: p.notes as string | undefined, linkedPlaceId: p.linked_place_id as string | null | undefined, linkedBookingId: p.linked_booking_id as string | null | undefined }, tx);
+    case "checklist.item.update": return prepareChecklistItemUpdateOffline({ ...common, checklistItemId: intent.entityId, patch: p }, tx);
+    case "checklist.item.set_status": return prepareChecklistItemSetStatusOffline({ ...common, checklistItemId: intent.entityId, status: p.status as "NOT_STARTED" | "IN_PROGRESS" | "DONE" | "SKIPPED" }, tx);
+    case "checklist.item.delete": return prepareChecklistItemDeleteOffline({ ...common, checklistItemId: intent.entityId }, tx);
+    case "trip.settings.update": return prepareTripSettingsUpdateOffline({ ...common, patch: Object.fromEntries(Object.entries(p).filter(([k]) => k !== "reset_to_defaults")), resetToDefaults: p.reset_to_defaults === true }, tx);
+    case "trip.activate": {
+      if (!params.clock) throw new ExecutionAdapterError("TRUSTED_TIME_REQUIRED", "Reconnect for current trusted activation time.");
+      return prepareTripActivateOffline({ ...common, clock: params.clock }, tx);
+    }
+    case "trip.complete": return prepareTripCompleteOffline({ ...common, confirmComplete: p.confirm_complete === true }, tx);
+    case "trip.cancel": return prepareTripCancelOffline({ ...common, confirmCancel: p.confirm_cancel === true, acknowledgeActiveHardBookings: p.acknowledge_active_hard_bookings === true, nowUtcIso: trustedNow() }, tx);
+    case "trip.archive": return prepareTripArchiveOffline(common, tx);
+    case "trip.restore": return prepareTripRestoreOffline({ ...common, restoreKind: p.restore_kind as "ARCHIVE" | "TRASH", nowUtcIso: p.restore_kind === "TRASH" ? trustedNow() : undefined }, tx);
+    case "trip.update_boundaries": return prepareTripUpdateBoundariesOffline({ ...common, proposed: p, confirmHardBookingImpact: p.confirm_hard_booking_impact === true, outOfRangeScheduleDecision: p.out_of_range_schedule_decision as "PARK_NEEDS_REVIEW" | null | undefined, nowUtcIso: trustedNow() }, tx);
+    default: throw new ExecutionAdapterError("EDITOR_NOT_SUPPORTED", "This change belongs to its existing R1.1 recovery editor.");
+  }
+}
+function textFrom(value: unknown): string { return typeof value === "string" ? value : ""; }
+
+export async function previewExecutionEditorIntent(params: { store: SyncStore; tripId: string; intent: ExecutionEditorIntent; clock?: ClockTrustSnapshot; clientCreatedAtIso: string; operationId?: string }) {
+  const run = async (tx?: EncryptedSqliteAdapter) => {
+    const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx, includeTrashed: params.intent.commandType === "trip.restore" });
+    const sourceKey = executionBundleSourceKey(bundle);
+    const prepared = await prepareEditorIntent(params, tx);
+    return { sourceKey, prepared, plan: bundle.plan, items: bundle.scheduleItems, bookings: bundle.bookings, lodgings: bundle.lodgings, checklist: bundle.checklistItems, trip: bundle.trip };
+  };
+  return params.operationId ? params.store.withExecutionRecoveryBasis(params.operationId, (op, tx) => {
+    if (op.commandType !== params.intent.commandType || op.entityId !== params.intent.entityId || op.scopeId !== tripScopeId(params.tripId)) throw new ExecutionAdapterError("RECOVERY_SCOPE_CHANGED", "The identified change no longer matches this editor.");
+    return run(tx);
+  }) : run();
+}
+
+export async function loadExecutionRecoveryEditor(store: SyncStore, operationId: string) {
+  return store.withExecutionRecoveryBasis(operationId, async (operation, tx) => {
+    const tripId = operation.scopeId?.startsWith("trip:") ? operation.scopeId.slice(5) : "";
+    if (!tripId) throw new ExecutionAdapterError("RECOVERY_SCOPE_CHANGED", "This change has no accessible trip scope.");
+    const bundle = await loadReadyTripBundle(store, tripId, { tx, includeTrashed: operation.commandType === "trip.restore" });
+    const preimage = await store.getExecutionPreimage(operationId, tx);
+    return { operation, preimage, ...bundle };
   });
 }
 
-export { ExecutionDomainErrorTs };
+export async function reapplyExecutionEditorIntent(params: { store: SyncStore; operationId: string; replacementOperationId: string; tripId: string; intent: ExecutionEditorIntent; expectedSourceKey: string; clock?: ClockTrustSnapshot; clientCreatedAtIso: string; onBeforeCommitInTx?: (tx: EncryptedSqliteAdapter) => Promise<void> }) {
+  return params.store.resolveRepreviewReapply({ operationId: params.operationId, replacementOperationId: params.replacementOperationId, clientCreatedAtIso: params.clientCreatedAtIso, onBeforeCommitInTx: params.onBeforeCommitInTx,
+    prepareExecutionInTx: async (operation, tx) => {
+      if (operation.commandType !== params.intent.commandType || operation.entityId !== params.intent.entityId || operation.scopeId !== tripScopeId(params.tripId)) throw new ExecutionAdapterError("RECOVERY_SCOPE_CHANGED", "The identified change no longer matches this editor.");
+      const prepared = await prepareEditorIntent(params, tx);
+      return { updatedPayload: prepared.payload, updatedBaseVersion: Math.max(0, prepared.baseVersion ?? prepared.preimage.baseRevision), updatedRuleSetVersion: prepared.preimage.ruleSetVersion, updatedPreviewInputHash: prepared.preimage.previewInputHash ?? undefined, updatedExecutionPreImage: prepared.preimage.preImage, updatedExecutionOptimisticEffects: prepared.preimage.optimisticEffects };
+    },
+  });
+}

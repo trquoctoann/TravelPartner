@@ -1655,12 +1655,13 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
       { timeout: 10_000 }
     );
 
-    // Offline does NOT erase conflicts; v3 conflict shows bounded B5.3 notice and NO R1.1 review button
+    // Offline retains conflicts; B5.3 now dispatches the identified v3 task editor, never R1.1 recovery.
     expect(screen.getByTestId("sync-details-summary-text").props.children).toContain(
       "2 changes need review"
     );
     expect(screen.getByTestId("sync-op-v3-notice-op-v3-ripple-conflict")).toBeTruthy();
-    expect(screen.queryByTestId("sync-op-review-op-v3-ripple-conflict")).toBeNull();
+    fireEvent.press(screen.getByTestId("sync-op-review-op-v3-ripple-conflict"));
+    expect(onOpenConflict).toHaveBeenCalledWith("op-v3-ripple-conflict");
     // Supported R1.0 conflict retains working Review button
     fireEvent.press(screen.getByTestId("sync-op-review-op-r10-trip-conflict-4"));
     expect(onOpenConflict).toHaveBeenCalledWith("op-r10-trip-conflict-4");
@@ -1673,32 +1674,9 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
 
     // Direct entry into SyncConflictScreen with a Sync v3 REPREVIEW_REQUIRED conflict NEVER mounts R1.1 StructurePreviewScreen
     view.unmount();
-    render(
-      <SafeAreaProvider
-        initialMetrics={{
-          frame: { x: 0, y: 0, width: 360, height: 800 },
-          insets: { top: 41, left: 0, right: 0, bottom: 24 },
-        }}
-      >
-        <AppProviders
-          config={TEST_MOBILE_CONFIG}
-          apiClient={fixture.apiClient}
-          authClient={fixture.authClient}
-          tokenStore={fixture.tokenStore}
-          keyVault={fixture.keyVault}
-          fileSystem={fixture.fileSystem}
-          cipher={fixture.cipher}
-          localDb={fixture.localDb}
-          connectivityMonitor={fixture.connectivityMonitor}
-          initialOffline
-          queryClient={createTestQueryClient()}
-          openAccountStorage={fixture.openAccountStorage}
-          wipeAccountStorage={fixture.wipeAccountStorage}
-        >
-          <SyncConflictScreen operationId="op-v3-ripple-conflict" />
-        </AppProviders>
-      </SafeAreaProvider>
-    );
+    // B5.3 mounts the real task editor, which needs the real navigation context.
+    // Retain the original no-R1.1-misrouting assertions below against its production wrapper.
+    render(<ExpoRoot context={buildProductionRouterContext(fixture, { initialOffline: true })} location="http://localhost/trips/conflict/op-v3-ripple-conflict" />);
 
     await waitFor(
       () => {

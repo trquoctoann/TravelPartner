@@ -17,6 +17,7 @@ export default function HomeRoute(): React.JSX.Element {
           router.push(`/trips/conflict/${encodeURIComponent(operationId)}`)
         }
         onOpenSyncDetails={() => router.push("/more/sync")}
+        onOpenTrash={() => router.push("/trips/trash")}
         onSelectGlobalNav={(destination) =>
           navigateGlobalDestination(router, "trips", destination)
         }

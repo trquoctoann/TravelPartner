@@ -18,6 +18,8 @@ export default function TripTodayRoute(): React.JSX.Element {
         onBack={() => router.back()}
         onOpenPlan={() => router.push(`/trips/${encodedTripId}/plan`)}
         onOpenSyncDetails={() => router.push(`/trips/${encodedTripId}/more/sync`)}
+        onOpenActivity={(itemId) => router.push(`/trips/${encodedTripId}/execution/activity?itemId=${encodeURIComponent(itemId)}`)}
+        onOpenChecklist={() => router.push(`/trips/${encodedTripId}/checklist`)}
         onSelectTripNav={(destination) =>
           navigateTripDestination(router, tripId, "today", destination)
         }
