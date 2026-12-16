@@ -1,5 +1,7 @@
 # R1.2-B5.4 — Integrated journeys and presentation evidence
 
+> **Producer remediation handoff — 2026-12-16:** The separate [B54-F1 remediation evidence](r1-2-b5-4-remediation-evidence.md) records the bounded settings queue/source correction and fresh verification. The independent CHANGES REQUESTED checkpoint and original producer receipts remain historical; acceptance awaits independent re-review.
+
 > **Independent checkpoint — 2026-12-16:** B5.4 **CHANGES REQUESTED at `6b3f59f`**, source/tests `0fb4683`; B54-F1 OPEN (P2), [checklist](r1-2-b5-4-acceptance-checklist.md) **4 UNMET / 24 PENDING**. See the [independent review](r1-2-b5-4-review-2026-12-16.md). Fresh reviewer full Jest passes 341/341 across 30 suites, while two independent settings-discard/renewal probes fail, including the real coordinator 409 and Sync UI journey. Type/API/config/Hermes/docs/hygiene and exact-HEAD CI pass. Earlier producer statements/receipts below remain historical; no acceptance is inferred. B6 remains preparation-only and UNEXECUTED.
 
 2026-12-16, Asia/Bangkok. **READY FOR INDEPENDENT REVIEW — R1.2-B5.4**. This is the implementer's source/host handoff, not independent acceptance, B6 execution or R1.2 sign-off. The [28-row independent checklist](r1-2-b5-4-acceptance-checklist.md) remains unchanged and reviewer-owned. The [integration matrix](r1-2-b5-4-integration-matrix.md) preceded dependent fixes; the [B6 validation handoff](r1-2-b6-validation-handoff.md) prepares unexecuted physical/native/backend/security/SLA/participant gates.

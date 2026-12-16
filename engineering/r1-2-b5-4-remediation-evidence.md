@@ -1,0 +1,61 @@
+# R1.2-B5.4 — B54-F1 remediation evidence
+
+2026-12-16, Asia/Bangkok. Producer submission for **READY FOR INDEPENDENT REVIEW — R1.2-B5.4**, limited to B54-F1 in the [independent review](r1-2-b5-4-review-2026-12-16.md). The independent checkpoint remains CHANGES REQUESTED at `6b3f59f`, source `0fb4683`; the [checklist](r1-2-b5-4-acceptance-checklist.md) remains **4 UNMET / 24 PENDING** until independent re-review. This submission does not close the finding or start B6. Earlier B51/B52/B53 acceptances and all frozen design/native/offline/security/domain boundaries remain intact.
+
+Entry/base: **`589bb0fb57a1fd6990aaa4ca2391176ed9e24d0b`**, the review/status publication. Status/index/history and applicable ancestor/affected-tree AGENTS.md were checked before edits: no applicable AGENTS file, empty index, only user `.vscode/` untracked. The [integration matrix](r1-2-b5-4-integration-matrix.md) received a bounded remediation addendum before dependent application edits. Historical [implementation evidence](r1-2-b5-4-evidence.md), source manifest, B6 preparation and independent review/status records retain their original source/disposition.
+
+## Repair and behavior
+
+The old SettingsScreen receipt remembered only a form value and account/session/trip key. It could outlive the actual queued intent after Discard or ACK/current-source changes. That receipt is removed entirely. [SettingsScreen](../apps/mobile/src/features/execution/screens/SettingsScreen.tsx) now reads the actual authorized `loadTripPendingChanges` projection, selects this trip's settings intents in sequence order and compares the seven proposed preferences with their current ordered target. This comparison is presentation-only; no optimistic effects, queue, overlay, domain validation or persistence authority is added.
+
+When the matching settings intent actually remains queued behind a plan conflict, another unchanged Save is blocked, including after unrelated refresh/navigation/reauth. An explicit correction/default proposal remains possible. When Discard removes the intent, duplicate prevention is recomputed from current preferences; a lawful retained draft can propose 3 hours again against current 6. After genuine ACK, current preferences govern unchanged-value blocking, and a later authoritative settings change allows the same desired value again. A replaced/later settings intent is compared from its actual ordered payload rather than an obsolete remembered receipt.
+
+The pending read is bound to account/session epoch/trip/current preference basis/version/local revision/retry generation. Old results are cancelled and key-checked; new input is never overwritten by this read. Unknown/failed read keeps Save blocked, retains typed values and offers Retry preference status. The ordinary pending comparison is separate from operation-specific recovery, which retains the accepted pre-head source/current-preview/reapply path. Existing synchronous action gating, final source checks, protected-route hiding and RAM draft purge remain authoritative.
+
+Only this production screen changes. The additional files are four meaningful integration regressions and the mapping addendum. No RecordSave/runtime/store/coordinator/domain/security/clock/backend/schema/dependency/native/config/workflow/theme/token/brand/prototype changes are included. The accepted Monochrome Journeys layout/palette and DUX-02/04 primitives/interaction hierarchy are unchanged.
+
+## Real regression evidence
+
+Four added [production integration cases](../apps/mobile/tests/r1_2.b5_4.integration.test.tsx), with ExpoRoot/actual route wrappers/AppProviders/checksummed normalized SQLite and actual coordinator/resolver/queue effects:
+
+| Case | Asserted outcome |
+| --- | --- |
+| Save → actual 409 → identified Sync Discard → Back → renewed Save | Save density 3 against 6; real coordinator receives VERSION_CONFLICT/current version-2 trip. Footer → actual operation review → identified discard → Back retains typed 3. Queue empty, discarded pre-image absent and current density 6; 3→4→3 enables current preview/Save, stale saved notice absent. Renewed offline Save stores exactly one new PENDING settings operation with density 3/new identity and its real pre-image/current optimistic settings. |
+| Genuine ACK → later authoritative settings pull | ACK clears the first operation/pre-image and confirms density 3; unchanged Save remains disabled. A canonical later v3 pull updates current version-3 preferences to 6 without overwriting typed 3; current preview enables one renewed desired-3 operation. No ACK or server basis is fabricated by a UI callback. |
+| Unrelated refresh/navigation/same-account reauth while barrier remains | Real conflicted ripple head/following intent plus settings Save; independent checklist refresh leaves same-value Save blocked. More → Settings and real temporary lock/reauth preserve lawful typed 4; changing back to queued 3 blocks repeated presses. Exactly one settings intent and original dependent identities remain. Existing J05 additionally retains defaults-proposal and original four/five-command assertions. |
+| Failed and late pending read | Controlled failure at the stable actual store-read seam blocks Save and keeps typed 4; Retry uses the real read. Hold older reads, discard the actual identified settings intent, observe a fresh current read enabling desired 3, then release old removed-intent results: they cannot restore the saved notice or disable the valid new proposal. Independent tasks and absent old pre-image are asserted. Writes/resolver effects are never mocked. |
+
+All prior J01–J08, interval/history/navigation, B51 settling, B53 transaction/ACK/security and B1/B4/R1.1 behavior assertions and act guards are retained. The new checks complement the existing pending-barrier case instead of resetting protection on every unrelated revision. The four affected checklist rows (STATE/FORM/ASYNC/CHECKLIST) map to these outcomes; acceptance is not asserted.
+
+## Verification and failure provenance
+
+Checks run on 2026-12-16, Asia/Bangkok, independently of Git metadata. Mobile cwd is `D:\Project\TravelPartner\apps\mobile`; docs/hygiene and ignored-probe replay use repository root. Real SQLite/Python access is explicitly approved. Receipts remain ignored under `.local/b54-remediation/`; reviewer originals in `.local/b54-review/` remain untouched.
+
+| Required check | Final frozen-source result |
+| --- | --- |
+| `node node_modules/jest/bin/jest.js --watchAll=false --runInBand` | **PASS, 345/345 tests, 30/30 suites, 174.771s** (`full-final.log`), including all **25 B54** and **61 B53** cases and retained B1/B4/R1.1/B51/B52 assertions. No React act warning. No full remediation run was failed or interrupted. |
+| Four B54-F1 regressions + retained J05 | **PASS, 5/5**, 20 skipped, **10.160s** (`fix-final.log`) before the final test-spy cleanup finally block; the complete final suite includes that cleanup and unchanged behavior assertions. |
+| Unchanged independent correctness probes, producer replay | **PASS, 2/2, 5.843s** (`probes-after.log`). Root command: `node apps/mobile/node_modules/jest/bin/jest.js --config .local/b54-remediation/jest.config.cjs --runInBand --watchAll=false`. Probe/config copies are byte-identical to the preserved reviewer originals. This is producer replay, not independent acceptance. |
+| `node node_modules/typescript/bin/tsc --noEmit` | **PASS**, final source/tests, no diagnostics (`types-final.log`). |
+| `node scripts/generate-api-types.mjs --check` | **PASS**, generated contract types up to date (`api.log`). |
+| `node node_modules/expo/bin/cli config --json` | **PASS**, telemetry disabled for the process (`config.json`). |
+| `node scripts/check-android-bundle.mjs` | **PASS**, `_expo/static/js/android/entry-266629a51abda5310a0e36ca5395b71c.hbc`, **5,652,346 bytes** (`hermes.log`); production bundle compatibility, not native compilation/device proof. |
+| Root `backend/.venv/Scripts/python.exe -m pytest backend/tests/unit/test_operational_handoff.py -q` | **PASS, 3/3**, initial 0.65s, subsequent 0.49s and final all-artifact publication rerun **0.57s** (`docs-publication.log`). |
+| Root hygiene / whitespace / source and document integrity | Inspected fix index and source commit match all three frozen LF hashes. Final handoff index, clean-checkout links, reviewer-probe identity, independent-authority preservation and user/ignored exclusions are checked before publication. |
+
+No fresh CI success is asserted at this local pre-push checkpoint. Exact final-HEAD CI metadata is checked after normal publication and reported in chat; the original review's successful CI at `6b3f59f` remains historical.
+
+Failed/intermediate results remain historical:
+
+- Byte-identical copies of both reviewer probes fail **2/2, 26.943s** before the fix (`probes-before.log`), at the intended renewed-Save assertion. Original probe SHA-256 `5dfecd2ea6c302310d3b7c2efeab121e03818d69ed26f0fe3048adea3b266aef`; config `0306b268a13fa68dd2d5c1ba724f5ecbb706d9984593b3f56d8847a5bd46ab85`. The copies use a separate ignored directory; originals are preserved.
+- Initial new cases against the old screen: **2 failed / 1 passed / 21 skipped, 8.654s** (`regressions-before.log`): real 409/Discard reproduction plus a new ACK/pull fixture missing canonical change cursor fields. That fixture was corrected using the existing `makeUpsertSyncChange`; the valid ACK/later-source probe then also fails the intended Save assertion (**1 failed / 23 skipped, 6.044s**, `ack-before.log`).
+- First repair run passes **4/4**, 20 skipped, **8.706s** (`fix-first.log`), including the three then-new cases and retained J05. Initial TypeScript fails because spreading an unchecked snapshot array element made required server-trip fields optional; a non-null fixture assertion fixes the type without changing production contracts.
+- Expanding the read-fault case gives **4 passed / 1 failed / 20 skipped, 10.524s** (`fix-expanded.log`) and **4 passed / 1 failed / 20 skipped, 10.340s** (`fix-verified.log`). A runtime-object spy was replaced by a refreshed provider value, so the intended fault did not persist. Controlling the stable store read seam instead gives **5/5**, 20 skipped, **10.160s** (`fix-final.log`). No mutation result is fabricated; the original warning guard remains.
+
+No warning suppression, arbitrary sleep, timeout inflation or assertion removal is used. The reviewer full **341/341, 30 suites, 228.255s** and both independent failures remain separate historical evidence. Earlier B54/B53/R1.1 failed/interrupted/rerun records remain intact. Existing punycode deprecation and the copied probe config's EXPO_OS warning remain distinct from correctness results. Host/CI/bundle evidence is not native pixels, IME/TalkBack, physical security/clock/SLA/worker-soak or representative-user validation; B6 stays unexecuted. No fresh local full backend/PostgreSQL result is claimed.
+
+## Publication and preservation
+
+Ordered own commits: **`1aa2270abf5acd781988a2529e613354d33a4b3a`** — `fix(mobile): renew settings saves from actual pending state`, followed by the English handoff commit containing this report. The fix contains exactly SettingsScreen, the appended integration regressions and pre-fix mapping addendum. The new [remediation source manifest](r1-2-b5-4-remediation-source-manifest.json) binds the two mobile paths with LF-normalized hashes to the tested source commit; the old eight-file manifest is not rewritten. The following handoff commit contains only this report, that manifest and the historical-evidence link. Independent review/checklist/register/status/assignment and B6 preparation remain unchanged. Exact final HEAD/push outcome is reported in chat without self-referencing this containing evidence commit.
+
+Existing repo-local identity `trquoctoann <trquoctoann@gmail.com>` and owner-authorized normal `origin/main` publication apply. User `.vscode/settings.json` retains SHA-256 `4c877983b7fe645c5c8bc37cca10c11598f5fe06f9d6e6ce45a1b06261909e3c`. Ignored Vietnamese `docs/`, all `.local/` receipts/probes and `.vscode/` remain unpublished. Exact source/ordered own commits/final HEAD/push/CI are reported after verified publication; no history rewrite/force push/deployment or self-acceptance occurs.

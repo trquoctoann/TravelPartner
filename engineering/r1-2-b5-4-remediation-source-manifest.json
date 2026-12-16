@@ -1,0 +1,18 @@
+{
+  "baseline": "589bb0fb57a1fd6990aaa4ca2391176ed9e24d0b",
+  "source_commit": "1aa2270abf5acd781988a2529e613354d33a4b3a",
+  "submission": "R1.2-B5.4 B54-F1 remediation; independent re-review pending",
+  "scope": "Two changed mobile source/test files. All other mobile files inherit the baseline; source commit also includes the pre-fix mapping addendum.",
+  "previous_implementation_manifest": "r1-2-b5-4-source-manifest.json",
+  "hash_encoding": "UTF-8 file bytes with CRLF normalized to LF",
+  "files": [
+    {
+      "path": "apps/mobile/src/features/execution/screens/SettingsScreen.tsx",
+      "sha256": "5891dc44887cced5b3629cabe517bd092b128505b7c20817ac98b849cd4e342d"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b5_4.integration.test.tsx",
+      "sha256": "6e1b00ee91918c8a5187096a5cb2bacfb1d8e3e3a956d9252d8f69f27dad3325"
+    }
+  ]
+}
