@@ -1,6 +1,8 @@
-# DUX-05 — First UI Slice Assignment Template
+# DUX-05 — Historical First UI Slice Assignment Template
 
-Prepared 2026-12-14. **PREPARED, NOT DISPATCHED OR IMPLEMENTED.** This template is the B5.1 frontend slice, not an extension of Gemini's current B2. Rebase the provenance against actual accepted B2/B3/B4 commits before assignment. Stop at a missing runtime contract and report the precise gap; do not fabricate a client source.
+> Current batch decisions are indexed in the [review register](../review-register.md). This template remains historical; B5.1 is accepted and B5.2 is under changes requested as of 2026-12-16.
+
+Prepared 2026-12-14. **HISTORICAL TEMPLATE — superseded for execution on 2026-12-15.** The owner requested the formal B5.1 implementation prompt after B4 acceptance at `9415688`. Use current `engineering/r1-2-b5-1-implementation-prompt.md` and `engineering/r1-2-b5-1-acceptance-checklist.md` (prepared local assignment files). They record accepted B2/B3/B4 provenance, concrete current runtime APIs, scope and review criteria. The original template below is retained as handoff history, not a second active prompt. Preparing the current assignment does not claim Gemini has received or implemented it.
 
 ```text
 Act as Lead Frontend Implementer for TravelPartner in D:\Project\TravelPartner.

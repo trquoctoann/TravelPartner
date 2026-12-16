@@ -1,8 +1,8 @@
 # `R1.2-B2` Server Execution Persistence, Authoritative API, and Sync `v3` Evidence
 
-- **Prepared:** `2026-12-14` (`Asia/Bangkok`, `+07:00`); **Updated after independent review (`F1`–`F4`), first re-review (`F3`/`F5`), and second re-review (`F6`):** `2026-12-14` (`Asia/Bangkok`, `+07:00`)
+- **Prepared / final independent acceptance:** `2026-12-14` (`Asia/Bangkok`, `+07:00`); remediation submissions and historical review decisions are retained in Sections 1–10.
 - **Batch Scope:** `R1.2-B2` — Migration `0009` (`20261214_0009_r1_2_solo_execution_tables`), normalized single-authority execution persistence (`bookings`, `schedule_items`, `trip_lodgings`, `checklist_items`, `budget_booking_commitments`), deterministic `v2` plan projections & mixed `v2`/`v3` coordination, 17 authoritative B2 sync commands, 6 read GETs, 3 non-mutating preview POSTs, Sync Protocol `v3` (negotiation, `410` silent-skip guard, locked 20-key RFC 8785 JCS checksums, `safe_xmin` pagination, lost-ACK replay across intervening writes & compaction fallback), regenerated OpenAPI & TypeScript contracts, and real PostgreSQL 17 integration suites.
-- **Review Status:** **READY FOR INDEPENDENT RE-REVIEW at `47b527a`.** Prior submissions `7782700` (`F1`–`F4`), `4a3650d`/`faf6832` (`F1`/`F2`/`F4` closed; `F3` execution & `F5` open), and `dba25c6`/`8cfe54b` (`F3`/`F5` closed; new P2 `F6` DST fall-back cutoff false rejection recorded in local reviewer report `engineering/r1-2-b2-rereview-2-2026-12-14.md`) are preserved intact in Sections 1–7. P2 finding `F6` is now fixed and regression-tested across pure helper, HTTP API, and real PostgreSQL 17 suites in `47b527a` (Section 8). B2 is not self-accepted; acceptance authority remains with the independent Architect/Reviewer against [r1-2-b2-acceptance-checklist.md](r1-2-b2-acceptance-checklist.md).
+- **Review Status:** **ACCEPTED LOCALLY at `bbbea016` (source `2cd7fda`), 2026-12-14.** The independent Architect/Reviewer [final review](r1-2-b2-final-review-2026-12-14.md) closes F1–F7 and passes all 22 [checklist](r1-2-b2-acceptance-checklist.md) rows. Section 11 records current acceptance; earlier submission counts, READY/CHANGES REQUESTED decisions and remediation receipts remain historical evidence. This is reviewer acceptance, not implementer self-acceptance. B3–B6 remain outside accepted B2 scope.
 - **Historical Independent Re-review Update at `faf6832`:** **CHANGES REQUESTED — NOT ACCEPTED.** F1/F2/F4 closed within their original scope; F3 execution return-window bypass remained and new P2 F5 concerned incorrect Needs Review promotion on a title edit (local reviewer report `engineering/r1-2-b2-rereview-2026-12-14.md`). Implementer claims/results in Section 6 remain preserved as submitted evidence, not independent acceptance.
 
 ---
@@ -127,8 +127,7 @@ Executed on fresh ephemeral `ubuntu-latest` runners (and fresh PostGIS `17-3.5` 
   - Pre-run `travel_partner` dev DB check: `alembic_version = 20261009_0001`, public table count = `4`.
   - Post-run `travel_partner` dev DB check: `alembic_version = 20261009_0001`, public table count = `4` (100% untouched).
 - **Service State Restored:** `docker compose stop postgres` and `docker desktop stop` ran in the `finally` block; post-run inspection confirmed `wsl -l -v` `docker-desktop: Stopped` and no listener on TCP port `5432`.
-- **Remaining Gates (Out of B2 Scope):**
-  - Independent Architect/Reviewer evaluation and acceptance of `R1.2-B2`.
+- **Remaining Gates (Out of B2 Scope; B2 review gate now satisfied per Section 11):**
   - `R1.2-B3` (trip lifecycle/settings/boundary commands, worker handlers & recurring schedule enablement), `R1.2-B4` (mobile SQLCipher/SyncCoordinator `v3`/clock anchor), `R1.2-B5` (Solo execution UI), and `R1.2-B6` (Android APK/device validation).
 
 ---
@@ -368,3 +367,15 @@ Executed on fresh ephemeral `ubuntu-latest` runners (and fresh PostGIS `17-3.5` 
 - **Dev DB `travel_partner` Preservation:** Pre-run `DEV_DB_BEFORE=travel_partner|4|16029363` (`database | information_schema.tables public count | pg_database_size`) == Post-run `DEV_DB_AFTER=travel_partner|4|16029363` (100% untouched).
 - **Local Services Stopped:** `docker compose stop postgres` and `docker desktop stop` completed cleanly in `finally`; post-run check confirmed `wsl -l -v` `docker-desktop: Stopped` and `PORT_5432=FREE`.
 - **Reviewer & User Local Work Preserved Unstaged:** `engineering/r1-2-b2-review-2026-12-14.md` (untracked), `engineering/r1-2-b2-rereview-2026-12-14.md` (untracked), `engineering/r1-2-b2-rereview-2-2026-12-14.md` (untracked), `engineering/r1-2-b2-rereview-3-2026-12-14.md` (untracked), `engineering/r1-2-b2-rereview-4-2026-12-14.md` (untracked), `engineering/r1-2-b2-acceptance-checklist.md` (unstaged), `engineering/r1-2-execute-solo-implementation-plan.md` (unstaged), and `.vscode/settings.json` (untracked) remain untouched and excluded from all implementer commits.
+
+---
+
+## 11. Final Independent Local Acceptance (2026-12-14)
+
+**ACCEPTED LOCALLY at `bbbea016ec9a27ee3436ac89bb703b347809efb0`, application source `2cd7fdac5b6cc5a86191c1d9c2505a8c9666e72d`. F1–F7 CLOSED.** The [final independent review](r1-2-b2-final-review-2026-12-14.md) records the decision, exact scope, historical closure ledger and fresh independent evidence. All 22 [B2 checklist](r1-2-b2-acceptance-checklist.md) rows pass; the current status supersedes earlier pending-review callouts.
+
+Reviewer checks: **374 fast backend tests**, **68 real PostgreSQL integration tests**, **19 mobile suites / 175 tests**; Ruff lint/format, strict mypy Linux/Windows, OpenAPI/types/TypeScript and verified source-commit Linux CI pass. Independent real HTTP/PG controls reconfirm original F3/F5/F6/F7 behavior. The remaining F7 simulated-rule-update case now rejects the late interval with zero writes while valid/equality controls pass and confirmed 07:00Z authority is preserved. Simulation is explicitly labelled; no live IANA update or real-PG timezone-upgrade run is claimed.
+
+Unchanged mobile source/contracts reuse the prior verified Hermes export (4,683,552 bytes); no new export/APK/device result is claimed. Existing T1 receipts and platform deferrals remain intact. Development DB summary and initial stopped service state are preserved. Reviewer work changes engineering records only, with no application/test fixes, staging, commit or push. Ignored local Vietnamese documents remain unpublished.
+
+Next is the bounded R1.2-B3 assignment/checklist. B3 worker business schedules, B4 mobile Sync v3/clock anchors, B5 approved UI implementation and B6 integrated Android validation retain their own gates. DUX-04 acceptance and the DUX-05 Design-ready handoff remain preserved. Foundation/JOB-01 discovery is not reopened.

@@ -1,0 +1,40 @@
+# Independent Engineering Review Register
+
+2026-12-16, Asia/Bangkok. This index records current independent decisions and preserves the earlier reports as dated review history. It is the entry point for English review/acceptance artifacts promoted from the local working tree at the owner's request. Publishing documentation does not itself accept implementation.
+
+| Batch | Current independent decision | Final/current report and criteria |
+| --- | --- | --- |
+| R1.1 | Accepted locally at `93fdc28`, retaining documented platform deferrals | [Acceptance provenance](r1-1-explore-and-plan-evidence.md#67-final-local-acceptance-record-2026-12-09). The historical-checklist P3 has a closure label in [the B7 runbook](r1-1-b7-runbook.md#5-prototype-retirement-checklist-execute-only-after-b7-b-physical-acceptance). |
+| R1.2-B0 | Accepted locally at `05c6435`; ADR-007 Candidate 1 remains selected | [Independent review](r1-2-b0-review-2026-12-11.md) |
+| R1.2-B1 | Accepted locally at `6e5eede` | [Independent review](r1-2-b1-review-2026-12-14.md) |
+| R1.2-B2 | Accepted locally at `bbbea016`, production `2cd7fda`; F1–F7 closed | [Final review](r1-2-b2-final-review-2026-12-14.md), [22-row checklist](r1-2-b2-acceptance-checklist.md), [evidence](r1-2-b2-evidence.md) |
+| R1.2-B3 | Accepted locally at `611f251`, production `5f901ba`; F1–F5 closed | [Final review](r1-2-b3-final-review-2026-12-15.md), [24-row checklist](r1-2-b3-acceptance-checklist.md), [assignment snapshot](r1-2-b3-implementation-prompt.md), [evidence](r1-2-b3-evidence.md) |
+| R1.2-B4 | Accepted locally at `9415688`, production `2685eb7`, final tests `1f44442`; F1–F8 closed | [Final review](r1-2-b4-final-review-2026-12-15.md), [28-row checklist](r1-2-b4-acceptance-checklist.md), [assignment snapshot](r1-2-b4-implementation-prompt.md), [evidence](r1-2-b4-evidence.md) |
+| R1.2-B5.1 | Accepted locally at `12ed703`, production `6a78092`, tests `1261f79`; F1/F2 and standalone verification closed | [Final review](r1-2-b5-1-final-review-2026-12-15.md), [22-row checklist](r1-2-b5-1-acceptance-checklist.md), [assignment snapshot](r1-2-b5-1-implementation-prompt.md), [evidence](r1-2-b5-1-evidence.md) |
+| R1.2-B5.2 | **CHANGES REQUESTED** through `212c420`, production/tests `cdc3c2c`; P2 F1/F2 open, P3 F3 retained | [Current review](r1-2-b5-2-review-2026-12-16.md), [24-row checklist](r1-2-b5-2-acceptance-checklist.md), [active assignment](r1-2-b5-2-implementation-prompt.md), [evidence](r1-2-b5-2-evidence.md) |
+| B5.3 / B5.4 / B6 | Not accepted; preserve separate implementation/integrated/physical-native/participant gates | [Milestone plan](r1-2-execute-solo-implementation-plan.md), [DUX-05 handoff](ux/dux-05-implementation-handoff.md) |
+
+## Historical review chain
+
+- B2: [initial review](r1-2-b2-review-2026-12-14.md), [re-review 1](r1-2-b2-rereview-2026-12-14.md), [2](r1-2-b2-rereview-2-2026-12-14.md), [3](r1-2-b2-rereview-3-2026-12-14.md), [4](r1-2-b2-rereview-4-2026-12-14.md), then final acceptance above.
+- B3: [initial review](r1-2-b3-review-2026-12-15.md), [re-review](r1-2-b3-rereview-2026-12-15.md), then final acceptance.
+- B4: [initial review](r1-2-b4-review-2026-12-15.md), [re-review 1](r1-2-b4-rereview-2026-12-15.md), [2](r1-2-b4-rereview-2-2026-12-15.md), [3](r1-2-b4-rereview-3-2026-12-15.md), then final acceptance.
+- B5.1: [initial changes-requested review](r1-2-b5-1-review-2026-12-15.md), then final acceptance. The original failed full run and isolated pass remain history.
+- The [original DUX-05 first-slice template](ux/dux-05-first-ui-slice-prompt.md) is historical. B5.1's executable assignment superseded it; B5.2 has its own bounded assignment.
+
+The historical reports' statements about untracked/local-only files, dirty entry state, checks performed and no commit/push describe their respective review checkpoints. Their acceptance decisions, source hashes, counts, failed runs and evidence limitations are preserved. A later documentation publication changes file availability, not the past events. Assignment snapshots are not current milestone trackers; use the current decision table and milestone plan.
+
+## Disposition of accumulated documents
+
+| Material | Decision | Reason |
+| --- | --- | --- |
+| English review reports and re-reviews under `engineering/` | Retain and version together in a focused documentation commit | Preserve findings, corrections, acceptance authority and failed/rerun provenance needed to assess later work |
+| English assignments/checklists and evidence/status amendments | Retain and version; reconcile only current status and mark completed assignments historical | A clean checkout must contain the actual batch boundaries and decision trail; do not replace history with a falsely green summary |
+| English UX index/handoff/template amendments | Retain and version | Make accepted DUX and actual implementation status consistent without editing the frozen visual sources |
+| Vietnamese working documents under ignored `docs/` | Keep local, untracked and unpublished | Explicit owner constraint; no relocation/copying into tracked engineering paths |
+| `.local/` logs, probes, manifests for publication preparation and temporary artifacts | Keep local and ignored | Raw local receipts are not portable project contracts; reports carry the relevant reproducible facts |
+| `.vscode/` user configuration | Preserve untracked | User-owned local editor setup is outside the review/documentation batch |
+
+The publication includes only individually enumerated English Markdown paths and no application, tests, native source, dependencies, frozen prototypes or brand files. Link, hygiene, whitespace and content/index checks precede the documentation commit. No destructive cleanup, forced add, history rewrite or source fix is part of this disposition. Existing authorized Git publication uses the repository-local identity and the normal origin/main target; actual completion is reported in the chat after verification.
+
+DUX-01–04 and the bounded DUX-05 handoff remain accepted; Monochrome Journeys revision 3 is frozen. Host/source/CI, native compile, physical-device and participant evidence remain distinct. This register does not claim all B5/R1.2 complete or reopen Foundation/JOB-01 discovery.

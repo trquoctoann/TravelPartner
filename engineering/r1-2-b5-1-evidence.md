@@ -1,6 +1,6 @@
 # R1.2-B5.1 — Monochrome Journeys First Native Presentation Slice Evidence
 
-- **Current Status**: **READY FOR INDEPENDENT RE-REVIEW** (remediation commits `6a78092` -> `1261f79` plus this evidence commit; `B51-F1`, `B51-F2`, and standalone Jest settling addressed; `B5.2` remains gated pending independent acceptance).
+- **Current Status**: **ACCEPTED LOCALLY at `12ed703431ad7519fffc43b3785cc115dd5410e3`** after independent review of all four remediation commits (`6a78092` -> `12ed703`; final test source `1261f79`). B51-F1/F2 and standalone verification are closed; 22/22 bounded criteria PASS. Final reviewer record: `engineering/r1-2-b5-1-final-review-2026-12-15.md` (local reviewer file). B5.2 is eligible for a separate bounded assignment; B5.3/B5.4/B6 remain gated.
 - **Historical initial independent review (2026-12-15)**: Local record `engineering/r1-2-b5-1-review-2026-12-15.md` (untracked reviewer file) returned **CHANGES REQUESTED — B5.1 NOT ACCEPTED** on `92e5450` (application/test source `5438537`) with two P2 findings (`B51-F1` UTC-string date slicing; `B51-F2` Overview CTA ordering & missing neutral cover fallback) plus an unresolved standalone full-suite failure (`227/228`, `26/27` suites; `B51-SEC-01 & B51-FORM-01` timing out waiting for `isSyncing === false` with an `AppProviders` `act()` warning, while passing in isolation). Earlier `5438537`/`92e5450` receipts below remain preserved as historical submission evidence, separate from the re-verification receipts on `1261f79`.
 - **Date**: 2026-12-15 (`Asia/Bangkok`, UTC+07:00).
 - **Entry baseline**: `941568808b18fafedc2821b38189eaa93aeaadbc` (`R1.2-B4` accepted locally per untracked `engineering/r1-2-b4-final-review-2026-12-15.md`; `B2` and `B3` acceptances retained unchanged).
@@ -147,9 +147,17 @@ Working directory for repository commands: `D:\Project\TravelPartner`.
 
 ## 6. Remaining Open Gates (Not Accepted by B5.1)
 
-- Independent re-review and acceptance decision for **`R1.2-B5.1`**.
+- **B5.1 independent acceptance is settled at `12ed703`**; the remaining gates below are not accepted by this slice.
 - **`R1.2-B5.2`**: Monochrome Journeys planning/explore/places/route-compare screen migration.
 - **`R1.2-B5.3`**: Interactive Today, Ripple Shift, Disruption, Transport Switch, Needs Review resolution, Trip lifecycle transitions, and Sync v3 `REPREVIEW_REQUIRED` recovery editors.
 - **`R1.2-B5.4`**: Full multi-slice polish, any authorized native dark mode or launcher/brand asset rollout.
 - **`R1.2-B6`**: Physical Android 16 / HyperOS 200% font-scale glyph/IME/hardware-focus certification, security/clock device drills, and participant usability validation.
 - **`R1.3`**: Actual expenses, splits/refunds, Vault document flows, and notification reminder delivery.
+
+## 7. Final Independent Acceptance — 2026-12-15
+
+The Architect/Reviewer independently inspected `92e5450..12ed703` and accepts B5.1 locally at `12ed703431ad7519fffc43b3785cc115dd5410e3`. Both P2 findings B51-F1/F2 and the unmet standalone verification are closed. This supersedes the initial decision while preserving all failed/isolated/intermediate receipts above. The local final report and `engineering/r1-2-b5-1-acceptance-checklist.md` record 22/22 PASS within the assigned source/host/CI boundary.
+
+Fresh reviewer results: full standalone Jest 27/27 suites, 230/230 tests, 94.437s; TypeScript/API drift and Expo config PASS; fresh Hermes `entry-b7f9e18f5141117480ef732a491d319c.hbc`, **5,306,378 bytes** (independent receipt, one byte different from the producer receipt); 3 operational-handoff tests in 0.45s; hygiene/whitespace PASS. Independent actual-production-router/AppProviders/SQLite probes pass 2/2 cases in 3.912s, proving the original Tokyo/Seoul local-date correction and complete Overview section order at 360dp with 100/200% text. Source-matched Mobile run `49528542016` / job `152486403103` and guard run `49528541785` / job `152486402186` were independently verified Success on `1261f7930703f26e312a4821cbd61b6450ac9444`.
+
+The standalone reviewer suite records no React act warning; its Node deprecation and the separate ignored probe's Expo transform/Node warnings remain in receipts. Producer-only parallel/TZ=UTC runs remain producer evidence. No phone/APK/native-pixel/IME/participant certification is claimed. B4 acceptance, approved DUX-01–05 scope, historical R1.1 P3 and platform deferrals are retained. B5.2 planning/compare/Places is next through an explicit bounded prompt/checklist; no later application work, staging, commit or push was performed in this review. All ignored working material remains local.
