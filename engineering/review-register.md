@@ -12,7 +12,8 @@
 | R1.2-B4 | Accepted locally at `9415688`, production `2685eb7`, final tests `1f44442`; F1–F8 closed | [Final review](r1-2-b4-final-review-2026-12-15.md), [28-row checklist](r1-2-b4-acceptance-checklist.md), [assignment snapshot](r1-2-b4-implementation-prompt.md), [evidence](r1-2-b4-evidence.md) |
 | R1.2-B5.1 | Accepted locally at `12ed703`, production `6a78092`, tests `1261f79`; F1/F2 and standalone verification closed | [Final review](r1-2-b5-1-final-review-2026-12-15.md), [22-row checklist](r1-2-b5-1-acceptance-checklist.md), [assignment snapshot](r1-2-b5-1-implementation-prompt.md), [evidence](r1-2-b5-1-evidence.md) |
 | R1.2-B5.2 | **Accepted locally at `5f69ff7`**, remediation source/tests `550f031`; F1/F2/F3 closed, 24/24 bounded criteria PASS | [Final review](r1-2-b5-2-final-review-2026-12-16.md), [24-row checklist](r1-2-b5-2-acceptance-checklist.md), [assignment snapshot](r1-2-b5-2-implementation-prompt.md), [evidence](r1-2-b5-2-evidence.md), [remediation evidence](r1-2-b5-2-remediation-evidence.md) |
-| B5.3 / B5.4 / B6 | B5.3 prompt/checklist next; not implemented/accepted here. Preserve separate implementation/integrated/physical-native/participant gates | [Milestone plan](r1-2-execute-solo-implementation-plan.md), [DUX-05 handoff](ux/dux-05-implementation-handoff.md) |
+| R1.2-B5.3 | **Assignment prepared**, 36 criteria PENDING; not implemented/accepted by this handover | [Implementation prompt](r1-2-b5-3-implementation-prompt.md), [36-row checklist](r1-2-b5-3-acceptance-checklist.md); accepted B5.2 predecessor gate satisfied |
+| B5.4 / B6 | Not implemented/accepted here; preserve separate integrated/physical-native/participant gates | [Milestone plan](r1-2-execute-solo-implementation-plan.md), [DUX-05 handoff](ux/dux-05-implementation-handoff.md) |
 
 ## Historical review chain
 
@@ -39,3 +40,7 @@ The historical reports' statements about untracked/local-only files, dirty entry
 The publication includes only individually enumerated English Markdown paths and no application, tests, native source, dependencies, frozen prototypes or brand files. Link, hygiene, whitespace and content/index checks precede the documentation commit. No destructive cleanup, forced add, history rewrite or source fix is part of this disposition. Existing authorized Git publication uses the repository-local identity and the normal origin/main target; actual completion is reported in the chat after verification.
 
 DUX-01–04 and the bounded DUX-05 handoff remain accepted; Monochrome Journeys revision 3 is frozen. Host/source/CI, native compile, physical-device and participant evidence remain distinct. This register does not claim all B5/R1.2 complete or reopen Foundation/JOB-01 discovery.
+
+## B5.3 assignment preparation — 2026-12-16
+
+The owner requested the next bounded prompt after B5.2 acceptance. The B5.3 assignment/checklist cover Today/execution, the final DUX-04 delay semantics, disruption/transport, protected records/review/lodging, checklist/settings/lifecycle and correct per-change v3 recovery through accepted B4 adapters. All 36 criteria remain PENDING; no implementation, test result, self-acceptance, device result or B5.4/B6 start is inferred. The selected ChatGPT implementer uses the requested Sol 6.1 Extra High setting; the original Architect chat retains independent review. Preparation changes only English engineering/UX status documents, preserving ignored/user/frozen artifacts. Publish these contract/status files separately under the existing Git authorization.
