@@ -3,6 +3,8 @@ import { View } from "react-native";
 import { useRouter } from "expo-router";
 import { ActionButton, AdaptiveScreenContainer, ScalableText, SectionCard } from "@/shared/ui/fontLayout";
 import { StateBanner } from "@/shared/ui/StateBanner";
+import { en } from "@/i18n/en";
+import { humanizeCode } from "@/features/r1_1/shared";
 import { readAccountDraft, writeAccountDraft } from "@/shared/ui/accountDraftStore";
 import { contextIsCurrent, contextLabel, contextTimezone, contextParams, dateForDay, dayContexts, PlanningFooter, recalledDay, rememberDay, usePlanningData, type DayContext } from "../planningContext";
 export function DayPlanScreen({ tripId }: {
@@ -22,8 +24,12 @@ export function DayPlanScreen({ tripId }: {
     const navigateDay = (day: number) => { const c = contexts.filter(c => c.day === day).at(-1); if (c)
         choose(c); };
     const dayItems = data?.items.filter(i => i.data.day_index === current?.day) ?? [];
-    const timed = dayItems.filter(i => i.data.local_time || i.data.start_utc).sort((a, b) => String(a.data.start_utc ?? a.data.local_time).localeCompare(String(b.data.start_utc ?? b.data.local_time)));
-    const deferred = dayItems.filter(i => !i.data.local_time && !i.data.start_utc);
+    const history = dayItems.filter(i => i.data.execution_status === "DONE" || i.data.execution_status === "SKIPPED");
+    const remaining = dayItems.filter(i => !history.includes(i));
+    const needsReview = remaining.filter(i => i.data.plan_status === "NEEDS_REVIEW");
+    const scheduled = remaining.filter(i => !needsReview.includes(i));
+    const timed = scheduled.filter(i => i.data.plan_status !== "UNSCHEDULED" && (i.data.local_time || i.data.start_utc)).sort((a, b) => String(a.data.start_utc ?? a.data.local_time).localeCompare(String(b.data.start_utc ?? b.data.local_time)));
+    const deferred = scheduled.filter(i => !timed.includes(i));
     const renderItem = (item: typeof dayItems[number]) => {
         const d = item.data;
         const protectedItem = d.fixity === "HARD_BOOKING" || Boolean(d.booking_id);
@@ -31,9 +37,9 @@ export function DayPlanScreen({ tripId }: {
         return <SectionCard key={item.id} title={String(d.title || "Activity")} testID={`day-item-${item.id}`}>
       <ScalableText>{`${d.local_time ?? "Time not set"} · ${d.duration_minutes ?? "Duration unknown"}${d.duration_minutes ? " min" : ""} · ${d.iana_timezone ?? "Timezone unknown"}`}</ScalableText>
       <ScalableText>{itemContext && plan ? contextLabel(plan, { ...itemContext, dayTripKey: typeof d.day_trip_key === "string" ? d.day_trip_key : undefined }) : "Visit unavailable"}</ScalableText>
-      <ScalableText>{`${d.time_basis ?? "Time basis unknown"} · ${d.plan_status ?? ""} · ${d.execution_status ?? ""}${protectedItem ? " · Protected booking" : d.fixity === "PINNED" ? " · Pinned" : ""}`}</ScalableText>
+      <ScalableText>{`${humanizeCode(String(d.time_basis ?? "Time basis unknown"))} · ${humanizeCode(String(d.plan_status ?? "Status unknown"))} · ${humanizeCode(String(d.execution_status ?? "Status unknown"))}${protectedItem ? " · Protected booking" : d.fixity === "PINNED" ? " · Pinned" : ""}`}</ScalableText>
       <ActionButton testID={`day-execution-${item.id}`} label="Activity details & execution" variant="secondary" onPress={() => router.push(`${base}/execution/activity?itemId=${encodeURIComponent(item.id)}&returnTo=plan`)}/>
-      {protectedItem ? <ActionButton testID={`day-booking-${item.id}`} label="Protected booking details" variant="secondary" onPress={() => router.push(d.booking_id ? `${base}/records/booking?recordId=${encodeURIComponent(String(d.booking_id))}` : `${base}/records/bookings`)}/> : writable && itemContext && d.kind !== "COMPOSITE_TOUR" && <ActionButton testID={`day-edit-${item.id}`} label={d.local_time ? "Edit day or time" : "Choose a time"} variant="secondary" onPress={() => router.push(`${base}/plan/activity?${contextParams({ ...itemContext, dayTripKey: typeof d.day_trip_key === "string" ? d.day_trip_key : undefined })}&itemId=${encodeURIComponent(item.id)}&returnTo=plan`)}/>}
+      {protectedItem ? <ActionButton testID={`day-booking-${item.id}`} label="Protected booking details" variant="secondary" onPress={() => router.push(d.booking_id ? `${base}/records/booking?recordId=${encodeURIComponent(String(d.booking_id))}` : `${base}/records/bookings`)}/> : writable && itemContext && !history.includes(item) && d.kind !== "COMPOSITE_TOUR" && <ActionButton testID={`day-edit-${item.id}`} label={d.local_time ? "Edit day or time" : "Choose a time"} variant="secondary" onPress={() => router.push(`${base}/plan/activity?${contextParams({ ...itemContext, dayTripKey: typeof d.day_trip_key === "string" ? d.day_trip_key : undefined })}&itemId=${encodeURIComponent(item.id)}&returnTo=plan`)}/>}
     </SectionCard>;
     };
     if (!trip)
@@ -62,7 +68,9 @@ export function DayPlanScreen({ tripId }: {
       </SectionCard>
       {data?.availability !== "READY" ? <StateBanner tone="warning" title="Update saved planning data" message="A verified Sync v3 bootstrap is required before the normalized schedule can be read or changed. Existing structure remains available."/> : <>
         {timed.map(renderItem)}
-        {deferred.length > 0 && <SectionCard title="Time not set" testID="day-deferred">{deferred.map(renderItem)}</SectionCard>}
+        {needsReview.length > 0 && <SectionCard title={en.b54.review} testID="day-needs-review">{needsReview.map(renderItem)}</SectionCard>}
+        {deferred.length > 0 && <SectionCard title={en.b54.unscheduled} testID="day-deferred">{deferred.map(renderItem)}</SectionCard>}
+        {history.length > 0 && <SectionCard title={en.b54.history} testID="day-history">{history.map(renderItem)}</SectionCard>}
         {dayItems.length === 0 && <SectionCard title="This day is yours." testID="day-empty"><ScalableText>Choose a place or leave breathing room. Your days are never filled automatically.</ScalableText></SectionCard>}
         {writable && <>
           <ActionButton testID="day-add-place" label="Add a place" onPress={() => { rememberDay(accountId, tripId, current); router.push(`${base}/plan/choose-place?${contextParams(current)}`); }}/>

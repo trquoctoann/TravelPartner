@@ -8,6 +8,7 @@ import type { VisibleEntityOverlay } from "@/platform/sync/syncStore";
 import type { ExecutionEditorIntent } from "@/platform/sync/offlineExecution";
 import { ActionButton, AdaptiveScreenContainer, ScalableText, SectionCard } from "@/shared/ui/ScalablePrimitives";
 import { StateBanner } from "@/shared/ui/StateBanner";
+import { en } from "@/i18n/en";
 import { clearAccountDraft, clearCommittedAccountDraft, readAccountDraft, subscribeCommittedDraft, writeAccountDraft } from "@/shared/ui/accountDraftStore";
 import { RecoveryActions, type RecoveryActionController } from "./RecoveryActions";
 
@@ -114,6 +115,8 @@ export function ExecutionShell({ w, title, children, testID, active = "plan", bu
     if (!w.trip) return <AdaptiveScreenContainer testID="execution-trip-unavailable"><StateBanner tone="warning" title="Trip unavailable" message="This trip is unavailable or access was removed. Protected fields and navigation are hidden."/></AdaptiveScreenContainer>;
     return <AdaptiveScreenContainer testID={testID}><ScalableText accessibilityRole="header" style={{ fontSize: 28, fontWeight: "500" }}>{title}</ScalableText>
         <ScalableText>{w.trip?.title ?? "Trip unavailable"}</ScalableText>
+          {w.runtime.protocolState === "UPGRADE_REQUIRED" && <StateBanner testID="execution-upgrade-required" tone="warning" title={en.b54.updateTitle} message={en.b54.updateBody}/>}
+          {!["PLANNING", "ACTIVE"].includes(w.trip.status) && <StateBanner testID="execution-retained-records" tone="info" title={en.b54.retainedTitle} message={en.b54.retainedBody}/>}
         {w.loading && <ScalableText>Loading saved trip data…</ScalableText>}
         {w.error && <StateBanner tone="error" title="Data unavailable" message={w.error} actionLabel="Retry" onAction={w.reload}/>}
         {w.data?.availability === "V3_BOOTSTRAP_REQUIRED" && <StateBanner tone="info" title="Update saved data" message="Sync v3 bootstrap must finish before these records are available. This is not an empty collection."/>}

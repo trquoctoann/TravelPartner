@@ -8,6 +8,8 @@ import { ActionError, ExecutionShell, label, listValue, RecordSummary, textValue
 import { RecordImpact, RecordSave, useRecordId, useRecordReview } from "../recordEditor";
 import { MoneyFields, moneyDraft, moneyMinor, suppliedFx, type MoneyDraft } from "../moneyFields";
 import { editFixedInstant, fixedInstantError } from "../fixedInstantFields";
+import { StateBanner } from "@/shared/ui/StateBanner";
+import { en } from "@/i18n/en";
 export type RecordFamily = "booking" | "lodging" | "checklist";
 const sections = { booking: "bookings", lodging: "lodgings", checklist: "checklist" } as const;
 const int = (value: string, min: number, max: number, name: string) => { if (!/^\d+$/.test(value) || Number(value) < min || Number(value) > max) throw new Error(`${name} must be ${min}–${max} whole units.`); return Number(value); };
@@ -81,6 +83,8 @@ export function RecordEditorScreen({ tripId, family, recordId, operationId }: { 
     if (record && confirm === "cancel" && family === "booking" && w.writable) intent = { commandType: "booking.cancel", entityId: record.id, payload: { reason: "Marked cancelled in this plan by owner", remove_linked_schedule_items: false } };
     if (record && confirm === "delete") intent = { commandType: family === "checklist" ? "checklist.item.delete" : "lodging.delete", entityId: record.id, payload: {} };
     if (operationId && record && w.recoveryIntent?.commandType === "checklist.item.create") { intent = null; validation = "This task already exists in the current source. Keep or discard this creation intent rather than creating it twice."; }
+    const missingRecord = Boolean(recordId && !operationId && !w.loading && w.data?.availability === "READY" && !record);
+    if (missingRecord) intent = null;
     const review = useRecordReview(w, intent);
     const proposedBooking = review.value?.prepared.preimage.optimisticEffects.bookings?.[0];
     let overnightDate: string | null = null;
@@ -90,7 +94,7 @@ export function RecordEditorScreen({ tripId, family, recordId, operationId }: { 
     const overnightConfirmed = !overnightDate || f.explicit_end_local_date === overnightDate;
     const targets = f.target_kind === "LEG" || family === "lodging" ? listValue(w.data?.plan?.data.legs).map(l => ({ id: textValue(l.leg_key), title: `${l.city_code} · Visit ${Number(l.position ?? 0) + 1} · Days ${l.start_day}–${l.end_day}`, timezone: textValue(l.timezone) })) : listValue(w.data?.plan?.data[f.target_kind === "TRANSIT" ? "inter_leg_transits" : f.target_kind === "BOUNDARY_TRANSIT" ? "boundary_transits" : "day_trips"]).map(t => ({ id: textValue(t.transit_key ?? t.boundary_key ?? t.day_trip_key ?? t.position), title: `${t.city_code ?? t.title ?? label(f.target_kind)} · Day ${t.scheduled_day ?? "See target dates"}`, timezone: textValue(t.iana_timezone ?? t.timezone) }));
     return <ExecutionShell w={w} action={a} busy={a.busy} title={`${recordId ? "Edit" : "Add"} ${family === "checklist" ? "task" : family === "lodging" ? "lodging segment" : "booking record"}`} testID={`${family}-editor-screen`} active="more"><ActionError message={a.error}/>
-        {recordId && !record && !w.recoveryIntent && !w.loading && <ScalableText>This record is unavailable. No replacement record will be created.</ScalableText>}
+        {missingRecord && <StateBanner testID="record-missing" tone="warning" title={en.b54.missingTitle} message={en.b54.missingBody} actionLabel="Return to saved records" onAction={() => router.dismissTo(family === "checklist" ? `${base}/checklist` : `${base}/records/${sections[family]}`)}/>}
         {d && <><ScalableText>{family === "booking" ? "Record a reservation made elsewhere. Exact protected timing, source history and linked commitments are handled together. External confirmation is unchanged." : family === "checklist" ? "Date-only due date. No reminder-delivery or booking action is implied." : "Cost is in the trip currency. A linked booking supplies the commitment; this segment does not add a second commitment."}</ScalableText>
             {record && <RecordSummary record={record} w={w}/>}
             {d.basis !== currentBasis && <SectionCard title="Saved source changed"><ScalableText>Your typed draft is retained. Inspect the current record above before renewing your edit.</ScalableText><ActionButton label="Review my draft against this current source" disabled={a.busy} onPress={() => { setConfirm(null); draft.set({ ...d, basis: currentBasis }); }}/></SectionCard>}

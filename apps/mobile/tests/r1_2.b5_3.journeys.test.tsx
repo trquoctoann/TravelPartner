@@ -168,7 +168,13 @@ describe("B5.3 production execution and real SQLite", () => {
         fireEvent.press(screen.getByTestId(`disruption-skip-${REVIEW_ITEM}`));
         await waitFor(()=>expect(screen.getByTestId("disruption-save").props.accessibilityState.disabled).toBe(false));
         expect(await read(f,s=>s.listAllPendingOperations())).toEqual([]);
-        fireEvent.press(screen.getByTestId("disruption-save"));await waitFor(()=>expect(screen.getByTestId("trip-today-screen")).toBeTruthy());
+        const queue=runtime.queueDisruptionApplyLocalFirst;
+        let saved!:()=>void;let failed!:(error:unknown)=>void;
+        const completion=new Promise<void>((resolve,reject)=>{saved=resolve;failed=reject;});
+        const saveSpy=jest.spyOn(runtime,"queueDisruptionApplyLocalFirst").mockImplementation(params=>{const work=queue(params);void work.then(()=>saved(),failed);return work;});
+        try { await act(async()=>{fireEvent.press(screen.getByTestId("disruption-save"));await completion;}); }
+        finally { saveSpy.mockRestore(); }
+        await waitFor(()=>expect(screen.getByTestId("trip-today-screen")).toBeTruthy());
         const ops=await read(f,s=>s.listAllPendingOperations());expect(ops.map(o=>o.commandType)).toEqual(["schedule.disruption.apply"]);
         const retained=(await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data?.find(i=>i.id===REVIEW_ITEM)?.data;
         expect(retained).toMatchObject({execution_status:"SKIPPED",plan_status:"UNSCHEDULED",day_index:2,leg_key:"tokyo-a",local_time:item.local_time});
@@ -291,7 +297,11 @@ describe("B5.3 production execution and real SQLite", () => {
     });
     it("identified discard removes only its head pre-image, retains dependent intent and independent task",async()=>{
         const {f}=await start(`/trips/conflict/${headId}`,conflictSeed);await waitFor(()=>expect(screen.getByTestId("recovery-discard").props.accessibilityState.disabled).toBe(false));
-        fireEvent.press(screen.getByTestId("recovery-discard"));fireEvent.press(screen.getByTestId("recovery-discard-confirm"));await waitFor(()=>expect(screen.getByTestId("sync-details-screen")).toBeTruthy());
+        const discard=jest.spyOn(runtime,"resolveRepreviewDiscardLocalFirst");
+        fireEvent.press(screen.getByTestId("recovery-discard"));fireEvent.press(screen.getByTestId("recovery-discard-confirm"));
+        try { expect(discard).toHaveBeenCalledWith(headId);await act(async()=>{await discard.mock.results[0]!.value;}); }
+        finally { discard.mockRestore(); }
+        await waitFor(()=>expect(screen.getByTestId("sync-details-screen")).toBeTruthy());
         const ops=await read(f,s=>s.listAllPendingOperations());expect(ops.map(o=>o.operationId)).toEqual(["op-b53-following","op-b53-independent"]);expect(await read(f,s=>s.getExecutionPreimage(headId))).toBeNull();expect((await read(f,s=>s.listChecklistItemsForTrip(TRIP))).data?.[0]?.data.title).toBe("Independent task");
     });
     it("local transaction failure retains the delay proposal and rolls back queue/pre-image; retry queues exactly once",async()=>{

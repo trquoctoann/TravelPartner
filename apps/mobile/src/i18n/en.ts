@@ -1,4 +1,18 @@
 export const en = {
+  b54: {
+    history: "History · Done and skipped activities",
+    unscheduled: "Unscheduled · Time not set",
+    review: "Activities needing review",
+    updateTitle: "App update required",
+    updateBody: "Sync requires a supported app version. Your saved records and drafts are retained. Update the app before saving or reapplying changes.",
+    retainedTitle: "Retained trip records",
+    retainedBody: "Schedule and reservation changes are unavailable in this trip state. History remains readable; independent checklist tasks and permitted lifecycle actions remain available.",
+    missingTitle: "Saved record unavailable",
+    missingBody: "This record is no longer in the current saved trip. Return to its list and choose an available record, or explicitly add a new one. Your draft is kept; this edit cannot recreate the missing record.",
+    longRange: "Enter 15–300 whole minutes.",
+    densityRange: "Enter 2–12 whole hours.",
+    preferencesSaved: "Saved on this device. Follow the sync status below for confirmation. Edit a value to propose another change.",
+  },
   common: {
     appName: "TravelPartner",
     retry: "Retry",
