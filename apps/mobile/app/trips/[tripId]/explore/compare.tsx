@@ -13,6 +13,7 @@ export default function RouteCompareRoute(): React.JSX.Element {
   return (
     <ProtectedRouteGate>
       <RouteCompareScreen
+        key={tripId}
         tripId={tripId}
         onFinalized={() => router.replace(`/trips/${encodedTripId}/plan`)}
         onOpenRoute={(routeId) =>

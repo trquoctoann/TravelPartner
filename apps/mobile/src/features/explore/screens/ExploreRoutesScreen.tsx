@@ -2,6 +2,10 @@ import React, { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
+import { comparisonAmount } from "../comparisonPresentation";
+import { RoutePairPicker, useRoutePair } from "../RoutePairPicker";
+import { PlanningFooter } from "@/features/plan/planningContext";
+import { readAccountDraft, writeAccountDraft } from "@/shared/ui/accountDraftStore";
 import { useAppRuntime } from "@/bootstrap/providers";
 import {
   evaluateCandidateRouteLocally,
@@ -50,6 +54,7 @@ export function ExploreRoutesScreen({
     localDataRevision,
     mintUuidV4,
     loadTripCandidateRoutes,
+    loadTripPlan,
     queueR11CommandLocalFirst,
   } = useAppRuntime();
 
@@ -65,6 +70,7 @@ export function ExploreRoutesScreen({
   );
 
   const [routes, setRoutes] = useState<readonly VisibleEntityOverlay[]>([]);
+  const [plan, setPlan] = useState<VisibleEntityOverlay | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -104,8 +110,9 @@ export function ExploreRoutesScreen({
       setLoading(true);
     }
     setLoadError(null);
-    void loadTripCandidateRoutes(tripId)
-      .then((items) => {
+    void Promise.all([loadTripCandidateRoutes(tripId), loadTripPlan(tripId)])
+      .then(([items, loadedPlan]) => {
+        if (!cancelled) setPlan(loadedPlan);
         if (!cancelled) {
           hasLoadedRef.current = true;
           setRoutes(items);
@@ -122,8 +129,10 @@ export function ExploreRoutesScreen({
     return () => {
       cancelled = true;
     };
-  }, [loadTripCandidateRoutes, localDataRevision, sessionPhase, t, tripId]);
+  }, [loadTripCandidateRoutes, loadTripPlan, localDataRevision, sessionPhase, t, tripId]);
 
+  const { pair, setPair, accountId } = useRoutePair(tripId,routes,!loading);
+  const sourceCandidateId = plan?.data.source_candidate_route_id;
   const parseOptionalBoundary = (
     codeRaw: string,
     countryRaw: string,
@@ -357,8 +366,12 @@ export function ExploreRoutesScreen({
     }
   };
 
+  if(!trip) return <AdaptiveScreenContainer testID="route-trip-unavailable"><ScalableText>This trip is unavailable or access was removed.</ScalableText>{onBack && <ActionButton label="Back" onPress={onBack}/>}</AdaptiveScreenContainer>;
+
   return (
-    <AdaptiveScreenContainer testID="explore-routes-screen">
+    <AdaptiveScreenContainer testID="explore-routes-screen"
+      contentOffset={{x:0,y:readAccountDraft<number>(accountId,`ideas-scroll:${tripId}`) ?? 0}}
+      onScroll={e => writeAccountDraft(accountId,`ideas-scroll:${tripId}`,e.nativeEvent.contentOffset.y)} scrollEventThrottle={100}>
       <View style={styles.headerBlock}>
         <ScalableText style={[styles.heading, { fontSize: metrics.headingFontSize }]}>
           {t("explore.heading")}
@@ -422,6 +435,10 @@ export function ExploreRoutesScreen({
         />
       ) : null}
 
+      {!loading && <>
+        <ScalableText testID="ideas-current-identity">{typeof sourceCandidateId === "string" ? routes.some(r=>r.id===sourceCandidateId) ? `Current route: ${routes.find(r=>r.id===sourceCandidateId)?.data.title}` : "Current route unavailable · Retained plan unchanged" : "No chosen candidate route"}</ScalableText>
+        <RoutePairPicker routes={routes} pair={pair} onChange={setPair}/>
+      </>}
       <View style={styles.actionsStack}>
         <ActionButton
           testID="explore-create-route-toggle"
@@ -439,7 +456,8 @@ export function ExploreRoutesScreen({
           <ActionButton
             testID="explore-compare-routes-button"
             variant="secondary"
-            label={t("explore.compareRoutesButton")}
+            label="Compare these 2 ideas"
+            disabled={pair.length !== 2 || pair.some(id=>!routes.some(r=>r.id===id))}
             onPress={onCompareRoutes}
           />
         ) : null}
@@ -649,6 +667,8 @@ export function ExploreRoutesScreen({
               testID={`explore-route-card-${route.id}`}
             >
               <View style={styles.chipRow}>
+                {sourceCandidateId === route.id && <StatusChip label="Current route" />}
+                {pair.includes(route.id) && <StatusChip label="In comparison" />}
                 {isAnchor ? (
                   <StatusChip
                     testID={`explore-anchor-badge-${route.id}`}
@@ -671,10 +691,10 @@ export function ExploreRoutesScreen({
                 {`${t("explore.stopsCountLabel")}: ${stops.length} · ${t("explore.daysLabel")}: ${totalDays}`}
               </ScalableText>
               <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
-                {`${t("explore.groupTotalLabel")}: ${safeFormatMinor(summary.rollup.groupTotalMinor, tripCurrency)}`}
+                {`${t("explore.groupTotalLabel")}: ${comparisonAmount(summary.rollup.groupTotalMinor, tripCurrency, summary.validation.is_complete_for_standard_finalize)}`}
               </ScalableText>
               <ScalableText softBreak style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
-                {`${t("explore.perPersonLabel")}: ${safeFormatMinor(summary.rollup.perPersonMinor, tripCurrency)}`}
+                {`${t("explore.perPersonLabel")}: ${comparisonAmount(summary.rollup.perPersonMinor, tripCurrency, summary.validation.is_complete_for_standard_finalize)}`}
               </ScalableText>
 
               {missingItems.length > 0 ? (
@@ -735,6 +755,7 @@ export function ExploreRoutesScreen({
           onPress={onBack}
         />
       ) : null}
+      <PlanningFooter tripId={tripId} active="plan"/>
     </AdaptiveScreenContainer>
   );
 }

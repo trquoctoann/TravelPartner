@@ -2965,6 +2965,10 @@ export class SyncStore {
     readonly baseVersion?: number | null;
     readonly payload: Record<string, unknown>;
     readonly clientCreatedAtIso: string;
+    readonly expectedRouteSelection?: {
+      readonly candidateId: string; readonly candidateData: Readonly<Record<string,unknown>>;
+      readonly planData: Readonly<Record<string,unknown>> | null;
+    };
     readonly syncProtocolVersion?: 1 | 2 | 3;
   }): Promise<PendingOperationRecord> {
     const entityType = params.entityType ?? defaultEntityTypeForCommand(params.commandType);
@@ -2981,6 +2985,13 @@ export class SyncStore {
         await this.assertV3ReadyInTx(tx, params.commandType);
       }
 
+      const commandScope = await tx.getFirstAsync<{ status: string; key_locked: number }>(
+        "SELECT status, key_locked FROM entitlement_scopes WHERE scope_id = ?", params.scopeId
+      );
+      if(commandScope && (commandScope.status === "REVOKED" || commandScope.key_locked === 1)) {
+        throw new Error("Trip access was removed or locked. The operation was not queued.");
+      }
+
       if (EXPLORING_ONLY_COMMANDS.has(params.commandType)) {
         const targetTripId = await this.resolveTripIdForCommandInTx(tx, {
           entityType,
@@ -2989,6 +3000,17 @@ export class SyncStore {
           payload: params.payload,
         });
         await this.assertTripExploringInTx(tx, targetTripId, params.commandType);
+      }
+
+      if (params.expectedRouteSelection) {
+        const basis=params.expectedRouteSelection;
+        if (params.commandType !== "trip.finalize_route") throw new Error("Route selection basis is only valid for route confirmation.");
+        const route=await this.getCandidateRoute(basis.candidateId,tx);
+        const currentPlan=await this.getTripPlanForTrip(params.entityId,tx);
+        if (!route || canonicalizeJson(route.data) !== canonicalizeJson(basis.candidateData) ||
+            canonicalizeJson(currentPlan?.data ?? null) !== canonicalizeJson(basis.planData)) {
+          throw new Error("The route or retained plan changed. Review the current consequences before confirming.");
+        }
       }
 
       let baseVersion: number | null;
@@ -8150,14 +8172,14 @@ export class SyncStore {
     });
   }
 
-  async getCandidateRoute(routeId: string): Promise<VisibleEntityOverlay | null> {
+  async getCandidateRoute(routeId: string, tx: EncryptedSqliteAdapter = this.db): Promise<VisibleEntityOverlay | null> {
     const [row, pendingOps] = await Promise.all([
-      this.db.getFirstAsync<RawPayloadCacheRow>(
+      tx.getFirstAsync<RawPayloadCacheRow>(
         "SELECT id, scope_id, version, deleted_at, payload_json FROM server_candidate_routes " +
           "WHERE id = ? AND deleted_at IS NULL",
         routeId
       ),
-      this.listAllPendingOperations(),
+      this.listPendingOperationsInTx(tx),
     ]);
     const routeTargetKey = `candidate_route:${routeId}`;
 
@@ -8171,11 +8193,11 @@ export class SyncStore {
       if (!createOp) {
         return null;
       }
-      if (!(await this.isScopeAccessible(createOp.scopeId))) {
+      if (!(await this.isScopeAccessible(createOp.scopeId, tx))) {
         return null;
       }
       const reconciledTargetsByOpId = await this.loadReconciledTargetsByOpIdInTx(
-        this.db,
+        tx,
         createOp.scopeId
       );
       const scopeRouteOps = pendingOps.filter(
@@ -8195,7 +8217,7 @@ export class SyncStore {
       if (hasCleanPendingDelete) {
         return null;
       }
-      const latestPreimage = await this.findLatestUnreconciledPreimageInTx(this.db, {
+      const latestPreimage = await this.findLatestUnreconciledPreimageInTx(tx, {
         entityType: "candidate_route",
         entityId: routeId,
         reconciledTargetsByOpId,
@@ -8238,13 +8260,13 @@ export class SyncStore {
       };
     }
 
-    if (row.scope_id && !(await this.isScopeAccessible(row.scope_id))) {
+    if (row.scope_id && !(await this.isScopeAccessible(row.scope_id, tx))) {
       return null;
     }
     const reconciledTargetsByOpId = row.scope_id
-      ? await this.loadReconciledTargetsByOpIdInTx(this.db, row.scope_id)
+      ? await this.loadReconciledTargetsByOpIdInTx(tx, row.scope_id)
       : new Map<string, ReadonlySet<string>>();
-    const latestPreimage = await this.findLatestUnreconciledPreimageInTx(this.db, {
+    const latestPreimage = await this.findLatestUnreconciledPreimageInTx(tx, {
       entityType: "candidate_route",
       entityId: routeId,
       reconciledTargetsByOpId,

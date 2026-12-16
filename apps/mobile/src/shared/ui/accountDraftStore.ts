@@ -68,6 +68,16 @@ export function clearAccountDrafts(accountId: string | null | undefined): void {
   draftBuckets.delete(accountId);
 }
 
+/** Scope revocation removes only this trip's transient planning intent. */
+export function clearTripPlanningDrafts(accountId: string, tripId: string): void {
+  const bucket=draftBuckets.get(accountId);
+  if(!bucket)return;
+  const prefixes=[`activity:${tripId}:`,`private-place:${tripId}:`,`day-scroll:${tripId}:`];
+  const exact=[`plan-day:${tripId}`,`ideas-scroll:${tripId}`,`compare-pair:${tripId}`,`compare-scroll:${tripId}`];
+  for(const key of bucket.keys())if(exact.includes(key)||prefixes.some(prefix=>key.startsWith(prefix)))bucket.delete(key);
+  if(bucket.size===0)draftBuckets.delete(accountId);
+}
+
 export function clearDraftsExceptAccount(accountId: string | null | undefined): void {
   for (const existingAccountId of [...draftBuckets.keys()]) {
     if (existingAccountId !== accountId) {

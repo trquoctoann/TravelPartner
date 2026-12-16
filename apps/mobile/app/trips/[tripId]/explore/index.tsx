@@ -13,6 +13,7 @@ export default function ExploreRoutesRoute(): React.JSX.Element {
   return (
     <ProtectedRouteGate>
       <ExploreRoutesScreen
+        key={tripId}
         tripId={tripId}
         onOpenRoute={(routeId) =>
           router.push(`/trips/${encodedTripId}/explore/${encodeURIComponent(routeId)}`)

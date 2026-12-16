@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
+import { readAccountDraft, writeAccountDraft, clearAccountDraft } from "@/shared/ui/accountDraftStore";
 import { useAppRuntime } from "@/bootstrap/providers";
 import { StatusChip } from "@/features/r1_1/shared";
 import {
@@ -65,12 +66,16 @@ function sanitizeOpeningHoursForWire(
 
 export interface AddPlaceScreenProps {
   readonly tripId: string;
-  readonly onSaved?: () => void;
+  readonly draftScope?: string;
+  readonly dayLabel?: string;
+  readonly onSaved?: (placeId?: string) => void;
   readonly onBack?: () => void;
 }
 
 export function AddPlaceScreen({
   tripId,
+  draftScope = "discover",
+  dayLabel,
   onSaved,
   onBack,
 }: AddPlaceScreenProps): React.JSX.Element {
@@ -78,6 +83,8 @@ export function AddPlaceScreen({
   const metrics = useAdaptiveFontLayout();
   const {
     sessionPhase,
+    accountProfile,
+    trips,
     isOffline,
     localDataRevision,
     mintUuidV4,
@@ -86,8 +93,14 @@ export function AddPlaceScreen({
     queueR11CommandLocalFirst,
   } = useAppRuntime();
 
+  const accountId=accountProfile?.accountId;
+  const draftKey=`private-place:${tripId}:${draftScope}`;
+  const restored=readAccountDraft<Record<string,string>>(accountId,draftKey);
+  const savingRef=React.useRef(false);
+  const aliveRef=React.useRef(true);
+  useEffect(()=>{aliveRef.current=true;return ()=>{aliveRef.current=false;};},[]);
   const [cachedPlaces, setCachedPlaces] = useState<readonly VisibleEntityOverlay[]>([]);
-  const [queryText, setQueryText] = useState("");
+  const [queryText, setQueryText] = useState(restored?.queryText ?? "");
   const [searching, setSearching] = useState(false);
   const [searchResponse, setSearchResponse] = useState<PlaceSearchResponseDto | null>(null);
   const [providerUnavailable, setProviderUnavailable] = useState(false);
@@ -96,18 +109,21 @@ export function AddPlaceScreen({
   const [duplicatePrompt, setDuplicatePrompt] = useState<PendingDuplicatePrompt | null>(null);
 
   // Manual place fallback form state
-  const [manualName, setManualName] = useState("");
-  const [manualCity, setManualCity] = useState("");
-  const [manualCountry, setManualCountry] = useState("JP");
-  const [manualCategory, setManualCategory] = useState("SIGHTSEEING");
-  const [manualNotes, setManualNotes] = useState("");
-  const [manualLat, setManualLat] = useState("");
-  const [manualLon, setManualLon] = useState("");
+  const [manualName, setManualName] = useState(restored?.manualName ?? "");
+  const [manualCity, setManualCity] = useState(restored?.manualCity ?? "");
+  const [manualCountry, setManualCountry] = useState(restored?.manualCountry ?? "JP");
+  const [manualCategory, setManualCategory] = useState(restored?.manualCategory ?? "SIGHTSEEING");
+  const [manualNotes, setManualNotes] = useState(restored?.manualNotes ?? "");
+  const [manualLat, setManualLat] = useState(restored?.manualLat ?? "");
+  const [manualLon, setManualLon] = useState(restored?.manualLon ?? "");
 
   const [saving, setSaving] = useState(false);
+  const [checkingIdentity, setCheckingIdentity] = useState(false);
+  const identityCheckRef = React.useRef(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  useEffect(()=>{writeAccountDraft(accountId,draftKey,{queryText,manualName,manualCity,manualCountry,manualCategory,manualNotes,manualLat,manualLon});},[accountId,draftKey,queryText,manualName,manualCity,manualCountry,manualCategory,manualNotes,manualLat,manualLon]);
   useEffect(() => {
     if (sessionPhase === "CHECKING") {
       return;
@@ -123,7 +139,7 @@ export function AddPlaceScreen({
     return () => {
       cancelled = true;
     };
-  }, [loadLocalPlaces, localDataRevision, sessionPhase]);
+  }, [loadLocalPlaces, localDataRevision, sessionPhase, accountId]);
 
   // Strict >= 400ms debounced place search with >= 3 character minimum
   useEffect(() => {
@@ -178,12 +194,14 @@ export function AddPlaceScreen({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [isOffline, queryText, searchPlacesOnline]);
+  }, [isOffline, queryText, searchPlacesOnline, sessionPhase, accountId]);
 
   const addExistingPlaceToWishlist = async (
     placeId: string,
     displayName: string
   ): Promise<void> => {
+    if(savingRef.current)return;
+    savingRef.current=true;
     setSaving(true);
     setErrorMessage(null);
     try {
@@ -201,11 +219,13 @@ export function AddPlaceScreen({
       });
       setDuplicatePrompt(null);
       setSavedNotice(displayName);
-      onSaved?.();
+      clearAccountDraft(accountId,draftKey);
+      if(aliveRef.current) onSaved?.(placeId);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
     } finally {
-      setSaving(false);
+      savingRef.current=false;
+      if(aliveRef.current)setSaving(false);
     }
   };
 
@@ -213,6 +233,8 @@ export function AddPlaceScreen({
     readonly candidate: PlaceCandidateResponseDto;
     readonly confirmDuplicateOverride: boolean;
   }): Promise<void> => {
+    if(savingRef.current)return;
+    savingRef.current=true;
     setSaving(true);
     setErrorMessage(null);
     try {
@@ -251,11 +273,13 @@ export function AddPlaceScreen({
       });
       setDuplicatePrompt(null);
       setSavedNotice(c.display_name);
-      onSaved?.();
+      clearAccountDraft(accountId,draftKey);
+      if(aliveRef.current) onSaved?.(placeId);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
     } finally {
-      setSaving(false);
+      savingRef.current=false;
+      if(aliveRef.current)setSaving(false);
     }
   };
 
@@ -269,6 +293,8 @@ export function AddPlaceScreen({
     readonly longitude: number | null;
     readonly confirmDuplicateOverride: boolean;
   }): Promise<void> => {
+    if(savingRef.current)return;
+    savingRef.current=true;
     setSaving(true);
     setErrorMessage(null);
     try {
@@ -306,11 +332,13 @@ export function AddPlaceScreen({
       setManualName("");
       setManualNotes("");
       setSavedNotice(params.displayName);
-      onSaved?.();
+      clearAccountDraft(accountId,draftKey);
+      if(aliveRef.current) onSaved?.(newPlaceId);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
     } finally {
-      setSaving(false);
+      savingRef.current=false;
+      if(aliveRef.current)setSaving(false);
     }
   };
 
@@ -340,6 +368,7 @@ export function AddPlaceScreen({
   };
 
   const handleManualSubmit = async (): Promise<void> => {
+    if(identityCheckRef.current || savingRef.current)return;
     setErrorMessage(null);
     const trimmedName = manualName.trim();
     const trimmedCity = manualCity.trim();
@@ -365,13 +394,27 @@ export function AddPlaceScreen({
 
     // Backend-equivalent 3-step 100m soft-duplicate detection against local SQLCipher places
     // (parses canonical decimal-string coordinates & scopes coordinate-free matches to same locality)
+    identityCheckRef.current=true;
+    setCheckingIdentity(true);
+    let identities: readonly VisibleEntityOverlay[];
+    try {
+      identities=await loadLocalPlaces();
+    } catch {
+      if(aliveRef.current)setErrorMessage("Place identity validation is unavailable. Your private-place draft is kept.");
+      identityCheckRef.current=false;
+      if(aliveRef.current)setCheckingIdentity(false);
+      return;
+    }
+    identityCheckRef.current=false;
+    if(!aliveRef.current)return;
+    setCheckingIdentity(false);
     const localDuplicates = findLocalDuplicateCandidates({
       displayName: trimmedName,
       city: trimmedCity,
       countryCode,
       latitude: parsedLat,
       longitude: parsedLon,
-      cachedPlaces,
+      cachedPlaces: identities,
     });
 
     if (localDuplicates.length > 0) {
@@ -411,8 +454,11 @@ export function AddPlaceScreen({
         )
       : [];
 
+  if(!trips.some(trip=>trip.id===tripId)) return <AdaptiveScreenContainer testID="private-trip-unavailable"><ScalableText>This trip is unavailable or access was removed.</ScalableText>{onBack && <ActionButton label="Back" onPress={onBack}/>}</AdaptiveScreenContainer>;
+
   return (
     <AdaptiveScreenContainer testID="add-place-screen">
+      {dayLabel && <ScalableText testID="private-day-context">{dayLabel}</ScalableText>}
       <View style={styles.headerBlock}>
         <ScalableText style={[styles.heading, { fontSize: metrics.headingFontSize }]}>
           {t("places.addPlaceHeading")}
@@ -658,8 +704,9 @@ export function AddPlaceScreen({
         />
         <ActionButton
           testID="manual-place-save-button"
-          label={saving ? t("places.manualSaving") : t("places.manualSaveButton")}
-          loading={saving}
+          label={checkingIdentity ? "Checking place identity…" : saving ? t("places.manualSaving") : t("places.manualSaveButton")}
+          loading={saving || checkingIdentity}
+          disabled={saving || checkingIdentity}
           onPress={() => {
             void handleManualSubmit();
           }}
@@ -671,7 +718,7 @@ export function AddPlaceScreen({
           testID="add-place-back-button"
           variant="secondary"
           label={t("common.back")}
-          onPress={onBack}
+          onPress={()=>{clearAccountDraft(accountId,draftKey);onBack?.();}}
         />
       ) : null}
     </AdaptiveScreenContainer>

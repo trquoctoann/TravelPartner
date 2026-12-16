@@ -3534,29 +3534,30 @@ function buildCleanPayload(raw: Record<string, unknown>): Record<string, unknown
   return out;
 }
 
-export async function queueScheduleItemCreateOffline(params: {
+export interface ScheduleCreateDraftInput {
   readonly store: SyncStore;
-  readonly operationId: string;
   readonly tripId: string;
   readonly itemId: string;
   readonly payload: Readonly<Record<string, unknown>>;
-  readonly clientCreatedAtIso: string;
-  readonly onBeforeCommitInTx?: (tx: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => Promise<void>;
-}): Promise<LocalAtomicQueueResult<{ readonly conflicts: ScheduleConflictEvaluationDto }>> {
-  const scopeId = tripScopeId(params.tripId);
+  readonly expectedSourceKey?: string;
+}
 
-  return params.store.queueExecutionCommandAtomically({
-    operationId: params.operationId,
-    commandType: "schedule.item.create",
-    entityType: "schedule_item",
-    entityId: params.itemId,
-    scopeId,
-    clientCreatedAtIso: params.clientCreatedAtIso,
-    onBeforeCommitInTx: params.onBeforeCommitInTx,
-    prepareInTx: async (tx) => {
+function scheduleDraftSourceKey(bundle: LocalTripBundle): string {
+  return computeJcsSha256({ trip: bundle.trip, plan: bundle.plan?.data ?? null,
+    items: bundle.scheduleItems.map(e => e.data), bookings: bundle.bookings.map(e => e.data),
+    places: bundle.places.map(e => e.data), wishlist: bundle.wishlistItems.map(e => e.data),
+    tzdb: bundle.serverTzdbVersion });
+}
+
+async function prepareScheduleItemCreate(params: ScheduleCreateDraftInput,
+  tx?: Parameters<SyncStore["assertV3ReadyInTx"]>[0], previewOnly = false) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
+      const sourceKey = scheduleDraftSourceKey(bundle);
+      if (params.expectedSourceKey && params.expectedSourceKey !== sourceKey) {
+        throw new ExecutionAdapterError("STALE_SCHEDULE_DRAFT", "The plan or place facts changed. Review this draft again.");
+      }
 
       if (bundle.scheduleItems.length >= MAX_SCHEDULE_ITEMS_PER_TRIP) {
         throw new ExecutionAdapterError(
@@ -3632,7 +3633,7 @@ export async function queueScheduleItemCreateOffline(params: {
         id: params.itemId,
         plan_id: plan.id,
         trip_id: params.tripId,
-        scope_id: scopeId,
+        scope_id: tripScopeId(params.tripId),
         item_key: itemKey,
         sort_order: bundle.scheduleItems.length,
         title: String(params.payload.title ?? ""),
@@ -3682,7 +3683,7 @@ export async function queueScheduleItemCreateOffline(params: {
 
       const proposedOverlay: VisibleEntityOverlay = {
         id: params.itemId,
-        scopeId,
+        scopeId: tripScopeId(params.tripId),
         entityType: "schedule_item",
         version: 1,
         data: proposedItemWire,
@@ -3708,7 +3709,7 @@ export async function queueScheduleItemCreateOffline(params: {
       const redAffectingItem = conflicts.red_errors.filter((e) =>
         e.affected_item_ids.includes(itemKey)
       );
-      if (redAffectingItem.length > 0 && !allowNeedsReview) {
+      if (redAffectingItem.length > 0 && !allowNeedsReview && !previewOnly) {
         throw new ExecutionAdapterError(
           "RED_CONFLICTS_REQUIRE_DECISION",
           "Schedule item creates Red conflicts; resolve them or set allow_needs_review=true.",
@@ -3776,36 +3777,43 @@ export async function queueScheduleItemCreateOffline(params: {
             ...(wishlistUpdates.length > 0 ? { wishlist_items: wishlistUpdates } : {}),
           },
         },
-        extra: { conflicts },
+        extra: { conflicts, sourceKey, proposedItem: proposedItemWire },
       };
-    },
-  });
 }
 
-export async function queueScheduleItemUpdateOffline(params: {
-  readonly store: SyncStore;
+/** Read-only: shares temporal, identity and conflict preparation with the atomic create. */
+export async function previewScheduleItemCreateOffline(params: ScheduleCreateDraftInput) {
+  const prepared = await prepareScheduleItemCreate(params, undefined, true);
+  return prepared.extra;
+}
+
+export async function queueScheduleItemCreateOffline(params: ScheduleCreateDraftInput & {
   readonly operationId: string;
-  readonly tripId: string;
-  readonly itemId: string;
-  readonly patch: Readonly<Record<string, unknown>>;
-  readonly allowNeedsReview?: boolean;
   readonly clientCreatedAtIso: string;
   readonly onBeforeCommitInTx?: (tx: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => Promise<void>;
 }): Promise<LocalAtomicQueueResult<{ readonly conflicts: ScheduleConflictEvaluationDto }>> {
-  const scopeId = tripScopeId(params.tripId);
-
   return params.store.queueExecutionCommandAtomically({
-    operationId: params.operationId,
-    commandType: "schedule.item.update",
-    entityType: "schedule_item",
-    entityId: params.itemId,
-    scopeId,
-    clientCreatedAtIso: params.clientCreatedAtIso,
+    operationId: params.operationId, commandType: "schedule.item.create", entityType: "schedule_item",
+    entityId: params.itemId, scopeId: tripScopeId(params.tripId), clientCreatedAtIso: params.clientCreatedAtIso,
     onBeforeCommitInTx: params.onBeforeCommitInTx,
-    prepareInTx: async (tx) => {
+    prepareInTx: tx => prepareScheduleItemCreate(params, tx),
+  });
+}
+
+export interface ScheduleUpdateDraftInput {
+  readonly store: SyncStore; readonly tripId: string; readonly itemId: string;
+  readonly patch: Readonly<Record<string, unknown>>; readonly allowNeedsReview?: boolean;
+  readonly expectedSourceKey?: string;
+}
+async function prepareScheduleItemUpdate(params: ScheduleUpdateDraftInput,
+  tx?: Parameters<SyncStore["assertV3ReadyInTx"]>[0], previewOnly = false) {
       const bundle = await loadReadyTripBundle(params.store, params.tripId, { tx });
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
+      const sourceKey = scheduleDraftSourceKey(bundle);
+      if (params.expectedSourceKey && params.expectedSourceKey !== sourceKey) {
+        throw new ExecutionAdapterError("STALE_SCHEDULE_DRAFT", "The saved plan changed. Review this draft again.");
+      }
       const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
       if (!existing) {
         throw new ExecutionAdapterError(
@@ -3985,7 +3993,7 @@ export async function queueScheduleItemUpdateOffline(params: {
         e.affected_item_ids.includes(itemKey)
       );
 
-      if (!isExecutionOnlyPatch && redAffectingItem.length > 0 && !params.allowNeedsReview) {
+      if (!isExecutionOnlyPatch && redAffectingItem.length > 0 && !params.allowNeedsReview && !previewOnly) {
         throw new ExecutionAdapterError(
           "RED_CONFLICTS_REQUIRE_DECISION",
           "Schedule item update introduces Red conflicts; resolve or set allow_needs_review=true.",
@@ -4053,9 +4061,20 @@ export async function queueScheduleItemUpdateOffline(params: {
           preImage: { schedule_item: existing.data, plan_revision: plan.version },
           optimisticEffects: effects,
         },
-        extra: { conflicts },
+        extra: { conflicts, sourceKey, proposedItem: mergedWire },
       };
-    },
+}
+export async function previewScheduleItemUpdateOffline(params: ScheduleUpdateDraftInput) {
+  return (await prepareScheduleItemUpdate(params, undefined, true)).extra;
+}
+export async function queueScheduleItemUpdateOffline(params: ScheduleUpdateDraftInput & {
+  readonly operationId: string; readonly clientCreatedAtIso: string;
+  readonly onBeforeCommitInTx?: (tx: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => Promise<void>;
+}): Promise<LocalAtomicQueueResult<{ readonly conflicts: ScheduleConflictEvaluationDto }>> {
+  return params.store.queueExecutionCommandAtomically({
+    operationId: params.operationId, commandType: "schedule.item.update", entityType: "schedule_item",
+    entityId: params.itemId, scopeId: tripScopeId(params.tripId), clientCreatedAtIso: params.clientCreatedAtIso,
+    onBeforeCommitInTx: params.onBeforeCommitInTx, prepareInTx: tx => prepareScheduleItemUpdate(params, tx),
   });
 }
 
@@ -4064,6 +4083,7 @@ export async function queueScheduleItemDeleteOffline(params: {
   readonly operationId: string;
   readonly tripId: string;
   readonly itemId: string;
+  readonly expectedItemData?: Readonly<Record<string,unknown>>;
   readonly returnToBackup?: boolean;
   readonly clientCreatedAtIso: string;
   readonly onBeforeCommitInTx?: (tx: Parameters<SyncStore["assertV3ReadyInTx"]>[0]) => Promise<void>;
@@ -4083,6 +4103,9 @@ export async function queueScheduleItemDeleteOffline(params: {
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
       const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
+      if (existing && params.expectedItemData && canonicalizeJson(existing.data) !== canonicalizeJson(params.expectedItemData)) {
+        throw new ExecutionAdapterError("STALE_SCHEDULE_DRAFT", "This activity changed. Review its current saved details first.");
+      }
       if (!existing) {
         throw new ExecutionAdapterError(
           "SCHEDULE_ITEM_NOT_FOUND",
@@ -4211,6 +4234,7 @@ export async function queueScheduleItemPinToggleOffline(params: {
   readonly operationId: string;
   readonly tripId: string;
   readonly itemId: string;
+  readonly expectedItemData?: Readonly<Record<string,unknown>>;
   readonly pinned: boolean;
   readonly clientCreatedAtIso: string;
 }): Promise<LocalAtomicQueueResult> {
@@ -4228,6 +4252,9 @@ export async function queueScheduleItemPinToggleOffline(params: {
       assertTripPlanningOrActive(bundle.trip);
       const plan = requirePlan(bundle);
       const existing = bundle.scheduleItems.find((s) => s.id === params.itemId);
+      if (existing && params.expectedItemData && canonicalizeJson(existing.data) !== canonicalizeJson(params.expectedItemData)) {
+        throw new ExecutionAdapterError("STALE_SCHEDULE_DRAFT", "This activity changed. Review its current saved details first.");
+      }
       if (!existing) {
         throw new ExecutionAdapterError(
           "SCHEDULE_ITEM_NOT_FOUND",

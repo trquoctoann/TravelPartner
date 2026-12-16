@@ -1526,6 +1526,8 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
     fireEvent.press(screen.getByTestId("trip-nav-plan"));
     await waitFor(() => {
       expect(screen.getByTestId("trip-plan-screen")).toBeTruthy();
+      expect(screen.getByTestId("trip-plan-screen").props.accessibilityState?.busy).toBe(false);
+      expect(screen.getByTestId("day-heading")).toBeTruthy();
     });
   });
 

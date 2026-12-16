@@ -2,6 +2,10 @@ import React, { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
+import { comparisonAmount } from "../comparisonPresentation";
+import { RoutePairPicker, useRoutePair } from "../RoutePairPicker";
+import { PlanningFooter } from "@/features/plan/planningContext";
+import { readAccountDraft, writeAccountDraft } from "@/shared/ui/accountDraftStore";
 import { useAppRuntime } from "@/bootstrap/providers";
 import {
   evaluateCandidateRouteLocally,
@@ -10,7 +14,7 @@ import {
   safeFormatMinor,
   StatusChip,
 } from "@/features/r1_1/shared";
-import { mapSyncBadgeToStatus } from "@/features/trips/tripHelpers";
+import { formatBoundaryPoint, mapSyncBadgeToStatus } from "@/features/trips/tripHelpers";
 import {
   type OfflineRefinalizeDisplacedHardItem,
   type OfflineRefinalizeImpactPreview,
@@ -83,6 +87,7 @@ export function RouteCompareScreen({
         if (!cancelled) {
           hasLoadedRef.current = true;
           setRoutes(items);
+          setHardBookingChoices({});
           setExistingPlan(plan);
           setLoading(false);
         }
@@ -99,6 +104,11 @@ export function RouteCompareScreen({
     };
   }, [loadTripCandidateRoutes, loadTripPlan, localDataRevision, sessionPhase, t, tripId]);
 
+  const {pair,setPair,accountId} = useRoutePair(tripId,routes,!loading);
+  const finalizingRef = React.useRef(false);
+  const activeRef = React.useRef({tripId,accountId,sessionPhase});
+  activeRef.current={tripId,accountId,sessionPhase};
+  const sourceCandidateId=existingPlan?.data.source_candidate_route_id;
   const evaluated = routes.map((route) => {
     const summary = evaluateCandidateRouteLocally(route.data, tripCurrency);
     let refinalizePreview: OfflineRefinalizeImpactPreview | null = null;
@@ -121,7 +131,7 @@ export function RouteCompareScreen({
   });
 
   const anchorEntry =
-    evaluated.find((item) => item.route.data.is_anchor === true) ?? evaluated[0] ?? null;
+    evaluated.find((item) => item.route.data.is_anchor === true) ?? null;
 
   const setHardBookingChoice = (
     routeId: string,
@@ -141,6 +151,7 @@ export function RouteCompareScreen({
     routeId: string,
     displacedHardBookings: readonly OfflineRefinalizeDisplacedHardItem[]
   ): Promise<void> => {
+    if (finalizingRef.current) return;
     setErrorMessage(null);
     if (!isTripExploring) {
       setErrorMessage(
@@ -169,6 +180,7 @@ export function RouteCompareScreen({
       .map((hb) => [hb.id, "KEEP_IN_NEEDS_REVIEW"] as const)
       .sort((a, b) => a[0].localeCompare(b[0]));
 
+    finalizingRef.current=true;
     setFinalizingId(routeId);
     try {
       const planId = await mintUuidV4();
@@ -178,6 +190,7 @@ export function RouteCompareScreen({
         entityType: "trip",
         entityId: tripId,
         tripId,
+        expectedRouteSelection: { candidateId:routeId, candidateData:routes.find(r=>r.id===routeId)!.data, planData:existingPlan?.data ?? null },
         payload: {
           candidate_route_id: routeId,
           plan_id: planId,
@@ -191,16 +204,21 @@ export function RouteCompareScreen({
             : {}),
         },
       });
-      onFinalized?.();
+      if (activeRef.current.tripId===tripId && activeRef.current.accountId===accountId && activeRef.current.sessionPhase==="AUTHENTICATED") onFinalized?.();
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
     } finally {
+      finalizingRef.current=false;
       setFinalizingId(null);
     }
   };
 
+  if(!trip) return <AdaptiveScreenContainer testID="route-trip-unavailable"><ScalableText>This trip is unavailable or access was removed.</ScalableText>{onBack && <ActionButton label="Back" onPress={onBack}/>}</AdaptiveScreenContainer>;
+
   return (
-    <AdaptiveScreenContainer testID="route-compare-screen">
+    <AdaptiveScreenContainer testID="route-compare-screen"
+      contentOffset={{x:0,y:readAccountDraft<number>(accountId,`compare-scroll:${tripId}`) ?? 0}}
+      onScroll={e => writeAccountDraft(accountId,`compare-scroll:${tripId}`,e.nativeEvent.contentOffset.y)} scrollEventThrottle={100}>
       <View style={styles.headerBlock}>
         <ScalableText style={[styles.heading, { fontSize: metrics.headingFontSize }]}>
           {t("explore.compareHeading")}
@@ -234,6 +252,26 @@ export function RouteCompareScreen({
         />
       ) : null}
 
+      {!loading && <>
+        <RoutePairPicker routes={routes} pair={pair} onChange={next=>{setPair(next);setHardBookingChoices({});}} />
+        {pair.length !== 2 && <ScalableText>Choose two distinct ideas for a comparison. You can still review an available idea below.</ScalableText>}
+        {pair.some(id=>!routes.some(r=>r.id===id)) && <ScalableText>A comparison idea is unavailable. Choose its replacement explicitly.</ScalableText>}
+        {pair.length===2 && pair.every(id=>routes.some(r=>r.id===id)) && <SectionCard title="Which journey fits?" testID="aligned-comparison">
+          {[
+            ["Duration",(r: VisibleEntityOverlay)=>`${r.data.total_days ?? "Unknown"} days`],
+            ["Ordered visits",(r: VisibleEntityOverlay)=>(Array.isArray(r.data.main_stops)?r.data.main_stops:[]).map((v:Record<string,unknown>)=>`${v.city_code} (${v.nights} nights)`).join(" → ") || "Unknown"],
+            ["Travelers",(r: VisibleEntityOverlay)=>String(r.data.expected_travelers ?? "Unknown")],
+            ["Starts / ends",(r: VisibleEntityOverlay)=>`${formatBoundaryPoint(r.data.start_boundary)} → ${formatBoundaryPoint(r.data.end_boundary)}`],
+            ...(["Group total","Per person","Per person / day","Inter-city travel","Visa / documents"] as const).map((label,i)=>[label,(r: VisibleEntityOverlay)=>{const e=evaluated.find(e=>e.route.id===r.id)!;const values=[e.summary.rollup.groupTotalMinor,e.summary.rollup.perPersonMinor,e.summary.rollup.perPersonPerDayMinor,e.summary.rollup.internalTransitTotalMinor,e.summary.rollup.countryVisaTotalMinor];return comparisonAmount(values[i]!,tripCurrency,e.summary.validation.is_complete_for_standard_finalize);}]),
+            ["Estimate coverage",(r: VisibleEntityOverlay)=>evaluated.find(e=>e.route.id===r.id)?.summary.validation.is_complete_for_standard_finalize?"Complete":"Incomplete · Unknown components remain unknown"],
+            ["Provenance",(r: VisibleEntityOverlay)=>{const e=evaluated.find(e=>e.route.id===r.id)!;return e.summary.fxDates.join(" · ") || "No FX snapshot supplied · See idea cost sources";}],
+          ].map(([label,format])=><View key={String(label)} testID={`comparison-row-${label}`} style={styles.detailBlock}>
+            <ScalableText accessibilityRole="header">{String(label)}</ScalableText>
+            <View style={{flexDirection:metrics.isLargeFont ? "column" : "row",gap:12}}>{pair.map(id=>{const r=routes.find(r=>r.id===id)!;return <View key={id} style={{flex:1,minWidth:0}}><ScalableText>{`${r.data.title}: ${(format as (r:VisibleEntityOverlay)=>string)(r)}`}</ScalableText></View>;})}</View>
+          </View>)}
+          {(()=>{const [a,b]=pair.map(id=>routes.find(r=>r.id===id)!);const ad=a?.data.total_days,bd=b?.data.total_days;return typeof ad==="number"&&typeof bd==="number"&&ad!==bd?<ScalableText>{`${ad<bd?a?.data.title:b?.data.title} is ${Math.abs(ad-bd)} day(s) shorter. Duration alone is not a suitability recommendation.`}</ScalableText>:null;})()}
+        </SectionCard>}
+      </>}
       {loading ? (
         <SectionCard testID="route-compare-loading-card">
           <ScalableText style={[styles.metaText, { fontSize: metrics.bodyFontSize }]}>
@@ -247,7 +285,7 @@ export function RouteCompareScreen({
           </ScalableText>
         </SectionCard>
       ) : (
-        evaluated.map(({ route, summary, refinalizePreview }) => {
+        evaluated.filter(e=>pair.includes(e.route.id)).map(({ route, summary, refinalizePreview }) => {
           const isAnchor = anchorEntry?.route.id === route.id;
           const title = String(route.data.title ?? "Untitled route");
           const isExactRestore = refinalizePreview?.isExactRestore === true;
@@ -284,6 +322,8 @@ export function RouteCompareScreen({
               testID={`compare-route-card-${route.id}`}
             >
               <View style={styles.chipRow}>
+                {sourceCandidateId === route.id && <StatusChip label="Current route"/>}
+                <StatusChip label="In comparison"/>
                 {isAnchor ? (
                   <StatusChip
                     testID={`compare-anchor-badge-${route.id}`}
@@ -300,20 +340,20 @@ export function RouteCompareScreen({
               </View>
 
               <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
-                {`${t("explore.groupTotalLabel")}: ${safeFormatMinor(summary.rollup.groupTotalMinor, tripCurrency)}`}
+                {`${t("explore.groupTotalLabel")}: ${comparisonAmount(summary.rollup.groupTotalMinor, tripCurrency, summary.validation.is_complete_for_standard_finalize)}`}
               </ScalableText>
               <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
-                {`${t("explore.perPersonLabel")}: ${safeFormatMinor(summary.rollup.perPersonMinor, tripCurrency)}`}
+                {`${t("explore.perPersonLabel")}: ${comparisonAmount(summary.rollup.perPersonMinor, tripCurrency, summary.validation.is_complete_for_standard_finalize)}`}
               </ScalableText>
               <ScalableText softBreak style={[styles.bodyText, { fontSize: metrics.bodyFontSize }]}>
-                {`${t("explore.perPersonPerDayLabel")}: ${safeFormatMinor(summary.rollup.perPersonPerDayMinor, tripCurrency)}`}
+                {`${t("explore.perPersonPerDayLabel")}: ${comparisonAmount(summary.rollup.perPersonPerDayMinor, tripCurrency, summary.validation.is_complete_for_standard_finalize)}`}
               </ScalableText>
 
               {isAnchor ? (
                 <ScalableText style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
                   {t("explore.anchorBaselineNote")}
                 </ScalableText>
-              ) : (
+              ) : anchorEntry && summary.validation.is_complete_for_standard_finalize && anchorEntry.summary.validation.is_complete_for_standard_finalize ? (
                 <View testID={`compare-deltas-${route.id}`} style={styles.detailBlock}>
                   <ScalableText softBreak style={[styles.metaText, { fontSize: metrics.captionFontSize }]}>
                     {`${t("explore.deltaVsAnchorLabel")} (${t("explore.groupTotalLabel")}): ${formatSignedMinorDelta(groupDelta, tripCurrency)}`}
@@ -325,7 +365,7 @@ export function RouteCompareScreen({
                     {`${t("explore.deltaVsAnchorLabel")} (${t("explore.perPersonPerDayLabel")}): ${formatSignedMinorDelta(perDayDelta, tripCurrency)}`}
                   </ScalableText>
                 </View>
-              )}
+              ) : <ScalableText>Anchor comparison unavailable or incomplete.</ScalableText>}
 
               {summary.fxDates.length > 0 ? (
                 <View style={styles.detailBlock}>
@@ -436,13 +476,17 @@ export function RouteCompareScreen({
                 </View>
               ) : null}
 
+              <View style={styles.detailBlock} testID={`compare-consequences-${route.id}`}>
+                <ScalableText>{`${isExactRestore ? "Resume the same plan without duplication." : existingPlan ? "Replace the current route projection. Existing records are retained; affected records require decisions above." : "Create relative route structure and empty days. Dates, places, hotels and bookings are not added."} Duration: ${route.data.total_days} days. Travelers: ${route.data.expected_travelers}.`}</ScalableText>
+                <ScalableText>{existingPlan ? "Original budget remains unchanged." : "A complete estimate can establish the original budget under the existing confirmation rules."}</ScalableText>
+              </View>
               <View style={styles.actionsStack}>
                 <ActionButton
                   testID={`compare-finalize-button-${route.id}`}
                   label={
                     finalizingId === route.id
                       ? t("explore.finalizing")
-                      : t("explore.finalizeButton")
+                      : "Use this route"
                   }
                   disabled={
                     !isTripExploring ||
@@ -477,6 +521,7 @@ export function RouteCompareScreen({
           onPress={onBack}
         />
       ) : null}
+      <PlanningFooter tripId={tripId} active="plan"/>
     </AdaptiveScreenContainer>
   );
 }

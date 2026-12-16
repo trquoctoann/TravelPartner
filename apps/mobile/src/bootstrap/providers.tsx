@@ -144,6 +144,9 @@ import {
   queueNeedsReviewResolveOffline,
   queueRippleShiftApplyOffline,
   queueScheduleItemCreateOffline,
+  previewScheduleItemCreateOffline,
+  ExecutionAdapterError,
+  previewScheduleItemUpdateOffline,
   queueScheduleItemDeleteOffline,
   queueScheduleItemPinToggleOffline,
   queueScheduleItemSetStatusOffline,
@@ -178,6 +181,7 @@ import {
 } from "../platform/sync/syncStore";
 import {
   clearAccountDrafts,
+  clearTripPlanningDrafts,
   clearAllAccountDrafts,
   clearDraftsExceptAccount,
 } from "../shared/ui/accountDraftStore";
@@ -308,6 +312,7 @@ export interface AppRuntimeContextValue {
     readonly tripId?: string;
     readonly scopeId?: string;
     readonly baseVersion?: number | null;
+    readonly expectedRouteSelection?: { readonly candidateId:string; readonly candidateData:Readonly<Record<string,unknown>>; readonly planData:Readonly<Record<string,unknown>> | null };
     readonly payload: Record<string, unknown>;
     readonly skipAutoSync?: boolean;
   }) => Promise<{ readonly entityId: string; readonly operationId: string }>;
@@ -427,22 +432,31 @@ export interface AppRuntimeContextValue {
     tripId: string,
     body: TripBoundariesPreviewRequestDto
   ) => Promise<{ readonly stale: boolean; readonly outcome: AuthorizedApiCallOutcome<TripBoundariesPreviewResponseDto> }>;
+  readonly previewScheduleItemCreateLocalFirst: (params: {
+    readonly tripId: string; readonly itemId: string; readonly payload: Readonly<Record<string, unknown>>;
+  }) => ReturnType<typeof previewScheduleItemCreateOffline>;
   readonly queueScheduleItemCreateLocalFirst: (params: {
     readonly tripId: string;
     readonly itemId?: string;
+    readonly expectedSourceKey?: string;
     readonly payload: Readonly<Record<string, unknown>>;
     readonly skipAutoSync?: boolean;
   }) => Promise<LocalAtomicQueueResult<{ readonly conflicts: ScheduleConflictEvaluationDto }>>;
+  readonly previewScheduleItemUpdateLocalFirst: (params: {
+    readonly tripId: string; readonly itemId: string; readonly patch: Readonly<Record<string, unknown>>;
+  }) => ReturnType<typeof previewScheduleItemUpdateOffline>;
   readonly queueScheduleItemUpdateLocalFirst: (params: {
     readonly tripId: string;
     readonly itemId: string;
     readonly patch: Readonly<Record<string, unknown>>;
     readonly allowNeedsReview?: boolean;
+    readonly expectedSourceKey?: string;
     readonly skipAutoSync?: boolean;
   }) => Promise<LocalAtomicQueueResult<{ readonly conflicts: ScheduleConflictEvaluationDto }>>;
   readonly queueScheduleItemDeleteLocalFirst: (params: {
     readonly tripId: string;
     readonly itemId: string;
+    readonly expectedItemData?: Readonly<Record<string,unknown>>;
     readonly returnToBackup?: boolean;
     readonly skipAutoSync?: boolean;
   }) => Promise<LocalAtomicQueueResult>;
@@ -456,6 +470,7 @@ export interface AppRuntimeContextValue {
   readonly queueScheduleItemPinToggleLocalFirst: (params: {
     readonly tripId: string;
     readonly itemId: string;
+    readonly expectedItemData?: Readonly<Record<string,unknown>>;
     readonly pinned: boolean;
     readonly skipAutoSync?: boolean;
   }) => Promise<LocalAtomicQueueResult>;
@@ -1157,6 +1172,16 @@ export function AppProviders({
         deviceId: () => sessionTokenStore.getOrCreateDeviceId(mintUuidV4),
         isOffline: () => isOfflineRef.current,
         onScopeRevoked: async (scopeId) => {
+          // Hide revoked trip surfaces and clear their RAM intent before awaiting key erasure.
+          // An old coordinator must never alter a newer account attachment's visible state.
+          if(activeStorageRef.current === opened && scopeId.startsWith("trip:")) {
+            const revokedTripId=scopeId.slice(5);
+            clearTripPlanningDrafts(opened.accountId,revokedTripId);
+            setTrips(current=>current.filter(trip=>trip.scopeId!==scopeId));
+            setConflicts(current=>current.filter(conflict=>conflict.scopeId!==scopeId));
+            localDataRevisionRef.current+=1;
+            setLocalDataRevision(localDataRevisionRef.current);
+          }
           if (opened.vault.isUnlocked()) {
             await opened.vault.wipeScope(scopeId);
           }
@@ -1884,6 +1909,7 @@ export function AppProviders({
       readonly tripId?: string;
       readonly scopeId?: string;
       readonly baseVersion?: number | null;
+    readonly expectedRouteSelection?: { readonly candidateId:string; readonly candidateData:Readonly<Record<string,unknown>>; readonly planData:Readonly<Record<string,unknown>> | null };
       readonly payload: Record<string, unknown>;
       readonly skipAutoSync?: boolean;
     }): Promise<{ readonly entityId: string; readonly operationId: string }> => {
@@ -1893,6 +1919,7 @@ export function AppProviders({
       }
       const operationId = await mintUuidV4();
       const entityId = params.entityId ?? (await mintUuidV4());
+      if (activeStorageRef.current !== active) throw new Error("Protected session changed. Draft kept.");
       const resolvedScopeId =
         params.scopeId ??
         (params.tripId ? tripScopeId(params.tripId) : `account:${active.accountId}`);
@@ -1904,6 +1931,7 @@ export function AppProviders({
           entityId,
           scopeId: resolvedScopeId,
           baseVersion: params.baseVersion,
+          expectedRouteSelection: params.expectedRouteSelection,
           payload: params.payload,
           clientCreatedAtIso: new Date().toISOString(),
           syncProtocolVersion: 2,
@@ -2457,22 +2485,37 @@ export function AppProviders({
     [apiClient, authSessionManager, enterLockedProtectedState]
   );
 
+  const previewScheduleItemCreateLocalFirst = useCallback(async (params: {
+    readonly tripId: string; readonly itemId: string; readonly payload: Readonly<Record<string, unknown>>;
+  }) => {
+    const active = requireUnlockedStorage();
+    const revision=localDataRevisionRef.current;
+    const result = await previewScheduleItemCreateOffline({ ...params, store: active.store });
+    const accessible=await active.store.isScopeAccessible(tripScopeId(params.tripId));
+    if (!accessible || activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Planning access changed while validating.");
+    if (revision !== localDataRevisionRef.current) throw new ExecutionAdapterError("STALE_SCHEDULE_DRAFT", "Planning data changed while validating.");
+    return result;
+  }, [requireUnlockedStorage]);
+
   const queueScheduleItemCreateLocalFirst = useCallback(
     async (params: {
       readonly tripId: string;
       readonly itemId?: string;
+    readonly expectedSourceKey?: string;
       readonly payload: Readonly<Record<string, unknown>>;
       readonly skipAutoSync?: boolean;
     }) => {
       const active = requireUnlockedStorage();
       const operationId = await mintUuidV4();
       const itemId = params.itemId ?? (await mintUuidV4());
+      if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Planning session changed before save.");
       const res = await queueScheduleItemCreateOffline({
         store: active.store,
         operationId,
         tripId: params.tripId,
         itemId,
         payload: params.payload,
+        expectedSourceKey: params.expectedSourceKey,
         clientCreatedAtIso: new Date().toISOString(),
       });
       await finalizeExecutionMutation(params.skipAutoSync);
@@ -2481,22 +2524,37 @@ export function AppProviders({
     [finalizeExecutionMutation, mintUuidV4, requireUnlockedStorage]
   );
 
+  const previewScheduleItemUpdateLocalFirst = useCallback(async (params: {
+    readonly tripId: string; readonly itemId: string; readonly patch: Readonly<Record<string, unknown>>;
+  }) => {
+    const active = requireUnlockedStorage();
+    const revision=localDataRevisionRef.current;
+    const result = await previewScheduleItemUpdateOffline({ ...params, store: active.store });
+    const accessible=await active.store.isScopeAccessible(tripScopeId(params.tripId));
+    if (!accessible || activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Planning access changed while validating.");
+    if (revision !== localDataRevisionRef.current) throw new ExecutionAdapterError("STALE_SCHEDULE_DRAFT", "Planning data changed while validating.");
+    return result;
+  }, [requireUnlockedStorage]);
+
   const queueScheduleItemUpdateLocalFirst = useCallback(
     async (params: {
       readonly tripId: string;
       readonly itemId: string;
       readonly patch: Readonly<Record<string, unknown>>;
       readonly allowNeedsReview?: boolean;
+    readonly expectedSourceKey?: string;
       readonly skipAutoSync?: boolean;
     }) => {
       const active = requireUnlockedStorage();
       const operationId = await mintUuidV4();
+      if (activeStorageRef.current !== active) throw new ScopeAccessRevokedError("Planning session changed before save.");
       const res = await queueScheduleItemUpdateOffline({
         store: active.store,
         operationId,
         tripId: params.tripId,
         itemId: params.itemId,
         patch: params.patch,
+        expectedSourceKey: params.expectedSourceKey,
         allowNeedsReview: params.allowNeedsReview,
         clientCreatedAtIso: new Date().toISOString(),
       });
@@ -2510,6 +2568,7 @@ export function AppProviders({
     async (params: {
       readonly tripId: string;
       readonly itemId: string;
+    readonly expectedItemData?: Readonly<Record<string,unknown>>;
       readonly returnToBackup?: boolean;
       readonly skipAutoSync?: boolean;
     }) => {
@@ -2520,6 +2579,7 @@ export function AppProviders({
         operationId,
         tripId: params.tripId,
         itemId: params.itemId,
+        expectedItemData: params.expectedItemData,
         returnToBackup: params.returnToBackup,
         clientCreatedAtIso: new Date().toISOString(),
       });
@@ -2558,6 +2618,7 @@ export function AppProviders({
     async (params: {
       readonly tripId: string;
       readonly itemId: string;
+    readonly expectedItemData?: Readonly<Record<string,unknown>>;
       readonly pinned: boolean;
       readonly skipAutoSync?: boolean;
     }) => {
@@ -2568,6 +2629,7 @@ export function AppProviders({
         operationId,
         tripId: params.tripId,
         itemId: params.itemId,
+        expectedItemData: params.expectedItemData,
         pinned: params.pinned,
         clientCreatedAtIso: new Date().toISOString(),
       });
@@ -3349,6 +3411,8 @@ export function AppProviders({
       previewTripCancelOnline,
       previewTripBoundariesOnline,
       queueScheduleItemCreateLocalFirst,
+      previewScheduleItemCreateLocalFirst,
+      previewScheduleItemUpdateLocalFirst,
       queueScheduleItemUpdateLocalFirst,
       queueScheduleItemDeleteLocalFirst,
       queueScheduleItemSetStatusLocalFirst,
@@ -3463,6 +3527,8 @@ export function AppProviders({
       previewTripCancelOnline,
       previewTripBoundariesOnline,
       queueScheduleItemCreateLocalFirst,
+      previewScheduleItemCreateLocalFirst,
+      previewScheduleItemUpdateLocalFirst,
       queueScheduleItemUpdateLocalFirst,
       queueScheduleItemDeleteLocalFirst,
       queueScheduleItemSetStatusLocalFirst,
