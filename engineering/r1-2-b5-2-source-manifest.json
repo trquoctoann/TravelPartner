@@ -1,0 +1,116 @@
+{
+  "baseline": "12ed703431ad7519fffc43b3785cc115dd5410e3",
+  "submission": "committed B5.2 implementation; evidence follows separately; independent acceptance pending",
+  "hash_encoding": "UTF-8 file bytes with CRLF normalized to LF",
+  "files": [
+    {
+      "path": "apps/mobile/app/_layout.tsx",
+      "sha256": "06763e850fa3cd6eb063fec210ac6744fec157d0ca56014da5135a3357f7bbf2"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/explore/compare.tsx",
+      "sha256": "ad79381d36b810c26bc244110b8276d127350af6f240d96c7b268b71fc383c9f"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/explore/index.tsx",
+      "sha256": "a672d5ad6e44fed7e7b6285abc4bad9573f09b8309fdf6458ec4525b0089b76d"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/places/[placeId].tsx",
+      "sha256": "dffbf01eeaf4bf2fc61b79bf21fadb4b38a7e8afca23cf0edfe8745e1eb0b829"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/places/add.tsx",
+      "sha256": "201e75aeb7352ec30c767aff1a6853c578b9c9087307dc8710b725e3679622f2"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/places/index.tsx",
+      "sha256": "537e191f4627c7232354ac32c3976ff26233e3c6b8190f960fe27a5802184d63"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/plan/activity.tsx",
+      "sha256": "27551a9719a681c915af546bd67a0f032043186740eed3cce8b7a343bce0a29b"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/plan/choose-place.tsx",
+      "sha256": "2e3027c57c6095287dbd1430ea8fedc9415ebdd3a740ec8da3aa5649d0649578"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/plan/index.tsx",
+      "sha256": "7bb6a6710bf7c4455f6107e08598a6f9e43411635330629e4926b48591db91a3"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/plan/tools.tsx",
+      "sha256": "145e41947b5afd11dce5ecbece65a106126ea911f688144bf91e5f1e707e3451"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/wishlist/index.tsx",
+      "sha256": "fc26195477caf96dbdbf0178df164bd93322364f96ac32bda5065acdb13c0e6f"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/wishlist/manage.tsx",
+      "sha256": "dfd704f6680780054a3b1d7cc6c4414199dbbd623e78398925d45631929ebd9d"
+    },
+    {
+      "path": "apps/mobile/src/bootstrap/providers.tsx",
+      "sha256": "ae4b1f724a98afb891307f4eda30e0ad3fa317b40f660f4f350e8f9c0454e399"
+    },
+    {
+      "path": "apps/mobile/src/features/explore/RoutePairPicker.tsx",
+      "sha256": "3b95b7a50e11332096fd208637a4a5bc826ef2697ca5c3f298b1def822030d18"
+    },
+    {
+      "path": "apps/mobile/src/features/explore/comparisonPresentation.ts",
+      "sha256": "6032d301013c8ee7ef689bbaa7b3d9ed902596cf284f3f389d3c01f958924ae1"
+    },
+    {
+      "path": "apps/mobile/src/features/explore/screens/ExploreRoutesScreen.tsx",
+      "sha256": "2b60a96a44c597997fd2045a7f665d7b00df75a905bdec23397d38c8129827f0"
+    },
+    {
+      "path": "apps/mobile/src/features/explore/screens/RouteCompareScreen.tsx",
+      "sha256": "620c9efc8cf076c42d4c1833f4f6b9cb5ed8be60cdb07dfe089d406422e7cfe4"
+    },
+    {
+      "path": "apps/mobile/src/features/places/screens/AddPlaceScreen.tsx",
+      "sha256": "d10b3cbf2f7d37b737a8a30b7fea9e48910dae812fd7fe84fb2812fbf7b72cea"
+    },
+    {
+      "path": "apps/mobile/src/features/places/screens/TripPlacesScreen.tsx",
+      "sha256": "af26d43ee187aca2fe911dd29d690f185cd23067b67664821d3a07072587d23d"
+    },
+    {
+      "path": "apps/mobile/src/features/plan/planningContext.tsx",
+      "sha256": "443a376e1e59be5cdece7c95b07417e7c18422ccc72dae06dad8ab7635e7575e"
+    },
+    {
+      "path": "apps/mobile/src/features/plan/screens/DayPlanScreen.tsx",
+      "sha256": "e029072e0aa0ee22695708187fc14fa68e2911c8d941a63c01c5558abc0f794a"
+    },
+    {
+      "path": "apps/mobile/src/features/plan/screens/ScheduleActivityScreen.tsx",
+      "sha256": "e205a9807c6e8fe0c298491616f09675090789c47961f3f16ea98d5c0ab27964"
+    },
+    {
+      "path": "apps/mobile/src/platform/sync/offlineExecution.ts",
+      "sha256": "1f55ba88ce58a8dbe02a6496dd9d63793f119d75f6e264dc57283807a0874508"
+    },
+    {
+      "path": "apps/mobile/src/platform/sync/syncStore.ts",
+      "sha256": "e62391a6e89b21a1f7e2d390c577006ab3466028481d3138a5b7b31e220d98dd"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/accountDraftStore.ts",
+      "sha256": "38a18b56ed0a7f8cf20bd62de783e5f8c8d363fbba3fd2aa4e49d8ec1c8191ab"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b5_1.journeys.test.tsx",
+      "sha256": "e314e320dfa59c22c1c363bae7599d7ece90d4ed78719acda82f3095e8bb7660"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b5_2.journeys.test.tsx",
+      "sha256": "bfa927669005adf2b597eb2b38e3d03dd6daf32677c17f51e87edb1966a4ddaa"
+    }
+  ],
+  "source_commit": "cdc3c2c878ebd31334767488dc8e17d1909c5e2f"
+}
