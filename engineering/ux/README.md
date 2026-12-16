@@ -1,14 +1,14 @@
 # TravelPartner UX Programme
 
-## Current decision — 2026-12-15
+## Current decision — 2026-12-16
 
 **DUX-01 is ACCEPTED — COMPLETE.** The owner selected **Monochrome Journeys revision 3**, before Warm Journeys and the small-control experiment. The original interface and accepted core flow are frozen. Only the preview's external caption now records acceptance. See the [final acceptance](dux-01-acceptance.md).
 
 | Package / artifact | Current disposition |
 | --- | --- |
 | [DUX-05 implementation handoff](dux-05-implementation-handoff.md) | Bounded Design-ready handoff complete: actual component/runtime deltas, screen/action mappings, source ownership and explicit held scope |
-| [DUX-05 original first-slice template](dux-05-first-ui-slice-prompt.md) | Historical template. Current local `engineering/r1-2-b5-1-implementation-prompt.md` and `engineering/r1-2-b5-1-acceptance-checklist.md` remain the active B5.1 scope. B5.1 is independently ACCEPTED LOCALLY at `12ed703` (production `6a78092`, tests `1261f79`), 22/22 bounded criteria PASS, B51-F1/F2 closed; local final record `engineering/r1-2-b5-1-final-review-2026-12-15.md`. B5.2 accepted locally at `5f69ff7` (source/tests `550f031`), F1/F2/F3 closed, 24/24 bounded rows PASS; B5.3 prompt/checklist next; B4 and DUX acceptances retained |
-| [B5.3 bounded assignment](../r1-2-b5-3-implementation-prompt.md) | Prepared at the owner's request after B5.2 acceptance; [36-row checklist](../r1-2-b5-3-acceptance-checklist.md) PENDING, no application/device/participant acceptance |
+| [DUX-05 original first-slice template](dux-05-first-ui-slice-prompt.md) | Historical template. Current local `engineering/r1-2-b5-1-implementation-prompt.md` and `engineering/r1-2-b5-1-acceptance-checklist.md` remain the active B5.1 scope. B5.1 is independently ACCEPTED LOCALLY at `12ed703` (production `6a78092`, tests `1261f79`), 22/22 bounded criteria PASS, B51-F1/F2 closed; local final record `engineering/r1-2-b5-1-final-review-2026-12-15.md`. B5.2 accepted locally at `5f69ff7` (source/tests `550f031`), F1/F2/F3 closed, 24/24 bounded rows PASS; B5.3 reviewed at `2150503`, CHANGES REQUESTED for B53-F1/F2; B4 and DUX acceptances retained |
+| [B5.3 bounded assignment](../r1-2-b5-3-implementation-prompt.md) | Implemented at `41e8854`; [independent review](../r1-2-b5-3-review-2026-12-16.md) of `2150503` requests B53-F1/F2 remediation (P2), [36-row checklist](../r1-2-b5-3-acceptance-checklist.md) 4 UNMET / 32 PENDING; no B5.3/device/participant acceptance, B5.4/B6 gated |
 | [DUX-05 mapping](dux-05-screen-mapping.json) | Existing paths versus proposed routes, 13 screen families / 19 action contracts; 11 READY core families, 2 HELD families; no native inventory claim |
 | [DUX-05 checklist and evidence](dux-05-acceptance-checklist.md) | Handoff accepted within scope; implementation/device/participant gates remain pending. [Source evidence](dux-05-evidence.md) records exact limits |
 | [DUX-04 final acceptance](dux-04-acceptance.md) | ACCEPTED — COMPLETE for the bounded design/prototype round, owner pilot and representative Android checks. Final delay regression and cleanup verified |
