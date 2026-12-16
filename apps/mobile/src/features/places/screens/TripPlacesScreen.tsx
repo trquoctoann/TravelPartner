@@ -6,6 +6,7 @@ import { StateBanner } from "@/shared/ui/StateBanner";
 import { colors, radii } from "@/shared/ui/tokens";
 import { foldVietnameseText, formatOpeningHoursWire, localitiesMatch } from "@/features/r1_1/wireNormalizers";
 import { contextIsCurrent, contextLabel, contextParams, dayContexts, placeFitsContext, PlanningFooter, rememberDay, usePlanningData, type DayContext } from "@/features/plan/planningContext";
+import { isScheduledPlaceVisit, visitsForPlace } from "../placeVisitPresentation";
 export function TripPlacesScreen({ tripId, context, savedOnly = false, placeId }: {
     tripId: string;
     context?: DayContext | null;
@@ -32,7 +33,9 @@ export function TripPlacesScreen({ tripId, context, savedOnly = false, placeId }
     const validContext = context && plan && data?.plan && contextIsCurrent(plan, data.plan.id, context);
     const place = data?.places.find(p => p.id === placeId);
     const wishlist = data?.wishlist.find(w => w.data.place_id === placeId);
-    const scheduled = data?.items.filter(i => i.data.place_id === placeId) ?? [];
+    const visits = visitsForPlace(data?.items ?? [], placeId);
+    const scheduled = visits.filter(isScheduledPlaceVisit);
+    const history = visits.filter(i => !isScheduledPlaceVisit(i));
     const writable = trip?.status === "PLANNING" || trip?.status === "ACTIVE";
     const intentWritable = trip?.status === "EXPLORING" || writable;
     const categories = ["All", ...new Set(data?.places.map(p => String(p.data.category || "Uncategorized")) ?? [])];
@@ -98,6 +101,7 @@ export function TripPlacesScreen({ tripId, context, savedOnly = false, placeId }
       <SectionCard title={wishlist ? "Saved for this trip" : "Not saved for this trip"} testID="place-intent-state">
         {wishlist && <ScalableText>{wishlist.data.priority === "MUST_GO" ? "Must-go" : "Backup"}</ScalableText>}
         {data?.availability !== "READY" ? <ScalableText>Scheduled visits unavailable until Sync v3 bootstrap completes.</ScalableText> : scheduled.length === 0 ? <ScalableText testID="place-unscheduled">Not in your day plan</ScalableText> : scheduled.map(i => <ScalableText key={i.id}>{`Scheduled: Day ${i.data.day_index} · ${i.data.leg_key} · ${i.data.local_time ?? "Time not set"}${i.data.day_trip_key ? ` · Return day trip ${i.data.day_trip_key}` : ""}`}</ScalableText>)}
+        {data?.availability === "READY" && history.map(i => <ScalableText key={i.id}>{`${i.data.execution_status === "SKIPPED" ? "History: Skipped" : "Retained visit"} · ${i.data.plan_status === "UNSCHEDULED" ? "Unscheduled" : i.data.plan_status === "NEEDS_REVIEW" ? "Needs review" : i.data.plan_status === "SCHEDULED" ? "Timing retained" : "Status unknown"} · Day ${i.data.day_index ?? "unassigned"} · ${i.data.leg_key ?? "Visit unavailable"}${i.data.day_trip_key ? ` · Return day trip ${i.data.day_trip_key}` : ""}`}</ScalableText>)}
         <ScalableText>Saving changes trip intent only. It does not add a day, time or scheduled visit.</ScalableText>
         <ActionButton testID="place-save-must" label={saving ? "Saving…" : "Save as Must-go"} loading={saving} disabled={!intentWritable || saving} onPress={() => void saveIntent("MUST_GO")}/>
         <ActionButton testID="place-save-backup" label={saving ? "Saving…" : "Save as Backup"} variant="secondary" disabled={!intentWritable || saving} onPress={() => void saveIntent("BACKUP")}/>
@@ -125,12 +129,12 @@ export function TripPlacesScreen({ tripId, context, savedOnly = false, placeId }
                 const wish = data?.wishlist.find(w => w.data.place_id === p.id);
                 return <SectionCard key={p.id} title={String(p.data.display_name ?? p.data.name ?? "Unnamed place")}>
         <ScalableText>{`${p.data.city ?? "City unknown"} · ${p.data.category ?? "Category unknown"}${wish ? wish.data.priority === "MUST_GO" ? " · Must-go" : " · Backup" : ""}`}</ScalableText>
-        <ScalableText>{data?.availability !== "READY" ? "Scheduled visits unavailable" : data.items.filter(i => i.data.place_id === p.id).map(i => `Scheduled Day ${i.data.day_index} · ${i.data.leg_key}`).join("; ") || "Not in your day plan"}</ScalableText>
-        <ActionButton testID={`places-open-${p.id}`} label={context ? "Choose place" : "View place"} variant="secondary" disabled={Boolean(context && !validContext)} onPress={() => context ? router.push(`${base}/plan/activity?${contextParams(context)}&placeId=${encodeURIComponent(p.id)}`) : router.push(`${base}/places/${encodeURIComponent(p.id)}`)}/>
+        <ScalableText testID={`place-schedule-state-${p.id}`}>{data?.availability !== "READY" ? "Scheduled visits unavailable" : visitsForPlace(data.items, p.id).filter(isScheduledPlaceVisit).map(i => `Scheduled Day ${i.data.day_index} · ${i.data.leg_key}${i.data.day_trip_key ? ` · Return day trip ${i.data.day_trip_key}` : ""}`).join("; ") || "Not in your day plan"}</ScalableText>
+        <ActionButton testID={`places-open-${p.id}`} label={context ? "Choose place" : "View place"} variant="secondary" disabled={Boolean(context && !validContext)} onPress={() => context ? router.push(`${base}/plan/activity?${contextParams(context)}&placeId=${encodeURIComponent(p.id)}&returnTo=plan`) : router.push(`${base}/places/${encodeURIComponent(p.id)}`)}/>
       </SectionCard>;
             })}
       {!loading && !error && rows.length === 0 && <SectionCard testID="wishlist-empty-card"><ScalableText>No matching {tab === "saved" ? "saved trip" : "cached"} places. Try another category, search, or create a private place.</ScalableText></SectionCard>}
-      <ActionButton testID="places-search-private" label="Search or create a private place" variant="secondary" onPress={() => router.push(`${base}/places/add${context ? `?${contextParams(context)}` : ""}`)}/>
+      <ActionButton testID="places-search-private" label="Search or create a private place" variant="secondary" onPress={() => router.push(`${base}/places/add${context ? `?${contextParams(context)}&returnTo=plan` : ""}`)}/>
       {context && <ActionButton label="Review selected-day return trip / travel window" variant="secondary" onPress={() => router.push(`${base}/plan/tools`)}/>}
       {!context && <ActionButton label="Manage saved places & hours overrides" variant="secondary" onPress={() => router.push(`${base}/wishlist/manage`)}/>}
     </>}

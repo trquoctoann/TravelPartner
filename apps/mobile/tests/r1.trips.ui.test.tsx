@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { notifyManager, QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 
-import { AppProviders } from "@/bootstrap/providers";
+import { AppProviders, useAppRuntime, type AppRuntimeContextValue } from "@/bootstrap/providers";
 import { ProtectedRouteGate } from "@/features/auth/components/ProtectedRouteGate";
 import { CreateTripScreen } from "@/features/trips/screens/CreateTripScreen";
 import { SyncConflictScreen } from "@/features/trips/screens/SyncConflictScreen";
@@ -623,7 +623,12 @@ describe("R1.0-B5 Local-First Solo Trips, Sync States, and Conflict Resolution U
       }
     );
 
-    renderWithRuntime(fixture, <MiniTripsApp />);
+    let currentRuntime: AppRuntimeContextValue | null = null;
+    function ObservedTrips(): React.JSX.Element {
+      currentRuntime = useAppRuntime();
+      return <MiniTripsApp />;
+    }
+    renderWithRuntime(fixture, <ObservedTrips />);
     await waitFor(() => {
       expect(screen.getByTestId("trip-card-trip-dirty-1")).toBeTruthy();
     });
@@ -688,6 +693,9 @@ describe("R1.0-B5 Local-First Solo Trips, Sync States, and Conflict Resolution U
       expect(submittedPayloads.length).toBe(1);
       expect(screen.queryByTestId("trip-detail-remote-update-banner")).toBeNull();
       expect(screen.getByText("[OK] Synced")).toBeTruthy();
+      // The entity ACK precedes the coordinator's final pull/idle transition.
+      expect(currentRuntime!.isSyncing).toBe(false);
+      expect(currentRuntime!.lastSyncResult).not.toBeNull();
     });
     expect(submittedPayloads[0]?.payload).toEqual({ title: "Kyoto Keep My Draft" });
     expect(screen.getByTestId("trip-detail-notes-input").props.value).toBe(

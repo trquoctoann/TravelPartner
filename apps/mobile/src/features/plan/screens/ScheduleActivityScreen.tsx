@@ -4,6 +4,7 @@ import { ActionButton, AdaptiveScreenContainer, FormField, ScalableText, Section
 import { StateBanner } from "@/shared/ui/StateBanner";
 import { clearAccountDraft, readAccountDraft, writeAccountDraft } from "@/shared/ui/accountDraftStore";
 import { ExecutionAdapterError } from "@/platform/sync/offlineExecution";
+import { formatUtcIsoTs, parseStrictUtcIsoTs } from "@/domain/time";
 import { humanizeCode } from "@/features/r1_1/shared";
 import { contextIsCurrent, contextLabel, contextTimezone, contextParams, dateForDay, dayContexts, placeFitsContext, PlanningFooter, rememberDay, usePlanningData, type DayContext } from "../planningContext";
 interface ActivityDraft {
@@ -21,11 +22,19 @@ interface ActivityDraft {
     fold: "REJECT" | "EARLIER" | "LATER";
     gap: "REJECT" | "NEXT_VALID" | "SHIFT_FORWARD";
 }
-export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId }: {
+// Match the accepted FIXED_INSTANT adapter's projection. End instant remains authoritative.
+function instantDuration(startUtc: string, endUtc: string): string | null {
+    try {
+        const elapsed = parseStrictUtcIsoTs(endUtc).utc_ms - parseStrictUtcIsoTs(startUtc).utc_ms;
+        return elapsed > 0 ? String(Math.max(1, Math.floor(elapsed / 60_000))) : null;
+    } catch { return null; }
+}
+export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId, returnToPlan = false }: {
     tripId: string;
     initialContext: DayContext | null;
     placeId?: string;
     itemId?: string;
+    returnToPlan?: boolean;
 }) {
     const { data, runtime, trip, accountId, loading, error } = usePlanningData(tripId);
     const router = useRouter();
@@ -94,13 +103,26 @@ export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId
     useEffect(() => { if (draft && hydratedKey === draftScope)
         writeAccountDraft(accountId, draftKey, draft); }, [draft, accountId, draftKey, draftScope, hydratedKey]);
     const update = (patch: Partial<ActivityDraft>) => { seq.current += 1; setReview(null); setActionError(null); setDraft(d => d ? { ...d, ...patch } : d); };
+    const updateInstant = (field: "startUtc" | "endUtc" | "duration", value: string) => {
+        if (!draft) return;
+        const next = { ...draft, [field]: value };
+        const patch: Partial<ActivityDraft> = { [field]: value };
+        if (field === "duration") {
+            if (/^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 10080) {
+                try { patch.endUtc = formatUtcIsoTs(parseStrictUtcIsoTs(next.startUtc).utc_ms + Number(value) * 60_000); }
+                catch { /* Keep typed input; coherence validation blocks an invalid interval. */ }
+            }
+        } else patch.duration = instantDuration(next.startUtc, next.endUtc) ?? "";
+        update(patch);
+    };
     const maxDuration = draft?.basis === "RELATIVE_DAY" ? 1440 : 10080;
     const durationValid = Boolean(draft && /^\d+$/.test(draft.duration) && Number(draft.duration) >= 1 && Number(draft.duration) <= maxDuration);
+    const intervalCoherent = !draft || draft.basis !== "FIXED_INSTANT" || instantDuration(draft.startUtc, draft.endUtc) === String(Number(draft.duration));
     const expectedDate = context && plan ? dateForDay(plan, context.day) : null;
     const dateValid = draft?.basis !== "FIXED_LOCAL" || Boolean(expectedDate && draft.date === expectedDate);
     const dayTripWindowValid = !context?.dayTripKey || Boolean(plan?.dayTrips.some(d => d.dayTripKey === context.dayTripKey && d.returnMinuteOfDay !== null));
     const timeValid = Boolean(draft && /^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(draft.time));
-    const fieldsValid = Boolean(hydratedScope.current === draftScope && draft?.title.trim() && durationValid && dateValid && dayTripWindowValid && (draft.basis === "FIXED_INSTANT" ? draft.startUtc && draft.endUtc : timeValid) && timezone);
+    const fieldsValid = Boolean(hydratedScope.current === draftScope && draft?.title.trim() && durationValid && intervalCoherent && dateValid && dayTripWindowValid && (draft.basis === "FIXED_INSTANT" ? draft.startUtc && draft.endUtc : timeValid) && timezone);
     const placeValid = !effectivePlaceId || Boolean(place && context && plan && placeFitsContext(plan, context, place));
     const payload = draft && context ? { title: draft.title.trim(), kind: effectivePlaceId ? "SINGLE_PLACE" : "FREE_REST", leg_key: context.legKey, day_index: context.day, day_trip_key: context.dayTripKey ?? null,
         time_basis: draft.basis, iana_timezone: timezone, local_time: draft.basis === "FIXED_INSTANT" ? null : draft.time.length === 5 ? `${draft.time}:00` : draft.time,
@@ -199,11 +221,11 @@ export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId
     {loading && <ScalableText>Loading current planning context…</ScalableText>}
     {draft && <>
       <FormField testID="activity-title" label="Activity name" value={draft.title} onChangeText={title => update({ title })} errorText={!draft.title.trim() ? "Enter an activity name." : undefined} editable={!saving}/>
-      {draft.basis === "FIXED_INSTANT" ? <><FormField testID="activity-start-utc" label="Start instant (UTC, with seconds)" value={draft.startUtc} onChangeText={startUtc => update({ startUtc })} editable={!saving}/><FormField label="End instant (UTC, with seconds)" value={draft.endUtc} onChangeText={endUtc => update({ endUtc })} editable={!saving}/></> : <>
+      {draft.basis === "FIXED_INSTANT" ? <><FormField testID="activity-start-utc" label="Start instant (UTC, with seconds)" value={draft.startUtc} onChangeText={value => updateInstant("startUtc", value)} editable={!saving}/><FormField testID="activity-end-utc" label="End instant (UTC, with seconds)" value={draft.endUtc} onChangeText={value => updateInstant("endUtc", value)} editable={!saving}/></> : <>
         {draft.basis === "FIXED_LOCAL" && <FormField testID="activity-date" label="Selected day's local date" value={draft.date} editable={false} errorText={!dateValid ? "The saved date differs from this day. Change day explicitly or review the current plan." : undefined}/>}
         <FormField testID="activity-time" label="Local start time (HH:MM or HH:MM:SS)" value={draft.time} onChangeText={time => update({ time })} errorText={!timeValid ? "Enter a valid local time, including seconds when needed." : undefined} editable={!saving}/>
       </>}
-      <FormField testID="activity-duration" label="Duration in minutes" value={draft.duration} onChangeText={duration => update({ duration })} keyboardType="number-pad" errorText={!durationValid ? `Enter 1–${maxDuration} whole minutes.` : undefined} editable={!saving}/>
+      <FormField testID="activity-duration" label="Duration in minutes" value={draft.duration} onChangeText={duration => draft.basis === "FIXED_INSTANT" ? updateInstant("duration", duration) : update({ duration })} keyboardType="number-pad" errorText={!durationValid ? `Enter 1–${maxDuration} whole minutes.` : !intervalCoherent ? "Duration differs from the UTC interval. Edit duration or an interval boundary to review again." : undefined} editable={!saving}/>
       <FormField testID="activity-timezone" label="Destination IANA timezone" value={draft.timezone} onChangeText={timezone => update({ timezone })} errorText={!draft.timezone.trim() ? "Enter the actual destination timezone, such as Asia/Tokyo." : undefined} editable={!saving}/>
       <FormField testID="activity-notes" label="Notes (optional)" value={draft.notes} onChangeText={notes => update({ notes })} multiline editable={!saving}/>
       {draft.basis === "FIXED_LOCAL" && <SectionCard title="Daylight saving choices"><ScalableText>Ambiguous or missing local times require an explicit choice. The validated result appears below.</ScalableText>
@@ -233,7 +255,13 @@ export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId
         {removeConfirm && <SectionCard title="Remove this visit?"><ScalableText>The place remains saved. Its trip intent returns to Backup through the same atomic operation where applicable.</ScalableText><ActionButton testID="activity-confirm-remove" label="Remove visit & return to Backup" variant="danger" disabled={saving} onPress={() => void mutateExisting("remove")}/></SectionCard>}
       </>}
     </>}
-    <ActionButton testID="activity-cancel" label="Cancel changes" variant="secondary" disabled={saving} onPress={() => { clearAccountDraft(accountId, draftKey); router.back(); }}/>
+    <ActionButton testID="activity-cancel" label="Cancel changes" variant="secondary" disabled={saving} onPress={() => {
+        clearAccountDraft(accountId, draftKey);
+        if (returnToPlan) {
+            if (initialContext) rememberDay(accountId, tripId, initialContext);
+            router.dismissTo(`/trips/${encodeURIComponent(tripId)}/plan`);
+        } else router.back();
+    }}/>
     <PlanningFooter tripId={tripId} active="plan"/>
   </AdaptiveScreenContainer>;
 }

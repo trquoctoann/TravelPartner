@@ -32,7 +32,7 @@ export function DayPlanScreen({ tripId }: {
       <ScalableText>{`${d.local_time ?? "Time not set"} · ${d.duration_minutes ?? "Duration unknown"}${d.duration_minutes ? " min" : ""} · ${d.iana_timezone ?? "Timezone unknown"}`}</ScalableText>
       <ScalableText>{itemContext && plan ? contextLabel(plan, { ...itemContext, dayTripKey: typeof d.day_trip_key === "string" ? d.day_trip_key : undefined }) : "Visit unavailable"}</ScalableText>
       <ScalableText>{`${d.time_basis ?? "Time basis unknown"} · ${d.plan_status ?? ""} · ${d.execution_status ?? ""}${protectedItem ? " · Protected booking" : d.fixity === "PINNED" ? " · Pinned" : ""}`}</ScalableText>
-      {protectedItem ? <ScalableText>Use the existing protected-record review and planning tools for this booking.</ScalableText> : writable && itemContext && <ActionButton testID={`day-edit-${item.id}`} label={d.local_time ? "Edit day or time" : "Choose a time"} variant="secondary" onPress={() => router.push(`${base}/plan/activity?${contextParams({ ...itemContext, dayTripKey: typeof d.day_trip_key === "string" ? d.day_trip_key : undefined })}&itemId=${encodeURIComponent(item.id)}`)}/>}
+      {protectedItem ? <ScalableText>Use the existing protected-record review and planning tools for this booking.</ScalableText> : writable && itemContext && <ActionButton testID={`day-edit-${item.id}`} label={d.local_time ? "Edit day or time" : "Choose a time"} variant="secondary" onPress={() => router.push(`${base}/plan/activity?${contextParams({ ...itemContext, dayTripKey: typeof d.day_trip_key === "string" ? d.day_trip_key : undefined })}&itemId=${encodeURIComponent(item.id)}&returnTo=plan`)}/>}
     </SectionCard>;
     };
     if (!trip)
@@ -65,7 +65,7 @@ export function DayPlanScreen({ tripId }: {
         {dayItems.length === 0 && <SectionCard title="This day is yours." testID="day-empty"><ScalableText>Choose a place or leave breathing room. Your days are never filled automatically.</ScalableText></SectionCard>}
         {writable && <>
           <ActionButton testID="day-add-place" label="Add a place" onPress={() => { rememberDay(accountId, tripId, current); router.push(`${base}/plan/choose-place?${contextParams(current)}`); }}/>
-          <ActionButton testID="day-add-rest" label="Add free time or rest" variant="secondary" onPress={() => router.push(`${base}/plan/activity?${contextParams(current)}`)}/>
+          <ActionButton testID="day-add-rest" label="Add free time or rest" variant="secondary" onPress={() => router.push(`${base}/plan/activity?${contextParams(current)}&returnTo=plan`)}/>
         </>}
       </>}
     </>}

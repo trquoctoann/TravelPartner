@@ -4645,7 +4645,11 @@ describe("R1.1-B6 native Explore, Plan, Preview, Transit, Wishlist, and Places R
         expect(screen.getByTestId("route-editor-error-banner")).toBeTruthy();
         expect(screen.getByTestId("route-editor-non-exploring-banner")).toBeTruthy();
       });
-      expect(await readPendingOps(fixture)).toEqual([]);
+      // The guarded failure refreshes the trip and reloads the editor asynchronously.
+      // Keep the real queue observation in the same awaited React scope as that settling work.
+      await act(async () => {
+        expect(await readPendingOps(fixture)).toEqual([]);
+      });
     } finally {
       randomBytesSpy.mockRestore();
       editorView.unmount();

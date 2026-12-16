@@ -19,7 +19,7 @@ export default function AddPlaceRoute(): React.JSX.Element {
         tripId={tripId}
         draftScope={context ? contextParams(context) : "discover"}
         dayLabel={context && data?.normalized ? contextLabel(data.normalized,context) : undefined}
-        onSaved={(placeId) => context && placeId ? router.replace(`/trips/${encodeURIComponent(tripId)}/plan/activity?${contextParams(context)}&placeId=${encodeURIComponent(placeId)}`) : router.back()}
+        onSaved={(placeId) => context && placeId ? router.replace(`/trips/${encodeURIComponent(tripId)}/plan/activity?${contextParams(context)}&placeId=${encodeURIComponent(placeId)}${params.returnTo === "plan" ? "&returnTo=plan" : ""}`) : router.back()}
         onBack={() => router.back()}
       />
     </ProtectedRouteGate>

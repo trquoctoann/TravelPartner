@@ -6,7 +6,7 @@ import { store as routerStore } from "expo-router/build/global-state/router-stor
 import { getMockContext } from "expo-router/build/testing-library/mock-config";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { QueryClient, notifyManager } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor, cleanup } from "@testing-library/react-native";
+import { act, fireEvent, render, screen, waitFor, cleanup, within } from "@testing-library/react-native";
 let mockedDimensions = { width: 360, height: 800, scale: 3, fontScale: 1 };
 let mockedDimensionListeners = new Set<() => void>();
 jest.mock("react-native/Libraries/Utilities/useWindowDimensions", () => ({ __esModule: true, default: () => require("react").useSyncExternalStore((cb: () => void) => { mockedDimensionListeners.add(cb); return () => mockedDimensionListeners.delete(cb); }, () => mockedDimensions) }));
@@ -16,7 +16,7 @@ import { computeSnapshotChecksumV3, DEFAULT_TRIP_ALERT_SETTINGS, tripScopeId } f
 import type { SyncSnapshotResponseDto } from "@/platform/api/errors";
 import type { SyncStore } from "@/platform/sync/syncStore";
 import { previewScheduleItemCreateOffline, queueScheduleItemCreateOffline } from "@/platform/sync/offlineExecution";
-import { clearAllAccountDrafts, readAccountDraft } from "@/shared/ui/accountDraftStore";
+import { clearAllAccountDrafts, readAccountDraft, writeAccountDraft } from "@/shared/ui/accountDraftStore";
 import { persistAuthLockMarkerAtomically } from "@/platform/security/startupBootstrap";
 import { contextParams, dayContexts, placeFitsContext } from "@/features/plan/planningContext";
 import { normalizeTripPlanWire } from "@/features/r1_1/wireNormalizers";
@@ -43,7 +43,14 @@ const ids = ["55555555-5555-4555-8555-555555555551", "55555555-5555-4555-8555-55
 const scope = tripScopeId(TRIP);
 const context = { planId: PLAN, legKey: "tokyo-a", day: 2, side: "ORIGIN" as const, planRevision: 1 };
 const metadata = { created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", deleted_at: null, version: 1 };
-function snapshot(status = "PLANNING"): SyncSnapshotResponseDto {
+interface ReviewFixture { items?: Record<string,unknown>[]; backupFor?: string; }
+const REVIEW_ITEM = "66666666-6666-4666-8666-666666666652";
+function reviewItem(patch: Record<string,unknown> = {}): Record<string,unknown> {
+    return { id:REVIEW_ITEM, trip_id:TRIP, plan_id:PLAN, scope_id:scope, item_key:"review-instant", title:"Review flexible rest", kind:"FREE_REST", fixity:"FLEXIBLE", leg_key:"tokyo-a", day_index:2, day_trip_key:null,
+        time_basis:"FIXED_INSTANT", start_utc:"2026-12-02T01:00:17Z", end_utc:"2026-12-02T02:00:17Z", local_date:"2026-12-02", local_time:"10:00:17", iana_timezone:"Asia/Tokyo", duration_minutes:60, place_id:null,
+        plan_status:"SCHEDULED", execution_status:"PLANNED", participants:["owner"], notes:"", ...metadata, ...patch };
+}
+function snapshot(status = "PLANNING", review: ReviewFixture = {}): SyncSnapshotResponseDto {
     const base = { protocol_version: 3 as const, snapshot_cursor: "v3:52:1", latest_control_cursor: "0:0", generated_at: "2026-12-15T00:00:00Z",
         authorized_scopes: [{ scope_id: `account:${ACCOUNT}`, key_epoch: 1, scope_version: 1 }, { scope_id: scope, key_epoch: 1, scope_version: 1 }],
         items: [{ ...makeTestTripDto({ id: TRIP, scope_id: scope, title: "京都 → 東京 · Long Unicode journey", status: status as "PLANNING", base_currency: "JPY", expected_travelers: 2, start_at_utc: null, end_at_utc: null, start_timezone: null, end_timezone: null }), previous_status: null, alert_settings: { ...DEFAULT_TRIP_ALERT_SETTINGS } }], tombstones: [],
@@ -55,15 +62,15 @@ function snapshot(status = "PLANNING"): SyncSnapshotResponseDto {
                 ],
                 inter_leg_transits: [], boundary_transits: [], day_trips: [{ day_trip_key: "dt-correct", base_leg_key: "tokyo-a", city_code: "nikko", country_code: "JP", scheduled_day: 2, return_minute_of_day: 1080 }, { day_trip_key: "dt-wrong", base_leg_key: "tokyo-b", city_code: "nikko", country_code: "JP", scheduled_day: 4, return_minute_of_day: 1080 }], needs_review: [], schedule_items: [{ title: "Legacy ghost must not render" }], ...metadata }],
         trip_budgets: [], places: [{ id: PLACE, scope_id: `account:${ACCOUNT}`, display_name: "Cà phê · 東京公園", city: "tokyo", country_code: "JP", category: "NATURE", iana_timezone: "Asia/Tokyo", source_type: "MANUAL", opening_hours: null, ...metadata }, { id: OUTSIDE, scope_id: `account:${ACCOUNT}`, display_name: "Nikko private walk", city: "nikko", country_code: "JP", category: "CULTURE", iana_timezone: "Asia/Tokyo", source_type: "MANUAL", ...metadata }],
-        wishlist_items: [{ id: WISH, trip_id: TRIP, scope_id: scope, place_id: PLACE, priority: "MUST_GO", notes: "", ...metadata }], wishlist_item_tombstones: [], bookings: [], booking_tombstones: [], schedule_items: [], schedule_item_tombstones: [], trip_lodgings: [], trip_lodging_tombstones: [], checklist_items: [], checklist_item_tombstones: [] };
+        wishlist_items: [{ id: WISH, trip_id: TRIP, scope_id: scope, place_id: review.backupFor ?? PLACE, priority: review.backupFor ? "BACKUP" : "MUST_GO", notes: "", ...metadata }], wishlist_item_tombstones: [], bookings: [], booking_tombstones: [], schedule_items: review.items ?? [], schedule_item_tombstones: [], trip_lodgings: [], trip_lodging_tombstones: [], checklist_items: [], checklist_item_tombstones: [] };
     return { ...base, checksum_sha256: computeSnapshotChecksumV3(base as never) } as unknown as SyncSnapshotResponseDto;
 }
-async function seed(f: R1TestRuntimeFixture, status = "PLANNING") {
+async function seed(f: R1TestRuntimeFixture, status = "PLANNING", review: ReviewFixture = {}) {
     const tokens = makeFreshAuthTokens();
     await f.tokenStore.setAccessToken(tokens.accessToken);
     await f.tokenStore.setRefreshToken(tokens.refreshToken);
     await f.tokenStore.setActiveAccountId(ACCOUNT);
-    await f.seedLocalAccountData(ACCOUNT, async (store) => { await store.saveAccountProfile(makeDefaultBootstrapResponse({ account_id: ACCOUNT })); await store.applySnapshotResync(snapshot(status)); });
+    await f.seedLocalAccountData(ACCOUNT, async (store) => { await store.saveAccountProfile(makeDefaultBootstrapResponse({ account_id: ACCOUNT })); await store.applySnapshotResync(snapshot(status,review)); if(review.items?.length) await store.setServerTzdbVersion("2026b"); });
 }
 async function read<T>(f: R1TestRuntimeFixture, fn: (s: SyncStore) => Promise<T>): Promise<T> { let result!: T; await act(async () => { await f.seedLocalAccountData(ACCOUNT, async (s) => { result = await fn(s); }); }); return result; }
 function app(f: R1TestRuntimeFixture, onRuntime: (r: AppRuntimeContextValue) => void) {
@@ -87,7 +94,7 @@ describe("B5.2 actual routes, AppProviders and real SQLite", () => {
         guard.restore();
         clearAllAccountDrafts();
     } });
-    async function start(path: string, status = "PLANNING") { const f = createR1TestFixture({ initialOffline: true }); fixtures.push(f); await seed(f, status); const ctx = app(f, r => { runtime = r; }); const view = render(<ExpoRoot context={ctx} location={`http://localhost${path}`}/>); await waitFor(() => expect(runtime?.accountProfile?.accountId).toBe(ACCOUNT), { timeout: 10000 }); return { f, view, ctx }; }
+    async function start(path: string, status = "PLANNING", review: ReviewFixture = {}) { const f = createR1TestFixture({ initialOffline: true }); fixtures.push(f); await seed(f, status, review); const ctx = app(f, r => { runtime = r; }); const view = render(<ExpoRoot context={ctx} location={`http://localhost${path}`}/>); await waitFor(() => expect(runtime?.accountProfile?.accountId).toBe(ACCOUNT), { timeout: 10000 }); return { f, view, ctx }; }
     async function settled() { await waitFor(() => { expect(runtime.isSyncing).toBe(false); const plan = screen.queryByTestId("trip-plan-screen"); if (plan)
         expect(plan.props.accessibilityState?.busy).toBe(false); }); }
     it("compares exactly two of three, explicitly replaces a slot, retains pair after Back; no domain write or adoption", async () => {
@@ -434,4 +441,89 @@ describe("B5.2 actual routes, AppProviders and real SQLite", () => {
         expect(await read(f, s => s.isScopeAccessible(scope))).toBe(false);
         await settled();
     });
+    it("B52-F1: duration-only FIXED_INSTANT edit previews and stores 30 minutes with a coherent end, preserving seconds", async()=>{
+        const {f}=await start(`/trips/${TRIP}/plan/activity?${contextParams(context)}&itemId=${REVIEW_ITEM}`,"PLANNING",{items:[reviewItem()]});
+        await waitFor(()=>expect(screen.getByTestId("activity-duration").props.value).toBe("60"));
+        fireEvent.changeText(screen.getByTestId("activity-duration"),"0");
+        expect(screen.getByTestId("activity-save").props.accessibilityState.disabled).toBe(true);
+        fireEvent.changeText(screen.getByTestId("activity-duration"),"30");
+        await waitFor(()=>expect(screen.getByTestId("activity-save").props.accessibilityState.disabled).toBe(false));
+        expect(within(screen.getByTestId("activity-review")).getByText(/30 min/)).toBeTruthy();
+        expect(screen.getByDisplayValue("2026-12-02T01:30:17Z")).toBeTruthy();
+        fireEvent.press(screen.getByTestId("activity-save"));await waitFor(()=>expect(screen.getByTestId("day-heading")).toBeTruthy());await settled();
+        const saved=(await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data![0]!;
+        expect(saved.data).toMatchObject({duration_minutes:30,start_utc:"2026-12-02T01:00:17Z",end_utc:"2026-12-02T01:30:17Z",time_basis:"FIXED_INSTANT",iana_timezone:"Asia/Tokyo"});
+        const ops=await read(f,s=>s.listAllPendingOperations());expect(ops).toHaveLength(1);expect(ops[0]!.commandType).toBe("schedule.item.update");
+        expect(JSON.parse(ops[0]!.payloadJson)).toMatchObject({duration_minutes:30,start_utc:"2026-12-02T01:00:17Z",end_utc:"2026-12-02T01:30:17Z"});
+    });
+    it("B52-F1: explicit UTC start/end edits derive the adapter's duration and preserve both exact instants",async()=>{
+        const {f}=await start(`/trips/${TRIP}/plan/activity?${contextParams(context)}&itemId=${REVIEW_ITEM}`,"PLANNING",{items:[reviewItem()]});
+        await waitFor(()=>expect(screen.getByTestId("activity-start-utc")).toBeTruthy());
+        fireEvent.changeText(screen.getByTestId("activity-start-utc"),"2026-12-02T01:05:19Z");
+        fireEvent.changeText(screen.getByDisplayValue("2026-12-02T02:00:17Z"),"2026-12-02T01:50:41Z");
+        expect(screen.getByTestId("activity-duration").props.value).toBe("45");
+        await waitFor(()=>expect(screen.getByTestId("activity-save").props.accessibilityState.disabled).toBe(false));
+        expect(within(screen.getByTestId("activity-review")).getByText(/01:05:19Z.*01:50:41Z/)).toBeTruthy();
+        fireEvent.press(screen.getByTestId("activity-save"));await waitFor(()=>expect(screen.getByTestId("day-heading")).toBeTruthy());await settled();
+        expect((await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data![0]!.data).toMatchObject({duration_minutes:45,start_utc:"2026-12-02T01:05:19Z",end_utc:"2026-12-02T01:50:41Z"});
+        expect((await read(f,s=>s.listAllPendingOperations()))).toHaveLength(1);
+    });
+    it.each([false,true])("B52-F2: history-only versus surviving exact DayTrip visit in Places list/detail (live=%s), with zero writes",async(live)=>{
+        const history=reviewItem({place_id:OUTSIDE,kind:"SINGLE_PLACE",title:"Skipped Nikko history",day_trip_key:"dt-correct",plan_status:"UNSCHEDULED",execution_status:"SKIPPED"});
+        const current=reviewItem({id:"66666666-6666-4666-8666-666666666653",item_key:"current-nikko",place_id:OUTSIDE,kind:"SINGLE_PLACE",title:"Live Nikko",leg_key:"tokyo-b",day_index:4,day_trip_key:"dt-wrong",start_utc:"2026-12-04T02:00:31Z",end_utc:"2026-12-04T03:00:31Z",local_date:"2026-12-04",local_time:"11:00:31"});
+        const {f}=await start(`/trips/${TRIP}/places/${OUTSIDE}`,"PLANNING",{items:live?[history,current]:[history],backupFor:OUTSIDE});
+        await waitFor(()=>expect(screen.getByTestId("place-intent-state")).toBeTruthy());
+        expect(screen.getByText("Backup")).toBeTruthy();
+        if(live){expect(screen.queryByTestId("place-unscheduled")).toBeNull();expect(screen.getAllByText(/^Scheduled:/)).toHaveLength(1);expect(screen.getByText(/^Scheduled: Day 4.*tokyo-b.*dt-wrong/)).toBeTruthy();}
+        else expect(screen.getByTestId("place-unscheduled")).toBeTruthy();
+        expect(screen.queryByText(/^Scheduled: Day 2/)).toBeNull();
+        expect(screen.getByText(/History: Skipped.*Unscheduled.*Day 2.*dt-correct/)).toBeTruthy();
+        act(()=>routerStore.push(`/trips/${TRIP}/places`));await waitFor(()=>expect(screen.getByTestId(`places-open-${OUTSIDE}`)).toBeTruthy());
+        const listRow=screen.getByTestId(`place-schedule-state-${OUTSIDE}`);
+        expect(listRow.props.children).toBe(live?"Scheduled Day 4 · tokyo-b · Return day trip dt-wrong":"Not in your day plan");
+        expect((await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data).toHaveLength(live?2:1);
+        expect((await read(f,s=>s.listAllPendingOperations()))).toEqual([]);await settled();
+    });
+    it.each(["ordinary","private","duplicate"])("B52-F3: explicit Plan-entry Cancel returns to original day/visit/scroll through %s, without a schedule write",async(entry)=>{
+        const {f}=await start(`/trips/${TRIP}/plan`);await waitFor(()=>expect(screen.getByTestId("day-empty")).toBeTruthy());
+        fireEvent.press(screen.getByTestId("day-heading"));fireEvent.press(screen.getByTestId("choose-day-tokyo-a-2"));
+        fireEvent.scroll(screen.getByTestId("trip-plan-screen"),{nativeEvent:{contentOffset:{x:0,y:180}}});
+        fireEvent.press(screen.getByTestId("day-add-place"));await waitFor(()=>expect(screen.getByTestId(`places-open-${PLACE}`)).toBeTruthy());
+        if(entry==="ordinary")fireEvent.press(screen.getByTestId(`places-open-${PLACE}`));
+        else {
+            fireEvent.press(screen.getByTestId("places-search-private"));await waitFor(()=>expect(screen.getByTestId("manual-place-name-input")).toBeTruthy());
+            fireEvent.changeText(screen.getByTestId("manual-place-name-input"),entry==="private"?"Private cancel continuation":"Cà phê · 東京公園");
+            fireEvent.changeText(screen.getByTestId("manual-place-city-input"),"tokyo");fireEvent.press(screen.getByTestId("manual-place-save-button"));
+            if(entry==="duplicate"){await waitFor(()=>expect(screen.getByTestId(`duplicate-use-existing-${PLACE}`)).toBeTruthy());fireEvent.press(screen.getByTestId(`duplicate-use-existing-${PLACE}`));}
+        }
+        await waitFor(()=>expect(screen.getByTestId("activity-time")).toBeTruthy());fireEvent.changeText(screen.getByTestId("activity-notes"),"Cancelled activity draft");
+        fireEvent.press(screen.getByTestId("activity-cancel"));await waitFor(()=>expect(screen.getByTestId("day-heading").props.accessibilityLabel).toContain("Day 2 of 5"));await settled();
+        expect(screen.queryByTestId("picker-day-context")).toBeNull();expect(within(screen.getByTestId("day-context")).getAllByText(/Day 2 · tokyo · Visit 1 · Transfer origin/).length).toBeGreaterThan(0);
+        expect(readAccountDraft(ACCOUNT,`plan-day:${TRIP}`)).toMatchObject({legKey:"tokyo-a",day:2,side:"ORIGIN"});
+        expect(readAccountDraft(ACCOUNT,`day-scroll:${TRIP}:2`)).toBe(180);
+        expect((await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data).toEqual([]);
+        const ops=await read(f,s=>s.listAllPendingOperations());expect(ops.map(o=>o.commandType)).toEqual(entry==="ordinary"?[]:entry==="private"?["place.create_manual","wishlist.upsert"]:["wishlist.upsert"]);
+    });
+
+    it("B52-F1: an incoherent retained instant draft cannot save until its duration/end are reconciled",async()=>{
+        const f=createR1TestFixture({initialOffline:true});fixtures.push(f);await seed(f,"PLANNING",{items:[reviewItem()]});
+        writeAccountDraft(ACCOUNT,`activity:${TRIP}:${REVIEW_ITEM}:${contextParams(context)}`,{context,id:REVIEW_ITEM,title:"Retained rest draft",time:"10:00:17",duration:"30",notes:"Retained input",basis:"FIXED_INSTANT",date:"2026-12-02",timezone:"Asia/Tokyo",startUtc:"2026-12-02T01:00:17Z",endUtc:"2026-12-02T02:00:17Z",fold:"REJECT",gap:"REJECT"});
+        render(<ExpoRoot context={app(f,r=>{runtime=r;})} location={`http://localhost/trips/${TRIP}/plan/activity?${contextParams(context)}&itemId=${REVIEW_ITEM}`}/>);
+        await waitFor(()=>expect(screen.getByTestId("activity-duration").props.value).toBe("30"));
+        expect(screen.getByTestId("activity-save").props.accessibilityState.disabled).toBe(true);expect(screen.getByText(/Duration differs from the UTC interval/)).toBeTruthy();
+        expect(screen.getByTestId("activity-notes").props.value).toBe("Retained input");
+        fireEvent.changeText(screen.getByTestId("activity-duration"),"30");await waitFor(()=>expect(screen.getByTestId("activity-save").props.accessibilityState.disabled).toBe(false));
+        expect(screen.getByTestId("activity-end-utc").props.value).toBe("2026-12-02T01:30:17Z");expect(await read(f,s=>s.listAllPendingOperations())).toEqual([]);await settled();
+    });
+    it("B52-F3: router Back preserves the Plan-entry draft; explicit Cancel then returns to the day and discards it",async()=>{
+        const {f}=await start(`/trips/${TRIP}/plan`);await waitFor(()=>expect(screen.getByTestId("day-empty")).toBeTruthy());
+        fireEvent.press(screen.getByTestId("day-heading"));fireEvent.press(screen.getByTestId("choose-day-tokyo-a-2"));fireEvent.press(screen.getByTestId("day-add-place"));
+        await waitFor(()=>expect(screen.getByTestId(`places-open-${PLACE}`)).toBeTruthy());fireEvent.press(screen.getByTestId(`places-open-${PLACE}`));
+        await waitFor(()=>expect(screen.getByTestId("activity-notes")).toBeTruthy());fireEvent.changeText(screen.getByTestId("activity-notes"),"Draft kept on Back");
+        act(()=>routerStore.goBack());await waitFor(()=>expect(screen.getByTestId("picker-day-context")).toBeTruthy());
+        fireEvent.press(screen.getByTestId(`places-open-${PLACE}`));await waitFor(()=>expect(screen.getByTestId("activity-notes").props.value).toBe("Draft kept on Back"));
+        fireEvent.press(screen.getByTestId("activity-cancel"));await waitFor(()=>expect(screen.getByTestId("day-heading")).toBeTruthy());await settled();
+        expect(readAccountDraft(ACCOUNT,`activity:${TRIP}:${PLACE}:${contextParams(context)}`)).toBeNull();expect(await read(f,s=>s.listAllPendingOperations())).toEqual([]);
+    });
+
 });
