@@ -96,7 +96,7 @@ import {
   ScopeAccessRevokedError,
   StaleTripBasisError,
 } from "@/platform/time/trustedClock";
-import { clearAllAccountDrafts } from "@/shared/ui/accountDraftStore";
+import { clearAllAccountDrafts, readAccountDraft } from "@/shared/ui/accountDraftStore";
 import {
   ANDROID_EXPLICIT_FONT_FAMILY,
   computeAdaptiveLayout,
@@ -1676,18 +1676,24 @@ describe("R1.2-B5.1 end-to-end production journeys, async guards, security, and 
     view.unmount();
     // B5.3 mounts the real task editor, which needs the real navigation context.
     // Retain the original no-R1.1-misrouting assertions below against its production wrapper.
-    render(<ExpoRoot context={buildProductionRouterContext(fixture, { initialOffline: true })} location="http://localhost/trips/conflict/op-v3-ripple-conflict" />);
-
-    await waitFor(
-      () => {
-        expect(screen.getByTestId("sync-v3-conflict-screen")).toBeTruthy();
-        expect(screen.getByTestId("sync-v3-conflict-boundary-banner")).toBeTruthy();
-        expect(screen.getByTestId("sync-v3-conflict-details-card")).toBeTruthy();
-      },
-      { timeout: 10_000 }
-    );
+    let recoveryRuntime!: AppRuntimeContextValue;
+    const recoveryView = render(<ExpoRoot context={buildProductionRouterContext(fixture, { initialOffline: true, onRuntime: value => { recoveryRuntime = value; } })} location="http://localhost/trips/conflict/op-v3-ripple-conflict" />);
+    await waitFor(() => {
+      expect(screen.getByTestId("sync-v3-conflict-screen")).toBeTruthy();
+      expect(screen.getByTestId("sync-v3-conflict-boundary-banner")).toBeTruthy();
+      expect(screen.getByTestId("sync-v3-conflict-details-card")).toBeTruthy();
+    }, { timeout: 10_000 });
+    // Wait for the real serialized recovery reads inside act, then flush draft effects.
+    // This historical queue fixture has no anchor/request, so no delay preview can run.
+    await act(async () => {
+      await recoveryRuntime.loadExecutionRecoveryEditorLocalFirst("op-v3-ripple-conflict");
+    });
+    expect(screen.getByTestId("delay-screen")).toBeTruthy();
+    expect(screen.queryByText("Loading saved trip data…")).toBeNull();
+    expect(readAccountDraft(ACCOUNT_ALPHA, `b53:${TRIP_A}:delay:op-v3-ripple-conflict`)).toMatchObject({ minutes: "0", decisions: {}, dst: {} });
     expect(screen.queryByTestId("structure-preview-screen")).toBeNull();
     expect(screen.queryByTestId("materialization-conflict-screen")).toBeNull();
+    await act(async () => { recoveryView.unmount(); });
   });
 
   it("B51-ASYNC-01: slow trip A async reads cannot overwrite trip B, and ScopeAccessRevokedError / StaleTripBasisError are handled cleanly", async () => {

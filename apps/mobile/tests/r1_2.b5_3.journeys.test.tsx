@@ -446,4 +446,61 @@ describe("B5.3 production execution and real SQLite", () => {
         const {f}=await start(`/trips/${TRIP}/execution/disruption?itemId=${REVIEW_ITEM}`,{items:[item],backupFor:PLACE});await waitFor(()=>expect(screen.getByTestId("disruption-resume")).toBeTruthy());fireEvent.press(screen.getByTestId("disruption-trigger-BAD_WEATHER"));fireEvent.changeText(screen.getByTestId("disruption-resume"),"2026-12-02T03:00:17Z");await waitFor(()=>expect(screen.getByText(/Swap with Cà phê · 東京公園/,{exact:false})).toBeTruthy());fireEvent.press(screen.getByText(/Swap with Cà phê · 東京公園/,{exact:false}));await waitFor(()=>expect(screen.getByTestId("disruption-save").props.accessibilityState.disabled).toBe(false));expect(await read(f,s=>s.listAllPendingOperations())).toEqual([]);fireEvent.press(screen.getByTestId("disruption-save"));await waitFor(()=>expect(screen.getByTestId("trip-today-screen")).toBeTruthy());expect((await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data?.[0]?.data).toMatchObject({id:REVIEW_ITEM,place_id:PLACE,leg_key:"tokyo-a",day_index:2});expect((await read(f,s=>s.listAllPendingOperations())).map(o=>o.commandType)).toEqual(["schedule.disruption.apply"]);
     });
 
+    const coherentBookingId="77777777-7777-4777-8777-777777777756";
+    const coherentBooking={id:coherentBookingId,booking_key:"coherent-review",trip_id:TRIP,plan_id:PLAN,scope_id:scope,title:"Exact interval reservation",is_hard_booking:true,target_kind:"LEG",target_id:"tokyo-a",scheduled_day:2,time_basis:"FIXED_INSTANT",start_utc:"2026-12-02T01:00:17Z",end_utc:"2026-12-02T02:00:17Z",local_date:"2026-12-02",local_time:"10:00:17",iana_timezone:"Asia/Tokyo",duration_minutes:60,status:"ACTIVE",...metadata};
+    it("B53-F1: duration-only booking edit updates the exact UTC end and saves one coherent booking interval",async()=>{
+        const {f}=await start(`/trips/${TRIP}/records/booking?recordId=${coherentBookingId}`,{bookings:[coherentBooking]});await waitFor(()=>expect(screen.getByTestId("record-duration_minutes").props.value).toBe("60"));fireEvent.changeText(screen.getByTestId("record-duration_minutes"),"30");
+        expect(screen.getByTestId("record-end_utc").props.value).toBe("2026-12-02T01:30:17Z");await waitFor(()=>expect(screen.getByTestId("record-save").props.accessibilityState.disabled).toBe(false));fireEvent.press(screen.getByTestId("record-save"));await waitFor(()=>expect(screen.getByTestId("booking-list-screen")).toBeTruthy());
+        const stored=(await read(f,s=>s.listBookingsForTrip(TRIP))).data!.find(b=>b.id===coherentBookingId)!;expect(stored.data).toMatchObject({duration_minutes:30,start_utc:coherentBooking.start_utc,end_utc:"2026-12-02T01:30:17Z",iana_timezone:"Asia/Tokyo"});const ops=await read(f,s=>s.listAllPendingOperations());expect(ops.map(o=>o.commandType)).toEqual(["booking.upsert"]);expect(JSON.parse(ops[0]!.payloadJson)).toMatchObject({duration_minutes:30,start_utc:coherentBooking.start_utc,end_utc:"2026-12-02T01:30:17Z"});
+    });
+    it("B53-F1: explicit booking boundaries derive duration without rounding their seconds",async()=>{
+        const {f}=await start(`/trips/${TRIP}/records/booking?recordId=${coherentBookingId}`,{bookings:[coherentBooking]});await waitFor(()=>expect(screen.getByTestId("record-duration_minutes")).toBeTruthy());fireEvent.changeText(screen.getByTestId("record-start_utc"),"2026-12-02T01:05:19Z");fireEvent.changeText(screen.getByTestId("record-end_utc"),"2026-12-02T01:50:41Z");expect(screen.getByTestId("record-duration_minutes").props.value).toBe("45");await waitFor(()=>expect(screen.getByTestId("record-save").props.accessibilityState.disabled).toBe(false));fireEvent.press(screen.getByTestId("record-save"));await waitFor(()=>expect(screen.getByTestId("booking-list-screen")).toBeTruthy());expect((await read(f,s=>s.listBookingsForTrip(TRIP))).data!.find(b=>b.id===coherentBookingId)!.data).toMatchObject({duration_minutes:45,start_utc:"2026-12-02T01:05:19Z",end_utc:"2026-12-02T01:50:41Z"});
+    });
+    it("B53-F1: invalid and restored inconsistent booking drafts remain editable but cannot save",async()=>{
+        const {f}=await start(`/trips/${TRIP}/records/booking?recordId=${coherentBookingId}`,{bookings:[coherentBooking],seedExtra:async store=>{
+            const record=(await store.listBookingsForTrip(TRIP)).data![0]!;
+            writeAccountDraft(ACCOUNT,`b53:${TRIP}:record:booking:${coherentBookingId}`,{id:coherentBookingId,basis:JSON.stringify(record.data),hard:true,fields:{...Object.fromEntries(Object.entries(record.data).filter(([,v])=>typeof v==="string"||typeof v==="number").map(([k,v])=>[k,String(v)])),duration_minutes:"30",check_in_buffer_minutes:"0",ambiguous_policy:"REJECT",nonexistent_policy:"REJECT"},money:{amount:"",currency:"JPY",rate:"",source:"",observed:"",sourceType:"MANUAL_OVERRIDE",rounding:"ROUND_HALF_EVEN"}});
+        }});await waitFor(()=>expect(screen.getByTestId("record-validation").props.children).toContain("Duration differs from the UTC interval"));expect(screen.getByTestId("record-duration_minutes").props.value).toBe("30");expect(screen.getByTestId("record-save").props.accessibilityState.disabled).toBe(true);expect(await read(f,s=>s.listAllPendingOperations())).toEqual([]);
+        for(const value of ["0","10081","abc"]){fireEvent.changeText(screen.getByTestId("record-duration_minutes"),value);expect(screen.getByTestId("record-duration_minutes").props.value).toBe(value);expect(screen.getByTestId("record-save").props.accessibilityState.disabled).toBe(true);}
+        fireEvent.changeText(screen.getByTestId("record-duration_minutes"),"30");await waitFor(()=>expect(screen.getByTestId("record-save").props.accessibilityState.disabled).toBe(false));expect(screen.getByTestId("record-end_utc").props.value).toBe("2026-12-02T01:30:17Z");expect(await read(f,s=>s.listAllPendingOperations())).toEqual([]);
+    });
+
+    it("B53-F1: ordinary recovery blocks an inconsistent restored interval and reapplies one corrected duration in its original slot",async()=>{
+        const operationId="op-b53-interval-recovery";
+        const {f}=await start(`/trips/conflict/${operationId}`,{items:[reviewItem()],seedExtra:async store=>{
+            await queueScheduleItemUpdateOffline({store,operationId,tripId:TRIP,itemId:REVIEW_ITEM,patch:{title:"Queued activity edit"},clientCreatedAtIso:"2026-12-02T00:00:00Z"});
+            await store.recordConflict({operationId,conflictKind:"REPREVIEW_REQUIRED",entityType:"schedule_item",serverSnapshot:null,serverVersion:1,detail:"Renew interval",recordedAtIso:"2026-12-02T00:00:01Z"});
+            const queued=(await store.listAllPendingOperations())[0]!;
+            writeAccountDraft(ACCOUNT,`b53:${TRIP}:recovery:${operationId}`,{payload:{...JSON.parse(queued.payloadJson),duration_minutes:30},confirmed:true});
+        }});
+        await waitFor(()=>expect(screen.getByTestId("recovery-interval-error").props.children).toContain("Duration differs"));
+        const before=(await read(f,s=>s.listAllPendingOperations()))[0]!;
+        expect(screen.getByTestId("recovery-reapply").props.accessibilityState.disabled).toBe(true);
+        fireEvent.changeText(screen.getByTestId("recovery-field-duration_minutes"),"0");
+        expect(screen.getByTestId("recovery-interval-error").props.children).toContain("whole minutes");
+        fireEvent.changeText(screen.getByTestId("recovery-field-duration_minutes"),"30");
+        expect(screen.getByTestId("recovery-field-end_utc").props.value).toBe("2026-12-02T01:30:17Z");
+        expect(screen.queryByTestId("recovery-interval-error")).toBeNull();
+        expect(screen.getByTestId("recovery-renew").props.accessibilityLabel).toBe("Confirm this specific renewed intent");
+        fireEvent.press(screen.getByTestId("recovery-renew"));
+        expect(screen.getByTestId("recovery-reapply").props.accessibilityState.disabled).toBe(true);
+        expect(await read(f,s=>s.listAllPendingOperations())).toEqual([before]);
+        f.apiClient.pullSyncChanges.mockImplementation(async query=>({protocol_version:3,changes:[],next_cursor:query?.cursor??"v3:52:1",entitlement_events:[],next_control_cursor:"0:0",has_more:false,server_time:"2026-12-02T00:00:00Z"}));
+        let ack!:(value:unknown)=>void;
+        f.apiClient.executeSyncCommand.mockImplementation(async()=>await new Promise(resolve=>{ack=resolve as never;}));
+        await act(async()=>{f.connectivityMonitor.setOffline(false);});
+        await waitFor(()=>expect(screen.getByTestId("recovery-reapply").props.accessibilityState.disabled).toBe(false));
+        fireEvent.press(screen.getByTestId("recovery-reapply"));
+        await waitFor(()=>expect(f.apiClient.executeSyncCommand).toHaveBeenCalledTimes(1));
+        const operations=await read(f,s=>s.listAllPendingOperations());expect(operations).toHaveLength(1);
+        const queued=operations[0]!;expect(queued.operationId).not.toBe(operationId);expect(queued.seq).toBe(before.seq);expect(queued.status).toBe("PENDING");
+        // An update is a partial patch: its unchanged start comes from the ordered source.
+        expect(JSON.parse(queued.payloadJson)).toMatchObject({duration_minutes:30,end_utc:"2026-12-02T01:30:17Z"});
+        const overlay=(await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data!.find(i=>i.id===REVIEW_ITEM)!;
+        expect(overlay.data).toMatchObject({duration_minutes:30,start_utc:"2026-12-02T01:00:17Z",end_utc:"2026-12-02T01:30:17Z"});expect(overlay.syncBadge).toBe("Pending sync");
+        const plan=(await read(f,s=>s.getTripPlanForTrip(TRIP)))!;
+        await act(async()=>{ack({operation_id:queued.operationId,replayed:false,entity_type:"schedule_item",entity_id:REVIEW_ITEM,scope_id:scope,version:2,change_seq:1,applied_at:"2026-12-02T00:00:10Z",server_trip:snapshot("ACTIVE").items[0],affected_entities:[{entity_type:"trip_plan",entity_id:PLAN,scope_id:scope,committed_version:2,change_seq:1,deleted_at:null,snapshot:{...plan.data,version:2}},{entity_type:"schedule_item",entity_id:REVIEW_ITEM,scope_id:scope,committed_version:2,change_seq:2,deleted_at:null,snapshot:{...overlay.data,version:2}}]});});
+        await waitFor(()=>expect(runtime.lastSyncResult).toMatchObject({status:"OK",pushedCount:1}));expect(await read(f,s=>s.listAllPendingOperations())).toEqual([]);
+    });
+
 });

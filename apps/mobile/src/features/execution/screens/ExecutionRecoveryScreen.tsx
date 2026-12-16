@@ -14,6 +14,7 @@ import { RecordEditorScreen } from "./RecordScreens";
 import { SettingsScreen } from "./SettingsScreen";
 import { LifecycleScreen } from "./LifecycleScreen";
 import { ReviewScreen } from "./ReviewScreen";
+import { editFixedInstant, fixedInstantError } from "../fixedInstantFields";
 
 export function ExecutionRecoveryScreen({ operationId, onBack }: { operationId: string; onBack?: () => void }) {
     const runtime = useAppRuntime(); const [loaded, setLoaded] = useState<{ key: string; data: Awaited<ReturnType<typeof runtime.loadExecutionRecoveryEditorLocalFirst>> | null; error: string | null }>({ key: "", data: null, error: null });
@@ -46,10 +47,12 @@ export function ExecutionRecoveryScreen({ operationId, onBack }: { operationId: 
 function SimpleExecutionRecovery({ tripId, operationId, operation }: { tripId: string; operationId: string; operation: PendingOperationRecord }) {
     const w = useEditorWorkspace(tripId, operationId); const a = useExecutionAction(w); const router = useRouter();
     const draft = useExecutionDraft(w, `recovery:${operationId}`, w.recoveryIntent ? { payload: w.recoveryIntent.payload as Record<string, unknown>, confirmed: false } : null); const d = draft.value;
-    const intent: ExecutionEditorIntent | null = d && d.confirmed ? { commandType: operation.commandType, entityId: operation.entityId, payload: d.payload } : null;
-    const review = useRecordReview(w, intent);
     const record = [...(w.data?.items ?? []), ...(w.data?.bookings ?? []), ...(w.data?.lodgings ?? []), ...(w.data?.checklist ?? [])].find(i => i.id === operation.entityId);
     const ordinary = operation.commandType === "schedule.item.create" || operation.commandType === "schedule.item.update";
+    const effective = { ...record?.data, ...d?.payload };
+    const intervalError = ordinary ? fixedInstantError(effective) : null;
+    const intent: ExecutionEditorIntent | null = d && d.confirmed && !intervalError ? { commandType: operation.commandType, entityId: operation.entityId, payload: d.payload } : null;
+    const review = useRecordReview(w, intent);
     const fields = ordinary ? [["title", "Activity name"], ["duration_minutes", "Duration in minutes"], ["local_date", "Local date (if dated)"], ["local_time", "Local time with seconds"], ["start_utc", "Exact start UTC (if fixed instant)"], ["end_utc", "Exact end UTC (if fixed instant)"], ["iana_timezone", "Destination IANA timezone"], ["day_index", "Day number"], ["notes", "Notes"]] : [];
     return <ExecutionShell w={w} action={a} busy={a.busy} title={ordinary ? "Review activity change" : "Review this saved action"} testID="recovery-action-editor"><ActionError message={a.error}/>{record && <RecordSummary record={record} w={w}/>}
         {d && <><ScalableText>{`Preserved task: ${label(operation.commandType)}. Current source is shown above. Renew this specific decision before reapplying.`}</ScalableText>
@@ -57,7 +60,12 @@ function SimpleExecutionRecovery({ tripId, operationId, operation }: { tripId: s
             {operation.commandType === "schedule.item.pin_toggle" && <ScalableText>{d.payload.pinned ? "Preserved intent: pin this activity's timing." : "Preserved intent: remove its optional pin. Hard bookings remain protected."}</ScalableText>}
             {operation.commandType === "booking.cancel" && <ScalableText>{`Mark booking cancelled only in this plan. External reservation and provider refunds remain unchanged.${d.payload.remove_linked_schedule_items ? " This identified intent also removes its linked planned activities; the booking source/history stays retained." : " Linked records follow the dedicated booking adapter."}`}</ScalableText>}
             {operation.commandType === "schedule.item.delete" && <ScalableText>{d.payload.return_to_backup ? "Remove this planned visit and return its eligible saved place to Backup, preserving other visits." : "Remove only this planned visit through its accepted adapter. Other records remain."}</ScalableText>}
-            {fields.map(([field, title]) => <FormField key={field!} label={title!} value={textValue(d.payload[field!])} editable={!a.busy} onChangeText={value => draft.set({ payload: { ...d.payload, [field!]: ["duration_minutes", "day_index"].includes(field!) && /^\d+$/.test(value) ? Number(value) : value }, confirmed: false })}/>)}
+            {fields.map(([field, title]) => <FormField key={field!} testID={`recovery-field-${field}`} label={title!} value={textValue(effective[field!])} editable={!a.busy} onChangeText={value => {
+                const patch: Record<string, unknown> = editFixedInstant(effective, field!, value);
+                for (const key of ["duration_minutes", "day_index"]) if (typeof patch[key] === "string" && /^\d+$/.test(patch[key])) patch[key] = Number(patch[key]);
+                draft.set({ payload: { ...d.payload, ...patch }, confirmed: false });
+            }}/>) }
+            {intervalError && <ScalableText testID="recovery-interval-error">{intervalError}</ScalableText>}
             {operation.commandType === "schedule.item.set_status" && (["PLANNED", "DONE", "SKIPPED"] as const).map(status => <ActionButton key={status} label={`Correct status to ${label(status)}`} disabled={a.busy} onPress={() => draft.set({ payload: { ...d.payload, execution_status: status }, confirmed: false })}/>)}
             {ordinary && w.normalized?.legs.map(l => <ActionButton key={l.legKey} label={`Visit ${l.position + 1} · ${l.cityCode} · Days ${l.startDay}–${l.endDay}`} disabled={a.busy} onPress={() => draft.set({ payload: { ...d.payload, leg_key: l.legKey }, confirmed: false })}/>)}
             <ActionButton testID="recovery-renew" label={d.confirmed ? "Undo renewed decision" : "Confirm this specific renewed intent"} disabled={a.busy} onPress={() => draft.set({ ...d, confirmed: !d.confirmed })}/>
