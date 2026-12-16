@@ -1,0 +1,41 @@
+{
+  "baseline": "8a3401035aebd75f51fbb6b990ab7842090f2ee1",
+  "source_commit": "0fb4683725d52a7d38ee537c5e6ff233c628e28e",
+  "submission": "R1.2-B5.4 integrated source/host submission; independent review pending",
+  "scope": "Eight changed mobile source/test files; other files inherit the assignment baseline. Source commit also includes the pre-fix integration matrix.",
+  "hash_encoding": "UTF-8 file bytes with CRLF normalized to LF",
+  "files": [
+    {
+      "path": "apps/mobile/src/features/execution/screens/RecordScreens.tsx",
+      "sha256": "70eae8bbe9cf7d55589210e469e83187c48919c9240ea4d5b76414432e3280ec"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/SettingsScreen.tsx",
+      "sha256": "88648984d97a0e7f3b57d8aa173334e44d499bf55472d475762541d1c5ff9250"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/workspace.tsx",
+      "sha256": "0ac018c14e08be2bd406aac6b56dded0bd1dfbdaa4be1abd72afd3f3eb6ea3e9"
+    },
+    {
+      "path": "apps/mobile/src/features/plan/screens/DayPlanScreen.tsx",
+      "sha256": "fe194b8eb53364726f41b87903e473ddd67ab751e0f4db3b91555fbd3eac456c"
+    },
+    {
+      "path": "apps/mobile/src/i18n/en.ts",
+      "sha256": "457ac4c025dfd839b26e53932a2cca827b71c932f3051ab714f122d783a0943a"
+    },
+    {
+      "path": "apps/mobile/tests/helpers/b5ProductionJourneys.tsx",
+      "sha256": "6d2e82a53bc2624629eb81d2ac445f3b724e5e182b625f2e16136a0bac325720"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b5_3.journeys.test.tsx",
+      "sha256": "5a5e4d0d6f99f11b268693d34eae88116371a3dd53a11a8308756f73aa80e7b0"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b5_4.integration.test.tsx",
+      "sha256": "3c92604ec79046126aadc9cd9dadb97e1384639fbb9e39816b947399ddeaa168"
+    }
+  ]
+}
