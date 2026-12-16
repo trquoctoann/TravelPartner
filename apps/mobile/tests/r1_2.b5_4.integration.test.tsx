@@ -15,6 +15,12 @@ import { queueRippleShiftApplyOffline, queueScheduleItemUpdateOffline } from "@/
 import { createR1TestFixture, installActWarningGuard, type R1TestRuntimeFixture } from "./helpers/r1TestHarness";
 import { ACCOUNT, TRIP, PLAN, PLACE, REVIEW_ITEM, scope, context, metadata, ids, app, seed, read, reviewItem, type ReviewFixture } from "./helpers/b5ProductionJourneys";
 import { contextParams } from "@/features/plan/planningContext";
+import { ApiProblemError } from "@/platform/api/errors";
+import { DEFAULT_TRIP_ALERT_SETTINGS } from "@/platform/sync/cursor";
+import { persistAuthLockMarkerAtomically } from "@/platform/security/startupBootstrap";
+import { makeDefaultBootstrapResponse, makeFreshAuthTokens, makeUpsertSyncChange } from "./helpers/r1TestHarness";
+import { snapshot } from "./helpers/b5ProductionJourneys";
+import { SyncStore } from "@/platform/sync/syncStore";
 
 beforeAll(() => notifyManager.setNotifyFunction(cb => { act(() => cb()); }));
 afterAll(() => notifyManager.setNotifyFunction(cb => cb()));
@@ -254,6 +260,129 @@ describe("B5.4 cross-family production integration", () => {
         await waitFor(() => expect(screen.getByTestId("settings-density").props.value).toBe("13"));
         expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(true);
         expect((await read(f, s => s.listAllPendingOperations())).map(o => o.commandType)).toEqual(["schedule.item.update"]);
+    });
+
+    function emptyPull(f: R1TestRuntimeFixture) {
+        f.apiClient.pullSyncChanges.mockImplementation(async query => ({ protocol_version: 3, changes: [], next_cursor: query?.cursor ?? "v3:52:1", entitlement_events: [], next_control_cursor: "0:0", has_more: false, server_time: "2026-12-02T00:00:00Z" }));
+    }
+    async function proposeDensity(value: string) {
+        fireEvent.changeText(screen.getByTestId("settings-density"), value);
+        await waitFor(() => expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(false));
+        await saveRecord("settings-save");
+        await waitFor(() => expect(screen.getByTestId("settings-saved")).toBeTruthy());
+    }
+    it("B54-F1: actual 409, identified Sync discard and Back permit one renewed settings intent", async () => {
+        const { f } = await start(`${base}/settings`);
+        await waitFor(() => expect(screen.getByTestId("settings-density").props.value).toBe("6"));
+        await proposeDensity("3");
+        const first = (await read(f, s => s.listAllPendingOperations()))[0]!;
+        expect(first.commandType).toBe("trip.settings.update");
+        emptyPull(f);
+        const serverTrip = { ...snapshot("ACTIVE").items[0], version: 2 };
+        f.apiClient.executeSyncCommand.mockRejectedValueOnce(new ApiProblemError({ type: "https://travelpartner.app/problems/sync-conflict", title: "Version conflict", status: 409, detail: "Current preferences changed", instance: "urn:travel-partner:b54-f1", code: "VERSION_CONFLICT", request_id: "b54-f1", server_version: 2, server_snapshot: serverTrip }));
+        await act(async () => { f.connectivityMonitor.setOffline(false); });
+        await waitFor(() => { expect(runtime.conflicts.some(c => c.operationId === first.operationId)).toBe(true); expect(runtime.isSyncing).toBe(false); });
+        fireEvent.press(screen.getByTestId("sync-status-line"));
+        await waitFor(() => expect(screen.getByTestId(`sync-op-review-${first.operationId}`)).toBeTruthy());
+        fireEvent.press(screen.getByTestId(`sync-op-review-${first.operationId}`));
+        await waitFor(() => expect(screen.getByTestId("recovery-discard").props.accessibilityState.disabled).toBe(false));
+        const discard = jest.spyOn(runtime, "resolveRepreviewDiscardLocalFirst");
+        fireEvent.press(screen.getByTestId("recovery-discard")); fireEvent.press(screen.getByTestId("recovery-discard-confirm"));
+        try { expect(discard).toHaveBeenCalledWith(first.operationId); await act(async () => { await discard.mock.results[0]!.value; }); }
+        finally { discard.mockRestore(); }
+        await waitFor(() => expect(screen.getByTestId("sync-details-back-button")).toBeTruthy());
+        fireEvent.press(screen.getByTestId("sync-details-back-button"));
+        await waitFor(() => expect(screen.getByTestId("settings-density").props.value).toBe("3"));
+        expect(await read(f, s => s.listAllPendingOperations())).toEqual([]);
+        expect(await read(f, s => s.getExecutionPreimage(first.operationId))).toBeNull();
+        expect(runtime.trips.find(t => t.id === TRIP)?.alertSettings?.continuous_density_hours).toBe(6);
+        fireEvent.changeText(screen.getByTestId("settings-density"), "4"); fireEvent.changeText(screen.getByTestId("settings-density"), "3");
+        await waitFor(() => expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(false));
+        expect(screen.queryByTestId("settings-saved")).toBeNull();
+        await act(async () => { f.connectivityMonitor.setOffline(true); });
+        await saveRecord("settings-save");
+        await waitFor(() => expect(screen.getByTestId("settings-saved")).toBeTruthy());
+        const renewed = await read(f, s => s.listAllPendingOperations()); expect(renewed).toHaveLength(1);
+        expect(renewed[0]!.operationId).not.toBe(first.operationId); expect(renewed[0]!.status).toBe("PENDING");
+        expect(JSON.parse(renewed[0]!.payloadJson)).toMatchObject({ continuous_density_hours: 3 });
+        expect(await read(f, s => s.getExecutionPreimage(renewed[0]!.operationId))).not.toBeNull();
+        expect((await read(f, s => s.listVisibleTrips())).find(t => t.id === TRIP)?.alertSettings).toMatchObject({ continuous_density_hours: 3 });
+    });
+    it("B54-F1: genuine ACK then later authoritative settings change permits the same desired value again", async () => {
+        const { f } = await start(`${base}/settings`);
+        await waitFor(() => expect(screen.getByTestId("settings-density")).toBeTruthy()); await proposeDensity("3");
+        const first = (await read(f, s => s.listAllPendingOperations()))[0]!;
+        const confirmedTrip = { ...snapshot("ACTIVE").items[0]!, version: 2, alert_settings: { ...DEFAULT_TRIP_ALERT_SETTINGS, continuous_density_hours: 3 } };
+        emptyPull(f);
+        f.apiClient.executeSyncCommand.mockImplementation(async body => ({ operation_id: body.operation_id, entity_type: "trip", entity_id: TRIP, scope_id: scope, version: 2, change_seq: 1, applied_at: "2026-12-02T00:00:10Z", replayed: false, server_trip: confirmedTrip, affected_entities: [{ entity_type: "trip", entity_id: TRIP, scope_id: scope, committed_version: 2, change_seq: 1, deleted_at: null, snapshot: confirmedTrip }] }));
+        await act(async () => { f.connectivityMonitor.setOffline(false); });
+        await waitFor(() => { expect(runtime.isSyncing).toBe(false); expect(runtime.lastSyncResult).toMatchObject({ status: "OK", pushedCount: 1 }); });
+        expect(await read(f, s => s.listAllPendingOperations())).toEqual([]); expect(await read(f, s => s.getExecutionPreimage(first.operationId))).toBeNull();
+        expect(runtime.trips.find(t => t.id === TRIP)?.alertSettings?.continuous_density_hours).toBe(3);
+        expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(true);
+        const remoteTrip = { ...confirmedTrip, version: 3, alert_settings: { ...DEFAULT_TRIP_ALERT_SETTINGS, continuous_density_hours: 6 } };
+        f.apiClient.pullSyncChanges.mockResolvedValueOnce({ protocol_version: 3, changes: [makeUpsertSyncChange(remoteTrip, 2, "remote-preference-change")], next_cursor: "v3:102:2", entitlement_events: [], next_control_cursor: "0:0", has_more: false, server_time: "2026-12-02T00:00:20Z" });
+        await act(async () => { await runtime.syncNow({ force: true, trigger: "manual" }); });
+        await waitFor(() => expect(runtime.trips.find(t => t.id === TRIP)?.alertSettings?.continuous_density_hours).toBe(6));
+        expect(screen.getByTestId("settings-density").props.value).toBe("3");
+        await waitFor(() => expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(false));
+        expect(screen.queryByTestId("settings-saved")).toBeNull();
+        await act(async () => { f.connectivityMonitor.setOffline(true); }); await saveRecord("settings-save");
+        expect((await read(f, s => s.listAllPendingOperations())).map(o => JSON.parse(o.payloadJson).continuous_density_hours)).toEqual([3]);
+    });
+    it("B54-F1: navigation, unrelated refresh and same-account reauth preserve real pending-barrier duplicate prevention", async () => {
+        const { f } = await start(`${base}/settings`, conflictFixture);
+        await waitFor(() => expect(screen.getByTestId("settings-density")).toBeTruthy()); await proposeDensity("3");
+        const before = await read(f, s => s.listAllPendingOperations()); expect(before).toHaveLength(3);
+        await act(async () => { await runtime.queueChecklistItemCreateLocalFirst({ tripId: TRIP, title: "Independent refresh", skipAutoSync: true }); });
+        await waitFor(() => expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(true));
+        fireEvent.press(screen.getByTestId("trip-nav-more")); await waitFor(() => expect(screen.getByTestId("more-tool-settings")).toBeTruthy()); fireEvent.press(screen.getByTestId("more-tool-settings"));
+        await waitFor(() => expect(screen.getByTestId("settings-density")).toBeTruthy()); fireEvent.changeText(screen.getByTestId("settings-density"), "3");
+        await act(async () => { await runtime.loadTripPendingChanges(TRIP); });
+        expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(true);
+        fireEvent.changeText(screen.getByTestId("settings-density"), "4");
+        await persistAuthLockMarkerAtomically({ fileSystem: f.fileSystem, nonceHex: "b54f1234567890ab", marker: { state: "LOCKED_REAUTH_REQUIRED", account_id: ACCOUNT, session_epoch: 1, locked_at_utc: "2026-12-02T00:00:00Z" } });
+        await act(async () => { await runtime.retryLockedSessionStatus(); }); await waitFor(() => expect(screen.getByTestId("locked-reauth-screen")).toBeTruthy());
+        expect(screen.queryByTestId("settings-density")).toBeNull(); expect(screen.queryByTestId("trip-navigation-bar")).toBeNull();
+        f.authClient.signInWithPassword.mockResolvedValue(makeFreshAuthTokens()); f.apiClient.bootstrapAccount.mockResolvedValue(makeDefaultBootstrapResponse({ account_id: ACCOUNT })); emptyPull(f);
+        await act(async () => { f.connectivityMonitor.setOffline(false); await runtime.signInWithPassword({ email: "same@example.com", password: "password123" }); });
+        await waitFor(() => { expect(screen.getByTestId("settings-density").props.value).toBe("4"); expect(runtime.isSyncing).toBe(false); });
+        await waitFor(() => expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(false));
+        fireEvent.changeText(screen.getByTestId("settings-density"), "3");
+        await waitFor(() => expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(true));
+        fireEvent.press(screen.getByTestId("settings-save")); fireEvent.press(screen.getByTestId("settings-save"));
+        const after = await read(f, s => s.listAllPendingOperations()); expect(after.filter(o => o.commandType === "trip.settings.update")).toHaveLength(1);
+        expect(after.filter(o => o.commandType !== "checklist.item.create").map(o => o.operationId)).toEqual(before.map(o => o.operationId));
+    });
+    it("B54-F1: failed or late pending reads cannot re-enable duplicates or revive a discarded receipt", async () => {
+        const { f } = await start(`${base}/settings`);
+        await waitFor(() => expect(screen.getByTestId("settings-density")).toBeTruthy()); await proposeDensity("3");
+        const old = (await read(f, s => s.listAllPendingOperations()))[0]!;
+        // Fault the store read seam so a new provider value cannot replace a runtime-only spy.
+        const failure = jest.spyOn(SyncStore.prototype, "listTripPendingChanges").mockRejectedValue(new Error("Controlled read unavailable"));
+        try {
+        await act(async () => { await runtime.queueChecklistItemCreateLocalFirst({ tripId: TRIP, title: "Independent read refresh", skipAutoSync: true }); });
+        await waitFor(() => expect(screen.getByTestId("settings-retry-pending")).toBeTruthy());
+        fireEvent.changeText(screen.getByTestId("settings-density"), "4");
+        expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(true); expect(screen.getByTestId("settings-density").props.value).toBe("4");
+        failure.mockRestore(); fireEvent.press(screen.getByTestId("settings-retry-pending"));
+        await waitFor(() => expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(false));
+        fireEvent.changeText(screen.getByTestId("settings-density"), "3");
+        const releases: ((value: Awaited<ReturnType<SyncStore["listTripPendingChanges"]>>) => void)[] = [];
+        const late = jest.spyOn(SyncStore.prototype, "listTripPendingChanges").mockImplementation(() => new Promise(resolve => { releases.push(resolve); }));
+        await act(async () => { await runtime.queueChecklistItemCreateLocalFirst({ tripId: TRIP, title: "Another independent refresh", skipAutoSync: true }); });
+        await waitFor(() => expect(releases.length).toBeGreaterThan(0));
+        late.mockRestore();
+        await read(f, s => s.recordConflict({ operationId: old.operationId, conflictKind: "VERSION_CONFLICT", entityType: "trip", serverSnapshot: null, serverVersion: 1, detail: "Review the identified preference intent", recordedAtIso: "2026-12-02T00:00:01Z" }));
+        // Discard is the real resolver; the held earlier read will report the removed intent.
+        await act(async () => { await runtime.resolveRepreviewDiscardLocalFirst(old.operationId); });
+        await waitFor(() => expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(false));
+        await act(async () => { for (const release of releases) release([old]); });
+        expect(screen.queryByTestId("settings-saved")).toBeNull();
+        expect(screen.getByTestId("settings-save").props.accessibilityState.disabled).toBe(false);
+        expect((await read(f, s => s.listAllPendingOperations())).map(o => o.commandType)).toEqual(["checklist.item.create", "checklist.item.create"]);
+        expect(await read(f, s => s.getExecutionPreimage(old.operationId))).toBeNull();
+        } finally { failure.mockRestore(); }
     });
 
     it("S1: a real pending planning read and read failure stay distinct from empty, with a working Retry", async () => {
