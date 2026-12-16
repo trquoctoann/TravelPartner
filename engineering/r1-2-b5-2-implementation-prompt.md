@@ -1,6 +1,6 @@
 # R1.2-B5.2 — Planning, Route Comparison and Places Integration
 
-> **Current review checkpoint — 2026-12-16:** Submitted through `212c420` (source `cdc3c2c`), **CHANGES REQUESTED** for P2 B52-F1/F2 and nonblocking P3 B52-F3. Read the [independent review](r1-2-b5-2-review-2026-12-16.md) and current checklist before remediation. The original bounded assignment below remains applicable; B5.3 is gated.
+> **Historical assignment snapshot — final status 2026-12-16:** B5.2 is **ACCEPTED LOCALLY at `5f69ff7`** (remediation application/test source `550f031`); B52-F1/F2/F3 CLOSED and all 24 bounded criteria PASS. See the [final independent review](r1-2-b5-2-final-review-2026-12-16.md), checklist and review register. The preparation/implementation instructions below remain the accepted assignment record; they do not automatically authorize B5.3.
 
 2026-12-15, Asia/Bangkok. **PREPARED FOR CHATGPT SOL 6.1, EXTRA HIGH.** The owner is switching implementation from Gemini to a new ChatGPT chat. Select the requested model/reasoning setting in the client; this document does not change that setting. This is the bounded B5.2 assignment. Preparation performs no application changes, staging, commit or push. Independent acceptance remains with the Architect/Reviewer in the existing review chat.
 

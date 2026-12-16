@@ -31,3 +31,7 @@ Reuse B5.1 tokens, scalable fields/buttons/cards, quiet SyncStatusLine and one T
 ## F1–F3 bounded remediation mapping
 
 Entry `cc44265` publishes the independent CHANGES REQUESTED decision without application changes. F1 keeps B4 end-instant authority: duration edits recompute the proposed end; explicit UTC boundary edits derive the displayed duration using the accepted whole-minute projection. Incoherent restored drafts cannot save. F2 uses one read-only status predicate for Places list/detail, keeping skipped/unscheduled records in labeled history and preserving independent surviving visits. No domain or queue writes occur while browsing. F3 adds only the bounded `returnTo=plan` intent across Plan → picker → private/duplicate → activity. Explicit Cancel restores the initial exact day/visit and dismisses to Plan; Places entry retains its detail return and hardware Back retains its draft behavior. New production-route/SQLite regressions cover all three findings before re-review; independent acceptance remains pending.
+
+## Final independent acceptance checkpoint — 2026-12-16
+
+B5.2 is accepted locally at `5f69ff7` (remediation source `550f031`); B52-F1/F2/F3 closed and all 24 bounded criteria PASS. The [final review](r1-2-b5-2-final-review-2026-12-16.md) supersedes pending/changes-requested wording in the dated source mapping above, preserving its implementation provenance. B5.3 is next through a separate prompt/checklist; the approved design/runtime/held-scope and native/participant gates remain intact.

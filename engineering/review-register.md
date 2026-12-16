@@ -11,8 +11,8 @@
 | R1.2-B3 | Accepted locally at `611f251`, production `5f901ba`; F1–F5 closed | [Final review](r1-2-b3-final-review-2026-12-15.md), [24-row checklist](r1-2-b3-acceptance-checklist.md), [assignment snapshot](r1-2-b3-implementation-prompt.md), [evidence](r1-2-b3-evidence.md) |
 | R1.2-B4 | Accepted locally at `9415688`, production `2685eb7`, final tests `1f44442`; F1–F8 closed | [Final review](r1-2-b4-final-review-2026-12-15.md), [28-row checklist](r1-2-b4-acceptance-checklist.md), [assignment snapshot](r1-2-b4-implementation-prompt.md), [evidence](r1-2-b4-evidence.md) |
 | R1.2-B5.1 | Accepted locally at `12ed703`, production `6a78092`, tests `1261f79`; F1/F2 and standalone verification closed | [Final review](r1-2-b5-1-final-review-2026-12-15.md), [22-row checklist](r1-2-b5-1-acceptance-checklist.md), [assignment snapshot](r1-2-b5-1-implementation-prompt.md), [evidence](r1-2-b5-1-evidence.md) |
-| R1.2-B5.2 | **CHANGES REQUESTED** through `212c420`, production/tests `cdc3c2c`; P2 F1/F2 open, P3 F3 retained | [Current review](r1-2-b5-2-review-2026-12-16.md), [24-row checklist](r1-2-b5-2-acceptance-checklist.md), [active assignment](r1-2-b5-2-implementation-prompt.md), [evidence](r1-2-b5-2-evidence.md) |
-| B5.3 / B5.4 / B6 | Not accepted; preserve separate implementation/integrated/physical-native/participant gates | [Milestone plan](r1-2-execute-solo-implementation-plan.md), [DUX-05 handoff](ux/dux-05-implementation-handoff.md) |
+| R1.2-B5.2 | **Accepted locally at `5f69ff7`**, remediation source/tests `550f031`; F1/F2/F3 closed, 24/24 bounded criteria PASS | [Final review](r1-2-b5-2-final-review-2026-12-16.md), [24-row checklist](r1-2-b5-2-acceptance-checklist.md), [assignment snapshot](r1-2-b5-2-implementation-prompt.md), [evidence](r1-2-b5-2-evidence.md), [remediation evidence](r1-2-b5-2-remediation-evidence.md) |
+| B5.3 / B5.4 / B6 | B5.3 prompt/checklist next; not implemented/accepted here. Preserve separate implementation/integrated/physical-native/participant gates | [Milestone plan](r1-2-execute-solo-implementation-plan.md), [DUX-05 handoff](ux/dux-05-implementation-handoff.md) |
 
 ## Historical review chain
 
@@ -20,6 +20,7 @@
 - B3: [initial review](r1-2-b3-review-2026-12-15.md), [re-review](r1-2-b3-rereview-2026-12-15.md), then final acceptance.
 - B4: [initial review](r1-2-b4-review-2026-12-15.md), [re-review 1](r1-2-b4-rereview-2026-12-15.md), [2](r1-2-b4-rereview-2-2026-12-15.md), [3](r1-2-b4-rereview-3-2026-12-15.md), then final acceptance.
 - B5.1: [initial changes-requested review](r1-2-b5-1-review-2026-12-15.md), then final acceptance. The original failed full run and isolated pass remain history.
+- B5.2: [initial changes-requested review](r1-2-b5-2-review-2026-12-16.md), [remediation submission](r1-2-b5-2-remediation-evidence.md), then [final independent acceptance](r1-2-b5-2-final-review-2026-12-16.md). Both P2 findings and the nonblocking P3 are closed; prior failed probes remain history.
 - The [original DUX-05 first-slice template](ux/dux-05-first-ui-slice-prompt.md) is historical. B5.1's executable assignment superseded it; B5.2 has its own bounded assignment.
 
 The historical reports' statements about untracked/local-only files, dirty entry state, checks performed and no commit/push describe their respective review checkpoints. Their acceptance decisions, source hashes, counts, failed runs and evidence limitations are preserved. A later documentation publication changes file availability, not the past events. Assignment snapshots are not current milestone trackers; use the current decision table and milestone plan.

@@ -1,6 +1,6 @@
 # DUX-05 — Historical First UI Slice Assignment Template
 
-> Current batch decisions are indexed in the [review register](../review-register.md). This template remains historical; B5.1 is accepted and B5.2 is under changes requested as of 2026-12-16.
+> Current batch decisions are indexed in the [review register](../review-register.md). This template remains historical; B5.1 and B5.2 are accepted as of 2026-12-16; B5.3 requires its own bounded assignment.
 
 Prepared 2026-12-14. **HISTORICAL TEMPLATE — superseded for execution on 2026-12-15.** The owner requested the formal B5.1 implementation prompt after B4 acceptance at `9415688`. Use current `engineering/r1-2-b5-1-implementation-prompt.md` and `engineering/r1-2-b5-1-acceptance-checklist.md` (prepared local assignment files). They record accepted B2/B3/B4 provenance, concrete current runtime APIs, scope and review criteria. The original template below is retained as handoff history, not a second active prompt. Preparing the current assignment does not claim Gemini has received or implemented it.
 
