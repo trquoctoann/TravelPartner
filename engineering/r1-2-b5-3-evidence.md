@@ -1,5 +1,7 @@
 # R1.2-B5.3 — Execution and recovery implementation evidence
 
+> **Producer remediation handoff — 2026-12-16:** See the separate [B53-F1/F2 remediation evidence](r1-2-b5-3-remediation-evidence.md) for the subsequent bounded fixes and fresh verification. The independent checkpoint and original producer receipts below remain historical; acceptance remains pending independent re-review.
+
 > **Independent checkpoint — 2026-12-16:** **CHANGES REQUESTED at `2150503`**, production/test source `41e8854`; B53-F1/F2 open (P2), checklist **4 UNMET / 32 PENDING**. See the [independent review](r1-2-b5-3-review-2026-12-16.md). Fresh reviewer full Jest passes 314/316 (all 57 B5.3 cases), while B51-SYNC-01 fails in isolation and the booking interval probe fails expected 30 / received 60. Exact-HEAD Mobile/Hygiene/Backend CI is successful; this does not supersede the reproduced failures. The original producer handoff and all receipts below remain historical and are not rewritten as reviewer evidence. B5.4/B6 stay gated.
 
 2026-12-16, Asia/Bangkok. Producer handoff for **READY FOR INDEPENDENT REVIEW — R1.2-B5.3**. Independent acceptance and all 36 [checklist](r1-2-b5-3-acceptance-checklist.md) dispositions remain with the Architect/Reviewer. This does not start B5.4/B6 or accept the milestone.

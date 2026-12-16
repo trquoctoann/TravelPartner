@@ -1,0 +1,30 @@
+{
+  "baseline": "3b982645371021b06cbde7c9cf7384a538112e70",
+  "source_commit": "05c9f85a45de87fbc652d8f3a2069feaef565f19",
+  "submission": "R1.2-B5.3 B53-F1/F2 remediation; independent re-review pending",
+  "scope": "Five mobile source/test delta files; all unchanged files inherit the baseline. Source commit also includes the mapping addendum.",
+  "previous_implementation_manifest": "r1-2-b5-3-source-manifest.json",
+  "hash_encoding": "UTF-8 file bytes with CRLF normalized to LF",
+  "files": [
+    {
+      "path": "apps/mobile/src/features/execution/fixedInstantFields.ts",
+      "sha256": "ab4b681f38248307020d95e0538e80add415f3173a8e17bc79d5704adfed6c48"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/ExecutionRecoveryScreen.tsx",
+      "sha256": "8fbeb591b6ebe5a47e4f770df7f714b49adee9136a4245b6c4eeb0cd782c8b70"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/RecordScreens.tsx",
+      "sha256": "71fb1ad2eee598e475538ef113be7fb504d3df910e5136e4f2586631bc52d667"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b5_1.journeys.test.tsx",
+      "sha256": "31a502994db71989e77a304b398674f1a312f7ffca29500836be6bc2c562586d"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b5_3.journeys.test.tsx",
+      "sha256": "7b5a5d84ea47d4c911d89c87cba94980c6e8d00171820e577d6c248810f9e81f"
+    }
+  ]
+}
