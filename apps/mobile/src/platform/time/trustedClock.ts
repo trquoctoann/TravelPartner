@@ -20,6 +20,7 @@ import {
   type EffectiveTripState,
   formatUtcIsoTs,
   parseStrictUtcIsoTs,
+  TimeDomainErrorTs,
   utcMsToLocalWallPartsTs,
   validateIanaTimezoneTs,
 } from "../../domain/time";
@@ -35,6 +36,30 @@ import type {
 import type { ClockSampleSource, RuntimeClockPort } from "./nativeClockBridge";
 
 export const CLOCK_SKEW_WARNING_THRESHOLD_MS = 15 * 60 * 1_000; // 900_000 ms (strict > 15m)
+
+// Python's authenticated sync timestamps carry up to six fractional digits. The itinerary
+// parser deliberately accepts whole-second instants, so adapt only this clock wire boundary.
+// Parse calendar fields through that strict parser; never depend on Hermes Date.parse accepting
+// microseconds. Keep exact microseconds for the stale-source guard and floor only clock math
+// to the native elapsed-realtime port's millisecond precision.
+function parseServerClockInstant(raw: string, errorCode: string): {
+  readonly utc_ms: number;
+  readonly utc_us: bigint;
+  readonly utc_iso: string;
+} {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|\+00:00|-00:00)$/.exec(raw);
+  if (!match || match[0] !== raw) {
+    throw new TimeDomainErrorTs(errorCode, "Expected an authenticated UTC timestamp with at most six fractional digits.");
+  }
+  const whole = parseStrictUtcIsoTs(`${match[1]}Z`, errorCode);
+  const fraction = match[2] ?? "";
+  const micros = Number(fraction.padEnd(6, "0"));
+  return {
+    utc_ms: whole.utc_ms + Math.floor(micros / 1_000),
+    utc_us: BigInt(whole.utc_ms) * 1_000n + BigInt(micros),
+    utc_iso: fraction && micros !== 0 ? `${match[1]}.${fraction}Z` : whole.utc_iso,
+  };
+}
 
 export class ScopeAccessRevokedError extends Error {
   readonly code = "SCOPE_ACCESS_REVOKED";
@@ -256,7 +281,7 @@ export class TrustedClockService {
       );
     }
 
-    const parsedServer = parseStrictUtcIsoTs(params.serverTimeUtc, "INVALID_SERVER_TIME_UTC");
+    const parsedServer = parseServerClockInstant(params.serverTimeUtc, "INVALID_SERVER_TIME_UTC");
     const sample = await this.clockPort.readSample();
     if (this.disposed) {
       return { updated: false, reason: "CLOCK_SERVICE_DISPOSED" };
@@ -270,11 +295,11 @@ export class TrustedClockService {
     // Out-of-order monotonic guard (`B4-CLOCK-01`): ignore delayed older server timestamps when
     // already anchored on a strictly newer server_time_utc!
     if (existing && existing.anchorState === "ANCHORED") {
-      const existingServerMs = parseStrictUtcIsoTs(
+      const existingServer = parseServerClockInstant(
         existing.serverTimeUtc,
         "INVALID_PERSISTED_SERVER_TIME"
-      ).utc_ms;
-      if (parsedServer.utc_ms < existingServerMs) {
+      );
+      if (parsedServer.utc_us < existingServer.utc_us) {
         return { updated: false, reason: "OUT_OF_ORDER_OLDER_SERVER_TIME" };
       }
     }
@@ -327,7 +352,7 @@ export class TrustedClockService {
       };
     }
 
-    const anchorServerMs = parseStrictUtcIsoTs(
+    const anchorServerMs = parseServerClockInstant(
       anchor.serverTimeUtc,
       "INVALID_PERSISTED_SERVER_TIME"
     ).utc_ms;

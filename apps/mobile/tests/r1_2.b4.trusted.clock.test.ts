@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parseStrictUtcIsoTs } from "@/domain/time";
 
 import type { SyncSnapshotResponseDto } from "@/platform/api/errors";
 import {
@@ -240,6 +241,65 @@ describe("R1.2-B4 Stage E — Trusted Clock Anchor, Skew, Boot-Epoch & Offline E
     for (const dir of tempDirs.splice(0, tempDirs.length)) {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("B6-F1: anchors real fractional server time durably without losing skew precision or exact source ordering", async () => {
+    const baseMs = Date.parse("2026-12-17T01:42:11.824Z");
+    const { db, dbPath, store, clockPort, clock } = await createFixture({
+      wallClockMs: baseMs, monotonicMs: 100_000, clockEpochId: "android-boot:99",
+      source: "ANDROID_BOOT_ELAPSED_REALTIME", bootCount: 99, hasNativeBootEpoch: true,
+    });
+    try {
+      expect(await clock.recordAuthoritativeServerTime({
+        serverTimeUtc: "2026-12-17T01:42:11.824752Z", source: "SYNC_CHANGES",
+      })).toEqual({ updated: true });
+      expect(await clock.recordAuthoritativeServerTime({
+        serverTimeUtc: "2026-12-17T01:42:11.824751Z", source: "SYNC_SNAPSHOT",
+      })).toEqual({ updated: false, reason: "OUT_OF_ORDER_OLDER_SERVER_TIME" });
+      expect(await clock.recordAuthoritativeServerTime({
+        serverTimeUtc: "2026-12-17T01:42:11.824753Z", source: "SYNC_SNAPSHOT",
+      })).toEqual({ updated: true });
+      expect((await store.getTrustedClockAnchor())?.serverTimeUtc).toBe("2026-12-17T01:42:11.824753Z");
+      clockPort.sample = { ...clockPort.sample, monotonicMs: 101_250,
+        wallClockMs: baseMs + 1_250 + CLOCK_SKEW_WARNING_THRESHOLD_MS };
+      const atThreshold = await clock.evaluateClockNow();
+      expect(atThreshold.effectiveNowMs).toBe(baseMs + 1_250);
+      expect(atThreshold.deviceClockSkewWarning).toBe(false);
+      clockPort.sample = { ...clockPort.sample, wallClockMs: clockPort.sample.wallClockMs + 1 };
+      expect((await clock.evaluateClockNow()).deviceClockSkewWarning).toBe(true);
+      await db.closeAsync();
+      const reopened = await RealSqliteBridgeAdapter.open(dbPath);
+      try {
+        const reopenedStore = new SyncStore(reopened);
+        await reopenedStore.initialize();
+        const resumed = new TrustedClockService({ store: reopenedStore, clockPort, accountId: ACCOUNT_ID });
+        expect((await resumed.evaluateClockNow()).effectiveNowMs).toBe(baseMs + 1_250);
+        expect((await reopenedStore.getTrustedClockAnchor())?.serverTimeUtc).toBe("2026-12-17T01:42:11.824753Z");
+      } finally { await reopened.closeAsync(); }
+    } finally { await db.closeAsync(); }
+  });
+
+  it("B6-F1: validates fractional clock wire values without relaxing itinerary UTC or trusted-source guards", async () => {
+    const { db, store, clock } = await createFixture({
+      wallClockMs: Date.parse("2026-12-17T01:42:11Z"), monotonicMs: 100_000,
+      clockEpochId: "android-boot:99", source: "ANDROID_BOOT_ELAPSED_REALTIME",
+      bootCount: 99, hasNativeBootEpoch: true,
+    });
+    try {
+      for (const timestamp of ["2026-12-17T01:42:11.1Z", "2026-12-17T01:42:12.125+00:00", "2026-12-17T01:42:13.999999Z"]) {
+        expect((await clock.recordAuthoritativeServerTime({ serverTimeUtc: timestamp, source: "SYNC_CHANGES" })).updated).toBe(true);
+      }
+      const before = await store.getTrustedClockAnchor();
+      for (const timestamp of ["2026-12-17T01:42:14.1234567Z", "2026-12-17T01:42:14.Z", "2026-12-17T01:42:14.1+07:00", "2026-02-30T01:42:14.1Z", "2026-12-17T01:42:60.1Z", "2026-12-17T01:42:14.1Z\n"]) {
+        await expect(clock.recordAuthoritativeServerTime({ serverTimeUtc: timestamp, source: "SYNC_CHANGES" })).rejects.toThrow();
+        expect(await store.getTrustedClockAnchor()).toEqual(before);
+      }
+      await expect(clock.recordAuthoritativeServerTime({
+        serverTimeUtc: "2026-12-17T01:42:15.123456Z", source: "APPLIED_AT" as "SYNC_CHANGES",
+      })).rejects.toThrow("Untrusted clock anchor source");
+      expect(await store.getTrustedClockAnchor()).toEqual(before);
+      expect(() => parseStrictUtcIsoTs("2026-12-17T01:42:11.824752Z")).toThrow();
+    } finally { await db.closeAsync(); }
   });
 
   it("enforces strict authoritative source policy, monotonic server-time guard, and exact >15m skew threshold", async () => {
