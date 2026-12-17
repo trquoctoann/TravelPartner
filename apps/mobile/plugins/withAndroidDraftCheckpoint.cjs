@@ -2,7 +2,7 @@
 "use strict";
 const fs = require("node:fs");
 const path = require("node:path");
-const { withDangerousMod, withMainActivity, withMainApplication } = require("expo/config-plugins");
+const { AndroidConfig, withAndroidManifest, withDangerousMod, withMainActivity, withMainApplication } = require("expo/config-plugins");
 const {injectSecurityIntoMainActivity}=require("./withAndroidSecurityHardening.cjs");
 function injectActivity(source) {
   const from = 'host.reload("System fontScale changed")';
@@ -18,6 +18,11 @@ function injectApplication(source) {
   throw new Error("Cannot register the process-local draft bridge.");
 }
 function withAndroidDraftCheckpoint(config) {
+  config = withAndroidManifest(config, c => {
+    const activity = AndroidConfig.Manifest.getMainActivityOrThrow(c.modResults);
+    retainEditorForFontCapture(activity);
+    return c;
+  });
   // Expo composes native mods in reverse registration order. Apply the accepted idempotent
   // hardening helper before wrapping its hook; the security plugin may run after this mod.
   config = withMainActivity(config, c => { c.modResults.contents = injectComposedActivity(c.modResults.contents); return c; });
@@ -39,3 +44,12 @@ module.exports.injectActivity = injectActivity;
 module.exports.injectApplication = injectApplication;
 function injectComposedActivity(source){return injectActivity(injectSecurityIntoMainActivity(source));}
 module.exports.injectComposedActivity=injectComposedActivity;
+function retainEditorForFontCapture(activity) {
+  // Deliver font changes to the accepted onConfigurationChanged hook before destroying
+  // the editable native view. The hook still performs the acknowledged Hermes reload.
+  const changes = new Set(String(activity.$["android:configChanges"] || "").split("|").filter(Boolean));
+  changes.add("fontScale");
+  activity.$["android:configChanges"] = [...changes].join("|");
+  return activity;
+}
+module.exports.retainEditorForFontCapture=retainEditorForFontCapture;

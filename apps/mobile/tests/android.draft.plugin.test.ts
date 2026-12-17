@@ -28,4 +28,12 @@ describe("ADR-009 production native wiring",()=>{
     expect(security.injectSecurityIntoMainActivity(result)).toBe(result);
     expect(draft.injectComposedActivity(result)).toBe(result);
   });
+  it("retains the live editor until the font-change capture barrier without removing existing configuration handling",()=>{
+    const activity={$:{"android:configChanges":"keyboard|keyboardHidden|orientation|screenSize|uiMode"}};
+    draft.retainEditorForFontCapture(activity);
+    expect(activity.$["android:configChanges"].split("|")).toEqual(["keyboard","keyboardHidden","orientation","screenSize","uiMode","fontScale"]);
+    const once=activity.$["android:configChanges"];
+    draft.retainEditorForFontCapture(activity);
+    expect(activity.$["android:configChanges"]).toBe(once);
+  });
 });
