@@ -1,3 +1,5 @@
+import { useAccountDraftScope, useDraftField } from "@/shared/ui/useAccountDraftScope";
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -112,6 +114,7 @@ export function CandidateRouteEditorScreen({
   } = useAppRuntime();
 
   const trip = trips.find((item) => item.id === tripId) ?? null;
+  const draftOwnership=useAccountDraftScope(useAppRuntime().accountProfile?.accountId,`form:${tripId}:explore/${routeId}`,sessionPhase==="AUTHENTICATED"&&Boolean(trip));
   const tripCurrency = trip?.baseCurrency ?? "USD";
   const isTripExploring = trip?.status === "EXPLORING";
   const isReadOnlyNonExploring = trip !== null && !isTripExploring;
@@ -120,36 +123,36 @@ export function CandidateRouteEditorScreen({
   const [loading, setLoading] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const [titleInput, setTitleInput] = useState("");
-  const [totalDaysInput, setTotalDaysInput] = useState("5");
-  const [travelersInput, setTravelersInput] = useState("1");
-  const [startBoundaryCode, setStartBoundaryCode] = useState("");
-  const [startBoundaryCountry, setStartBoundaryCountry] = useState("");
-  const [startBoundaryTz, setStartBoundaryTz] = useState("");
-  const [endBoundaryCode, setEndBoundaryCode] = useState("");
-  const [endBoundaryCountry, setEndBoundaryCountry] = useState("");
-  const [endBoundaryTz, setEndBoundaryTz] = useState("");
+  const [titleInput, setTitleInput] = useDraftField(draftOwnership,"titleInput","");
+  const [totalDaysInput, setTotalDaysInput] = useDraftField(draftOwnership,"totalDaysInput","5");
+  const [travelersInput, setTravelersInput] = useDraftField(draftOwnership,"travelersInput","1");
+  const [startBoundaryCode, setStartBoundaryCode] = useDraftField(draftOwnership,"startBoundaryCode","");
+  const [startBoundaryCountry, setStartBoundaryCountry] = useDraftField(draftOwnership,"startBoundaryCountry","");
+  const [startBoundaryTz, setStartBoundaryTz] = useDraftField(draftOwnership,"startBoundaryTz","");
+  const [endBoundaryCode, setEndBoundaryCode] = useDraftField(draftOwnership,"endBoundaryCode","");
+  const [endBoundaryCountry, setEndBoundaryCountry] = useDraftField(draftOwnership,"endBoundaryCountry","");
+  const [endBoundaryTz, setEndBoundaryTz] = useDraftField(draftOwnership,"endBoundaryTz","");
 
-  const [dayContextsDraft, setDayContextsDraft] = useState<Record<number, string>>({});
-  const [stopDrafts, setStopDrafts] = useState<Record<string, StopDraft>>({});
-  const [transitDrafts, setTransitDrafts] = useState<Record<string, TransitDraft>>({});
+  const [dayContextsDraft, setDayContextsDraft] = useDraftField<Record<number, string>>(draftOwnership,"dayContextsDraft",{});
+  const [stopDrafts, setStopDrafts] = useDraftField<Record<string, StopDraft>>(draftOwnership,"stopDrafts",{});
+  const [transitDrafts, setTransitDrafts] = useDraftField<Record<string, TransitDraft>>(draftOwnership,"transitDrafts",{});
 
-  const [insertCity, setInsertCity] = useState("OSA");
-  const [insertCountry, setInsertCountry] = useState("JP");
-  const [insertTimezone, setInsertTimezone] = useState("Asia/Tokyo");
-  const [insertNights, setInsertNights] = useState("2");
-  const [insertEstimate, setInsertEstimate] = useState("");
-  const [insertOverlap, setInsertOverlap] = useState("");
+  const [insertCity, setInsertCity] = useDraftField(draftOwnership,"insertCity","OSA");
+  const [insertCountry, setInsertCountry] = useDraftField(draftOwnership,"insertCountry","JP");
+  const [insertTimezone, setInsertTimezone] = useDraftField(draftOwnership,"insertTimezone","Asia/Tokyo");
+  const [insertNights, setInsertNights] = useDraftField(draftOwnership,"insertNights","2");
+  const [insertEstimate, setInsertEstimate] = useDraftField(draftOwnership,"insertEstimate","");
+  const [insertOverlap, setInsertOverlap] = useDraftField(draftOwnership,"insertOverlap","");
 
-  const [dayTripBaseStop, setDayTripBaseStop] = useState("");
-  const [dayTripCity, setDayTripCity] = useState("NARA");
-  const [dayTripCountry, setDayTripCountry] = useState("JP");
-  const [dayTripEstimate, setDayTripEstimate] = useState("");
+  const [dayTripBaseStop, setDayTripBaseStop] = useDraftField(draftOwnership,"dayTripBaseStop","");
+  const [dayTripCity, setDayTripCity] = useDraftField(draftOwnership,"dayTripCity","NARA");
+  const [dayTripCountry, setDayTripCountry] = useDraftField(draftOwnership,"dayTripCountry","JP");
+  const [dayTripEstimate, setDayTripEstimate] = useDraftField(draftOwnership,"dayTripEstimate","");
 
-  const [costCategory, setCostCategory] = useState("MAIN_TICKET");
-  const [costAmountMinor, setCostAmountMinor] = useState("");
-  const [costCurrency, setCostCurrency] = useState(tripCurrency);
-  const [costFxRate, setCostFxRate] = useState("1");
+  const [costCategory, setCostCategory] = useDraftField(draftOwnership,"costCategory","MAIN_TICKET");
+  const [costAmountMinor, setCostAmountMinor] = useDraftField(draftOwnership,"costAmountMinor","");
+  const [costCurrency, setCostCurrency] = useDraftField(draftOwnership,"costCurrency",tripCurrency);
+  const [costFxRate, setCostFxRate] = useDraftField(draftOwnership,"costFxRate","1");
 
   const META_DIRTY_KEYS = [
     "meta.title",
@@ -164,13 +167,15 @@ export function CandidateRouteEditorScreen({
   ] as const;
 
   const hasLoadedRef = React.useRef(false);
-  const loadedRouteIdRef = React.useRef<string | null>(null);
-  const dirtyFieldsRef = React.useRef<Set<string>>(new Set());
+  const restoredDirty=draftOwnership.readField("dirtyKeys");
+  const loadedRouteIdRef = React.useRef<string | null>(restoredDirty===undefined?null:routeId);
+  const dirtyFieldsRef = React.useRef<Set<string>>(new Set(Array.isArray(restoredDirty)?restoredDirty.filter((key):key is string=>typeof key==="string"):[]));
   const fieldEditSeqRef = React.useRef<Map<string, number>>(new Map());
 
   const markFieldDirty = (key: string): void => {
     dirtyFieldsRef.current.add(key);
     fieldEditSeqRef.current.set(key, (fieldEditSeqRef.current.get(key) ?? 0) + 1);
+    draftOwnership.writeField("dirtyKeys",[...dirtyFieldsRef.current]);
   };
 
   const snapshotFieldSeqs = (keys: readonly string[]): Map<string, number> => {
@@ -187,6 +192,7 @@ export function CandidateRouteEditorScreen({
         dirtyFieldsRef.current.delete(key);
       }
     }
+    draftOwnership.writeField("dirtyKeys",[...dirtyFieldsRef.current]);
   };
 
   useEffect(() => {
@@ -483,11 +489,11 @@ export function CandidateRouteEditorScreen({
       entityId: route.id,
       command,
       summaryLabel: label,
-    });
+    },draftOwnership.scope.accountId,draftOwnership.lease());
     onOpenStructurePreview?.();
   };
 
-  const handleSaveMeta = async (): Promise<void> => {
+  const handleSaveMeta = withDraftAction(async (): Promise<void> => {
     setActionError(null);
     if (!guardExploringTrip()) {
       return;
@@ -540,7 +546,7 @@ export function CandidateRouteEditorScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
   const handleFillDayContextsFromStops = (): void => {
     setActionError(null);
@@ -600,7 +606,7 @@ export function CandidateRouteEditorScreen({
     setDayContextsDraft(nextMap);
   };
 
-  const handleSaveDayContexts = async (): Promise<void> => {
+  const handleSaveDayContexts = withDraftAction(async (): Promise<void> => {
     setActionError(null);
     if (!guardExploringTrip()) {
       return;
@@ -632,9 +638,9 @@ export function CandidateRouteEditorScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
-  const handleUpdateStopDetails = async (
+  const handleUpdateStopDetails = withDraftAction(async (
     stopKey: string,
     fallbackNights: number
   ): Promise<void> => {
@@ -681,9 +687,9 @@ export function CandidateRouteEditorScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
-  const handleSaveTransit = async (transit: Record<string, unknown>): Promise<void> => {
+  const handleSaveTransit = withDraftAction(async (transit: Record<string, unknown>): Promise<void> => {
     setActionError(null);
     if (!guardExploringTrip()) {
       return;
@@ -752,9 +758,9 @@ export function CandidateRouteEditorScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
-  const handleAddDayTrip = async (): Promise<void> => {
+  const handleAddDayTrip = withDraftAction(async (): Promise<void> => {
     setActionError(null);
     if (!guardExploringTrip()) {
       return;
@@ -797,9 +803,9 @@ export function CandidateRouteEditorScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
-  const handleAddCostLine = async (): Promise<void> => {
+  const handleAddCostLine = withDraftAction(async (): Promise<void> => {
     setActionError(null);
     if (!guardExploringTrip()) {
       return;
@@ -856,9 +862,9 @@ export function CandidateRouteEditorScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
-  const handleRemoveCostLine = async (lineKey: string): Promise<void> => {
+  const handleRemoveCostLine = withDraftAction(async (lineKey: string): Promise<void> => {
     setActionError(null);
     if (!guardExploringTrip()) {
       return;
@@ -874,7 +880,7 @@ export function CandidateRouteEditorScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
   const stopCityByKey = new Map<string, string>(
     stops.map((s, idx) => [
@@ -884,7 +890,7 @@ export function CandidateRouteEditorScreen({
   );
 
   return (
-    <AdaptiveScreenContainer testID="route-editor-screen">
+    <AdaptiveScreenContainer testID="route-editor-screen" draftScope={draftOwnership.scope}>
       <View style={styles.headerBlock}>
         <ScalableText style={[styles.heading, { fontSize: metrics.headingFontSize }]}>
           {t("explore.editorHeading")}

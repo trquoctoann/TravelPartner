@@ -1,3 +1,5 @@
+import { useAccountDraftScope, useDraftField } from "@/shared/ui/useAccountDraftScope";
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -50,6 +52,7 @@ export function TripWishlistScreen({
   } = useAppRuntime();
 
   const trip = trips.find((item) => item.id === tripId) ?? null;
+  const draftOwnership=useAccountDraftScope(useAppRuntime().accountProfile?.accountId,`form:${tripId}:wishlist`,sessionPhase==="AUTHENTICATED"&&Boolean(trip));
 
   const [wishlistItems, setWishlistItems] = useState<readonly VisibleEntityOverlay[]>([]);
   const [places, setPlaces] = useState<readonly VisibleEntityOverlay[]>([]);
@@ -57,9 +60,9 @@ export function TripWishlistScreen({
   const [loading, setLoading] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const [selectedLegKey, setSelectedLegKey] = useState<string | null>(null);
-  const [expandDayTrip, setExpandDayTrip] = useState(false);
-  const [hoursDraftById, setHoursDraftById] = useState<Record<string, string>>({});
+  const [selectedLegKey, setSelectedLegKey] = useDraftField<string | null>(draftOwnership,"selectedLegKey",null);
+  const [expandDayTrip, setExpandDayTrip] = useDraftField(draftOwnership,"expandDayTrip",false);
+  const [hoursDraftById, setHoursDraftById] = useDraftField<Record<string, string>>(draftOwnership,"hoursDraftById",{});
 
   const hasLoadedRef = React.useRef(false);
 
@@ -151,7 +154,7 @@ export function TripWishlistScreen({
     return false;
   });
 
-  const handleTogglePriority = async (item: VisibleEntityOverlay): Promise<void> => {
+  const handleTogglePriority = withDraftAction(async (item: VisibleEntityOverlay): Promise<void> => {
     setActionError(null);
     const nextPriority = item.data.priority === "MUST_GO" ? "BACKUP" : "MUST_GO";
     const isCreate = item.version < 1;
@@ -172,9 +175,9 @@ export function TripWishlistScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
-  const handleSaveHoursOverride = async (item: VisibleEntityOverlay): Promise<void> => {
+  const handleSaveHoursOverride = withDraftAction(async (item: VisibleEntityOverlay): Promise<void> => {
     setActionError(null);
     const draftText = (hoursDraftById[item.id] ?? "").trim();
     if (!draftText) {
@@ -194,9 +197,9 @@ export function TripWishlistScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
-  const handleRemoveItem = async (item: VisibleEntityOverlay): Promise<void> => {
+  const handleRemoveItem = withDraftAction(async (item: VisibleEntityOverlay): Promise<void> => {
     setActionError(null);
     try {
       await queueR11CommandLocalFirst({
@@ -209,10 +212,10 @@ export function TripWishlistScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
   return (
-    <AdaptiveScreenContainer testID="trip-wishlist-screen">
+    <AdaptiveScreenContainer testID="trip-wishlist-screen" draftScope={draftOwnership.scope}>
       <View style={styles.headerBlock}>
         <ScalableText style={[styles.heading, { fontSize: metrics.headingFontSize }]}>
           {t("places.wishlistHeading")}

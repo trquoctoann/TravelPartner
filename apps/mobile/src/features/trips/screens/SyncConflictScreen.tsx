@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -241,7 +242,7 @@ export function SyncConflictScreen({
     );
   }
 
-  const handleKeepServer = async (): Promise<void> => {
+  const handleKeepServer = withDraftAction(async (): Promise<void> => {
     setErrorMessage(null);
     setResolving(true);
     try {
@@ -252,9 +253,9 @@ export function SyncConflictScreen({
     } finally {
       setResolving(false);
     }
-  };
+  });
 
-  const handleKeepLocal = async (): Promise<void> => {
+  const handleKeepLocal = withDraftAction(async (): Promise<void> => {
     setErrorMessage(null);
     setResolving(true);
     try {
@@ -265,7 +266,7 @@ export function SyncConflictScreen({
     } finally {
       setResolving(false);
     }
-  };
+  });
 
   return (
     <AdaptiveScreenContainer testID="sync-conflict-screen">

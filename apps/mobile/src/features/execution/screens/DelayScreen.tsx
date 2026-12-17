@@ -26,7 +26,7 @@ export function DelayScreen({ tripId, itemId, operationId }: { tripId: string; i
     const changed = Boolean(d && (Number(d.minutes) !== 0 || Object.keys(d.decisions).length));
     const currentPreview = useRef(previewKey); currentPreview.current = previewKey;
     const choose = (id: string, action: RippleItemDecisionDto | null) => { if (!d || a.isBusy()) return; const decisions = { ...d.decisions }; if (action) decisions[id] = action; else delete decisions[id]; draft.set({ ...d, decisions }); };
-    return <ExecutionShell w={w} action={a} busy={a.busy} title="Adjust delay" testID="delay-screen">
+    return <ExecutionShell w={w} draftScope={{accountId:w.accountId??null,entry:draft.draftKey,editingStarted:draft.editingStarted}} action={a} busy={a.busy} title="Adjust delay" testID="delay-screen">
         <ActionError message={a.error ?? p.error}/>
         {d && anchor && <><SectionCard title="Your saved day"><ScalableText>{`Day ${anchor.data.day_index} · ${visitLabel(w, anchor.data.leg_key, anchor.data.day_trip_key)}`}</ScalableText>
             <ScalableText>Start from the latest saved schedule, including earlier changes waiting to sync. Choices below are unsaved until Save changes.</ScalableText>

@@ -2,6 +2,8 @@ import { DeviceEventEmitter, Platform } from "react-native";
 import { utf8ByteLength } from "@/platform/security/primitives";
 import { getNativeDraftCheckpoint, parseNativeDraftState, type NativeDraftField, type NativeDraftPort, type NativeDraftState } from "@/platform/drafts/nativeDraftCheckpoint";
 import { clearAllAccountDrafts, discardJsDraftTierForControlledReload, draftTripId, listAccountDraftEntries, setDraftInvalidator, writeAccountDraft } from "./accountDraftStore";
+import { sanitizeDraftEntry } from "./draftPolicies";
+import { lawfulDraftEditor, lawfulDraftView } from "./draftEditorPolicy";
 
 export interface CheckpointInput {
   readonly entry: string; readonly input: string; readonly tag: number;
@@ -25,27 +27,19 @@ let pendingHydratedFields: DraftEnvelope["fields"] = [];
 const listeners = new Set<() => void>();
 let captureSerial = 0;
 let deferred = false;
+let locallySealed=false;
 let editorContext:DraftEditorContext|null=null;
 let restoredEditor:DraftEditorContext|null=null;
 let hydration:{key:string;promise:Promise<void>}|null=null;
+let pendingRetry:ReturnType<typeof setTimeout>|null=null;
 export function setDraftEditorContext(editor:DraftEditorContext|null):void {editorContext=editor;}
 export function takeRestoredDraftEditor():DraftEditorContext|null {const value=restoredEditor;restoredEditor=null;return value;}
-function lawfulEditor(editor:DraftEditorContext|undefined,entries:readonly CheckpointEntry[]):DraftEditorContext|undefined {
-  if(!editor||!entries.some(e=>e.key===editor.entry))return;
-  const trip=draftTripId(editor.entry);
-  if(!trip||editor.pathname!==`/trips/${trip}/checklist/edit`)return;
-  const params:Record<string,string>={};
-  for(const [key,value] of Object.entries(editor.params??{})) {
-    if(!["recordId","operationId"].includes(key)||!/^[-a-zA-Z0-9_]{1,128}$/.test(value))return;
-    params[key]=value;
-  }
-  return {entry:editor.entry,pathname:editor.pathname,params};
-}
+const lawfulEditor=lawfulDraftEditor;
 const publish = () => { for (const listener of listeners) listener(); };
 export const draftUpdateDeferred = () => deferred;
 export const draftTextUpdateStatus = () => deferred ? "DEFERRED" : isDraftCaptureActive() ? "CAPTURING" : "IDLE";
 export function subscribeDraftUpdate(listener: () => void) { listeners.add(listener);return () => {listeners.delete(listener);}; }
-export function isDraftCaptureActive(): boolean { return capturing||state?.status==="SEALED"; }
+export function isDraftCaptureActive(): boolean { return capturing||locallySealed; }
 export function beginDraftAction(): (() => void) | null {
   if (isDraftCaptureActive()) return null;
   actions++; let ended=false;
@@ -58,17 +52,17 @@ export function registerCheckpointInput(owner: object, input: CheckpointInput): 
 function syncInputBindings() {
   if (!native || !state) return;
   native.registerFields(state.runtime,JSON.stringify([...inputs.values()].map(({tag,entry,input})=>({tag,entry,input}))));
+  // React layout effects register the complete new editor before this next-turn bridge call.
+  // Native registration calls and retry retain bridge order; incomplete capture still defers.
+  if(state.pendingFont&&state.status==="IDLE"&&inputs.size>0&&!pendingRetry)pendingRetry=setTimeout(()=>{
+    pendingRetry=null;
+    if(native&&state?.pendingFont&&state.status==="IDLE")native.retry(state.runtime);
+  },0);
 }
-/** Narrow first proof policy. Further families are registered only after real reload proof. */
-function transferable(entry: CheckpointEntry): CheckpointEntry | null {
-  if (!/^b53:[^:]+:record:checklist:/.test(entry.key)) return null;
-  if(draftTripId(entry.key)!==entry.trip||!Number.isSafeInteger(entry.revision)||entry.revision<0)throw new Error("Draft identity is not transferable.");
-  const value=entry.value as {id?:unknown;fields?:Record<string,unknown>};
-  if (!value || typeof value.id!=="string" || !value.fields || typeof value.fields!=="object" || Array.isArray(value.fields)) throw new Error("Draft input is not transferable.");
-  const fields:Record<string,string>={};
-  for(const key of ["title","notes","due_date","phase","linked_place_id","linked_booking_id"])
-    if(typeof value.fields[key]==="string")fields[key]=value.fields[key];
-  return {...entry,value:{id:value.id,fields}};
+const transferable=sanitizeDraftEntry;
+/** Covers the whole local action, including its original UI commit/rollback bookkeeping. */
+export function withDraftAction<A extends unknown[],R>(action:(...args:A)=>Promise<R>):(...args:A)=>Promise<R|undefined> {
+  return async(...args)=>{const finish=beginDraftAction();if(!finish)return;try{return await action(...args);}finally{finish();}};
 }
 function buildEnvelope(request: NativeDraftState, fields: readonly NativeDraftField[]): DraftEnvelope {
   const source=identity?listAccountDraftEntries(identity.account):[];
@@ -77,7 +71,8 @@ function buildEnvelope(request: NativeDraftState, fields: readonly NativeDraftFi
   if(entries.length>128 || entries.some(e=>utf8ByteLength(JSON.stringify(e))>1024*1024)) throw new Error("Draft size exceeds the safe text update limit.");
   const keys=new Set(entries.map(e=>e.key));
   const ui=fields.filter(f=>keys.has(f.entry)).map(({tag:_tag,text:_text,...field})=>field);
-  const envelope:DraftEnvelope={schema:1,process:request.process,runtime:request.runtime,capture:request.capture,security:request.security,account:identity?.account??"",epoch:identity?.epoch??-1,entries,fields:ui,editor:lawfulEditor(editorContext??undefined,entries)};
+  const editor=identity?(lawfulEditor(editorContext??undefined,entries,fields.map(f=>f.entry))??lawfulDraftView(editorContext??undefined,identity.trips)):undefined;
+  const envelope:DraftEnvelope={schema:1,process:request.process,runtime:request.runtime,capture:request.capture,security:request.security,account:identity?.account??"",epoch:identity?.epoch??-1,entries,fields:ui,editor};
   if(utf8ByteLength(JSON.stringify(envelope))>8*1024*1024)throw new Error("Draft size exceeds the safe text update limit.");
   return envelope;
 }
@@ -109,23 +104,26 @@ async function capture(raw: string) {
     const latest=parseNativeDraftState(native.inspect(request.runtime));
     if(latest.capture!==request.capture || latest.security!==request.security || latest.status!=="CAPTURING")return;
     const accepted=await native.acknowledge(request.runtime,request.capture,request.security,JSON.stringify(buildEnvelope(request,request.fields)));
-    if(accepted)state={...request,status:"SEALED"};
+    if(accepted){state={...request,status:"SEALED"};locallySealed=true;}
   } catch {if(serial===captureSerial){deferred=true;publish();}}
   finally {if(serial===captureSerial){capturing=false;publish();}}
 }
 export function installDraftCheckpoint(port: NativeDraftPort | null = getNativeDraftCheckpoint()): () => void {
+  if(pendingRetry){clearTimeout(pendingRetry);pendingRetry=null;}
   native=port;
+  locallySealed=false;
   state=port?parseNativeDraftState(port.attach()):null;
-  if(!port&&Platform.OS==="android"){deferred=true;publish();}
-  if(state?.status==="DEFERRED"){deferred=true;publish();}
+  deferred=(!port&&Platform.OS==="android")||state?.status==="DEFERRED"||Boolean(state?.pendingFont);
+  publish();
   setDraftInvalidator(target=>{
+    if(pendingRetry){clearTimeout(pendingRetry);pendingRetry=null;}
     captureSerial++;capturing=false;
     if(native&&state){
       try {
         const lease=state.runtime;
         native.invalidate(lease,target.account,target.trip,target.key);
         const current=parseNativeDraftState(native.inspect(lease));
-        if(current.runtime===lease){state=current;deferred=current.status==="DEFERRED";publish();}
+        if(current.runtime===lease){state=current;if(current.status!=="SEALED")locallySealed=false;deferred=current.status==="DEFERRED";publish();}
       } catch { /* Stale cleanup cannot acquire a newer runtime's native lease. */ }
     }
     if(target.account===null){identity=null;pendingHydratedFields=[];}
@@ -141,6 +139,7 @@ export function installDraftCheckpoint(port: NativeDraftPort | null = getNativeD
     if(current.capture<state.capture||current.security<state.security)return;
     state=current;
     if(current.status!=="CAPTURING"){captureSerial++;capturing=false;}
+    if(current.status!=="SEALED")locallySealed=false;
     deferred=current.status==="DEFERRED";publish();
   });
   syncInputBindings();
@@ -177,9 +176,9 @@ async function hydrateCurrentDraftCheckpoint(account:string,epoch:number,trips:r
   if(!native.finishHydration(state.runtime,value.capture,value.security)){
     clearAllAccountDrafts();throw new Error("Draft permission changed before hydration completed.");
   }
-  state=parseNativeDraftState(native.inspect(state.runtime));deferred=false;
+  state=parseNativeDraftState(native.inspect(state.runtime));deferred=state.pendingFont??false;
   pendingHydratedFields=Array.isArray(value.fields)?value.fields.filter(f=>restored.has(f.entry)):[];
-  restoredEditor=lawfulEditor(value.editor,cleanEntries)??null;
+  restoredEditor=lawfulEditor(value.editor,cleanEntries)??lawfulDraftView(value.editor,trips)??null;
   publish();
 }
 export function takeRestoredInput(entry:string,input:string) {
@@ -190,6 +189,7 @@ export function restoreCheckpointInput(tag:number,field:DraftEnvelope["fields"][
   if(native&&state)native.restoreInput?.(state.runtime,tag,field.start,field.end,field.compositionStart,field.compositionEnd,field.focused,field.scrollX??0,field.scrollY??0);
 }
 export function detachDraftRuntime(): void {
+  if(pendingRetry){clearTimeout(pendingRetry);pendingRetry=null;}
   if(native&&state&&native.controlledDetach(state.runtime))discardJsDraftTierForControlledReload();
   else clearAllAccountDrafts();
 }

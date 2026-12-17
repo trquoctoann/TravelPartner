@@ -9,9 +9,10 @@ import type { ExecutionEditorIntent } from "@/platform/sync/offlineExecution";
 import { ActionButton, AdaptiveScreenContainer, ScalableText, SectionCard } from "@/shared/ui/ScalablePrimitives";
 import { StateBanner } from "@/shared/ui/StateBanner";
 import { en } from "@/i18n/en";
-import { clearAccountDraft, clearCommittedAccountDraft, draftLease, readAccountDraft, subscribeCommittedDraft, writeAccountDraft } from "@/shared/ui/accountDraftStore";
+import { beginAccountDraftEdit, clearAccountDraft, clearCommittedAccountDraft, draftLease, readAccountDraft, subscribeCommittedDraft, writeAccountDraft } from "@/shared/ui/accountDraftStore";
 import { DraftForm, type DraftFormScope } from "@/shared/ui/DraftForm";
 import { beginDraftAction } from "@/shared/ui/draftCheckpoint";
+import { mergeRestoredExecutionDraft } from "@/shared/ui/draftPolicies";
 import { RecoveryActions, type RecoveryActionController } from "./RecoveryActions";
 
 export const textValue = (value: unknown, fallback = "") => typeof value === "string" ? value : value == null ? fallback : String(value);
@@ -83,29 +84,33 @@ export function useExecutionDraft<T>(w: ExecutionWorkspace, task: string, initia
     const draftKey = `b53:${w.trip?.id ?? "unavailable"}:${task}`;
     const scope = `${w.accountId}:${draftKey}`;
     const instance = useRef({});
+    const mounted=useRef(true);useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
     const lease=useRef({scope,value:draftLease(w.accountId??"",draftKey)});
     if(lease.current.scope!==scope)lease.current={scope,value:draftLease(w.accountId??"",draftKey)};
+    const renderLease=lease.current.value;
     const [state, setState] = useState<{ scope: string; value: T | null }>({ scope, value: null });
     useEffect(() => {
         if (!initial || !w.trip || !w.accountId || w.runtime.sessionPhase !== "AUTHENTICATED") return;
         setState(s => {
             if(s.scope===scope&&s.value!==null)return s;
             const restored=readAccountDraft<T>(w.accountId,draftKey);
-            return {scope,value:restored&&typeof restored==="object"?{...initial,...restored}:initial};
+            return {scope,value:restored&&typeof restored==="object"?mergeRestoredExecutionDraft(initial,restored):initial};
         });
-    }, [scope, Boolean(initial), w.runtime.sessionPhase]);
+    }, [scope, Boolean(initial), w.runtime.sessionPhase,state.scope===scope&&state.value!==null]);
     const value = state.scope === scope ? state.value : null;
-    useEffect(() => subscribeCommittedDraft((account, key, submitted, origin) => {
-        if (origin !== instance.current && account === w.accountId && key === draftKey) setState(s => s.scope === scope && s.value === submitted ? { scope, value: null } : s);
+    useEffect(() => subscribeCommittedDraft((account, key, submitted, origin,submittedLease) => {
+        const own=lease.current.value;
+        const sameGeneration=submittedLease&&own.all===submittedLease.all&&own.account===submittedLease.account&&own.trip===submittedLease.trip&&own.entry===submittedLease.entry;
+        if (origin !== instance.current && account === w.accountId && key === draftKey) setState(s => s.scope === scope && (sameGeneration||s.value === submitted) ? { scope, value: null } : s);
     }), [scope]);
-    useEffect(() => { if (value !== null && w.trip && w.runtime.sessionPhase === "AUTHENTICATED") writeAccountDraft(w.accountId, draftKey, value,lease.current.value); }, [value, scope, w.runtime.sessionPhase, Boolean(w.trip)]);
+    useEffect(() => { if (value !== null && w.trip && w.runtime.sessionPhase === "AUTHENTICATED") writeAccountDraft(w.accountId, draftKey, value,renderLease); }, [value, scope, w.runtime.sessionPhase, Boolean(w.trip),renderLease]);
     const editingStarted=()=>{
-        if(!w.accountId||!w.trip||w.runtime.sessionPhase!=="AUTHENTICATED")return;
-        const now=draftLease(w.accountId,draftKey),previous=lease.current.value;
-        if(now.all===previous.all&&now.account===previous.account&&now.trip===previous.trip)lease.current={scope,value:now};
+        if(!mounted.current||!w.accountId||!w.trip||w.runtime.sessionPhase!=="AUTHENTICATED")return;
+        const next=beginAccountDraftEdit(w.accountId,draftKey,lease.current.value);
+        if(next)lease.current={scope,value:next};
     };
     return { value, set: (value: T) => {writeAccountDraft(w.accountId,draftKey,value,lease.current.value);setState({scope,value});}, editingStarted,
-        clear: () => clearAccountDraft(w.accountId, draftKey), committed: () => clearCommittedAccountDraft(w.accountId, draftKey, value, instance.current), draftKey };
+        clear: () => clearAccountDraft(w.accountId, draftKey,lease.current.value), committed: () => clearCommittedAccountDraft(w.accountId, draftKey, value, instance.current,lease.current.value), draftKey };
 }
 
 /** Synchronous single flight, scoped before and after the final runtime await. */

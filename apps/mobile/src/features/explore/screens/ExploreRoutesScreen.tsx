@@ -1,3 +1,5 @@
+import { useAccountDraftScope, useDraftField } from "@/shared/ui/useAccountDraftScope";
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -59,6 +61,7 @@ export function ExploreRoutesScreen({
   } = useAppRuntime();
 
   const trip = trips.find((item) => item.id === tripId) ?? null;
+  const draftOwnership=useAccountDraftScope(useAppRuntime().accountProfile?.accountId,`form:${tripId}:explore`,sessionPhase==="AUTHENTICATED"&&Boolean(trip));
   const tripCurrency = trip?.baseCurrency ?? "USD";
   const isTripExploring = trip?.status === "EXPLORING";
   const isReadOnlyNonExploring = trip !== null && !isTripExploring;
@@ -75,28 +78,28 @@ export function ExploreRoutesScreen({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const [showCreateForm, setShowCreateForm] = useState(false);
-  const [newTitle, setNewTitle] = useState("");
-  const [newDays, setNewDays] = useState("5");
-  const [newTravelers, setNewTravelers] = useState(String(trip?.expectedTravelers ?? 1));
-  const [newCity, setNewCity] = useState("TYO");
-  const [newCountry, setNewCountry] = useState("JP");
-  const [newTimezone, setNewTimezone] = useState("Asia/Tokyo");
-  const [newNights, setNewNights] = useState("4");
-  const [newStopEstimate, setNewStopEstimate] = useState("");
-  const [newStartBoundaryCode, setNewStartBoundaryCode] = useState("");
-  const [newStartBoundaryCountry, setNewStartBoundaryCountry] = useState("");
-  const [newStartBoundaryTz, setNewStartBoundaryTz] = useState("");
-  const [newEndBoundaryCode, setNewEndBoundaryCode] = useState("");
-  const [newEndBoundaryCountry, setNewEndBoundaryCountry] = useState("");
-  const [newEndBoundaryTz, setNewEndBoundaryTz] = useState("");
+  const [showCreateForm, setShowCreateForm] = useDraftField(draftOwnership,"showCreateForm",false);
+  const [newTitle, setNewTitle] = useDraftField(draftOwnership,"newTitle","");
+  const [newDays, setNewDays] = useDraftField(draftOwnership,"newDays","5");
+  const [newTravelers, setNewTravelers] = useDraftField(draftOwnership,"newTravelers",String(trip?.expectedTravelers ?? 1));
+  const [newCity, setNewCity] = useDraftField(draftOwnership,"newCity","TYO");
+  const [newCountry, setNewCountry] = useDraftField(draftOwnership,"newCountry","JP");
+  const [newTimezone, setNewTimezone] = useDraftField(draftOwnership,"newTimezone","Asia/Tokyo");
+  const [newNights, setNewNights] = useDraftField(draftOwnership,"newNights","4");
+  const [newStopEstimate, setNewStopEstimate] = useDraftField(draftOwnership,"newStopEstimate","");
+  const [newStartBoundaryCode, setNewStartBoundaryCode] = useDraftField(draftOwnership,"newStartBoundaryCode","");
+  const [newStartBoundaryCountry, setNewStartBoundaryCountry] = useDraftField(draftOwnership,"newStartBoundaryCountry","");
+  const [newStartBoundaryTz, setNewStartBoundaryTz] = useDraftField(draftOwnership,"newStartBoundaryTz","");
+  const [newEndBoundaryCode, setNewEndBoundaryCode] = useDraftField(draftOwnership,"newEndBoundaryCode","");
+  const [newEndBoundaryCountry, setNewEndBoundaryCountry] = useDraftField(draftOwnership,"newEndBoundaryCountry","");
+  const [newEndBoundaryTz, setNewEndBoundaryTz] = useDraftField(draftOwnership,"newEndBoundaryTz","");
   const [savingRoute, setSavingRoute] = useState(false);
 
-  const [showKnownForm, setShowKnownForm] = useState(false);
-  const [knownCity, setKnownCity] = useState("TYO");
-  const [knownCountry, setKnownCountry] = useState("JP");
-  const [knownTimezone, setKnownTimezone] = useState("Asia/Tokyo");
-  const [knownNights, setKnownNights] = useState("4");
+  const [showKnownForm, setShowKnownForm] = useDraftField(draftOwnership,"showKnownForm",false);
+  const [knownCity, setKnownCity] = useDraftField(draftOwnership,"knownCity","TYO");
+  const [knownCountry, setKnownCountry] = useDraftField(draftOwnership,"knownCountry","JP");
+  const [knownTimezone, setKnownTimezone] = useDraftField(draftOwnership,"knownTimezone","Asia/Tokyo");
+  const [knownNights, setKnownNights] = useDraftField(draftOwnership,"knownNights","4");
   const [startingKnown, setStartingKnown] = useState(false);
 
   const hasLoadedRef = React.useRef(false);
@@ -155,7 +158,7 @@ export function ExploreRoutesScreen({
     };
   };
 
-  const handleCreateRoute = async (): Promise<void> => {
+  const handleCreateRoute = withDraftAction(async (): Promise<void> => {
     setActionError(null);
     if (!isTripExploring) {
       setActionError(
@@ -250,9 +253,9 @@ export function ExploreRoutesScreen({
     } finally {
       setSavingRoute(false);
     }
-  };
+  });
 
-  const handleStartKnownRoute = async (): Promise<void> => {
+  const handleStartKnownRoute = withDraftAction(async (): Promise<void> => {
     setActionError(null);
     if (!isTripExploring) {
       setActionError(
@@ -322,9 +325,9 @@ export function ExploreRoutesScreen({
     } finally {
       setStartingKnown(false);
     }
-  };
+  });
 
-  const handleSetAnchor = async (routeId: string): Promise<void> => {
+  const handleSetAnchor = withDraftAction(async (routeId: string): Promise<void> => {
     setActionError(null);
     if (!isTripExploring) {
       setActionError(
@@ -343,9 +346,9 @@ export function ExploreRoutesScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
-  const handleDeleteRoute = async (routeId: string): Promise<void> => {
+  const handleDeleteRoute = withDraftAction(async (routeId: string): Promise<void> => {
     setActionError(null);
     if (!isTripExploring) {
       setActionError(
@@ -364,12 +367,12 @@ export function ExploreRoutesScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
   if(!trip) return <AdaptiveScreenContainer testID="route-trip-unavailable"><ScalableText>This trip is unavailable or access was removed.</ScalableText>{onBack && <ActionButton label="Back" onPress={onBack}/>}</AdaptiveScreenContainer>;
 
   return (
-    <AdaptiveScreenContainer testID="explore-routes-screen"
+    <AdaptiveScreenContainer testID="explore-routes-screen" draftScope={draftOwnership.scope}
       contentOffset={{x:0,y:readAccountDraft<number>(accountId,`ideas-scroll:${tripId}`) ?? 0}}
       onScroll={e => writeAccountDraft(accountId,`ideas-scroll:${tripId}`,e.nativeEvent.contentOffset.y)} scrollEventThrottle={100}>
       <View style={styles.headerBlock}>

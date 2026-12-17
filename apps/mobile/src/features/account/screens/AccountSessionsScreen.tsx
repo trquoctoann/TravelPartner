@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -64,7 +65,7 @@ export function AccountSessionsScreen({
     },
   });
 
-  const handleRevokeSession = async (sessionId: string): Promise<void> => {
+  const handleRevokeSession = withDraftAction(async (sessionId: string): Promise<void> => {
     setActionError(null);
     setRevokingId(sessionId);
     try {
@@ -79,9 +80,9 @@ export function AccountSessionsScreen({
     } finally {
       setRevokingId(null);
     }
-  };
+  });
 
-  const handleLogoutCurrent = async (): Promise<void> => {
+  const handleLogoutCurrent = withDraftAction(async (): Promise<void> => {
     setActionError(null);
     setSigningOut(true);
     try {
@@ -92,9 +93,9 @@ export function AccountSessionsScreen({
     } finally {
       setSigningOut(false);
     }
-  };
+  });
 
-  const handleRevokeAll = async (): Promise<void> => {
+  const handleRevokeAll = withDraftAction(async (): Promise<void> => {
     setActionError(null);
     if (isOffline) {
       setActionError(t("authScreens.errorOffline"));
@@ -113,7 +114,7 @@ export function AccountSessionsScreen({
     } finally {
       setSigningOut(false);
     }
-  };
+  });
 
   return (
     <AdaptiveScreenContainer testID="account-sessions-screen">

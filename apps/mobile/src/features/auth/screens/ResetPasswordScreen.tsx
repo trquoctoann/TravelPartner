@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -40,7 +41,7 @@ export function ResetPasswordScreen({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const handleSubmit = async (): Promise<void> => {
+  const handleSubmit = withDraftAction(async (): Promise<void> => {
     setSubmitError(null);
     const validPassword = newPassword.length >= 8;
     const matches = newPassword === confirmPassword;
@@ -65,7 +66,7 @@ export function ResetPasswordScreen({
     } finally {
       setSubmitting(false);
     }
-  };
+  });
 
   const handleCancelToSignIn = (): void => {
     clearRecoveryAccessToken();

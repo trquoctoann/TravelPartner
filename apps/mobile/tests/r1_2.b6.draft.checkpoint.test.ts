@@ -11,52 +11,8 @@ const mockEmitter={
 jest.mock("react-native",()=>({DeviceEventEmitter:mockEmitter,NativeModules:{},Platform:{OS:"android"}}));
 
 /** Independent process-owned seam: JS module replacement does not recreate this holder. */
-class ProcessHolder implements NativeDraftPort {
-  state:NativeDraftState={process:"same-android-process",runtime:"",capture:0,security:0,status:"IDLE"};
-  counter=0;account="";epoch=-1;transfer:string|null=null;origin="";acknowledgements:string[]=[];fields:NativeDraftField[]=[];
-  attach(){this.state={...this.state,runtime:`runtime-${++this.counter}`};return JSON.stringify(this.state);}
-  authorize(runtime:string,account:string,epoch:number){
-    this.require(runtime);
-    if(this.account&&(this.account!==account||this.epoch!==epoch)){this.transfer=null;this.state={...this.state,security:this.state.security+1,status:"IDLE"};}
-    if(this.transfer){const header=JSON.parse(this.transfer);if(header.account!==account||header.epoch!==epoch){this.transfer=null;this.state={...this.state,status:"IDLE"};}}
-    this.account=account;this.epoch=epoch;return JSON.stringify(this.state);
-  }
-  require(runtime:string){if(runtime!==this.state.runtime)throw new Error("Stale runtime lease");}
-  inspect(runtime:string){this.require(runtime);return JSON.stringify(this.state);}
-  registerFields(){/* Native text values come independently from the delivered input seam below. */}
-  async acknowledge(runtime:string,capture:number,security:number,payload:string){
-    this.require(runtime);
-    if(capture!==this.state.capture||security!==this.state.security||this.state.status!=="CAPTURING")return false;
-    this.transfer=payload;this.origin=runtime;this.acknowledgements.push(payload);this.state={...this.state,status:"SEALED"};return true;
-  }
-  async consume(runtime:string,account:string,epoch:number,trips:string){
-    this.require(runtime);if(!this.transfer||this.origin===runtime||this.account!==account||this.epoch!==epoch)return null;
-    const body=JSON.parse(this.transfer);const allowed=new Set(JSON.parse(trips) as string[]);
-    body.entries=body.entries.filter((e:{trip:string|null})=>!e.trip||allowed.has(e.trip));
-    body.capture=this.state.capture;body.security=this.state.security;return JSON.stringify(body);
-  }
-  finishHydration(runtime:string,capture:number,security:number){
-    if(runtime!==this.state.runtime||capture!==this.state.capture||security!==this.state.security||!this.transfer)return false;
-    this.transfer=null;this.state={...this.state,status:"IDLE"};return true;
-  }
-  invalidate(runtime:string,account:string|null,trip:string|null,key:string|null){
-    if(runtime!==this.state.runtime)return;
-    const wasCapturing=this.state.status==="CAPTURING";
-    this.state={...this.state,security:this.state.security+1,capture:this.state.capture+1,status:wasCapturing?"DEFERRED":this.state.status};
-    if(this.transfer&&(!account||this.account===account)){
-      if(!trip&&!key)this.transfer=null;
-      else{const body=JSON.parse(this.transfer);body.entries=body.entries.filter((e:{trip:string|null;key:string})=>(!trip||e.trip!==trip)&&(!key||e.key!==key));this.transfer=JSON.stringify(body);}
-    }
-    if(!account&&!trip&&!key){this.account="";this.epoch=-1;}
-    mockEmitter.emit("TravelPartnerDraftStatus",JSON.stringify(this.state));
-  }
-  controlledDetach(runtime:string){return this.state.status==="SEALED"&&this.origin===runtime;}
-  retry(runtime:string){this.require(runtime);this.request();}
-  request(fields=this.fields){
-    this.fields=fields;this.state={...this.state,status:"CAPTURING",capture:this.state.capture+1};
-    mockEmitter.emit("TravelPartnerDraftCapture",JSON.stringify({...this.state,fields}));
-  }
-}
+import {ProcessHolder} from "./helpers/nativeDraftHolder";
+
 type Lifetime={store:typeof import("@/shared/ui/accountDraftStore");handoff:typeof import("@/shared/ui/draftCheckpoint");stop:()=>void};
 function newJsRuntime(holder:ProcessHolder):Lifetime {
   let store!:Lifetime["store"],handoff!:Lifetime["handoff"];
@@ -68,7 +24,7 @@ const draft=(title:string)=>({id:"new-record-id",basis:"saved record must not be
 async function settle(){for(let i=0;i<5;i++)await jest.runOnlyPendingTimersAsync();}
 describe("ADR-009 independent native-holder / destroyed JS lifetime",()=>{
   let holder:ProcessHolder;let lifetimes:Lifetime[]=[];
-  beforeEach(()=>{jest.useFakeTimers();mockListeners.clear();holder=new ProcessHolder();});
+  beforeEach(()=>{jest.useFakeTimers();mockListeners.clear();holder=new ProcessHolder((name,value)=>mockEmitter.emit(name,value));});
   afterEach(()=>{for(const runtime of lifetimes)runtime.stop();lifetimes=[];jest.useRealTimers();});
   function runtime(){const value=newJsRuntime(holder);lifetimes.push(value);return value;}
   it("captures latest native-delivered rapid edit, replaces the JS module store and hydrates exactly once after lawful identity/scope checks",async()=>{
@@ -161,5 +117,39 @@ describe("ADR-009 independent native-holder / destroyed JS lifetime",()=>{
     const next=runtime();const wider=next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);await Promise.resolve();
     await next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[]);release();await wider;
     expect(next.store.readAccountDraft(ACCOUNT,KEY)).toBeNull();expect(holder.transfer).toBeNull();
+  });
+  it("a replacement runtime may perform lawful reauthentication while its protected transfer stays private",async()=>{
+    const old=runtime();await old.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);old.store.writeAccountDraft(ACCOUNT,KEY,draft("Private until same-account unlock"));holder.request();await settle();
+    expect(old.handoff.beginDraftAction()).toBeNull();old.stop();
+    const next=runtime();expect(next.store.readAccountDraft(ACCOUNT,KEY)).toBeNull();expect(holder.transfer).not.toBeNull();
+    const finishAuthentication=next.handoff.beginDraftAction();expect(finishAuthentication).not.toBeNull();finishAuthentication!();
+    await next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);expect(next.store.readAccountDraft(ACCOUNT,KEY)).toMatchObject({fields:{title:"Private until same-account unlock"}});
+  });
+  it("an older Save and stale render effect cannot erase or overwrite a newer live edit",async()=>{
+    const current=runtime();await current.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);
+    const initial=current.store.draftLease(ACCOUNT,KEY);
+    const submittedLease=current.store.beginAccountDraftEdit(ACCOUNT,KEY,initial)!;
+    const submitted=draft("Submitted once");current.store.writeAccountDraft(ACCOUNT,KEY,submitted,submittedLease);
+    const renewed=current.store.beginAccountDraftEdit(ACCOUNT,KEY,submittedLease)!;
+    current.store.writeAccountDraft(ACCOUNT,KEY,draft("Newer live input"),renewed);
+    current.store.writeAccountDraft(ACCOUNT,KEY,submitted,submittedLease);
+    current.store.clearCommittedAccountDraft(ACCOUNT,KEY,submitted,undefined,submittedLease);
+    current.store.clearAccountDraft(ACCOUNT,KEY,submittedLease);
+    expect(current.store.readAccountDraft(ACCOUNT,KEY)).toMatchObject({fields:{title:"Newer live input"}});
+    current.store.clearTripPlanningDrafts(ACCOUNT,TRIP);
+    expect(current.store.beginAccountDraftEdit(ACCOUNT,KEY,renewed)).toBeNull();
+    current.store.writeAccountDraft(ACCOUNT,KEY,draft("Late purged input"),renewed);
+    expect(current.store.readAccountDraft(ACCOUNT,KEY)).toBeNull();
+  });
+  it("coalesces repeated sealed font requests and captures the renewed editor after one-use hydration",async()=>{
+    const old=runtime();await old.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);old.store.writeAccountDraft(ACCOUNT,KEY,draft("Before burst"));
+    holder.request();await settle();holder.request();holder.request();
+    expect(holder.acknowledgements).toHaveLength(1);expect(holder.state.pendingFont).toBe(true);
+    old.handoff.detachDraftRuntime();old.stop();
+    const next=runtime();await next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);
+    next.handoff.registerCheckpointInput({}, {tag:9,entry:KEY,input:"record-title",read:()=>"Before burst",edit:()=>{throw new Error("No native change expected");}});
+    await settle();
+    expect(holder.acknowledgements).toHaveLength(2);expect(holder.state.pendingFont).toBe(false);
+    expect(JSON.parse(holder.transfer!).entries[0].value.fields.title).toBe("Before burst");
   });
 });

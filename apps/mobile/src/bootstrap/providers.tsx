@@ -191,6 +191,7 @@ import {
 } from "../shared/ui/accountDraftStore";
 import { travelPartnerTheme } from "../shared/ui/theme";
 import {detachDraftRuntime,hydrateDraftCheckpoint,installDraftCheckpoint} from "../shared/ui/draftCheckpoint";
+import type { NativeDraftPort } from "../platform/drafts/nativeDraftCheckpoint";
 import {DraftUpdateNotice} from "../shared/ui/DraftUpdateNotice";
 import { loadMobileConfig, type MobileConfig } from "./config";
 
@@ -745,6 +746,7 @@ export interface AppProvidersProps {
   readonly deviceLabel?: string;
   readonly inspectHardwareKeystore?: () => Promise<HardwareKeystoreCapabilityReport>;
   readonly clockPort?: RuntimeClockPort;
+  readonly nativeDraftCheckpoint?:NativeDraftPort|null;
 }
 
 export function AppProviders({
@@ -765,6 +767,7 @@ export function AppProviders({
   deviceLabel,
   inspectHardwareKeystore: inspectHardwareKeystoreOverride,
   clockPort: clockPortOverride,
+  nativeDraftCheckpoint,
 }: AppProvidersProps): React.JSX.Element {
   const [defaultQueryClient] = useState(
     () =>
@@ -926,7 +929,7 @@ export function AppProviders({
   const syncCoordinatorRef = useRef<SyncCoordinator | null>(null);
   const trustedClockRef = useRef<TrustedClockService | null>(null);
   const triggerDetachRef = useRef<{ detach(): void } | null>(null);
-  useEffect(()=>installDraftCheckpoint(),[]);
+  useEffect(()=>installDraftCheckpoint(nativeDraftCheckpoint),[nativeDraftCheckpoint]);
 
   useEffect(() => {
     mountedRef.current = true;

@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -92,6 +93,8 @@ export interface TripDetailScreenProps {
   readonly onOpenWishlist?: () => void;
 }
 
+import { useAccountDraftScope } from "@/shared/ui/useAccountDraftScope";
+
 interface TripDetailDraft {
   readonly form: TripFormSnapshot;
   readonly dirtyFields: DirtyFieldMap;
@@ -129,6 +132,7 @@ export function TripDetailScreen({
   const accountId = accountProfile?.accountId ?? null;
   const draftKey = tripDetailDraftKey(tripId);
   const trip = trips.find((item) => item.id === tripId) ?? null;
+  const draftOwnership=useAccountDraftScope(accountId,draftKey,Boolean(trip));
   const openConflict =
     conflicts.find((c) => c.entityId === tripId || (trip && c.scopeId === trip.scopeId)) ?? null;
 
@@ -213,9 +217,9 @@ export function TripDetailScreen({
       writeAccountDraft<TripDetailDraft>(accountId, draftKey, {
         form: nextForm,
         dirtyFields: nextDirty,
-      });
+      },draftOwnership.lease());
     } else {
-      clearAccountDraft(accountId, draftKey);
+      clearAccountDraft(accountId, draftKey,draftOwnership.lease());
     }
   };
 
@@ -357,7 +361,7 @@ export function TripDetailScreen({
     setForm(latest);
     dirtyFieldsRef.current = EMPTY_DIRTY_FIELDS;
     setDirtyFields(EMPTY_DIRTY_FIELDS);
-    clearAccountDraft(accountId, draftKey);
+    clearAccountDraft(accountId, draftKey,draftOwnership.lease());
     setRemoteUpdateVersion(null);
     setTitleError(null);
     setDestError(null);
@@ -366,7 +370,7 @@ export function TripDetailScreen({
     setSubmitError(null);
   };
 
-  const handleSave = async (): Promise<void> => {
+  const handleSave = withDraftAction(async (): Promise<void> => {
     if (savingRef.current) {
       return;
     }
@@ -502,24 +506,25 @@ export function TripDetailScreen({
       savingRef.current = false;
       setSaving(false);
     }
-  };
+  });
 
-  const handleDelete = async (): Promise<void> => {
+  const handleDelete = withDraftAction(async (): Promise<void> => {
     setSubmitError(null);
     setDeleting(true);
+    const submittedLease=draftOwnership.lease();
     try {
       await deleteTripLocalFirst(trip.id);
-      clearAccountDraft(accountId, draftKey);
+      clearAccountDraft(accountId, draftKey,submittedLease);
       onDeleted?.();
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : t("shell.errorTitle"));
     } finally {
       setDeleting(false);
     }
-  };
+  });
 
   const handleBack = (): void => {
-    clearAccountDraft(accountId, draftKey);
+    clearAccountDraft(accountId, draftKey,draftOwnership.lease());
     onBack?.();
   };
 
@@ -530,7 +535,7 @@ export function TripDetailScreen({
   const failedCount = trip.syncBadge === "Sync failed" ? 1 : 0;
 
   return (
-    <AdaptiveScreenContainer testID="trip-detail-screen">
+    <AdaptiveScreenContainer testID="trip-detail-screen" draftScope={draftOwnership.scope}>
       <View style={styles.headerBlock}>
         <ScalableText
           accessibilityRole="header"

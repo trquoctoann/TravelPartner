@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -128,6 +129,7 @@ export function StructurePreviewScreen({
   const metrics = useAdaptiveFontLayout();
   const {
     sessionPhase,
+    accountProfile,
     trips,
     conflicts,
     isOffline,
@@ -144,7 +146,7 @@ export function StructurePreviewScreen({
   } = useAppRuntime();
 
   const trip = trips.find((item) => item.id === tripId) ?? null;
-  const activeDraft = draftProp !== undefined ? draftProp : getPendingStructureDraft();
+  const activeDraft = draftProp !== undefined ? draftProp : getPendingStructureDraft(accountProfile?.accountId,tripId);
   const repreviewConflict = repreviewOperationId
     ? (conflicts.find((c) => c.operationId === repreviewOperationId) ?? null)
     : null;
@@ -536,7 +538,7 @@ export function StructurePreviewScreen({
     (preview.adjacentMergePairs.length === 0 || confirmMerge) &&
     (preview.redConflictItemIds.length === 0 || confirmRedConflicts);
 
-  const handleConfirmApply = async (): Promise<void> => {
+  const handleConfirmApply = withDraftAction(async (): Promise<void> => {
     if (!preview || !activeDraft) {
       return;
     }
@@ -567,16 +569,16 @@ export function StructurePreviewScreen({
           onlinePreviewToken: usedOfflinePreview ? null : preview.previewToken,
         });
       }
-      clearPendingStructureDraft();
+      clearPendingStructureDraft(accountProfile?.accountId,tripId);
       onApplied?.();
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
     } finally {
       setSubmitting(false);
     }
-  };
+  });
 
-  const handleRepreviewReapply = async (): Promise<void> => {
+  const handleRepreviewReapply = withDraftAction(async (): Promise<void> => {
     if (!repreviewOperationId || !preview) {
       return;
     }
@@ -603,9 +605,9 @@ export function StructurePreviewScreen({
     } finally {
       setSubmitting(false);
     }
-  };
+  });
 
-  const handleRepreviewDiscard = async (): Promise<void> => {
+  const handleRepreviewDiscard = withDraftAction(async (): Promise<void> => {
     if (!repreviewOperationId) {
       return;
     }
@@ -619,7 +621,7 @@ export function StructurePreviewScreen({
     } finally {
       setSubmitting(false);
     }
-  };
+  });
 
   if (repreviewOperationId && isMaterializationConflict) {
     return (

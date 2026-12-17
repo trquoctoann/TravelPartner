@@ -1,8 +1,9 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
 
-import { readAccountDraft, writeAccountDraft, clearAccountDraft } from "@/shared/ui/accountDraftStore";
+import { readAccountDraft, writeAccountDraft, clearAccountDraft, type DraftLease } from "@/shared/ui/accountDraftStore";
 import { useAppRuntime } from "@/bootstrap/providers";
 import { StatusChip } from "@/features/r1_1/shared";
 import {
@@ -64,6 +65,8 @@ function sanitizeOpeningHoursForWire(
   return Object.keys(out).length > 0 ? out : null;
 }
 
+import { useAccountDraftScope } from "@/shared/ui/useAccountDraftScope";
+
 export interface AddPlaceScreenProps {
   readonly tripId: string;
   readonly draftScope?: string;
@@ -95,6 +98,7 @@ export function AddPlaceScreen({
 
   const accountId=accountProfile?.accountId;
   const draftKey=`private-place:${tripId}:${draftScope}`;
+  const draftOwnership=useAccountDraftScope(accountId,draftKey,sessionPhase==="AUTHENTICATED");
   const restored=readAccountDraft<Record<string,string>>(accountId,draftKey);
   const savingRef=React.useRef(false);
   const aliveRef=React.useRef(true);
@@ -123,7 +127,7 @@ export function AddPlaceScreen({
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  useEffect(()=>{writeAccountDraft(accountId,draftKey,{queryText,manualName,manualCity,manualCountry,manualCategory,manualNotes,manualLat,manualLon});},[accountId,draftKey,queryText,manualName,manualCity,manualCountry,manualCategory,manualNotes,manualLat,manualLon]);
+  useEffect(()=>{writeAccountDraft(accountId,draftKey,{queryText,manualName,manualCity,manualCountry,manualCategory,manualNotes,manualLat,manualLon},draftOwnership.renderLease);},[accountId,draftKey,queryText,manualName,manualCity,manualCountry,manualCategory,manualNotes,manualLat,manualLon,draftOwnership.renderLease]);
   useEffect(() => {
     if (sessionPhase === "CHECKING") {
       return;
@@ -196,11 +200,12 @@ export function AddPlaceScreen({
     };
   }, [isOffline, queryText, searchPlacesOnline, sessionPhase, accountId]);
 
-  const addExistingPlaceToWishlist = async (
+  const addExistingPlaceToWishlist = withDraftAction(async (
     placeId: string,
     displayName: string
   ): Promise<void> => {
     if(savingRef.current)return;
+    const submittedLease=draftOwnership.lease();
     savingRef.current=true;
     setSaving(true);
     setErrorMessage(null);
@@ -219,7 +224,7 @@ export function AddPlaceScreen({
       });
       setDuplicatePrompt(null);
       setSavedNotice(displayName);
-      clearAccountDraft(accountId,draftKey);
+      clearAccountDraft(accountId,draftKey,submittedLease);
       if(aliveRef.current) onSaved?.(placeId);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
@@ -227,12 +232,12 @@ export function AddPlaceScreen({
       savingRef.current=false;
       if(aliveRef.current)setSaving(false);
     }
-  };
+  });
 
-  const saveProviderCandidateToWishlist = async (params: {
+  const saveProviderCandidateToWishlistCore = async (params: {
     readonly candidate: PlaceCandidateResponseDto;
     readonly confirmDuplicateOverride: boolean;
-  }): Promise<void> => {
+  }, submittedLease:DraftLease=draftOwnership.lease()): Promise<void> => {
     if(savingRef.current)return;
     savingRef.current=true;
     setSaving(true);
@@ -273,7 +278,7 @@ export function AddPlaceScreen({
       });
       setDuplicatePrompt(null);
       setSavedNotice(c.display_name);
-      clearAccountDraft(accountId,draftKey);
+      clearAccountDraft(accountId,draftKey,submittedLease);
       if(aliveRef.current) onSaved?.(placeId);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
@@ -282,8 +287,9 @@ export function AddPlaceScreen({
       if(aliveRef.current)setSaving(false);
     }
   };
+  const saveProviderCandidateToWishlist = withDraftAction(saveProviderCandidateToWishlistCore);
 
-  const createManualPlaceAndAddWishlist = async (params: {
+  const createManualPlaceAndAddWishlistCore = async (params: {
     readonly displayName: string;
     readonly city: string;
     readonly countryCode: string;
@@ -292,7 +298,7 @@ export function AddPlaceScreen({
     readonly latitude: number | null;
     readonly longitude: number | null;
     readonly confirmDuplicateOverride: boolean;
-  }): Promise<void> => {
+  }, submittedLease:DraftLease=draftOwnership.lease()): Promise<void> => {
     if(savingRef.current)return;
     savingRef.current=true;
     setSaving(true);
@@ -332,7 +338,7 @@ export function AddPlaceScreen({
       setManualName("");
       setManualNotes("");
       setSavedNotice(params.displayName);
-      clearAccountDraft(accountId,draftKey);
+      clearAccountDraft(accountId,draftKey,submittedLease);
       if(aliveRef.current) onSaved?.(newPlaceId);
     } catch (error) {
       setErrorMessage(error instanceof Error ? error.message : t("shell.errorTitle"));
@@ -341,8 +347,9 @@ export function AddPlaceScreen({
       if(aliveRef.current)setSaving(false);
     }
   };
+  const createManualPlaceAndAddWishlist = withDraftAction(createManualPlaceAndAddWishlistCore);
 
-  const handleSelectSearchItem = async (
+  const handleSelectSearchItem = withDraftAction(async (
     candidate: PlaceCandidateResponseDto,
     duplicateMatches: readonly DuplicateCandidateResponseDto[]
   ): Promise<void> => {
@@ -361,14 +368,15 @@ export function AddPlaceScreen({
       });
       return;
     }
-    await saveProviderCandidateToWishlist({
+    await saveProviderCandidateToWishlistCore({
       candidate,
       confirmDuplicateOverride: false,
     });
-  };
+  });
 
-  const handleManualSubmit = async (): Promise<void> => {
+  const handleManualSubmit = withDraftAction(async (): Promise<void> => {
     if(identityCheckRef.current || savingRef.current)return;
+    const submittedLease=draftOwnership.lease();
     setErrorMessage(null);
     const trimmedName = manualName.trim();
     const trimmedCity = manualCity.trim();
@@ -432,7 +440,7 @@ export function AddPlaceScreen({
       return;
     }
 
-    await createManualPlaceAndAddWishlist({
+    await createManualPlaceAndAddWishlistCore({
       displayName: trimmedName,
       city: trimmedCity,
       countryCode,
@@ -441,8 +449,8 @@ export function AddPlaceScreen({
       latitude: parsedLat,
       longitude: parsedLon,
       confirmDuplicateOverride: false,
-    });
-  };
+    },submittedLease);
+  });
 
   const normalizedQuery = foldVietnameseText(queryText);
   const matchingCachedPlaces =
@@ -457,7 +465,7 @@ export function AddPlaceScreen({
   if(!trips.some(trip=>trip.id===tripId)) return <AdaptiveScreenContainer testID="private-trip-unavailable"><ScalableText>This trip is unavailable or access was removed.</ScalableText>{onBack && <ActionButton label="Back" onPress={onBack}/>}</AdaptiveScreenContainer>;
 
   return (
-    <AdaptiveScreenContainer testID="add-place-screen">
+    <AdaptiveScreenContainer testID="add-place-screen" draftScope={draftOwnership.scope}>
       {dayLabel && <ScalableText testID="private-day-context">{dayLabel}</ScalableText>}
       <View style={styles.headerBlock}>
         <ScalableText style={[styles.heading, { fontSize: metrics.headingFontSize }]}>
@@ -718,7 +726,7 @@ export function AddPlaceScreen({
           testID="add-place-back-button"
           variant="secondary"
           label={t("common.back")}
-          onPress={()=>{clearAccountDraft(accountId,draftKey);onBack?.();}}
+          onPress={()=>{clearAccountDraft(accountId,draftKey,draftOwnership.lease());onBack?.();}}
         />
       ) : null}
     </AdaptiveScreenContainer>

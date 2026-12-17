@@ -40,7 +40,7 @@ export function SettingsScreen({ tripId, operationId }: { tripId: string; operat
     const valid = longValid && densityValid;
     const intent: ExecutionEditorIntent | null = d && valid && pendingReady && !alreadySubmitted && (!sameTarget || operationId) && w.trip && !["COMPLETED", "CANCELLED", "ARCHIVED"].includes(w.trip.status) ? { commandType: "trip.settings.update", entityId: tripId, payload: d.reset ? { reset_to_defaults: true } : { long_travel_minutes: Number(d.long), continuous_density_hours: Number(d.density), ...Object.fromEntries(toggles.map(key => [key, d.toggles[key]])) } } : null;
     const review = useRecordReview(w, intent);
-    return <ExecutionShell w={w} action={a} busy={a.busy} title="Trip alert preferences" testID="settings-screen" active="more"><ActionError message={a.error ?? (pending.key === pendingKey ? pending.error : null)}/>
+    return <ExecutionShell w={w} draftScope={{accountId:w.accountId??null,entry:draft.draftKey,editingStarted:draft.editingStarted}} action={a} busy={a.busy} title="Trip alert preferences" testID="settings-screen" active="more"><ActionError message={a.error ?? (pending.key === pendingKey ? pending.error : null)}/>
         {d && <><ScalableText>These preferences control supported Yellow warnings only. Red conflicts, security, trusted time and stale-source checks always remain visible.</ScalableText>
             {!pendingReady && <ScalableText>Checking saved preference changes before another save…</ScalableText>}
             {pending.key === pendingKey && pending.error && <ActionButton testID="settings-retry-pending" label="Retry preference status" variant="secondary" disabled={a.busy} onPress={() => setRetryPending(n => n + 1)}/>}

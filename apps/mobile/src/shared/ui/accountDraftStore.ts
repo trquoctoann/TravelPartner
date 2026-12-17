@@ -9,12 +9,19 @@
  */
 
 const draftBuckets = new Map<string, Map<string, unknown>>();
-const committedDraftListeners = new Set<(accountId: string, key: string, value: unknown, origin?: object) => void>();
+const committedDraftListeners = new Set<(accountId: string, key: string, value: unknown, origin?: object, lease?:DraftLease) => void>();
 let allGeneration = 0;
 const generations = new Map<string, number>();
 const revisions = new Map<string, number>();
-type DraftInvalidation = { account: string | null; trip: string | null; key: string | null };
+export type DraftInvalidation = { account: string | null; trip: string | null; key: string | null };
 let invalidator: ((target: DraftInvalidation) => void) | null = null;
+const invalidationListeners=new Set<(target:DraftInvalidation)=>void>();
+export function subscribeDraftInvalidation(listener:(target:DraftInvalidation)=>void):()=>void {
+  invalidationListeners.add(listener);return()=>{invalidationListeners.delete(listener);};
+}
+function invalidate(target:DraftInvalidation):void {
+  invalidator?.(target);for(const listener of invalidationListeners)listener(target);
+}
 export interface DraftLease { readonly all: number; readonly account: number; readonly trip: number; readonly entry: number; }
 export function draftTripId(key: string): string | null {
   if (key.startsWith("trip-detail:")) return key.slice("trip-detail:".length);
@@ -32,6 +39,12 @@ export function isDraftLeaseCurrent(account: string, key: string, lease: DraftLe
   const now = draftLease(account,key);
   return now.all === lease.all && now.account === lease.account && now.trip === lease.trip && now.entry === lease.entry;
 }
+/** Only an explicit live user interaction can renew an entry after Save/Cancel. */
+export function beginAccountDraftEdit(account:string,key:string,previous:DraftLease):DraftLease|null {
+  const now=draftLease(account,key);
+  if(now.all!==previous.all||now.account!==previous.account||now.trip!==previous.trip)return null;
+  bump(generationKey(account,"entry",key));return draftLease(account,key);
+}
 export function setDraftInvalidator(listener: ((target: DraftInvalidation) => void) | null): void { invalidator = listener; }
 /** Explicit schema policies choose what can cross the runtime boundary, never arbitrary state. */
 export function listAccountDraftEntries(account: string): readonly { key: string; trip: string | null; revision:number; value: unknown }[] {
@@ -41,12 +54,12 @@ export function listAccountDraftEntries(account: string): readonly { key: string
 export function discardJsDraftTierForControlledReload(): void { draftBuckets.clear(); committedDraftListeners.clear(); }
 
 /** Clear only the submitted RAM generation, even if its route locked before completion. */
-export function clearCommittedAccountDraft(accountId: string | null | undefined, key: string, submitted: unknown, origin?: object): void {
-  if (!accountId || readAccountDraft(accountId, key) !== submitted) return;
-  clearAccountDraft(accountId, key);
-  for (const listener of committedDraftListeners) listener(accountId, key, submitted, origin);
+export function clearCommittedAccountDraft(accountId: string | null | undefined, key: string, submitted: unknown, origin?: object, lease?:DraftLease): void {
+  if (!accountId || (lease?!isDraftLeaseCurrent(accountId,key,lease):readAccountDraft(accountId,key)!==submitted)) return;
+  clearAccountDraft(accountId, key,lease);
+  for (const listener of committedDraftListeners) listener(accountId, key, submitted, origin,lease);
 }
-export function subscribeCommittedDraft(listener: (accountId: string, key: string, value: unknown, origin?: object) => void): () => void {
+export function subscribeCommittedDraft(listener: (accountId: string, key: string, value: unknown, origin?: object, lease?:DraftLease) => void): () => void {
   committedDraftListeners.add(listener);
   return () => { committedDraftListeners.delete(listener); };
 }
@@ -90,13 +103,15 @@ export function writeAccountDraft<T>(
 
 export function clearAccountDraft(
   accountId: string | null | undefined,
-  draftKey: string
+  draftKey: string,
+  lease?:DraftLease
 ): void {
   if (!accountId) {
     return;
   }
+  if(lease&&!isDraftLeaseCurrent(accountId,draftKey,lease))return;
   bump(generationKey(accountId,"entry",draftKey));
-  invalidator?.({account:accountId,trip:null,key:draftKey});
+  invalidate({account:accountId,trip:null,key:draftKey});
   const bucket = draftBuckets.get(accountId);
   if (!bucket) {
     return;
@@ -112,14 +127,14 @@ export function clearAccountDrafts(accountId: string | null | undefined): void {
     return;
   }
   bump(generationKey(accountId,"account"));
-  invalidator?.({account:accountId,trip:null,key:null});
+  invalidate({account:accountId,trip:null,key:null});
   draftBuckets.delete(accountId);
 }
 
 /** Scope revocation removes only this trip's transient planning intent. */
 export function clearTripPlanningDrafts(accountId: string, tripId: string): void {
   bump(generationKey(accountId,"trip",tripId));
-  invalidator?.({account:accountId,trip:tripId,key:null});
+  invalidate({account:accountId,trip:tripId,key:null});
   const bucket=draftBuckets.get(accountId);
   if(!bucket)return;
   const prefixes=[`activity:${tripId}:`,`private-place:${tripId}:`,`day-scroll:${tripId}:`,`b53:${tripId}:`,`form:${tripId}:`];
@@ -138,6 +153,6 @@ export function clearDraftsExceptAccount(accountId: string | null | undefined): 
 
 export function clearAllAccountDrafts(): void {
   allGeneration++;
-  invalidator?.({account:null,trip:null,key:null});
+  invalidate({account:null,trip:null,key:null});
   draftBuckets.clear();
 }

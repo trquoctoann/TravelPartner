@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -55,7 +56,7 @@ export function LockedReauthScreen({
   const [checkingStatus, setCheckingStatus] = useState(false);
   const [wiping, setWiping] = useState(false);
 
-  const handleReauthSubmit = async (): Promise<void> => {
+  const handleReauthSubmit = withDraftAction(async (): Promise<void> => {
     setErrorMessage(null);
     const validEmail = isValidEmailInput(email);
     const validPassword = password.length >= 8;
@@ -79,9 +80,9 @@ export function LockedReauthScreen({
     } finally {
       setSubmitting(false);
     }
-  };
+  });
 
-  const handleRecheckStatus = async (): Promise<void> => {
+  const handleRecheckStatus = withDraftAction(async (): Promise<void> => {
     setErrorMessage(null);
     if (await refreshConnectivity()) {
       setErrorMessage(t("authScreens.errorOffline"));
@@ -98,9 +99,9 @@ export function LockedReauthScreen({
     } finally {
       setCheckingStatus(false);
     }
-  };
+  });
 
-  const handleWipeAndSignOut = async (): Promise<void> => {
+  const handleWipeAndSignOut = withDraftAction(async (): Promise<void> => {
     setErrorMessage(null);
     setWiping(true);
     try {
@@ -111,7 +112,7 @@ export function LockedReauthScreen({
     } finally {
       setWiping(false);
     }
-  };
+  });
 
   return (
     <AdaptiveScreenContainer testID="locked-reauth-screen">

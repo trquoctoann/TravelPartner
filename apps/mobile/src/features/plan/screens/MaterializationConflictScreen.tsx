@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -248,7 +249,7 @@ export function MaterializationConflictScreen({
     tripId,
   ]);
 
-  const handleRefreshPreview = async (): Promise<void> => {
+  const handleRefreshPreview = withDraftAction(async (): Promise<void> => {
     const startDate =
       preview?.trip_start_date ??
       (typeof repreviewConflict?.rawLocalDraft.trip_start_date === "string"
@@ -279,7 +280,7 @@ export function MaterializationConflictScreen({
     } finally {
       setRepreviewing(false);
     }
-  };
+  });
 
   const hasOutOfRange = (preview?.out_of_range_item_ids.length ?? 0) > 0;
   const hasUnresolvedDst = (preview?.unresolved_dst_item_ids.length ?? 0) > 0;
@@ -292,7 +293,7 @@ export function MaterializationConflictScreen({
     (!hasHbConflicts || confirmHbNeedsReview) &&
     (preview.can_apply_directly || (hasHbConflicts && confirmHbNeedsReview));
 
-  const handleReapply = async (): Promise<void> => {
+  const handleReapply = withDraftAction(async (): Promise<void> => {
     if (!preview || !canSubmitReapply) {
       return;
     }
@@ -314,9 +315,9 @@ export function MaterializationConflictScreen({
     } finally {
       setSubmitting(false);
     }
-  };
+  });
 
-  const handleDiscard = async (): Promise<void> => {
+  const handleDiscard = withDraftAction(async (): Promise<void> => {
     setErrorMessage(null);
     setSubmitting(true);
     try {
@@ -327,7 +328,7 @@ export function MaterializationConflictScreen({
     } finally {
       setSubmitting(false);
     }
-  };
+  });
 
   if (loading) {
     return (

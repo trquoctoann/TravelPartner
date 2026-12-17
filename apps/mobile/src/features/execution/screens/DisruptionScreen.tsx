@@ -26,12 +26,12 @@ export function DisruptionScreen({ tripId, itemId, operationId }: { tripId: stri
     const scopeKeys = new Set(scopeItems.map(executionItemKey));
     const exactScope = preview?.impacted_item_ids.every(id => scopeKeys.has(id)) ?? false;
     const choose = (id: string, decision: DisruptionItemDecisionDto | null) => { if (!d || a.isBusy()) return; const decisions = { ...d.decisions }; if (decision) decisions[id] = decision; else delete decisions[id]; draft.set({ ...d, decisions }); };
-    return <ExecutionShell w={w} action={a} busy={a.busy} title="Report a disruption" testID="disruption-screen"><ActionError message={a.error ?? p.error}/>
+    return <ExecutionShell w={w} draftScope={{accountId:w.accountId??null,entry:draft.draftKey,editingStarted:draft.editingStarted}} action={a} busy={a.busy} title="Report a disruption" testID="disruption-screen"><ActionError message={a.error ?? p.error}/>
         {d && item && <><SectionCard title={textValue(item.data.title, "Saved activity")}><ScalableText>{`Day ${item.data.day_index} · ${visitLabel(w, item.data.leg_key, item.data.day_trip_key)}`}</ScalableText>
             {(["DELAY", "CANCELLATION", "PLACE_CLOSED", "BAD_WEATHER"] as const).map(trigger => <ActionButton key={trigger} testID={`disruption-trigger-${trigger}`} label={`${d.trigger === trigger ? "Chosen: " : ""}${label(trigger)}`} variant="secondary" disabled={a.busy} onPress={() => update({ trigger })}/>)}
             <FormField testID="disruption-resume" label="Resume after (UTC, including seconds)" value={d.resume} editable={!a.busy} onChangeText={resume => update({ resume })}/>
             <FormField testID="disruption-minutes" label="Additional delay minutes (0–720)" value={d.minutes} keyboardType="number-pad" editable={!a.busy} onChangeText={minutes => update({ minutes })}/>
-            <FormField label="Supplied current latitude (optional)" value={d.latitude} editable={!a.busy} onChangeText={latitude => update({ latitude })}/><FormField label="Supplied current longitude (optional)" value={d.longitude} editable={!a.busy} onChangeText={longitude => update({ longitude })}/>
+            <FormField testID="disruption-latitude" label="Supplied current latitude (optional)" value={d.latitude} editable={!a.busy} onChangeText={latitude => update({ latitude })}/><FormField testID="disruption-longitude" label="Supplied current longitude (optional)" value={d.longitude} editable={!a.busy} onChangeText={longitude => update({ longitude })}/>
             <ScalableText>No GPS or provider fact is inferred. Without supplied location, the accepted last-completed/next-activity fallback is used; distance may remain unknown.</ScalableText>
         </SectionCard>
         {scopeItems.map(record => { const id = executionItemKey(record); const selected = d.decisions[id]; const protectedItem = record.data.fixity !== "FLEXIBLE" || record.data.execution_status !== "PLANNED" || record.data.time_basis === "FIXED_INSTANT";

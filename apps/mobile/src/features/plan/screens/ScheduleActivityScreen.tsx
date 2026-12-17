@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useRef, useState } from "react";
 import { useRouter } from "expo-router";
 import { ActionButton, AdaptiveScreenContainer, FormField, ScalableText, SectionCard } from "@/shared/ui/fontLayout";
@@ -7,6 +8,8 @@ import { ExecutionAdapterError } from "@/platform/sync/offlineExecution";
 import { formatUtcIsoTs, parseStrictUtcIsoTs } from "@/domain/time";
 import { humanizeCode } from "@/features/r1_1/shared";
 import { contextIsCurrent, contextLabel, contextTimezone, contextParams, dateForDay, dayContexts, placeFitsContext, PlanningFooter, rememberDay, usePlanningData, type DayContext } from "../planningContext";
+import { useAccountDraftScope } from "@/shared/ui/useAccountDraftScope";
+
 interface ActivityDraft {
     context: DayContext;
     id: string;
@@ -41,6 +44,7 @@ export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId
     const draftKey = `activity:${tripId}:${itemId ?? placeId ?? "rest"}:${initialContext ? contextParams(initialContext) : "missing"}`;
     const [draft, setDraft] = useState<ActivityDraft | null>(() => readAccountDraft(accountId, draftKey));
     const draftScope = `${accountId}:${draftKey}`;
+    const draftOwnership=useAccountDraftScope(accountId,draftKey,Boolean(trip)&&runtime.sessionPhase==="AUTHENTICATED");
     const hydratedScope = useRef(draftScope);
     const [hydratedKey, setHydratedKey] = useState(draftScope);
     const [changingDay, setChangingDay] = useState(false);
@@ -101,7 +105,7 @@ export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId
         return () => { cancelled = true; };
     }, [accountId, data, initialContext, plan, itemId, item, place, draft, draftKey, runtime.mintUuidV4]);
     useEffect(() => { if (draft && hydratedKey === draftScope)
-        writeAccountDraft(accountId, draftKey, draft); }, [draft, accountId, draftKey, draftScope, hydratedKey]);
+        writeAccountDraft(accountId, draftKey, draft,draftOwnership.renderLease); }, [draft, accountId, draftKey, draftScope, hydratedKey,draftOwnership.renderLease]);
     const update = (patch: Partial<ActivityDraft>) => { seq.current += 1; setReview(null); setActionError(null); setDraft(d => d ? { ...d, ...patch } : d); };
     const updateInstant = (field: "startUtc" | "endUtc" | "duration", value: string) => {
         if (!draft) return;
@@ -156,7 +160,8 @@ export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId
     const red = liveReview?.conflicts.red_errors.filter(e => e.affected_item_ids.includes(itemKey)) ?? [];
     const finish = () => { if (context)
         rememberDay(accountId, tripId, context); router.dismissTo(`/trips/${encodeURIComponent(tripId)}/plan`); };
-    const save = async () => {
+    const save = withDraftAction(async () => {
+        const submittedLease=draftOwnership.lease();
         if (busy.current || !fieldsValid || !draft || !payload || !liveReview || red.length || !writable || protectedItem || !placeValid || !validContext || alreadySaved)
             return;
         busy.current = true;
@@ -168,7 +173,7 @@ export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId
                 await runtime.queueScheduleItemUpdateLocalFirst({ tripId, itemId, patch: payload, expectedSourceKey: liveReview.sourceKey });
             else
                 await runtime.queueScheduleItemCreateLocalFirst({ tripId, itemId: draft.id, payload, expectedSourceKey: liveReview.sourceKey });
-            clearAccountDraft(accountId, draftKey);
+            clearAccountDraft(accountId, draftKey,submittedLease);
             if (mounted.current && active.current === saveKey)
                 finish();
         }
@@ -183,8 +188,9 @@ export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId
             if (mounted.current)
                 setSaving(false);
         }
-    };
-    const mutateExisting = async (kind: "remove" | "pin") => {
+    });
+    const mutateExisting = withDraftAction(async (kind: "remove" | "pin") => {
+        const submittedLease=draftOwnership.lease();
         if (busy.current || !itemId || protectedItem || !writable)
             return;
         busy.current = true;
@@ -194,7 +200,7 @@ export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId
                 await runtime.queueScheduleItemDeleteLocalFirst({ tripId, itemId, returnToBackup: true, expectedItemData: item?.data });
             else
                 await runtime.queueScheduleItemPinToggleLocalFirst({ tripId, itemId, pinned: item?.data.fixity !== "PINNED", expectedItemData: item?.data });
-            clearAccountDraft(accountId, draftKey);
+            clearAccountDraft(accountId, draftKey,submittedLease);
             if (mounted.current && active.current === activeKey)
                 finish();
         }
@@ -207,12 +213,12 @@ export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId
             if (mounted.current)
                 setSaving(false);
         }
-    };
+    });
     if (!trip)
         return <AdaptiveScreenContainer testID="planning-trip-unavailable"><ScalableText>This trip is unavailable or access was removed.</ScalableText><ActionButton label="Back to Trips" variant="secondary" onPress={() => router.replace("/")}/></AdaptiveScreenContainer>;
     if (hydratedKey !== draftScope)
         return <AdaptiveScreenContainer><ScalableText>Loading this activity draft…</ScalableText></AdaptiveScreenContainer>;
-    return <AdaptiveScreenContainer testID="schedule-activity-screen">
+    return <AdaptiveScreenContainer testID="schedule-activity-screen" draftScope={draftOwnership.scope}>
     <ScalableText accessibilityRole="header" style={{ fontSize: 28, fontWeight: "500" }}>{itemId ? "Edit your activity." : "Make time for it."}</ScalableText>
     {context && plan && <SectionCard title={effectivePlaceId ? String(place?.data.display_name ?? "Place unavailable") : "Free time / rest"} testID="activity-identity"><ScalableText>{contextLabel(plan, context)}</ScalableText><ScalableText>{`${timezone ?? "Timezone unknown"} · ${draft?.basis === "RELATIVE_DAY" ? "Dates not set · No UTC assigned" : draft?.date || "Fixed instant"}`}</ScalableText></SectionCard>}
     {(error || actionError) && <StateBanner tone="error" title="Draft kept" message={actionError ?? error!}/>}
@@ -256,7 +262,7 @@ export function ScheduleActivityScreen({ tripId, initialContext, placeId, itemId
       </>}
     </>}
     <ActionButton testID="activity-cancel" label="Cancel changes" variant="secondary" disabled={saving} onPress={() => {
-        clearAccountDraft(accountId, draftKey);
+        clearAccountDraft(accountId, draftKey,draftOwnership.lease());
         if (returnToPlan) {
             if (initialContext) rememberDay(accountId, tripId, initialContext);
             router.dismissTo(`/trips/${encodeURIComponent(tripId)}/plan`);

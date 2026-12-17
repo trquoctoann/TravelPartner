@@ -7,6 +7,8 @@ import { colors, radii } from "@/shared/ui/tokens";
 import { foldVietnameseText, formatOpeningHoursWire, localitiesMatch } from "@/features/r1_1/wireNormalizers";
 import { contextIsCurrent, contextLabel, contextParams, dayContexts, placeFitsContext, PlanningFooter, rememberDay, usePlanningData, type DayContext } from "@/features/plan/planningContext";
 import { isScheduledPlaceVisit, visitsForPlace } from "../placeVisitPresentation";
+import { useAccountDraftScope, useDraftField } from "@/shared/ui/useAccountDraftScope";
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 export function TripPlacesScreen({ tripId, context, savedOnly = false, placeId }: {
     tripId: string;
     context?: DayContext | null;
@@ -15,13 +17,14 @@ export function TripPlacesScreen({ tripId, context, savedOnly = false, placeId }
 }) {
     const { data, runtime, trip, accountId, error, loading, retry } = usePlanningData(tripId);
     const router = useRouter();
-    const [tab, setTab] = useState(savedOnly ? "saved" : "discover");
-    const [query, setQuery] = useState("");
-    const [category, setCategory] = useState("All");
-    const [mustGo, setMustGo] = useState(false);
-    const [browseVisit, setBrowseVisit] = useState<string | null>(null);
-    const [includeDayTrips, setIncludeDayTrips] = useState(false);
-    const [chooseDay, setChooseDay] = useState(false);
+    const draftOwnership=useAccountDraftScope(accountId,`form:${tripId}:places:${context?contextParams(context):savedOnly?"saved":"discover"}:${placeId??"list"}`,Boolean(trip)&&runtime.sessionPhase==="AUTHENTICATED");
+    const [tab, setTab] = useDraftField(draftOwnership,"tab",savedOnly ? "saved" : "discover");
+    const [query, setQuery] = useDraftField(draftOwnership,"query","");
+    const [category, setCategory] = useDraftField(draftOwnership,"category","All");
+    const [mustGo, setMustGo] = useDraftField(draftOwnership,"mustGo",false);
+    const [browseVisit, setBrowseVisit] = useDraftField<string | null>(draftOwnership,"browseVisit",null);
+    const [includeDayTrips, setIncludeDayTrips] = useDraftField(draftOwnership,"includeDayTrips",false);
+    const [chooseDay, setChooseDay] = useDraftField(draftOwnership,"chooseDay",false);
     const [saving, setSaving] = useState(false);
     const busy = React.useRef(false);
     const [actionError, setActionError] = useState<string | null>(null);
@@ -49,7 +52,7 @@ export function TripPlacesScreen({ tripId, context, savedOnly = false, placeId }
             (!browseLeg || localitiesMatch(browseLeg.cityCode, browseLeg.countryCode, String(p.data.city_key ?? p.data.city ?? ""), String(p.data.country_code ?? "")) ||
                 includeDayTrips && plan?.dayTrips.some(d => d.baseLegKey === browseLeg.legKey && localitiesMatch(d.cityCode, d.countryCode, String(p.data.city_key ?? p.data.city ?? ""), String(p.data.country_code ?? ""))));
     }) ?? [];
-    const saveIntent = async (priority: "MUST_GO" | "BACKUP") => {
+    const saveIntent = withDraftAction(async (priority: "MUST_GO" | "BACKUP") => {
         if (busy.current || !place || !intentWritable)
             return;
         busy.current = true;
@@ -69,7 +72,7 @@ export function TripPlacesScreen({ tripId, context, savedOnly = false, placeId }
             if (mounted.current)
                 setSaving(false);
         }
-    };
+    });
     const schedule = (c: DayContext) => {
         if (!place || !plan || !placeFitsContext(plan, c, place))
             return;
@@ -78,7 +81,7 @@ export function TripPlacesScreen({ tripId, context, savedOnly = false, placeId }
     };
     if (!trip)
         return <AdaptiveScreenContainer testID="planning-trip-unavailable"><ScalableText>This trip is unavailable or access was removed.</ScalableText><ActionButton label="Back to Trips" variant="secondary" onPress={() => router.replace("/")}/></AdaptiveScreenContainer>;
-    return <AdaptiveScreenContainer testID={placeId ? "place-detail-screen" : "trip-wishlist-screen"}>
+    return <AdaptiveScreenContainer testID={placeId ? "place-detail-screen" : "trip-wishlist-screen"} draftScope={draftOwnership.scope}>
     <ScalableText accessibilityRole="header" style={{ fontSize: 28, fontWeight: "500" }}>{placeId ? String(place?.data.display_name ?? "Place details") : context ? "Choose a place." : "Places worth making time for."}</ScalableText>
     {context && plan && <ScalableText testID="picker-day-context">{contextLabel(plan, context)}</ScalableText>}
     {context && !validContext && data && <StateBanner tone="warning" title="Selected day unavailable" message="This exact visit or day-trip context has changed. Return to Plan and choose the day explicitly."/>}

@@ -14,6 +14,7 @@ export function DraftForm({ scope, children }: {scope:DraftFormScope;children:Re
 export function useCheckpointInput(ref:RefObject<TextInput>,input:string|undefined,props:TextInputProps) {
   const scope=useContext(DraftFormContext);const current=useRef({scope,props});current.current={scope,props};
   const owner=useRef({});
+  const mounted=useRef(true);useLayoutEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
   useLayoutEffect(()=>{
     if(!scope?.accountId||!input||props.secureTextEntry)return;
     const tag=findNodeHandle(ref.current);if(!tag)return;
@@ -24,5 +25,5 @@ export function useCheckpointInput(ref:RefObject<TextInput>,input:string|undefin
     if(restored)restoreCheckpointInput(tag,restored);
     return remove;
   },[scope?.accountId,scope?.entry,input,props.secureTextEntry]);
-  return (value:string)=>{scope?.editingStarted();props.onChangeText?.(value);};
+  return (value:string)=>{if(scope&&!mounted.current)return;scope?.editingStarted();props.onChangeText?.(value);};
 }

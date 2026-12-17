@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -20,6 +21,8 @@ import { StateBanner } from "@/shared/ui/StateBanner";
 import { SyncStatusLine } from "@/shared/ui/SyncStatusLine";
 import { colors, spacing, typography } from "@/shared/ui/tokens";
 import { isSupportedCurrency, parseExpectedTravelers } from "../tripHelpers";
+
+import { useAccountDraftScope } from "@/shared/ui/useAccountDraftScope";
 
 const CREATE_TRIP_DRAFT_KEY = "create-trip-form";
 
@@ -58,6 +61,7 @@ export function CreateTripScreen({
   } = useAppRuntime();
 
   const accountId = accountProfile?.accountId ?? null;
+  const draftOwnership=useAccountDraftScope(accountId,CREATE_TRIP_DRAFT_KEY);
   const restoredDraft = readAccountDraft<CreateTripDraft>(accountId, CREATE_TRIP_DRAFT_KEY);
 
   const [title, setTitle] = useState(restoredDraft?.title ?? "");
@@ -129,9 +133,9 @@ export function CreateTripScreen({
         travelersText,
         startTimezone,
         notes,
-      });
+      },draftOwnership.renderLease);
     } else {
-      clearAccountDraft(accountId, CREATE_TRIP_DRAFT_KEY);
+      clearAccountDraft(accountId, CREATE_TRIP_DRAFT_KEY,draftOwnership.renderLease);
     }
   }, [
     accountId,
@@ -149,11 +153,11 @@ export function CreateTripScreen({
     if (submittingRef.current) {
       return;
     }
-    clearAccountDraft(accountId, CREATE_TRIP_DRAFT_KEY);
+    clearAccountDraft(accountId, CREATE_TRIP_DRAFT_KEY,draftOwnership.lease());
     onCancel?.();
   };
 
-  const handleCreate = async (): Promise<void> => {
+  const handleCreate = withDraftAction(async (): Promise<void> => {
     if (submittingRef.current) {
       return;
     }
@@ -180,6 +184,7 @@ export function CreateTripScreen({
     }
 
     submittingRef.current = true;
+    const submittedLease=draftOwnership.lease();
     setSaving(true);
     try {
       const { tripId } = await createTripLocalFirst({
@@ -190,7 +195,7 @@ export function CreateTripScreen({
         startTimezone: startTimezone.trim() || null,
         notes,
       });
-      clearAccountDraft(accountId, CREATE_TRIP_DRAFT_KEY);
+      clearAccountDraft(accountId, CREATE_TRIP_DRAFT_KEY,submittedLease);
       if (mountedRef.current) {
         onCreated?.(tripId);
       }
@@ -204,13 +209,13 @@ export function CreateTripScreen({
         setSaving(false);
       }
     }
-  };
+  });
 
   const totalPendingCount = trips.reduce((acc, item) => acc + item.pendingCount, 0);
   const failedCount = trips.filter((item) => item.syncBadge === "Sync failed").length;
 
   return (
-    <AdaptiveScreenContainer testID="create-trip-screen">
+    <AdaptiveScreenContainer testID="create-trip-screen" draftScope={draftOwnership.scope}>
       <View style={styles.headerBlock}>
         <ScalableText
           accessibilityRole="header"

@@ -1,3 +1,5 @@
+import { useAccountDraftScope, useDraftField } from "@/shared/ui/useAccountDraftScope";
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -73,6 +75,7 @@ export function TripPlanScreen({
   } = useAppRuntime();
 
   const trip = trips.find((item) => item.id === tripId) ?? null;
+  const draftOwnership=useAccountDraftScope(useAppRuntime().accountProfile?.accountId,`form:${tripId}:planning`,sessionPhase==="AUTHENTICATED"&&Boolean(trip));
   const tripCurrency = trip?.baseCurrency ?? "USD";
   const planConflicts = conflicts.filter(
     (c) =>
@@ -87,27 +90,27 @@ export function TripPlanScreen({
   const [actionError, setActionError] = useState<string | null>(null);
 
   // Insert leg form
-  const [insertCity, setInsertCity] = useState("KIX");
-  const [insertCountry, setInsertCountry] = useState("JP");
-  const [insertTimezone, setInsertTimezone] = useState("Asia/Tokyo");
-  const [insertNights, setInsertNights] = useState("2");
+  const [insertCity, setInsertCity] = useDraftField(draftOwnership,"insertCity","KIX");
+  const [insertCountry, setInsertCountry] = useDraftField(draftOwnership,"insertCountry","JP");
+  const [insertTimezone, setInsertTimezone] = useDraftField(draftOwnership,"insertTimezone","Asia/Tokyo");
+  const [insertNights, setInsertNights] = useDraftField(draftOwnership,"insertNights","2");
 
   // Add & schedule day-trip forms (Planning-phase day-trip entry points)
-  const [newDtBaseLegKey, setNewDtBaseLegKey] = useState("");
-  const [newDtCity, setNewDtCity] = useState("NIKKO");
-  const [newDtCountry, setNewDtCountry] = useState("JP");
-  const [newDtScheduleDay, setNewDtScheduleDay] = useState("");
-  const [newDtEstimateMinor, setNewDtEstimateMinor] = useState("5000");
-  const [scheduleDayDraftByDt, setScheduleDayDraftByDt] = useState<Record<string, string>>({});
+  const [newDtBaseLegKey, setNewDtBaseLegKey] = useDraftField(draftOwnership,"newDtBaseLegKey","");
+  const [newDtCity, setNewDtCity] = useDraftField(draftOwnership,"newDtCity","NIKKO");
+  const [newDtCountry, setNewDtCountry] = useDraftField(draftOwnership,"newDtCountry","JP");
+  const [newDtScheduleDay, setNewDtScheduleDay] = useDraftField(draftOwnership,"newDtScheduleDay","");
+  const [newDtEstimateMinor, setNewDtEstimateMinor] = useDraftField(draftOwnership,"newDtEstimateMinor","5000");
+  const [scheduleDayDraftByDt, setScheduleDayDraftByDt] = useDraftField<Record<string, string>>(draftOwnership,"scheduleDayDraftByDt",{});
 
   // Budget controls
-  const [baselineInput, setBaselineInput] = useState("50000");
+  const [baselineInput, setBaselineInput] = useDraftField(draftOwnership,"baselineInput","50000");
   const [confirmingBaseline, setConfirmingBaseline] = useState(false);
-  const [estimateLabel, setEstimateLabel] = useState("FOOD");
-  const [estimateMinorInput, setEstimateMinorInput] = useState("12000");
+  const [estimateLabel, setEstimateLabel] = useDraftField(draftOwnership,"estimateLabel","FOOD");
+  const [estimateMinorInput, setEstimateMinorInput] = useDraftField(draftOwnership,"estimateMinorInput","12000");
 
   // Date materialization + DST resolutions + HardBooking placement conflict confirmation
-  const [startDateInput, setStartDateInput] = useState("2026-10-10");
+  const [startDateInput, setStartDateInput] = useDraftField(draftOwnership,"startDateInput","2026-10-10");
   const [matPreview, setMatPreview] = useState<MaterializationPreviewResponseDto | null>(null);
   const [dstResolutions, setDstResolutions] = useState<Record<string, DstResolutionChoice>>({});
   const [confirmHbNeedsReview, setConfirmHbNeedsReview] = useState(false);
@@ -254,11 +257,11 @@ export function TripPlanScreen({
       entityId: plan.id,
       command,
       summaryLabel: label,
-    });
+    },draftOwnership.scope.accountId,draftOwnership.lease());
     onOpenStructurePreview?.();
   };
 
-  const handleConfirmBaseline = async (): Promise<void> => {
+  const handleConfirmBaseline = withDraftAction(async (): Promise<void> => {
     setActionError(null);
     const trimmed = baselineInput.trim();
     if (!/^\d+$/.test(trimmed)) {
@@ -281,9 +284,9 @@ export function TripPlanScreen({
     } finally {
       setConfirmingBaseline(false);
     }
-  };
+  });
 
-  const handleUpsertEstimate = async (): Promise<void> => {
+  const handleUpsertEstimate = withDraftAction(async (): Promise<void> => {
     setActionError(null);
     const trimmed = estimateMinorInput.trim();
     const rawLabel = estimateLabel.trim();
@@ -332,9 +335,9 @@ export function TripPlanScreen({
     } catch (error) {
       setActionError(error instanceof Error ? error.message : t("shell.errorTitle"));
     }
-  };
+  });
 
-  const handlePreviewMaterialize = async (
+  const handlePreviewMaterialize = withDraftAction(async (
     resolutionsOverride?: Readonly<Record<string, DstResolutionChoice>>
   ): Promise<void> => {
     setActionError(null);
@@ -369,9 +372,9 @@ export function TripPlanScreen({
     } finally {
       setPreviewingMat(false);
     }
-  };
+  });
 
-  const handleApplyMaterialize = async (): Promise<void> => {
+  const handleApplyMaterialize = withDraftAction(async (): Promise<void> => {
     if (!matPreview) {
       return;
     }
@@ -401,9 +404,9 @@ export function TripPlanScreen({
     } finally {
       setApplyingMat(false);
     }
-  };
+  });
 
-  const handleReturnToExploring = async (): Promise<void> => {
+  const handleReturnToExploring = withDraftAction(async (): Promise<void> => {
     setActionError(null);
     setReturningExploring(true);
     try {
@@ -421,7 +424,7 @@ export function TripPlanScreen({
     } finally {
       setReturningExploring(false);
     }
-  };
+  });
 
   const matItemsById = new Map<string, Record<string, unknown>>();
   if (matPreview) {
@@ -456,7 +459,7 @@ export function TripPlanScreen({
     (matPreview.hard_booking_conflict_ids.length === 0 || confirmHbNeedsReview);
 
   return (
-    <AdaptiveScreenContainer testID="trip-plan-screen">
+    <AdaptiveScreenContainer testID="trip-plan-screen" draftScope={draftOwnership.scope}>
       <View style={styles.headerBlock}>
         <ScalableText style={[styles.heading, { fontSize: metrics.headingFontSize }]}>
           {t("plan.heading")}

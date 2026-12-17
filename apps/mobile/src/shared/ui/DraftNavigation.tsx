@@ -7,15 +7,10 @@ import { setDraftEditorContext, takeRestoredDraftEditor } from "./draftCheckpoin
 export function DraftNavigation():null {
   const pathname=usePathname(),params=useGlobalSearchParams(),router=useRouter(),navigation=useRootNavigationState();
   const {sessionPhase}=useAppRuntime();
-  const trip=/^\/trips\/([-a-zA-Z0-9_]{1,128})\/checklist\/edit$/.exec(pathname)?.[1];
-  const record=typeof params.recordId==="string"?params.recordId:undefined;
-  const operation=typeof params.operationId==="string"?params.operationId:undefined;
+  const encodedParams=JSON.stringify(Object.fromEntries(Object.entries(params).filter((entry):entry is [string,string]=>typeof entry[1]==="string")));
   useLayoutEffect(()=>{
-    setDraftEditorContext(trip&&sessionPhase==="AUTHENTICATED"?{
-      entry:`b53:${trip}:record:checklist:${operation??record??"new"}`,pathname,
-      params:{...(record?{recordId:record}:{}),...(operation?{operationId:operation}:{})}
-    }:null);
-  },[pathname,trip,record,operation,sessionPhase]);
+    setDraftEditorContext(sessionPhase==="AUTHENTICATED"?{entry:"",pathname,params:JSON.parse(encodedParams) as Record<string,string>}:null);
+  },[pathname,encodedParams,sessionPhase]);
   useEffect(()=>{
     if(sessionPhase!=="AUTHENTICATED"||!navigation?.key)return;
     const editor=takeRestoredDraftEditor();

@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -162,7 +163,7 @@ export function TransitComparatorScreen({
   const options = transit.options;
   const selectedOptionId = transit.selectedOptionId;
 
-  const handleEstimateOption = async (opt: Record<string, unknown>): Promise<void> => {
+  const handleEstimateOption = withDraftAction(async (opt: Record<string, unknown>): Promise<void> => {
     if (!endpointCoords) {
       setErrorMessage(t("plan.transitCoordsUnavailableBody"));
       return;
@@ -234,9 +235,9 @@ export function TransitComparatorScreen({
     } finally {
       setEstimatingOptionId(null);
     }
-  };
+  });
 
-  const handleSelectOption = async (opt: Record<string, unknown>): Promise<void> => {
+  const handleSelectOption = withDraftAction(async (opt: Record<string, unknown>): Promise<void> => {
     const optId = String(opt.option_id ?? "");
     setErrorMessage(null);
     setSelectingOptionId(optId);
@@ -290,7 +291,7 @@ export function TransitComparatorScreen({
     } finally {
       setSelectingOptionId(null);
     }
-  };
+  });
 
   const anyFallback = Object.values(estimatesByOption).some((e) => e.isFallback);
   const fromDisplay = fromLeg ? `${fromLeg.cityCode} (${transit.fromLegKey})` : transit.fromLegKey;

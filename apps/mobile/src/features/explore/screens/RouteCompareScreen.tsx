@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -147,7 +148,7 @@ export function RouteCompareScreen({
     }));
   };
 
-  const handleFinalize = async (
+  const handleFinalize = withDraftAction(async (
     routeId: string,
     displacedHardBookings: readonly OfflineRefinalizeDisplacedHardItem[]
   ): Promise<void> => {
@@ -211,7 +212,7 @@ export function RouteCompareScreen({
       finalizingRef.current=false;
       setFinalizingId(null);
     }
-  };
+  });
 
   if(!trip) return <AdaptiveScreenContainer testID="route-trip-unavailable"><ScalableText>This trip is unavailable or access was removed.</ScalableText>{onBack && <ActionButton label="Back" onPress={onBack}/>}</AdaptiveScreenContainer>;
 

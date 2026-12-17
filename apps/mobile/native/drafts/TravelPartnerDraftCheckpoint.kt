@@ -51,6 +51,7 @@ object TravelPartnerDraftCheckpoint {
   private var handoffs = 0L
   private var hydrations = 0L
   private var rendererRecoveries = 0L
+  private var pendingFont=false
   @Synchronized fun bindActivity(owner:Activity) {activity=WeakReference(owner)}
   private data class FrozenInput(val view:WeakReference<EditText>,val filters:Array<InputFilter>,val enabled:Boolean)
   private val frozen = ArrayList<FrozenInput>()
@@ -62,7 +63,7 @@ object TravelPartnerDraftCheckpoint {
     val root=activity.get()?.window?.decorView ?: error("Unavailable editor")
     for(i in 0 until fields.length()) {
       val view=find(root,fields.getJSONObject(i).getInt("tag")) as? EditText ?: continue
-      if(!visible(view))continue
+      if(!view.isShown||!visible(view)&&!view.hasFocus())continue
       frozen.add(FrozenInput(WeakReference(view),view.filters,view.isEnabled))
       // Reject edits before delivery while the acknowledged runtime is being replaced.
       // No accepted native edit is dropped between the UI-thread barrier and teardown.
@@ -79,13 +80,14 @@ object TravelPartnerDraftCheckpoint {
   }
   private fun state() = JSONObject().put("process", process).put("runtime", runtime)
     .put("capture", capture).put("security", security).put("status", status)
-    .put("runtimes",runtimes).put("handoffs",handoffs).put("hydrations",hydrations).put("rendererRecoveries",rendererRecoveries).toString()
+    .put("runtimes",runtimes).put("handoffs",handoffs).put("hydrations",hydrations).put("rendererRecoveries",rendererRecoveries).put("pendingFont",pendingFont).toString()
 
   @Synchronized fun attach(ctx: ReactApplicationContext): String {
     unfreezeInputs()
     runtime = UUID.randomUUID().toString(); runtimes++; context = WeakReference(ctx); fields = JSONArray()
     observed = JSONArray(); deadline = 0L
     if (status != "SEALED") { eraseTransfer(); status = "IDLE" }
+    else if(account==null) {eraseTransfer();status="IDLE"}
     return state()
   }
   @Synchronized fun authorize(lease: String, id: String, sessionEpoch: Int): String {
@@ -131,7 +133,7 @@ object TravelPartnerDraftCheckpoint {
     for (i in 0 until fields.length()) {
       val binding = fields.getJSONObject(i); registered.add(binding.getInt("tag"))
       val view = find(root, binding.getInt("tag")) as? EditText ?: continue
-      if (!visible(view) && !view.hasFocus()) continue
+      if (!view.isShown || !visible(view) && !view.hasFocus()) continue
       val text = view.text.toString()
       check(text.length <= MAX_INPUT_BYTES && text.toByteArray(Charsets.UTF_8).size <= MAX_INPUT_BYTES)
       result.put(JSONObject().put("entry", binding.getString("entry")).put("input", binding.getString("input"))
@@ -165,7 +167,8 @@ object TravelPartnerDraftCheckpoint {
     main.post {
       synchronized(this) {
         activity = WeakReference(owner); host = WeakReference(reactHost)
-        if (status == "SEALED") return@synchronized
+        if (status == "SEALED") {pendingFont=true;emit("TravelPartnerDraftStatus",state());return@synchronized}
+        pendingFont=false
         capture++; status = "CAPTURING"; deadline = SystemClock.elapsedRealtime() + DEADLINE_MS
         val request = capture
         dispatchCapture()
@@ -209,12 +212,13 @@ object TravelPartnerDraftCheckpoint {
           done(true)
           fun observeReload() {
             main.postDelayed({synchronized(this) recovery@{
-              if(runtime!=lease||status!="SEALED")return@recovery
+              if(runtime!=lease)return@recovery
               if(!task.isCompleted())observeReload()
               else {
                 val renderer=host.get()?.currentReactContext
                 if((task.isFaulted()||task.isCancelled())&&context.get()?.hasActiveReactInstance()==true){
-                  eraseTransfer();unfreezeInputs();defer()
+                  if(transferredFrom==lease)eraseTransfer()
+                  unfreezeInputs();defer()
                 } else if(renderer==null||!renderer.hasActiveReactInstance()) {
                   // Expo 52 can fault while destroying its JNI registry during reload. RN's
                   // completed reload task then leaves no attached surface. Keep the ACKed
@@ -258,7 +262,7 @@ object TravelPartnerDraftCheckpoint {
   }
   @Synchronized fun invalidate(lease: String, id: String?, trip: String?, entryKey: String?) {
     if (lease != runtime) return
-    val wasCapturing = status == "CAPTURING"
+    val wasCapturing = status == "CAPTURING" || status == "DEFERRED"
     security++; capture++; observed = JSONArray(); deadline = 0L
     val body = transfer
     if (body != null && (id == null || account == id)) {

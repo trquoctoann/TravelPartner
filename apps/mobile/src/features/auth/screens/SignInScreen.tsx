@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -40,7 +41,7 @@ export function SignInScreen({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const handleSubmit = async (): Promise<void> => {
+  const handleSubmit = withDraftAction(async (): Promise<void> => {
     setSubmitError(null);
     const validEmail = isValidEmailInput(email);
     const validPassword = password.length >= 8;
@@ -64,7 +65,7 @@ export function SignInScreen({
     } finally {
       setSubmitting(false);
     }
-  };
+  });
 
   return (
     <AdaptiveScreenContainer testID="sign-in-screen">

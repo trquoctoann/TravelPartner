@@ -1,4 +1,4 @@
-import React, { useContext, useRef } from "react";
+import React, { useContext, useEffect, useRef } from "react";
 import {
   Pressable,
   ScrollView,
@@ -21,7 +21,7 @@ import {
   useAdaptiveFontLayout,
 } from "./fontLayoutCore";
 import { useHardwareFocus } from "./hardwareFocus";
-import { useCheckpointInput } from "./DraftForm";
+import { DraftForm, DraftFormContext, useCheckpointInput, type DraftFormScope } from "./DraftForm";
 import { isDraftCaptureActive } from "./draftCheckpoint";
 import { colors, geometry, radii, spacing } from "./tokens";
 
@@ -61,6 +61,7 @@ export interface AdaptiveScreenContainerProps extends Omit<ScrollViewProps, "sty
   readonly children: React.ReactNode;
   readonly style?: ViewStyle;
   readonly contentContainerStyle?: ViewStyle;
+  readonly draftScope?:DraftFormScope;
 }
 
 /**
@@ -71,6 +72,7 @@ export function AdaptiveScreenContainer({
   children,
   style,
   contentContainerStyle,
+  draftScope,
   ...rest
 }: AdaptiveScreenContainerProps): React.JSX.Element {
   const metrics = useAdaptiveFontLayout();
@@ -93,7 +95,7 @@ export function AdaptiveScreenContainer({
         contentContainerStyle,
       ]}
     >
-      {children}
+      {draftScope?<DraftForm scope={draftScope}>{children}</DraftForm>:children}
     </ScrollView>
   );
 }
@@ -268,6 +270,9 @@ export function ActionButton({
   accessibilityLabel,
   accessibilityHint,
 }: ActionButtonProps): React.JSX.Element {
+  const draftScope=useContext(DraftFormContext);
+  const mounted=useRef(true);
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
   const metrics = useAdaptiveFontLayout();
   const pressableRef = useRef<View>(null);
   const isDisabled = disabled || loading;
@@ -306,9 +311,10 @@ export function ActionButton({
       : baseStyles.buttonTextInverted;
 
   const handlePress = (): void => {
-    if (isDisabled || isDraftCaptureActive()) {
+    if (!mounted.current || isDisabled || isDraftCaptureActive()) {
       return;
     }
+    draftScope?.editingStarted();
     onPress();
   };
 

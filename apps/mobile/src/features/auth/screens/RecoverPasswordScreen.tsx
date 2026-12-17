@@ -1,3 +1,4 @@
+import { withDraftAction } from "@/shared/ui/draftCheckpoint";
 import React, { useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { useTranslation } from "react-i18next";
@@ -32,7 +33,7 @@ export function RecoverPasswordScreen({
   const [sentToEmail, setSentToEmail] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const handleSubmit = async (): Promise<void> => {
+  const handleSubmit = withDraftAction(async (): Promise<void> => {
     setSubmitError(null);
     const valid = isValidEmailInput(email);
     setEmailError(valid ? null : t("authScreens.validationEmailRequired"));
@@ -54,7 +55,7 @@ export function RecoverPasswordScreen({
     } finally {
       setSubmitting(false);
     }
-  };
+  });
 
   return (
     <AdaptiveScreenContainer testID="recover-password-screen">
