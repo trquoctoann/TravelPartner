@@ -21,4 +21,11 @@ describe("ADR-009 production native wiring",()=>{
     expect(holder).toContain('reload("System fontScale changed")');
     expect(holder).not.toMatch(/SharedPreferences|FileOutputStream|SavedStateHandle|SecureStore|SQLite|putExtra\(/);
   });
+  it("composes from the raw Activity when Expo executes this mod before the registered security mod",()=>{
+    const raw="package com.travelpartner.mobile\nclass MainActivity {\n override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(null) }\n}\n";
+    const result=draft.injectComposedActivity(raw);
+    expect(result).toContain("TravelPartnerDraftCheckpoint.requestFontReload(this, host)");
+    expect(security.injectSecurityIntoMainActivity(result)).toBe(result);
+    expect(draft.injectComposedActivity(result)).toBe(result);
+  });
 });

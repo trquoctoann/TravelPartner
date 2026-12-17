@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { withDangerousMod, withMainActivity, withMainApplication } = require("expo/config-plugins");
+const {injectSecurityIntoMainActivity}=require("./withAndroidSecurityHardening.cjs");
 function injectActivity(source) {
   const from = 'host.reload("System fontScale changed")';
   const to = 'TravelPartnerDraftCheckpoint.requestFontReload(this, host)';
@@ -17,7 +18,9 @@ function injectApplication(source) {
   throw new Error("Cannot register the process-local draft bridge.");
 }
 function withAndroidDraftCheckpoint(config) {
-  config = withMainActivity(config, c => { c.modResults.contents = injectActivity(c.modResults.contents); return c; });
+  // Expo composes native mods in reverse registration order. Apply the accepted idempotent
+  // hardening helper before wrapping its hook; the security plugin may run after this mod.
+  config = withMainActivity(config, c => { c.modResults.contents = injectComposedActivity(c.modResults.contents); return c; });
   config = withMainApplication(config, c => { c.modResults.contents = injectApplication(c.modResults.contents); return c; });
   return withDangerousMod(config, ["android", async c => {
     const pkg = c.android?.package;
@@ -34,3 +37,5 @@ function withAndroidDraftCheckpoint(config) {
 module.exports = withAndroidDraftCheckpoint;
 module.exports.injectActivity = injectActivity;
 module.exports.injectApplication = injectApplication;
+function injectComposedActivity(source){return injectActivity(injectSecurityIntoMainActivity(source));}
+module.exports.injectComposedActivity=injectComposedActivity;
