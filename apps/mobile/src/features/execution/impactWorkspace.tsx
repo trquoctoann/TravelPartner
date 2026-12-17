@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { useNavigation } from "expo-router";
+import { useFocusEffect, useNavigation } from "expo-router";
+import { BackHandler } from "react-native";
 import type { LocalTimeResolutionChoiceDto, ScheduleConflictEvaluationDto } from "@/domain/schedule";
 import { ActionButton, ScalableText, SectionCard } from "@/shared/ui/ScalablePrimitives";
 import type { ExecutionWorkspace } from "./workspace";
@@ -17,8 +18,36 @@ export function useLivePreview<T>(key: string | null, evaluate: () => Promise<{ 
     }, [key]);
     return { preview: result.key === key ? result.preview : null, error: result.key === key ? result.error : null, pending: Boolean(key && result.key !== key) };
 }
-export function useProposalLeave(clear: () => void, busy: boolean) {
-    const navigation = useNavigation(); const current = useRef({ clear, busy }); current.current = { clear, busy };
+/** Fresh installs must establish current rules through an existing authenticated preview.
+ * Historical per-record TZDB tags and a remote preview are never a local apply authority. */
+export async function previewWithCurrentTimeRules<T>(
+    w: ExecutionWorkspace,
+    local: () => Promise<T>,
+    online: () => Promise<{ stale: boolean; outcome: { ok: boolean } }>
+): Promise<T> {
+    try { return await local(); }
+    catch (error) {
+        if (!error || typeof error !== "object" || !("code" in error) ||
+            error.code !== "SERVER_TZDB_BASIS_UNAVAILABLE" || w.runtime.isOffline) throw error;
+        if (w.current.current !== w.source) throw new Error("Saved source changed. Review the current proposal again.");
+        const verified = await online();
+        if (!verified.outcome.ok || verified.stale || w.current.current !== w.source)
+            throw new Error("Current planning rules could not be verified. Your draft is retained; reconnect and review again.");
+        return local();
+    }
+}
+export function useProposalLeave(clear: () => void, busy: boolean, returnFromBack?: () => void) {
+    const navigation = useNavigation(); const current = useRef({ clear, busy, returnFromBack }); current.current = { clear, busy, returnFromBack };
+    useFocusEffect(React.useCallback(() => {
+        const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+            if (current.current.busy) return true;
+            if (!current.current.returnFromBack) return false;
+            current.current.clear();
+            current.current.returnFromBack();
+            return true;
+        });
+        return () => subscription.remove();
+    }, []));
     useEffect(() => {
         const before = navigation.addListener("beforeRemove", e => { if (current.current.busy) e.preventDefault(); else current.current.clear(); });
         const blur = navigation.addListener("blur", () => { if (!current.current.busy) current.current.clear(); });

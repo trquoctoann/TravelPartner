@@ -3,7 +3,7 @@ import type { LocalTimeResolutionChoiceDto, TransportMode, TransportSwitchReques
 import { VALID_TRANSPORT_MODES } from "@/domain/schedule";
 import { ActionButton, FormField, ScalableText, SectionCard } from "@/shared/ui/ScalablePrimitives";
 import { ActionError, ExecutionShell, executionItemKey, visitLabel, label, textValue, useExecutionAction, useEditorWorkspace, useExecutionDraft, useExecutionReturn } from "../workspace";
-import { ConflictSummary, DstChoices, useLivePreview, useProposalLeave } from "../impactWorkspace";
+import { ConflictSummary, DstChoices, previewWithCurrentTimeRules, useLivePreview, useProposalLeave } from "../impactWorkspace";
 import { MoneyFields, moneyDraft, moneyLabel, moneyMinor, suppliedFx, type MoneyDraft } from "../moneyFields";
 interface Draft { from: string; to: string; plannedMode: string; newMode: string; plannedDuration: string; duration: string; planned: MoneyDraft; quote: MoneyDraft; cost: MoneyDraft; service: string; buffer: string; combined: boolean; detach: boolean; keep: boolean; dst: Record<string, LocalTimeResolutionChoiceDto>; }
 export function TransportScreen({ tripId, itemId, operationId }: { tripId: string; itemId: string; operationId?: string }) {
@@ -15,7 +15,7 @@ export function TransportScreen({ tripId, itemId, operationId }: { tripId: strin
     const savedRequest = w.recoveryIntent?.payload.request as Partial<TransportSwitchRequestDto> | undefined;
     const recoveryInitial: Draft = savedRequest ? { ...initial, from: savedRequest.from_item_id ?? "", to: savedRequest.to_item_id ?? "", plannedMode: savedRequest.planned_mode ?? "", newMode: savedRequest.new_mode ?? "", plannedDuration: savedRequest.planned_duration_minutes == null ? "" : String(savedRequest.planned_duration_minutes), duration: savedRequest.new_duration_minutes == null ? "" : String(savedRequest.new_duration_minutes), planned: moneyDraft(savedRequest.planned_cost_minor, savedRequest.planned_cost_currency ?? currency, savedRequest.planned_fx_snapshot), quote: moneyDraft(savedRequest.realtime_quote_minor, savedRequest.realtime_quote_currency ?? currency, savedRequest.realtime_quote_fx_snapshot), cost: moneyDraft(savedRequest.new_cost_minor, savedRequest.new_cost_currency ?? currency, savedRequest.new_fx_snapshot), service: savedRequest.inter_leg_booking_id ?? "", combined: savedRequest.apply_ripple_shift === true, buffer: savedRequest.new_check_in_buffer_minutes == null ? "" : String(savedRequest.new_check_in_buffer_minutes) } : initial;
     const draft = useExecutionDraft(w, `transport:${operationId ?? itemId}`, w.data ? recoveryInitial : null); const d = draft.value;
-    const allowLeave = useProposalLeave(draft.clear, a.busy);
+    const allowLeave = useProposalLeave(draft.clear, a.busy, back);
     const update = (patch: Partial<Draft>) => { if (d && !a.isBusy()) draft.set({ ...d, ...patch, detach: false, keep: false, dst: {} }); };
     const source = useRef(w.source);
     useEffect(() => { if (d && !a.busy && !w.loading && source.current !== w.source) { source.current = w.source; draft.set({ ...d, detach: false, keep: false, dst: {} }); } }, [w.source, w.loading]);
@@ -34,7 +34,9 @@ export function TransportScreen({ tripId, itemId, operationId }: { tripId: strin
         inter_leg_booking_id: d.service || null, new_check_in_buffer_minutes: d.buffer ? Number(d.buffer) : null, apply_ripple_shift: d.combined, confirm_hard_booking_detach: d.detach, confirm_keep_needs_review: d.keep, dst_resolutions: d.dst };
     } catch (e) { inputError = e instanceof Error ? e.message : "Check the exact amounts and currency."; }
     const key = request && w.writable && !w.loading ? `${w.source}:${JSON.stringify(request)}` : null; const latest = useRef(key); latest.current = key;
-    const p = useLivePreview(key, () => w.runtime.previewTransportSwitchLocalFirst({ tripId, request: request!, recoveryOperationId: operationId })); const preview = p.preview;
+    const p = useLivePreview(key, () => previewWithCurrentTimeRules(w,
+        () => w.runtime.previewTransportSwitchLocalFirst({ tripId, request: request!, recoveryOperationId: operationId }),
+        () => w.runtime.previewTransportSwitchOnline(tripId, { request: { ...request! }, device_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" }))); const preview = p.preview;
     const exactImpact = Boolean(preview && to && preview.shifted_items.every(delta => { const changed = w.data?.items.find(i => executionItemKey(i) === delta.item_id); return changed && changed.data.leg_key === to.data.leg_key && changed.data.day_index === to.data.day_index && (changed.data.day_trip_key ?? null) === (to.data.day_trip_key ?? null); }));
     return <ExecutionShell w={w} action={a} busy={a.busy} title="Change travel" testID="transport-screen"><ActionError message={a.error ?? p.error ?? inputError}/>
         {d && <><SectionCard title="Travel segment"><ScalableText>Changing travel to a reservation keeps its destination fixed. Replacing the booked service itself requires a separate explicit decision below; no provider is contacted.</ScalableText>

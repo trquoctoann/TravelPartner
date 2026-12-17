@@ -2,7 +2,7 @@ import React, { useEffect, useRef } from "react";
 import type { LocalTimeResolutionChoiceDto, RippleItemDecisionDto, RippleShiftRequestDto } from "@/domain/schedule";
 import { ActionButton, FormField, ScalableText, SectionCard } from "@/shared/ui/ScalablePrimitives";
 import { ActionError, ExecutionShell, executionItemKey, visitLabel, label, textValue, useExecutionAction, useEditorWorkspace, useExecutionDraft, useExecutionReturn } from "../workspace";
-import { ConflictSummary, DstChoices, useLivePreview, useProposalLeave } from "../impactWorkspace";
+import { ConflictSummary, DstChoices, previewWithCurrentTimeRules, useLivePreview, useProposalLeave } from "../impactWorkspace";
 interface DelayDraft { minutes: string; decisions: Record<string, RippleItemDecisionDto>; durations: Record<string, string>; dst: Record<string, LocalTimeResolutionChoiceDto>; }
 const empty: DelayDraft = { minutes: "0", decisions: {}, durations: {}, dst: {} };
 export function DelayScreen({ tripId, itemId, operationId }: { tripId: string; itemId: string; operationId?: string }) {
@@ -10,12 +10,14 @@ export function DelayScreen({ tripId, itemId, operationId }: { tripId: string; i
     const d = draft.value; const anchor = w.data?.items.find(i => i.id === itemId);
     const oldSource = useRef(w.source);
     useEffect(() => { if (d && !a.busy && oldSource.current !== w.source && !w.loading) { oldSource.current = w.source; draft.set({ ...d, decisions: {}, dst: {} }); } }, [w.source, w.loading]);
-    const allowLeave = useProposalLeave(draft.clear, a.busy);
+    const allowLeave = useProposalLeave(draft.clear, a.busy, back);
     const valid = Boolean(d && /^\d+$/.test(d.minutes) && Number(d.minutes) <= 720 && anchor && w.writable);
     const request: RippleShiftRequestDto | null = valid && anchor && d ? { anchor_item_id: executionItemKey(anchor), delta_minutes: Number(d.minutes), scope_leg_id: String(anchor.data.leg_key), scope_day_index: Number(anchor.data.day_index), scope_day_trip_id: anchor.data.day_trip_key as string | null,
         decisions: { item_actions: d.decisions }, dst_resolutions: d.dst } : null;
     const previewKey = request && !w.loading ? `${w.source}:${JSON.stringify(request)}` : null;
-    const p = useLivePreview(previewKey, () => w.runtime.previewRippleShiftLocalFirst({ tripId, request: request!, recoveryOperationId: operationId }));
+    const p = useLivePreview(previewKey, () => previewWithCurrentTimeRules(w,
+        () => w.runtime.previewRippleShiftLocalFirst({ tripId, request: request!, recoveryOperationId: operationId }),
+        () => w.runtime.previewRippleShiftOnline(tripId, { request: { ...request! }, device_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" })));
     const preview = p.preview;
     const exactScope = Boolean(preview && anchor && preview.shifted_items.every(delta => {
         const item = w.data?.items.find(i => executionItemKey(i) === delta.item_id);

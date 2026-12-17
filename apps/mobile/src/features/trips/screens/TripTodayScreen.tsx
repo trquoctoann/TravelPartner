@@ -31,6 +31,7 @@ import { colors, radii, spacing, typography } from "@/shared/ui/tokens";
 
 export interface TripTodayScreenProps {
   readonly tripId: string;
+  readonly isFocused?: boolean;
   readonly onBack?: () => void;
   readonly onOpenPlan?: () => void;
   readonly onOpenSyncDetails?: () => void;
@@ -115,6 +116,7 @@ function formatExecutionStatus(status: string): string {
  */
 export function TripTodayScreen({
   tripId,
+  isFocused = true,
   onBack,
   onOpenPlan,
   onOpenSyncDetails,
@@ -151,6 +153,10 @@ export function TripTodayScreen({
   useEffect(() => {
     loadSeqRef.current += 1;
     const seq = loadSeqRef.current;
+
+    // Native stacks retain older route instances. They must not compete for encrypted
+    // reads on every unrelated revision; refocus reloads through the same guarded adapter.
+    if (!isFocused) return;
 
     if (!trip || sessionPhase !== "AUTHENTICATED" || !accountId) {
       setLoaded(createEmptyTodayState(tripId, false));
@@ -216,7 +222,7 @@ export function TripTodayScreen({
     return () => {
       cancelled = true;
     };
-  }, [accountId, loadTripTodayLocalFirst, localDataRevision, sessionPhase, t, trip, tripId]);
+  }, [accountId, isFocused, loadTripTodayLocalFirst, localDataRevision, sessionPhase, t, trip, tripId]);
 
   if (!trip || loaded.accessRevoked) {
     return (
@@ -373,7 +379,9 @@ export function TripTodayScreen({
                   return items.length ? <View key={group}><ScalableText accessibilityRole="header">{group}</ScalableText>{items.map((item) => {
                   const divider = dividersByBeforeId.get(item.id);
                   const timing = formatTodayItemTiming(item);
-                  const isFixed = item.fixity.trim().toUpperCase() === "FIXED";
+                  const fixity = item.fixity.trim().toUpperCase();
+                  const isFixed = fixity === "FIXED" || fixity === "HARD_BOOKING";
+                  const isPinned = fixity === "PINNED";
                   const needsReview = item.planStatus.trim().toUpperCase() === "NEEDS_REVIEW";
 
                   return (
@@ -395,8 +403,8 @@ export function TripTodayScreen({
                       <SectionCard testID={`today-item-${item.id}`}>
                         <View style={styles.chipRow}>
                           <StatusChip
-                            label={isFixed ? "Fixed booking" : "Flexible"}
-                            tone={isFixed ? "info" : "neutral"}
+                            label={isFixed ? "Fixed booking" : isPinned ? "Pinned timing" : "Flexible"}
+                            tone={isFixed || isPinned ? "info" : "neutral"}
                           />
                           <StatusChip
                             label={formatExecutionStatus(item.executionStatus)}

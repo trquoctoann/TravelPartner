@@ -1,5 +1,5 @@
 import React from "react";
-import { ScrollView, StyleSheet, Text, TextInput, Pressable } from "react-native";
+import { BackHandler, ScrollView, StyleSheet, Text, TextInput, Pressable } from "react-native";
 import { Stack } from "expo-router";
 import { ExpoRoot } from "expo-router/build/ExpoRoot";
 import { store as routerStore } from "expo-router/build/global-state/router-store";
@@ -12,6 +12,7 @@ let mockedDimensionListeners = new Set<() => void>();
 jest.mock("react-native/Libraries/Utilities/useWindowDimensions", () => ({ __esModule: true, default: () => require("react").useSyncExternalStore((cb: () => void) => { mockedDimensionListeners.add(cb); return () => mockedDimensionListeners.delete(cb); }, () => mockedDimensions) }));
 jest.mock("expo-linking", () => ({ createURL: jest.fn((p: string) => `travelpartner://${p.replace(/^\/+/, "")}`), getInitialURL: jest.fn(async () => null), addEventListener: jest.fn(() => ({ remove: jest.fn() })) }));
 import { AppProviders, useAppRuntime, type AppRuntimeContextValue } from "@/bootstrap/providers";
+import { TrustedClockService } from "@/platform/time/trustedClock";
 import { computeSnapshotChecksumV3, DEFAULT_TRIP_ALERT_SETTINGS, tripScopeId } from "@/platform/sync/cursor";
 import type { SyncSnapshotResponseDto } from "@/platform/api/errors";
 import type { SyncStore } from "@/platform/sync/syncStore";
@@ -62,7 +63,7 @@ const ids = ["55555555-5555-4555-8555-555555555551", "55555555-5555-4555-8555-55
 const scope = tripScopeId(TRIP);
 const context = { planId: PLAN, legKey: "tokyo-a", day: 2, side: "ORIGIN" as const, planRevision: 1 };
 const metadata = { created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", deleted_at: null, version: 1 };
-interface ReviewFixture { items?: Record<string,unknown>[]; backupFor?: string; bookings?: Record<string,unknown>[]; lodgings?: Record<string,unknown>[]; checklist?: Record<string,unknown>[]; reviews?: Record<string,unknown>[]; currency?: string; planPatch?: Record<string,unknown>; tripPatch?: Record<string,unknown>; anchorUtc?: string; seedExtra?: (store:SyncStore)=>Promise<void>; }
+interface ReviewFixture { items?: Record<string,unknown>[]; backupFor?: string; bookings?: Record<string,unknown>[]; lodgings?: Record<string,unknown>[]; checklist?: Record<string,unknown>[]; reviews?: Record<string,unknown>[]; currency?: string; planPatch?: Record<string,unknown>; tripPatch?: Record<string,unknown>; anchorUtc?: string; seedCurrentTzdb?: boolean; seedExtra?: (store:SyncStore)=>Promise<void>; }
 const REVIEW_ITEM = "66666666-6666-4666-8666-666666666652";
 function reviewItem(patch: Record<string,unknown> = {}): Record<string,unknown> {
     return { id:REVIEW_ITEM, trip_id:TRIP, plan_id:PLAN, scope_id:scope, item_key:"review-instant", title:"Review flexible rest", kind:"FREE_REST", fixity:"FLEXIBLE", leg_key:"tokyo-a", day_index:2, day_trip_key:null,
@@ -89,7 +90,7 @@ async function seed(f: R1TestRuntimeFixture, status = "PLANNING", review: Review
     await f.tokenStore.setAccessToken(tokens.accessToken);
     await f.tokenStore.setRefreshToken(tokens.refreshToken);
     await f.tokenStore.setActiveAccountId(ACCOUNT);
-    await f.seedLocalAccountData(ACCOUNT, async (store) => { await store.saveAccountProfile(makeDefaultBootstrapResponse({ account_id: ACCOUNT })); await store.applySnapshotResync(snapshot(status,review)); if(review.items?.length || review.bookings?.length) await store.setServerTzdbVersion("2026b"); if(review.anchorUtc) await store.saveTrustedClockAnchor({serverTimeUtc:review.anchorUtc,monotonicMs:1000,clockEpochId:"boot:1",wallClockAtAnchorUtc:review.anchorUtc,anchorState:"ANCHORED",clockSource:"ANDROID_BOOT_ELAPSED_REALTIME",updatedAt:review.anchorUtc}); if(review.seedExtra) await review.seedExtra(store); });
+    await f.seedLocalAccountData(ACCOUNT, async (store) => { await store.saveAccountProfile(makeDefaultBootstrapResponse({ account_id: ACCOUNT })); await store.applySnapshotResync(snapshot(status,review)); if(review.seedCurrentTzdb!==false && (review.items?.length || review.bookings?.length)) await store.setServerTzdbVersion("2026b"); if(review.anchorUtc) await store.saveTrustedClockAnchor({serverTimeUtc:review.anchorUtc,monotonicMs:1000,clockEpochId:"boot:1",wallClockAtAnchorUtc:review.anchorUtc,anchorState:"ANCHORED",clockSource:"ANDROID_BOOT_ELAPSED_REALTIME",updatedAt:review.anchorUtc}); if(review.seedExtra) await review.seedExtra(store); });
 }
 async function read<T>(f: R1TestRuntimeFixture, fn: (s: SyncStore) => Promise<T>): Promise<T> { let result!: T; await act(async () => { await f.seedLocalAccountData(ACCOUNT, async (s) => { result = await fn(s); }); }); return result; }
 function app(f: R1TestRuntimeFixture, onRuntime: (r: AppRuntimeContextValue) => void, anchorUtc?: string) {
@@ -109,6 +110,91 @@ describe("B5.3 production execution and real SQLite", () => {
     const item=reviewItem({time_basis:"FIXED_LOCAL",local_time:"12:15:17",start_utc:"2026-12-02T03:15:17Z",end_utc:"2026-12-02T04:15:17Z"});
     const protectedId="66666666-6666-4666-8666-666666666653";
     const museum=reviewItem({id:protectedId,item_key:"museum",title:"Fixed museum at 13:30",fixity:"HARD_BOOKING",local_time:"13:30:17",start_utc:"2026-12-02T04:30:17Z",end_utc:"2026-12-02T05:30:17Z"});
+    it("B6: hidden Today stops projection reads on unrelated revisions and refreshes when its real route regains focus",async()=>{
+        const projection=jest.spyOn(TrustedClockService.prototype,"buildLocalTodayProjection");
+        try {
+            const {f}=await start(`/trips/${TRIP}/today`,{items:[item,museum]});
+            await waitFor(()=>expect(screen.getByTestId(`today-open-${REVIEW_ITEM}`)).toBeTruthy());
+            fireEvent.press(screen.getByTestId(`today-open-${REVIEW_ITEM}`));
+            await waitFor(()=>expect(screen.getByTestId("execution-delay")).toBeTruthy());
+            projection.mockClear();
+            await act(async()=>{await runtime.queueChecklistItemCreateLocalFirst({tripId:TRIP,title:"Independent task while Today hidden",skipAutoSync:true});});
+            expect((await read(f,s=>s.listTripPendingChanges(TRIP))).map(o=>o.commandType)).toEqual(["checklist.item.create"]);
+            expect(projection).not.toHaveBeenCalled();
+            fireEvent.press(screen.getByText("Return to Today"));
+            await waitFor(()=>expect(screen.getByTestId(`today-open-${REVIEW_ITEM}`)).toBeTruthy());
+            expect(projection).toHaveBeenCalled();
+            expect((await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data?.find(i=>i.id===REVIEW_ITEM)?.data.local_time).toBe("12:15:17");
+        } finally {projection.mockRestore();}
+    });
+    it("B6: fresh-install delay stays fail-closed offline and obtains current TZDB only through the accepted authenticated online preview",async()=>{
+        const {f}=await start(`/trips/${TRIP}/execution/delay?itemId=${REVIEW_ITEM}`,{items:[item],seedCurrentTzdb:false});
+        await waitFor(()=>expect(screen.getByTestId("delay-minutes")).toBeTruthy());
+        fireEvent.changeText(screen.getByTestId("delay-minutes"),"10");
+        await waitFor(()=>expect(screen.getByText(/Authoritative current server tzdb_version basis/)).toBeTruthy());
+        expect(screen.getByTestId("delay-save").props.accessibilityState.disabled).toBe(true);
+        expect(f.apiClient.previewRippleShift).not.toHaveBeenCalled();
+        expect(await read(f,s=>s.getServerTzdbVersion())).toBeNull();
+        const remote=f.apiClient.previewRippleShift;
+        const realRemote=remote.getMockImplementation()!;
+        remote.mockRejectedValue(new Error("Controlled online preview unavailable"));
+        await act(async()=>{f.connectivityMonitor.setOffline(false);await runtime.syncNow({force:true,trigger:"manual"});});
+        await waitFor(()=>expect(runtime.isSyncing).toBe(false));
+        fireEvent.changeText(screen.getByTestId("delay-minutes"),"11");
+        await waitFor(()=>expect(remote).toHaveBeenCalled());
+        expect(await read(f,s=>s.getServerTzdbVersion())).toBeNull();
+        expect(screen.getByTestId("delay-save").props.accessibilityState.disabled).toBe(true);
+        remote.mockImplementation(realRemote);
+        fireEvent.changeText(screen.getByTestId("delay-minutes"),"12");
+        await waitFor(()=>expect(remote.mock.calls.some(call=>call[1]?.request.delta_minutes===12)).toBe(true));
+        expect(await read(f,s=>s.getServerTzdbVersion())).toBe("2025b");
+        await waitFor(()=>expect(screen.getByTestId("delay-save").props.accessibilityState.disabled).toBe(false));
+        expect(remote.mock.calls.find(call=>call[1]?.request.delta_minutes===12)?.[1]?.request).toMatchObject({anchor_item_id:"review-instant",delta_minutes:12});
+        expect(await read(f,s=>s.getServerTzdbVersion())).toBe("2025b");
+        expect(await read(f,s=>s.listAllPendingOperations())).toEqual([]);
+        expect(screen.getByTestId("delay-minutes").props.value).toBe("12");
+        expect((await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data?.find(i=>i.id===REVIEW_ITEM)?.data.local_time).toBe("12:15:17");
+    });
+    it("B6: Android Back clears only the unsaved delay and returns to Today through the actual activity stack",async()=>{
+        const handlers: {call:()=>boolean|null|undefined;active:boolean}[]=[];
+        const original=BackHandler.addEventListener;
+        const spy=jest.spyOn(BackHandler,"addEventListener").mockImplementation((event,call)=>{
+            const subscription=original(event,call);const entry={call,active:true};handlers.push(entry);
+            return {remove:()=>{entry.active=false;subscription.remove();}};
+        });
+        try {
+            const {f}=await start(`/trips/${TRIP}/today`,{items:[item,museum]});
+            await waitFor(()=>expect(screen.getByTestId(`today-open-${REVIEW_ITEM}`)).toBeTruthy());
+            await act(async()=>{await runtime.queueChecklistItemCreateLocalFirst({tripId:TRIP,title:"Retained independent work",skipAutoSync:true});});
+            const before=(await read(f,s=>s.listAllPendingOperations())).map(o=>o.operationId);
+            fireEvent.press(screen.getByTestId(`today-open-${REVIEW_ITEM}`));
+            await waitFor(()=>expect(screen.getByTestId("execution-delay")).toBeTruthy());
+            fireEvent.press(screen.getByTestId("execution-delay"));
+            await waitFor(()=>expect(screen.getByTestId("delay-minutes").props.value).toBe("0"));
+            fireEvent.changeText(screen.getByTestId("delay-minutes"),"20");
+            await act(async()=>{for(const h of [...handlers].reverse())if(h.active&&h.call())break;});
+            await waitFor(()=>expect(screen.getByTestId(`today-open-${REVIEW_ITEM}`)).toBeTruthy());
+            expect(screen.queryByTestId("delay-minutes")).toBeNull();
+            expect(readAccountDraft(ACCOUNT,`b53:${TRIP}:delay:${REVIEW_ITEM}`)).toBeNull();
+            expect((await read(f,s=>s.listAllPendingOperations())).map(o=>o.operationId)).toEqual(before);
+            expect((await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data?.find(i=>i.id===REVIEW_ITEM)?.data.local_time).toBe("12:15:17");
+        } finally {spy.mockRestore();}
+    });
+    it("B6: Today labels flexible, pinned and protected booking timing truthfully without changing guards or saved state",async()=>{
+        const pinnedId="66666666-6666-4666-8666-666666666654";
+        const pinned=reviewItem({id:pinnedId,item_key:"pinned-stop",title:"Pinned afternoon",fixity:"PINNED",local_time:"15:00:17",start_utc:"2026-12-02T06:00:17Z",end_utc:"2026-12-02T07:00:17Z"});
+        const {f}=await start(`/trips/${TRIP}/today`,{items:[item,museum,pinned]});
+        await waitFor(()=>expect(screen.getByTestId(`today-open-${pinnedId}`)).toBeTruthy());
+        expect(within(screen.getByTestId(`today-item-${REVIEW_ITEM}`)).getByText("Flexible")).toBeTruthy();
+        expect(within(screen.getByTestId(`today-item-${protectedId}`)).getByText("Fixed booking")).toBeTruthy();
+        expect(within(screen.getByTestId(`today-item-${pinnedId}`)).getByText("Pinned timing")).toBeTruthy();
+        expect(within(screen.getByTestId(`today-item-${protectedId}`)).queryByText("Flexible")).toBeNull();
+        expect(within(screen.getByTestId(`today-item-${pinnedId}`)).queryByText("Flexible")).toBeNull();
+        expect(await read(f,s=>s.listAllPendingOperations())).toEqual([]);
+        fireEvent.press(screen.getByTestId(`today-open-${protectedId}`));
+        await waitFor(()=>expect(screen.getByTestId("execution-pin").props.accessibilityState.disabled).toBe(true));
+        expect((await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data?.find(i=>i.id===protectedId)?.data.fixity).toBe("HARD_BOOKING");
+    });
     it("Today read/open is zero-write; explicit status keeps history, and protected pin is unavailable",async()=>{
         const {f}=await start(`/trips/${TRIP}/today`,{items:[item,museum]});
         await waitFor(()=>expect(screen.getByTestId(`today-open-${REVIEW_ITEM}`)).toBeTruthy());

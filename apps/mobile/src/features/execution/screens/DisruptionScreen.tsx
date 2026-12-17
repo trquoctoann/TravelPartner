@@ -2,13 +2,13 @@ import React, { useEffect, useRef } from "react";
 import type { DisruptionItemDecisionDto, DisruptionRecoveryRequestDto, DisruptionTrigger, LocalTimeResolutionChoiceDto } from "@/domain/schedule";
 import { ActionButton, FormField, ScalableText, SectionCard } from "@/shared/ui/ScalablePrimitives";
 import { ActionError, ExecutionShell, executionItemKey, visitLabel, label, textValue, useExecutionAction, useEditorWorkspace, useExecutionDraft, useExecutionReturn } from "../workspace";
-import { ConflictSummary, DstChoices, useLivePreview, useProposalLeave } from "../impactWorkspace";
+import { ConflictSummary, DstChoices, previewWithCurrentTimeRules, useLivePreview, useProposalLeave } from "../impactWorkspace";
 interface Draft { trigger: DisruptionTrigger; minutes: string; resume: string; latitude: string; longitude: string; decisions: Record<string, DisruptionItemDecisionDto>; durations: Record<string, string>; days: Record<string, string>; dst: Record<string, LocalTimeResolutionChoiceDto>; }
 const empty: Draft = { trigger: "DELAY", minutes: "0", resume: "", latitude: "", longitude: "", decisions: {}, durations: {}, days: {}, dst: {} };
 export function DisruptionScreen({ tripId, itemId, operationId }: { tripId: string; itemId: string; operationId?: string }) {
     const w = useEditorWorkspace(tripId, operationId); const a = useExecutionAction(w); const back = useExecutionReturn(tripId);
     const savedRequest = w.recoveryIntent?.payload.request as Partial<DisruptionRecoveryRequestDto> | undefined; const initial = savedRequest ? { ...empty, trigger: savedRequest.trigger ?? "DELAY", minutes: String(savedRequest.delay_minutes ?? 0), resume: savedRequest.resume_after_utc ?? "", latitude: savedRequest.current_location?.lat ?? "", longitude: savedRequest.current_location?.lon ?? "" } : empty; const draft = useExecutionDraft(w, `disruption:${operationId ?? itemId}`, w.data ? initial : null); const d = draft.value;
-    const allowLeave = useProposalLeave(draft.clear, a.busy); const item = w.data?.items.find(i => i.id === itemId);
+    const allowLeave = useProposalLeave(draft.clear, a.busy, back); const item = w.data?.items.find(i => i.id === itemId);
     const update = (patch: Partial<Draft>) => { if (d && !a.isBusy()) draft.set({ ...d, ...patch, decisions: {}, dst: {} }); };
     const source = useRef(w.source);
     useEffect(() => { if (d && !a.busy && !w.loading && source.current !== w.source) { source.current = w.source; draft.set({ ...d, decisions: {}, dst: {} }); } }, [w.source, w.loading]);
@@ -18,7 +18,9 @@ export function DisruptionScreen({ tripId, itemId, operationId }: { tripId: stri
         disrupted_item_id: executionItemKey(item), resume_after_utc: d.resume, delay_minutes: Number(d.minutes), current_location: d.latitude ? { lat: d.latitude, lon: d.longitude } : null,
         current_location_day_trip_id: item.data.day_trip_key as string | null, decisions: { item_actions: d.decisions }, dst_resolutions: d.dst } : null;
     const key = request && !w.loading ? `${w.source}:${JSON.stringify(request)}` : null; const latest = useRef(key); latest.current = key;
-    const p = useLivePreview(key, () => w.runtime.previewDisruptionRecoveryLocalFirst({ tripId, request: request!, recoveryOperationId: operationId }));
+    const p = useLivePreview(key, () => previewWithCurrentTimeRules(w,
+        () => w.runtime.previewDisruptionRecoveryLocalFirst({ tripId, request: request!, recoveryOperationId: operationId }),
+        () => w.runtime.previewDisruptionRecoveryOnline(tripId, { request: { ...request! }, device_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" })));
     const preview = p.preview;
     const scopeItems = w.data?.items.filter(i => item && i.data.leg_key === item.data.leg_key && i.data.day_index === item.data.day_index && (i.data.day_trip_key ?? null) === (item.data.day_trip_key ?? null)) ?? [];
     const scopeKeys = new Set(scopeItems.map(executionItemKey));
