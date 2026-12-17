@@ -7,9 +7,14 @@ const {injectSecurityIntoMainActivity}=require("./withAndroidSecurityHardening.c
 function injectActivity(source) {
   const from = 'host.reload("System fontScale changed")';
   const to = 'TravelPartnerDraftCheckpoint.requestFontReload(this, host)';
-  if (source.includes(to)) return source;
-  if (!source.includes(from)) throw new Error("The accepted font reload hook is missing; refusing an unsafe replacement.");
-  return source.replace(from, to);
+  if (!source.includes(to)&&!source.includes(from)) throw new Error("The accepted font reload hook is missing; refusing an unsafe replacement.");
+  let result=source.includes(to)?source:source.replace(from, to);
+  if(!result.includes("TravelPartnerDraftCheckpoint.bindActivity(this)")) {
+    const secure="window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)";
+    if(!result.includes(secure))throw new Error("Cannot bind the draft editor before the secure Activity exists.");
+    result=result.replace(secure,secure+"\n    TravelPartnerDraftCheckpoint.bindActivity(this)");
+  }
+  return result;
 }
 function injectApplication(source) {
   if (source.includes("TravelPartnerDraftPackage()")) return source;

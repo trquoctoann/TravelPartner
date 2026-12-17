@@ -180,6 +180,7 @@ public final class Probe extends Instrumentation {
                     }
                     else if(kind.equals("rapidFont")) {
                         if(!node.isEditable()||node.isPassword())throw new IllegalArgumentException("Only a non-credential product edit is allowed");
+                        outcome.put("original_focused",node.isFocused());
                         String scale=action.getString("scale");if(!scale.equals("1")&&!scale.equals("1.45")&&!scale.equals("2"))throw new IllegalArgumentException("Unapproved font scale");
                         JSONArray values=action.getJSONArray("values");if(values.length()>64)throw new IllegalArgumentException("Too many test edits");
                         for(int n=0;n<values.length();n++){
@@ -187,7 +188,17 @@ public final class Probe extends Instrumentation {
                             Bundle edit=new Bundle();edit.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,value);
                             if(!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,edit))throw new IllegalStateException("Native edit rejected");
                         }
-                        shell("settings put system font_scale "+scale);outcome.put("edit_count",values.length());outcome.put("requested_font",scale);ok=true;
+                        shell("settings put system font_scale "+scale);outcome.put("edit_count",values.length());outcome.put("requested_font",scale);
+                        if(action.optBoolean("awaitEditorReplacement",false)) {
+                            long replacementDeadline=SystemClock.elapsedRealtime()+15000;
+                            while(node.refresh()&&SystemClock.elapsedRealtime()<replacementDeadline)SystemClock.sleep(20);
+                            if(node.refresh())throw new IllegalStateException("Original native editor was not replaced");
+                            JSONObject ready=new JSONObject();ready.put("id",action.getString("id"));ready.put("enabled",true);
+                            AccessibilityNodeInfo replacement=awaitNode(ready,replacementDeadline);
+                            if(replacement==null)throw new IllegalStateException("Replacement editor was not restored");
+                            replacement.recycle();outcome.put("original_editor_detached",true);outcome.put("replacement_editor_ready",true);
+                        }
+                        ok=true;
                     }
                     else if (kind.equals("renderInfo")) {
                         node.refreshWithExtraData(AccessibilityNodeInfo.EXTRA_DATA_RENDERING_INFO_KEY,new Bundle());

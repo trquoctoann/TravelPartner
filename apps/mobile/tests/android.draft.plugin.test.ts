@@ -10,6 +10,7 @@ describe("ADR-009 production native wiring",()=>{
     expect(result).toContain("DisplayMetricsHolder.initDisplayMetrics(this)");
     expect(result).toContain("WindowManager.LayoutParams.FLAG_SECURE");
     expect(result).toContain("TravelPartnerDraftCheckpoint.requestFontReload(this, host)");
+    expect(result.indexOf("TravelPartnerDraftCheckpoint.bindActivity(this)")).toBeGreaterThan(result.indexOf("WindowManager.LayoutParams.FLAG_SECURE"));
     expect(draft.injectActivity(result)).toBe(result);
     expect(()=>draft.injectActivity("class MainActivity {}" )).toThrow(/accepted font reload hook/);
   });

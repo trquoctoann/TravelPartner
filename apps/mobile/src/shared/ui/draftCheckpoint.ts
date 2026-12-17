@@ -157,8 +157,9 @@ export async function hydrateDraftCheckpoint(account: string, epoch: number, tri
 async function hydrateCurrentDraftCheckpoint(account:string,epoch:number,trips:readonly string[]):Promise<void> {
   identity={account,epoch,trips};
   if(!native||!state)return;
+  const serial=++captureSerial;
   state=parseNativeDraftState(native.authorize(state.runtime,account,epoch));
-  const port=native,lease=state.runtime,serial=captureSerial;
+  const port=native,lease=state.runtime;
   const raw=await port.consume(lease,account,epoch,JSON.stringify(trips));
   if(native!==port||state?.runtime!==lease||serial!==captureSerial||identity?.account!==account||identity.epoch!==epoch)return;
   if(!raw)return;
@@ -195,8 +196,8 @@ export function detachDraftRuntime(): void {
 export function retryDraftTextUpdate(): void {if(native&&state)native.retry(state.runtime);}
 export function canRetryDraftTextUpdate():boolean{return Boolean(native&&state);}
 /** Bounded counts only; no draft values, account identifiers or transfer payload. */
-export function inspectDraftCheckpoint(): {status:string;runtimes:number;handoffs:number;hydrations:number}|null {
+export function inspectDraftCheckpoint(): {status:string;runtimes:number;handoffs:number;hydrations:number;rendererRecoveries:number}|null {
   if(!native||!state)return null;
-  try {const value=parseNativeDraftState(native.inspect(state.runtime));return {status:value.status,runtimes:value.runtimes??0,handoffs:value.handoffs??0,hydrations:value.hydrations??0};}
+  try {const value=parseNativeDraftState(native.inspect(state.runtime));return {status:value.status,runtimes:value.runtimes??0,handoffs:value.handoffs??0,hydrations:value.hydrations??0,rendererRecoveries:value.rendererRecoveries??0};}
   catch{return null;}
 }

@@ -79,7 +79,7 @@ export function DiagnosticsScreen({ onBack }: DiagnosticsScreenProps): React.JSX
     <AdaptiveScreenContainer testID="diagnostics-screen">
       <SectionCard title="Process-local draft continuity" testID="diagnostics-draft-checkpoint">
         <ScalableText testID="diagnostics-draft-counts">{draftCheckpoint
-          ? `Runtime attachments: ${draftCheckpoint.runtimes} · Acknowledged handoffs: ${draftCheckpoint.handoffs} · Lawful hydrations: ${draftCheckpoint.hydrations} · ${draftCheckpoint.status}`
+          ? `Runtime attachments: ${draftCheckpoint.runtimes} · Acknowledged handoffs: ${draftCheckpoint.handoffs} · Lawful hydrations: ${draftCheckpoint.hydrations} · Renderer recoveries: ${draftCheckpoint.rendererRecoveries} · ${draftCheckpoint.status}`
           : "Native text-size handoff is unavailable; editing data is never persisted as a substitute."}</ScalableText>
       </SectionCard>
       <SectionCard title={t("navigation.diagnosticsTitle")} testID="diagnostics-env-card">

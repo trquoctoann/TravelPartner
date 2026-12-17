@@ -154,4 +154,12 @@ describe("ADR-009 independent native-holder / destroyed JS lifetime",()=>{
     expect(JSON.parse(holder.transfer!).editor).toBeUndefined();expect(holder.transfer).not.toContain("Private URL leak");
     old.stop();const next=runtime();await next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[]);expect(next.handoff.takeRestoredDraftEditor()).toBeNull();
   });
+  it("a newer authorized scope claim fences an older in-flight wider claim",async()=>{
+    const old=runtime();await old.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);old.store.writeAccountDraft(ACCOUNT,KEY,draft("Revoked scope"));holder.request();await settle();old.stop();
+    const consume=holder.consume.bind(holder);let release!:()=>void;
+    holder.consume=async(...args)=>{const raw=await consume(...args);if(JSON.parse(args[3]).length)return new Promise(resolve=>{release=()=>resolve(raw);});return raw;};
+    const next=runtime();const wider=next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);await Promise.resolve();
+    await next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[]);release();await wider;
+    expect(next.store.readAccountDraft(ACCOUNT,KEY)).toBeNull();expect(holder.transfer).toBeNull();
+  });
 });

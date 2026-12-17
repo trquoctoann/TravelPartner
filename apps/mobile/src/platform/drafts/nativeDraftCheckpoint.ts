@@ -3,7 +3,7 @@ import { NativeModules, Platform } from "react-native";
 export interface NativeDraftState {
   readonly process: string; readonly runtime: string; readonly capture: number; readonly security: number;
   readonly status: "IDLE" | "CAPTURING" | "SEALED" | "DEFERRED";
-  readonly runtimes?:number; readonly handoffs?:number; readonly hydrations?:number;
+  readonly runtimes?:number; readonly handoffs?:number; readonly hydrations?:number; readonly rendererRecoveries?:number;
 }
 export interface NativeDraftField {
   readonly tag: number; readonly entry: string; readonly input: string; readonly text: string;

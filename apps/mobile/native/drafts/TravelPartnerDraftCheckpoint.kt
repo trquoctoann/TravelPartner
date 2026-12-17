@@ -17,6 +17,7 @@ import android.widget.ScrollView
 import com.facebook.react.ReactHost
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.facebook.react.views.textinput.ReactEditText
 import org.json.JSONArray
 import org.json.JSONObject
 import java.lang.ref.WeakReference
@@ -49,6 +50,8 @@ object TravelPartnerDraftCheckpoint {
   private var runtimes = 0L
   private var handoffs = 0L
   private var hydrations = 0L
+  private var rendererRecoveries = 0L
+  @Synchronized fun bindActivity(owner:Activity) {activity=WeakReference(owner)}
   private data class FrozenInput(val view:WeakReference<EditText>,val filters:Array<InputFilter>,val enabled:Boolean)
   private val frozen = ArrayList<FrozenInput>()
   private fun unfreezeInputs() {
@@ -76,7 +79,7 @@ object TravelPartnerDraftCheckpoint {
   }
   private fun state() = JSONObject().put("process", process).put("runtime", runtime)
     .put("capture", capture).put("security", security).put("status", status)
-    .put("runtimes",runtimes).put("handoffs",handoffs).put("hydrations",hydrations).toString()
+    .put("runtimes",runtimes).put("handoffs",handoffs).put("hydrations",hydrations).put("rendererRecoveries",rendererRecoveries).toString()
 
   @Synchronized fun attach(ctx: ReactApplicationContext): String {
     unfreezeInputs()
@@ -205,11 +208,24 @@ object TravelPartnerDraftCheckpoint {
           val task=host.get()?.reload("System fontScale changed") ?: error("Unavailable renderer")
           done(true)
           fun observeReload() {
-            main.postDelayed({synchronized(this){
-              if(runtime!=lease||status!="SEALED")return@synchronized
+            main.postDelayed({synchronized(this) recovery@{
+              if(runtime!=lease||status!="SEALED")return@recovery
               if(!task.isCompleted())observeReload()
-              else if((task.isFaulted()||task.isCancelled())&&context.get()?.hasActiveReactInstance()==true){
-                eraseTransfer();unfreezeInputs();defer()
+              else {
+                val renderer=host.get()?.currentReactContext
+                if((task.isFaulted()||task.isCancelled())&&context.get()?.hasActiveReactInstance()==true){
+                  eraseTransfer();unfreezeInputs();defer()
+                } else if(renderer==null||!renderer.hasActiveReactInstance()) {
+                  // Expo 52 can fault while destroying its JNI registry during reload. RN's
+                  // completed reload task then leaves no attached surface. Keep the ACKed
+                  // process RAM transfer and recreate only the Activity through public Android
+                  // lifecycle APIs. New Hermes must still pass the ordinary lawful bootstrap.
+                  // No retry of a Save, SDK modification, saved Bundle or process restart.
+                  val currentOwner=activity.get()
+                  if(currentOwner!=null&&!currentOwner.isFinishing&&!currentOwner.isDestroyed){
+                    rendererRecoveries++;currentOwner.recreate()
+                  }
+                }
               }
             }},50)
           }
@@ -283,7 +299,7 @@ object TravelPartnerDraftCheckpoint {
         // Restore after the new surface's layout. Values remain transient, not Android saved state.
         scroller(view)?.scrollTo(scrollX.coerceAtLeast(0),scrollY.coerceAtLeast(0))
         if (focused) {
-          view.requestFocus()
+          if(view is ReactEditText)view.requestFocusFromJS() else view.requestFocus()
           (view.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)?.showSoftInput(view,InputMethodManager.SHOW_IMPLICIT)
         }
         val length = view.text.length
