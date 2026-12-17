@@ -8,10 +8,12 @@ export interface CheckpointInput {
   read(): string; edit(value: string): void;
 }
 export interface CheckpointEntry { readonly key: string; readonly trip: string | null; readonly revision:number; readonly value: unknown; }
+export interface DraftEditorContext { readonly entry:string; readonly pathname:string; readonly params:Readonly<Record<string,string>>; }
 export interface DraftEnvelope {
   readonly schema: 1; readonly process:string; readonly runtime: string; readonly security: number; readonly capture: number;
   readonly account: string; readonly epoch: number; readonly entries: readonly CheckpointEntry[];
   readonly fields: readonly Omit<NativeDraftField,"text" | "tag">[];
+  readonly editor?:DraftEditorContext;
 }
 const inputs = new Map<object, CheckpointInput>();
 let native: NativeDraftPort | null = null;
@@ -23,6 +25,22 @@ let pendingHydratedFields: DraftEnvelope["fields"] = [];
 const listeners = new Set<() => void>();
 let captureSerial = 0;
 let deferred = false;
+let editorContext:DraftEditorContext|null=null;
+let restoredEditor:DraftEditorContext|null=null;
+let hydration:{key:string;promise:Promise<void>}|null=null;
+export function setDraftEditorContext(editor:DraftEditorContext|null):void {editorContext=editor;}
+export function takeRestoredDraftEditor():DraftEditorContext|null {const value=restoredEditor;restoredEditor=null;return value;}
+function lawfulEditor(editor:DraftEditorContext|undefined,entries:readonly CheckpointEntry[]):DraftEditorContext|undefined {
+  if(!editor||!entries.some(e=>e.key===editor.entry))return;
+  const trip=draftTripId(editor.entry);
+  if(!trip||editor.pathname!==`/trips/${trip}/checklist/edit`)return;
+  const params:Record<string,string>={};
+  for(const [key,value] of Object.entries(editor.params??{})) {
+    if(!["recordId","operationId"].includes(key)||!/^[-a-zA-Z0-9_]{1,128}$/.test(value))return;
+    params[key]=value;
+  }
+  return {entry:editor.entry,pathname:editor.pathname,params};
+}
 const publish = () => { for (const listener of listeners) listener(); };
 export const draftUpdateDeferred = () => deferred;
 export const draftTextUpdateStatus = () => deferred ? "DEFERRED" : isDraftCaptureActive() ? "CAPTURING" : "IDLE";
@@ -59,7 +77,7 @@ function buildEnvelope(request: NativeDraftState, fields: readonly NativeDraftFi
   if(entries.length>128 || entries.some(e=>utf8ByteLength(JSON.stringify(e))>1024*1024)) throw new Error("Draft size exceeds the safe text update limit.");
   const keys=new Set(entries.map(e=>e.key));
   const ui=fields.filter(f=>keys.has(f.entry)).map(({tag:_tag,text:_text,...field})=>field);
-  const envelope:DraftEnvelope={schema:1,process:request.process,runtime:request.runtime,capture:request.capture,security:request.security,account:identity?.account??"",epoch:identity?.epoch??-1,entries,fields:ui};
+  const envelope:DraftEnvelope={schema:1,process:request.process,runtime:request.runtime,capture:request.capture,security:request.security,account:identity?.account??"",epoch:identity?.epoch??-1,entries,fields:ui,editor:lawfulEditor(editorContext??undefined,entries)};
   if(utf8ByteLength(JSON.stringify(envelope))>8*1024*1024)throw new Error("Draft size exceeds the safe text update limit.");
   return envelope;
 }
@@ -111,6 +129,11 @@ export function installDraftCheckpoint(port: NativeDraftPort | null = getNativeD
       } catch { /* Stale cleanup cannot acquire a newer runtime's native lease. */ }
     }
     if(target.account===null){identity=null;pendingHydratedFields=[];}
+    if(target.account===null||target.account===identity?.account){
+      const cleared=(key:string)=>(target.trip===null&&target.key===null)||target.key===key||Boolean(target.trip&&draftTripId(key)===target.trip);
+      pendingHydratedFields=pendingHydratedFields.filter(f=>!cleared(f.entry));
+      if(restoredEditor&&cleared(restoredEditor.entry))restoredEditor=null;
+    }
   });
   const captureSub=DeviceEventEmitter.addListener("TravelPartnerDraftCapture",(raw:string)=>{void capture(raw);});
   const statusSub=DeviceEventEmitter.addListener("TravelPartnerDraftStatus",(raw:string)=>{
@@ -125,13 +148,24 @@ export function installDraftCheckpoint(port: NativeDraftPort | null = getNativeD
 }
 /** Called only after the existing lawful storage/session/scope bootstrap, before protected fields. */
 export async function hydrateDraftCheckpoint(account: string, epoch: number, trips: readonly string[]): Promise<void> {
+  const key=JSON.stringify([state?.runtime,account,epoch,[...trips].sort()]);
+  if(hydration?.key===key)return hydration.promise;
+  const promise=hydrateCurrentDraftCheckpoint(account,epoch,trips);
+  hydration={key,promise};
+  try {await promise;} finally {if(hydration?.promise===promise)hydration=null;}
+}
+async function hydrateCurrentDraftCheckpoint(account:string,epoch:number,trips:readonly string[]):Promise<void> {
   identity={account,epoch,trips};
   if(!native||!state)return;
   state=parseNativeDraftState(native.authorize(state.runtime,account,epoch));
-  const raw=await native.consume(state.runtime,account,epoch,JSON.stringify(trips));
+  const port=native,lease=state.runtime,serial=captureSerial;
+  const raw=await port.consume(lease,account,epoch,JSON.stringify(trips));
+  if(native!==port||state?.runtime!==lease||serial!==captureSerial||identity?.account!==account||identity.epoch!==epoch)return;
   if(!raw)return;
   const value=JSON.parse(raw) as DraftEnvelope;
   if(value.schema!==1 || value.process!==state.process || value.account!==account || value.epoch!==epoch || !Array.isArray(value.entries)||value.entries.length>128)throw new Error("Draft handoff cannot be restored.");
+  const current=parseNativeDraftState(port.inspect(lease));
+  if(current.capture!==value.capture||current.security!==value.security||current.status!=="SEALED")return;
   const allowed=new Set(trips);const restored=new Set<string>();const cleanEntries:CheckpointEntry[]=[];
   for(const entry of value.entries){
     if(entry.trip&&!allowed.has(entry.trip))continue;
@@ -142,15 +176,17 @@ export async function hydrateDraftCheckpoint(account: string, epoch: number, tri
   if(!native.finishHydration(state.runtime,value.capture,value.security)){
     clearAllAccountDrafts();throw new Error("Draft permission changed before hydration completed.");
   }
-  state=parseNativeDraftState(native.inspect(state.runtime));deferred=false;publish();
+  state=parseNativeDraftState(native.inspect(state.runtime));deferred=false;
   pendingHydratedFields=Array.isArray(value.fields)?value.fields.filter(f=>restored.has(f.entry)):[];
+  restoredEditor=lawfulEditor(value.editor,cleanEntries)??null;
+  publish();
 }
 export function takeRestoredInput(entry:string,input:string) {
   const field=pendingHydratedFields.find(f=>f.entry===entry&&f.input===input);
   pendingHydratedFields=pendingHydratedFields.filter(f=>f!==field);return field;
 }
 export function restoreCheckpointInput(tag:number,field:DraftEnvelope["fields"][number]):void {
-  if(native&&state)native.restoreInput?.(state.runtime,tag,field.start,field.end,field.compositionStart,field.compositionEnd,field.focused);
+  if(native&&state)native.restoreInput?.(state.runtime,tag,field.start,field.end,field.compositionStart,field.compositionEnd,field.focused,field.scrollX??0,field.scrollY??0);
 }
 export function detachDraftRuntime(): void {
   if(native&&state&&native.controlledDetach(state.runtime))discardJsDraftTierForControlledReload();

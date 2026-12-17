@@ -8,6 +8,7 @@ export interface NativeDraftState {
 export interface NativeDraftField {
   readonly tag: number; readonly entry: string; readonly input: string; readonly text: string;
   readonly start: number; readonly end: number; readonly compositionStart: number; readonly compositionEnd: number; readonly focused: boolean;
+  readonly scrollX?:number; readonly scrollY?:number;
 }
 export interface NativeDraftPort {
   attach(): string;
@@ -20,7 +21,7 @@ export interface NativeDraftPort {
   consume(runtime: string, account: string, epoch: number, allowedTrips: string): Promise<string | null>;
   finishHydration(runtime:string,capture:number,security:number):boolean;
   retry(runtime: string): void;
-  restoreInput?(runtime:string,tag:number,start:number,end:number,compositionStart:number,compositionEnd:number,focused:boolean):void;
+  restoreInput?(runtime:string,tag:number,start:number,end:number,compositionStart:number,compositionEnd:number,focused:boolean,scrollX:number,scrollY:number):void;
 }
 /** A missing Android module cannot silently substitute a JS-only holder or force a reload. */
 export function getNativeDraftCheckpoint(): NativeDraftPort | null {

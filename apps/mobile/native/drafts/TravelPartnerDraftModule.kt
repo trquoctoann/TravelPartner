@@ -35,8 +35,8 @@ class TravelPartnerDraftModule(private val context: ReactApplicationContext) : R
   @ReactMethod(isBlockingSynchronousMethod = true) fun finishHydration(runtime:String,capture:Double,security:Double):Boolean =
     TravelPartnerDraftCheckpoint.finishHydration(runtime,capture.toLong(),security.toLong())
   @ReactMethod fun retry(runtime: String) { TravelPartnerDraftCheckpoint.retry(runtime) }
-  @ReactMethod fun restoreInput(runtime:String,tag:Int,start:Int,end:Int,compositionStart:Int,compositionEnd:Int,focused:Boolean) {
-    TravelPartnerDraftCheckpoint.restoreInput(runtime,tag,start,end,compositionStart,compositionEnd,focused)
+  @ReactMethod fun restoreInput(runtime:String,tag:Int,start:Int,end:Int,compositionStart:Int,compositionEnd:Int,focused:Boolean,scrollX:Int,scrollY:Int) {
+    TravelPartnerDraftCheckpoint.restoreInput(runtime,tag,start,end,compositionStart,compositionEnd,focused,scrollX,scrollY)
   }
   override fun invalidate() { TravelPartnerDraftCheckpoint.detach(lease); super.invalidate() }
 }

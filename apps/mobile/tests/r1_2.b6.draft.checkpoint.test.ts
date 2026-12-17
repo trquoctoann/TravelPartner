@@ -75,14 +75,17 @@ describe("ADR-009 independent native-holder / destroyed JS lifetime",()=>{
     const old=runtime();await old.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);
     old.store.writeAccountDraft(ACCOUNT,KEY,draft("Older JS value"));let rendered="Older JS value";
     old.handoff.registerCheckpointInput({}, {tag:7,entry:KEY,input:"record-title",read:()=>rendered,edit:value=>{rendered=value;old.store.writeAccountDraft(ACCOUNT,KEY,draft(value));}});
-    holder.request([{tag:7,entry:KEY,input:"record-title",text:"Latest rapid Cà phê 東京",start:8,end:12,compositionStart:8,compositionEnd:12,focused:true}]);
+    old.handoff.setDraftEditorContext({entry:KEY,pathname:`/trips/${TRIP}/checklist/edit`,params:{}});
+    holder.request([{tag:7,entry:KEY,input:"record-title",text:"Latest rapid Cà phê 東京",start:8,end:12,compositionStart:8,compositionEnd:12,focused:true,scrollY:170}]);
     await settle();expect(holder.acknowledgements).toHaveLength(1);
     expect(holder.transfer).toContain("Latest rapid Cà phê 東京");expect(holder.transfer).not.toContain("excluded auth secret");expect(holder.transfer).not.toContain("saved record must not be transported");
     old.handoff.detachDraftRuntime();old.stop();expect(old.store.readAccountDraft(ACCOUNT,KEY)).toBeNull();expect(holder.transfer).not.toBeNull();
     const next=runtime();expect(next.store.readAccountDraft(ACCOUNT,KEY)).toBeNull();
     await next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);
     expect(next.store.readAccountDraft(ACCOUNT,KEY)).toMatchObject({fields:{title:"Latest rapid Cà phê 東京",due_date:"2026-12-25"}});
-    expect(next.handoff.takeRestoredInput(KEY,"record-title")).toMatchObject({start:8,end:12,compositionStart:8,compositionEnd:12,focused:true});
+    expect(next.handoff.takeRestoredInput(KEY,"record-title")).toMatchObject({start:8,end:12,compositionStart:8,compositionEnd:12,focused:true,scrollY:170});
+    expect(next.handoff.takeRestoredDraftEditor()).toEqual({entry:KEY,pathname:`/trips/${TRIP}/checklist/edit`,params:{}});
+    expect(next.handoff.takeRestoredDraftEditor()).toBeNull();
     expect(next.handoff.takeRestoredInput(KEY,"record-title")).toBeUndefined();expect(holder.transfer).toBeNull();
     await next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);expect(holder.transfer).toBeNull();
   });
@@ -130,5 +133,25 @@ describe("ADR-009 independent native-holder / destroyed JS lifetime",()=>{
     const old=runtime();await old.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);const title="X".repeat(1024*1024);old.store.writeAccountDraft(ACCOUNT,KEY,draft(title));holder.request();await settle();
     expect(holder.acknowledgements).toEqual([]);expect(old.handoff.draftUpdateDeferred()).toBe(true);expect(old.store.readAccountDraft(ACCOUNT,KEY)).toMatchObject({fields:{title}});
     old.store.clearAccountDraft(ACCOUNT,KEY);old.store.writeAccountDraft(ACCOUNT,"unregistered-state",{text:"Kept in current runtime"});holder.request();await settle();expect(holder.acknowledgements).toEqual([]);
+  });
+  it("a delayed native claim cannot recreate a draft or navigation after received account purge",async()=>{
+    const old=runtime();await old.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);old.store.writeAccountDraft(ACCOUNT,KEY,draft("Late claim"));
+    old.handoff.setDraftEditorContext({entry:KEY,pathname:`/trips/${TRIP}/checklist/edit`,params:{}});holder.request();await settle();old.stop();
+    const consume=holder.consume.bind(holder);let release!:(value:string|null)=>void;
+    holder.consume=async(...args)=>{const raw=await consume(...args);return new Promise(resolve=>{release=()=>resolve(raw);});};
+    const next=runtime();const pending=next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);await Promise.resolve();
+    next.store.clearAllAccountDrafts();release(null);await pending;
+    expect(next.store.readAccountDraft(ACCOUNT,KEY)).toBeNull();expect(next.handoff.takeRestoredDraftEditor()).toBeNull();expect(holder.transfer).toBeNull();
+  });
+  it("deduplicates concurrent lawful hydration so the second bootstrap cannot erase the first restored generation",async()=>{
+    const old=runtime();await old.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);old.store.writeAccountDraft(ACCOUNT,KEY,draft("One-use claim"));holder.request();await settle();old.stop();
+    const next=runtime();await Promise.all([next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]),next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP])]);
+    expect(next.store.readAccountDraft(ACCOUNT,KEY)).toMatchObject({fields:{title:"One-use claim"}});expect(holder.transfer).toBeNull();
+  });
+  it("does not transport arbitrary route parameters or a purged trip editor as navigation authority",async()=>{
+    const old=runtime();await old.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[TRIP]);old.store.writeAccountDraft(ACCOUNT,KEY,draft("Private"));
+    old.handoff.setDraftEditorContext({entry:KEY,pathname:`/trips/${TRIP}/checklist/edit`,params:{notes:"Private URL leak"}});holder.request();await settle();
+    expect(JSON.parse(holder.transfer!).editor).toBeUndefined();expect(holder.transfer).not.toContain("Private URL leak");
+    old.stop();const next=runtime();await next.handoff.hydrateDraftCheckpoint(ACCOUNT,2,[]);expect(next.handoff.takeRestoredDraftEditor()).toBeNull();
   });
 });

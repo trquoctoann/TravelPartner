@@ -5,12 +5,14 @@ import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { AppProviders } from "@/bootstrap/providers";
 import { en } from "@/i18n/en";
+import { DraftNavigation } from "@/shared/ui/DraftNavigation";
 
 export default function RootLayout(): React.JSX.Element {
   return (
     <SafeAreaProvider>
       <AppProviders>
         <StatusBar style="dark" />
+        <DraftNavigation />
         <Stack>
           <Stack.Screen name="index" options={{ title: en.navigation.homeTitle }} />
           <Stack.Screen name="saved" options={{ title: en.navigation.savedTitle }} />

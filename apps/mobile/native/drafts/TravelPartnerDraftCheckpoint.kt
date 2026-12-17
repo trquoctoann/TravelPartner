@@ -10,7 +10,10 @@ import android.text.InputFilter
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.InputMethodManager
+import android.content.Context
 import android.widget.EditText
+import android.widget.ScrollView
 import com.facebook.react.ReactHost
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.modules.core.DeviceEventManagerModule
@@ -114,19 +117,25 @@ object TravelPartnerDraftCheckpoint {
     val rect = Rect()
     return view.isShown && view.getGlobalVisibleRect(rect) && rect.width() > 0 && rect.height() > 0
   }
+  private fun scroller(view:View):ScrollView? {
+    var parent=view.parent
+    while(parent is View) {if(parent is ScrollView)return parent;parent=parent.parent}
+    return null
+  }
   private fun inputs(): JSONArray {
     val root = activity.get()?.window?.decorView ?: error("Unavailable editor")
     val result = JSONArray(); val registered = HashSet<Int>()
     for (i in 0 until fields.length()) {
       val binding = fields.getJSONObject(i); registered.add(binding.getInt("tag"))
       val view = find(root, binding.getInt("tag")) as? EditText ?: continue
-      if (!visible(view)) continue
+      if (!visible(view) && !view.hasFocus()) continue
       val text = view.text.toString()
       check(text.length <= MAX_INPUT_BYTES && text.toByteArray(Charsets.UTF_8).size <= MAX_INPUT_BYTES)
       result.put(JSONObject().put("entry", binding.getString("entry")).put("input", binding.getString("input"))
         .put("tag", view.id).put("text", text).put("start", view.selectionStart).put("end", view.selectionEnd)
         .put("compositionStart", BaseInputConnection.getComposingSpanStart(view.text))
-        .put("compositionEnd", BaseInputConnection.getComposingSpanEnd(view.text)).put("focused", view.hasFocus()))
+        .put("compositionEnd", BaseInputConnection.getComposingSpanEnd(view.text)).put("focused", view.hasFocus())
+        .put("scrollX",scroller(view)?.scrollX?:0).put("scrollY",scroller(view)?.scrollY?:0))
     }
     fun requireCovered(view: View) {
       if (!visible(view)) return
@@ -260,19 +269,29 @@ object TravelPartnerDraftCheckpoint {
     fields = JSONArray(); observed = JSONArray(); context.clear()
   }
   @Synchronized fun inspect(lease: String): String { requireLease(lease); return state() }
-  fun restoreInput(lease: String, tag: Int, start: Int, end: Int, compositionStart: Int, compositionEnd: Int, focused: Boolean) {
-    main.post {
+  fun restoreInput(lease: String, tag: Int, start: Int, end: Int, compositionStart: Int, compositionEnd: Int, focused: Boolean, scrollX:Int, scrollY:Int) {
+    val until=SystemClock.elapsedRealtime()+DEADLINE_MS
+    fun restoreWhenLaidOut() {
       synchronized(this) {
         if (lease != runtime || account == null || status == "SEALED") return@synchronized
         val root = activity.get()?.window?.decorView ?: return@synchronized
-        val view = find(root,tag) as? EditText ?: return@synchronized
-        if (!visible(view)) return@synchronized
-        if (focused) view.requestFocus()
+        val view = find(root,tag) as? EditText
+        if(view==null||!view.isShown||view.width==0||view.height==0) {
+          if(SystemClock.elapsedRealtime()<until)main.postDelayed({restoreWhenLaidOut()},16)
+          return@synchronized
+        }
+        // Restore after the new surface's layout. Values remain transient, not Android saved state.
+        scroller(view)?.scrollTo(scrollX.coerceAtLeast(0),scrollY.coerceAtLeast(0))
+        if (focused) {
+          view.requestFocus()
+          (view.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)?.showSoftInput(view,InputMethodManager.SHOW_IMPLICIT)
+        }
         val length = view.text.length
         view.setSelection(start.coerceIn(0,length),end.coerceIn(0,length))
         if (compositionStart >= 0 && compositionEnd >= compositionStart && compositionEnd <= length)
           BaseInputConnection(view,false).setComposingRegion(compositionStart,compositionEnd)
       }
     }
+    main.post {restoreWhenLaidOut()}
   }
 }
