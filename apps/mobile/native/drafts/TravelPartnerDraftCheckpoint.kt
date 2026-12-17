@@ -119,7 +119,7 @@ object TravelPartnerDraftCheckpoint {
   }
   private fun scroller(view:View):ScrollView? {
     var parent=view.parent
-    while(parent is View) {if(parent is ScrollView)return parent;parent=parent.parent}
+    while(parent is View) {if(parent is ScrollView)return parent;parent=(parent as View).parent}
     return null
   }
   private fun inputs(): JSONArray {
