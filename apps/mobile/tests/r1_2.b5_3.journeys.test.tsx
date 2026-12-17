@@ -121,11 +121,22 @@ describe("B5.3 production execution and real SQLite", () => {
             await act(async()=>{await runtime.queueChecklistItemCreateLocalFirst({tripId:TRIP,title:"Independent task while Today hidden",skipAutoSync:true});});
             expect((await read(f,s=>s.listTripPendingChanges(TRIP))).map(o=>o.commandType)).toEqual(["checklist.item.create"]);
             expect(projection).not.toHaveBeenCalled();
+            expect(screen.queryByTestId("trip-today-screen",{includeHiddenElements:true})).toBeNull();
             fireEvent.press(screen.getByText("Return to Today"));
             await waitFor(()=>expect(screen.getByTestId(`today-open-${REVIEW_ITEM}`)).toBeTruthy());
             expect(projection).toHaveBeenCalled();
             expect((await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data?.find(i=>i.id===REVIEW_ITEM)?.data.local_time).toBe("12:15:17");
         } finally {projection.mockRestore();}
+    });
+    it("B6: Today passes the current device timezone to its guarded reader without changing saved own-zone intervals",async()=>{
+        const resolved=Intl.DateTimeFormat.prototype.resolvedOptions;
+        const zone=jest.spyOn(Intl.DateTimeFormat.prototype,"resolvedOptions").mockImplementation(()=>({...resolved.call(new Intl.DateTimeFormat()),timeZone:"Pacific/Honolulu"}));
+        try {
+            const {f}=await start(`/trips/${TRIP}/today`,{items:[item,museum]});
+            await waitFor(()=>expect(screen.getByText(/^Device timezone: Pacific\/\u200b?Honolulu$/)).toBeTruthy());
+            expect(await read(f,s=>s.listAllPendingOperations())).toEqual([]);
+            expect((await read(f,s=>s.listScheduleItemsForTrip(TRIP))).data?.find(i=>i.id===REVIEW_ITEM)?.data).toMatchObject({start_utc:item.start_utc,end_utc:item.end_utc,iana_timezone:item.iana_timezone,local_time:"12:15:17"});
+        } finally {zone.mockRestore();}
     });
     it("B6: fresh-install delay stays fail-closed offline and obtains current TZDB only through the accepted authenticated online preview",async()=>{
         const {f}=await start(`/trips/${TRIP}/execution/delay?itemId=${REVIEW_ITEM}`,{items:[item],seedCurrentTzdb:false});

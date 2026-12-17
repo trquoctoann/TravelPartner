@@ -81,6 +81,23 @@ export default function RootLayout(): React.JSX.Element {
           <Stack.Screen name="trips/[tripId]/plan/activity" options={{ title: "Activity" }} />
           <Stack.Screen name="trips/[tripId]/places/index" options={{ title: "Places" }} />
           <Stack.Screen name="trips/[tripId]/places/[placeId]" options={{ title: "Place details" }} />
+          <Stack.Screen name="trips/[tripId]/execution/activity" options={{ title: "Activity details" }} />
+          <Stack.Screen name="trips/[tripId]/execution/delay" options={{ title: "Adjust delay" }} />
+          <Stack.Screen name="trips/[tripId]/execution/disruption" options={{ title: "Report a disruption" }} />
+          <Stack.Screen name="trips/[tripId]/execution/transport" options={{ title: "Change travel" }} />
+          <Stack.Screen name="trips/[tripId]/execution/tour" options={{ title: "Protected tour" }} />
+          <Stack.Screen name="trips/[tripId]/records/bookings" options={{ title: "Bookings" }} />
+          <Stack.Screen name="trips/[tripId]/records/booking" options={{ title: "Booking record" }} />
+          <Stack.Screen name="trips/[tripId]/records/lodgings" options={{ title: "Lodging segments" }} />
+          <Stack.Screen name="trips/[tripId]/records/lodging" options={{ title: "Lodging record" }} />
+          <Stack.Screen name="trips/[tripId]/records/review" options={{ title: "Needs review" }} />
+          <Stack.Screen name="trips/[tripId]/checklist/index" options={{ title: "Checklist" }} />
+          <Stack.Screen name="trips/[tripId]/checklist/edit" options={{ title: "Task" }} />
+          <Stack.Screen name="trips/[tripId]/settings" options={{ title: "Trip alert preferences" }} />
+          <Stack.Screen name="trips/[tripId]/lifecycle" options={{ title: "Trip lifecycle" }} />
+          <Stack.Screen name="trips/[tripId]/boundaries" options={{ title: "Trip boundaries" }} />
+          <Stack.Screen name="trips/[tripId]/trash" options={{ title: "Trip Trash" }} />
+          <Stack.Screen name="trips/trash" options={{ title: "Trip Trash" }} />
           <Stack.Screen name="trips/[tripId]/wishlist/manage" options={{ title: "Manage saved places" }} />
           <Stack.Screen
             name="trips/[tripId]/plan/structure-preview"

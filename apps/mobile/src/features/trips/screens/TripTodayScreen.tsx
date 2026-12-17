@@ -123,7 +123,7 @@ export function TripTodayScreen({
   onOpenActivity,
   onOpenChecklist,
   onSelectTripNav,
-}: TripTodayScreenProps): React.JSX.Element {
+}: TripTodayScreenProps): React.JSX.Element | null {
   const { t } = useTranslation();
   const metrics = useAdaptiveFontLayout();
   const {
@@ -179,7 +179,9 @@ export function TripTodayScreen({
 
     const runLoad = async (): Promise<void> => {
       try {
-        const result = await loadTripTodayLocalFirst(tripId);
+        const result = await loadTripTodayLocalFirst(
+          tripId, Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"
+        );
         if (!isStillCurrent()) {
           return;
         }
@@ -223,6 +225,9 @@ export function TripTodayScreen({
       cancelled = true;
     };
   }, [accountId, isFocused, loadTripTodayLocalFirst, localDataRevision, sessionPhase, t, trip, tripId]);
+
+  // A retained native-stack route keeps state for Back, but not its full hidden item tree.
+  if (!isFocused) return null;
 
   if (!trip || loaded.accessRevoked) {
     return (
