@@ -1,0 +1,200 @@
+package com.travelpartner.b6probe;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.app.UiAutomation;
+import android.accessibilityservice.AccessibilityServiceInfo;
+import android.graphics.Rect;
+import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
+import android.util.Base64;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityEvent;
+import android.view.MotionEvent;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.ByteArrayOutputStream;
+import java.io.FileInputStream;
+
+/** Test-only semantic observer. Never disables FLAG_SECURE or reads app storage. */
+public final class Probe extends Instrumentation {
+    private Bundle arguments;
+    private UiAutomation automation;
+    private long queryCount, queryNanos;
+
+    @Override public void onCreate(Bundle args) { super.onCreate(args); arguments = args; start(); }
+
+    private String shell(String command) throws Exception {
+        try (ParcelFileDescriptor fd = automation.executeShellCommand(command);
+             FileInputStream input = new FileInputStream(fd.getFileDescriptor());
+             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            byte[] bytes = new byte[4096]; int count;
+            while ((count = input.read(bytes)) != -1) output.write(bytes, 0, count);
+            return output.toString("UTF-8");
+        }
+    }
+
+    private void collect(AccessibilityNodeInfo node, JSONArray result) throws Exception {
+        if (node == null) return;
+        if (!node.refresh()) return;
+        // Capture only the designated product; never personal windows.
+        String pkg = String.valueOf(node.getPackageName());
+        if (!pkg.equals("com.travelpartner.mobile")) return;
+        Rect bounds = new Rect(); node.getBoundsInScreen(bounds);
+        JSONObject row = new JSONObject();
+        row.put("text", node.isPassword() ? "[password]" : String.valueOf(node.getText()));
+        row.put("description", String.valueOf(node.getContentDescription()));
+        row.put("id", String.valueOf(node.getViewIdResourceName()));
+        row.put("class", String.valueOf(node.getClassName()));
+        row.put("bounds", bounds.flattenToString());
+        row.put("enabled", node.isEnabled()); row.put("clickable", node.isClickable());
+        row.put("focused", node.isFocused()); row.put("editable", node.isEditable());
+        row.put("visible", node.isVisibleToUser()); row.put("password", node.isPassword());
+        result.put(row);
+        for (int i=0; i<node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) { collect(child, result); child.recycle(); }
+        }
+    }
+
+    private boolean matches(AccessibilityNodeInfo node, JSONObject action) {
+        if (node == null || !String.valueOf(node.getPackageName()).equals("com.travelpartner.mobile")) return false;
+        if (action.has("id")) return action.optString("id").equals(String.valueOf(node.getViewIdResourceName()));
+        if (action.has("text")) return action.optString("text").equals(String.valueOf(node.getText()));
+        if (action.has("description")) return action.optString("description").equals(String.valueOf(node.getContentDescription()));
+        if (action.has("class")) return action.optString("class").equals(String.valueOf(node.getClassName()));
+        return false;
+    }
+
+    private AccessibilityNodeInfo find(AccessibilityNodeInfo node, JSONObject action) {
+        if (node == null) return null;
+        if (!node.isVisibleToUser()) return null;
+        Rect position=new Rect(); node.getBoundsInScreen(position);
+        int width=getTargetContext().getResources().getDisplayMetrics().widthPixels;
+        // A translating native-stack screen can report visible before it enters the viewport.
+        // Refresh framework caches and require the target's full horizontal bounds on screen.
+        if (matches(node, action) && node.refresh()) {
+            node.getBoundsInScreen(position);
+            if(node.isVisibleToUser() && position.left>=0 && position.right<=width &&
+                position.right>position.left && position.bottom>position.top)
+                return AccessibilityNodeInfo.obtain(node);
+        }
+        for (int i=0; i<node.getChildCount(); i++) {
+            AccessibilityNodeInfo child=node.getChild(i);
+            AccessibilityNodeInfo found=find(child,action);
+            if (child != null) child.recycle();
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private AccessibilityNodeInfo awaitNode(JSONObject action, long deadline) {
+        do {
+            AccessibilityNodeInfo root=automation.getRootInActiveWindow();
+            long queryStarted=SystemClock.elapsedRealtimeNanos();
+            if(root!=null) root.refresh();
+            AccessibilityNodeInfo node=find(root,action);
+            queryNanos+=SystemClock.elapsedRealtimeNanos()-queryStarted; queryCount++;
+            if (root != null) root.recycle();
+            if (node != null && (!action.optBoolean("enabled",false) || node.isEnabled())) return node;
+            if (node != null) node.recycle();
+            SystemClock.sleep(20);
+        } while (SystemClock.elapsedRealtime()<deadline);
+        return null;
+    }
+
+    @Override public void onStart() {
+        Bundle answer=new Bundle(); JSONArray outcomes=new JSONArray();
+        try {
+            automation=getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
+            AccessibilityServiceInfo info=automation.getServiceInfo();
+            info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+            automation.setServiceInfo(info);
+            JSONArray actions=new JSONArray(new String(Base64.decode(arguments.getString("plan"),Base64.DEFAULT),"UTF-8"));
+            for (int i=0;i<actions.length();i++) {
+                JSONObject action=actions.getJSONObject(i); String kind=action.getString("action");
+                JSONObject outcome=new JSONObject(); outcome.put("action",kind);
+                long started=SystemClock.elapsedRealtimeNanos();
+                if (kind.equals("dump")) {
+                    automation.waitForIdle(100,3000);
+                    JSONArray nodes=new JSONArray(); AccessibilityNodeInfo root=automation.getRootInActiveWindow();
+                    long rootDeadline=SystemClock.elapsedRealtime()+3000;
+                    while(root==null && SystemClock.elapsedRealtime()<rootDeadline) { SystemClock.sleep(20); root=automation.getRootInActiveWindow(); }
+                    outcome.put("root_package",root==null?"UNAVAILABLE":String.valueOf(root.getPackageName()));
+                    collect(root,nodes); if(root!=null)root.recycle(); outcome.put("nodes",nodes);
+                } else if (kind.equals("open")) {
+                    String uri=action.getString("uri");
+                    if (!uri.matches("travelpartner:///[-a-zA-Z0-9/?.=&%_]+")) throw new IllegalArgumentException("Only product routes/opaque IDs allowed");
+                    if (action.optBoolean("cold",false)) shell("am force-stop com.travelpartner.mobile");
+                    started=SystemClock.elapsedRealtimeNanos();
+                    queryCount=0; queryNanos=0;
+                    if(action.optString("observer","").equals("events")) {
+                        final String route=uri; final JSONObject target=action.getJSONObject("ready");
+                        automation.executeAndWaitForEvent(() -> {
+                            try { shell("am start -a android.intent.action.VIEW -d "+route+" com.travelpartner.mobile"); }
+                            catch(Exception failure) { throw new RuntimeException(failure); }
+                        }, event -> {
+                            if(!"com.travelpartner.mobile".contentEquals(String.valueOf(event.getPackageName()))) return false;
+                            long queryStarted=SystemClock.elapsedRealtimeNanos();
+                            AccessibilityNodeInfo root=automation.getRootInActiveWindow();
+                            AccessibilityNodeInfo node=find(root,target);
+                            boolean available=node!=null && (!target.optBoolean("enabled",false) || node.isEnabled());
+                            if(node!=null)node.recycle();if(root!=null)root.recycle();
+                            queryCount++;queryNanos+=SystemClock.elapsedRealtimeNanos()-queryStarted;return available;
+                        },15000);
+                        outcome.put("observer","native accessibility events");
+                        outcome.put("readiness_queries",queryCount);outcome.put("readiness_query_ms",queryNanos/1000000.0);
+                        outcome.put("elapsed_ms",(SystemClock.elapsedRealtimeNanos()-started)/1000000.0);outcomes.put(outcome);continue;
+                    }
+                    // executeShellCommand is an argument command, not a POSIX shell quoting API.
+                    // The URI whitelist excludes whitespace/quotes; pass the URI literally.
+                    String launch=shell("am start -a android.intent.action.VIEW -d "+uri+" com.travelpartner.mobile");
+                    outcome.put("launch",launch);
+                    outcome.put("launch_command_ms",(SystemClock.elapsedRealtimeNanos()-started)/1000000.0);
+                    if(launch.contains("Error:") || launch.contains("Exception")) throw new IllegalStateException("Native route intent rejected");
+                    AccessibilityNodeInfo ready=awaitNode(action.getJSONObject("ready"),SystemClock.elapsedRealtime()+15000);
+                    if (ready==null) throw new IllegalStateException("Route readiness missing");
+                    ready.recycle();
+                    outcome.put("readiness_queries",queryCount);
+                    outcome.put("readiness_query_ms",queryNanos/1000000.0);
+                } else {
+                    AccessibilityNodeInfo node=awaitNode(action,SystemClock.elapsedRealtime()+15000);
+                    if(node==null)throw new IllegalStateException("Target missing for action "+kind+" at index "+i);
+                    boolean ok;
+                    if (kind.equals("wait")) ok=true;
+                    else if (kind.equals("renderInfo")) {
+                        node.refreshWithExtraData(AccessibilityNodeInfo.EXTRA_DATA_RENDERING_INFO_KEY,new Bundle());
+                        AccessibilityNodeInfo.ExtraRenderingInfo rendering=node.getExtraRenderingInfo();
+                        outcome.put("render_info_available",rendering!=null);
+                        if(rendering!=null) { outcome.put("text_size_px",rendering.getTextSizeInPx());
+                            outcome.put("text_size_unit",rendering.getTextSizeUnit());
+                            outcome.put("layout_size",String.valueOf(rendering.getLayoutSize())); }
+                        outcome.put("selection_start",node.getTextSelectionStart());
+                        outcome.put("selection_end",node.getTextSelectionEnd());
+                        Rect bounds=new Rect();node.getBoundsInScreen(bounds);outcome.put("bounds",bounds.flattenToString());ok=true;
+                    }
+                    else if (kind.equals("click")) ok=node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                    else if (kind.equals("tap")) {
+                        Rect bounds=new Rect(); node.getBoundsInScreen(bounds); long now=SystemClock.uptimeMillis();
+                        MotionEvent down=MotionEvent.obtain(now,now,MotionEvent.ACTION_DOWN,bounds.centerX(),bounds.centerY(),0);
+                        MotionEvent up=MotionEvent.obtain(now,now+20,MotionEvent.ACTION_UP,bounds.centerX(),bounds.centerY(),0);
+                        try { ok=automation.injectInputEvent(down,true) && automation.injectInputEvent(up,true); }
+                        finally { down.recycle(); up.recycle(); }
+                    }
+                    else if (kind.equals("focus")) ok=node.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                    else if (kind.equals("scroll")) ok=node.performAction(action.optBoolean("backward",false)?AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD:AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+                    else if (kind.equals("setText")) {
+                        Bundle text=new Bundle(); text.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,action.getString("value"));
+                        ok=node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,text);
+                    } else throw new IllegalArgumentException("Unknown action");
+                    node.recycle(); if(!ok)throw new IllegalStateException("Native action rejected");
+                }
+                outcome.put("elapsed_ms",(SystemClock.elapsedRealtimeNanos()-started)/1000000.0); outcomes.put(outcome);
+            }
+            answer.putString("result",outcomes.toString()); finish(Activity.RESULT_OK,answer);
+        } catch(Exception error) {
+            answer.putString("partial",outcomes.toString()); answer.putString("error",error.toString()); finish(Activity.RESULT_CANCELED,answer);
+        }
+    }
+}

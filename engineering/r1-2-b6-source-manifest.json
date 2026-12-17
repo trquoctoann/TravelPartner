@@ -1,0 +1,2781 @@
+{
+  "generated_at_utc": "2026-12-17T06:49:35.921455+00:00",
+  "application_source_commit": "625a56f8ed4601a3de04c344375fbe0e6a565fa3",
+  "assignment_base": "1b0920c853e70dba38e590e987eefce3f5768ade",
+  "normalization": "UTF-8 text CRLF to LF; binary unchanged",
+  "files": [
+    {
+      "path": ".dockerignore",
+      "normalization": "UTF-8 LF",
+      "sha256": "1281ec015b7203a683e2453a8196b432c90c8a9308677cff2787931d3b22444f"
+    },
+    {
+      "path": ".github/workflows/backend-ci.yml",
+      "normalization": "UTF-8 LF",
+      "sha256": "4407ebaa59a61e46e9210cd8496c95e1a889a5e955c15dd0eca06c7f3fddd72e"
+    },
+    {
+      "path": ".github/workflows/mobile-ci.yml",
+      "normalization": "UTF-8 LF",
+      "sha256": "1ac905fe1fd66b2af38198ad9ad0f97a13c91eadd404bf0b4a740274b8abe694"
+    },
+    {
+      "path": ".github/workflows/repo-guard.yml",
+      "normalization": "UTF-8 LF",
+      "sha256": "ea6f6e1cfaea0b0f141d2098c18a41f51860022e358064b5d9dae9eaf201b3ac"
+    },
+    {
+      "path": "apps/mobile/.npmrc",
+      "normalization": "UTF-8 LF",
+      "sha256": "5ba5271a51198326e469ea795209b24e36e4d97b9fa6e1de62609aab191305a3"
+    },
+    {
+      "path": "apps/mobile/app.json",
+      "normalization": "UTF-8 LF",
+      "sha256": "245ae979a80988410917f2dc96775b35bd5473ac7e98e5d506be0468fb2cad09"
+    },
+    {
+      "path": "apps/mobile/app/+native-intent.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "0c58fe0621b9256d7c7ca34ab120a0bb08fe7211375a46e50d11a1b75e5dde0c"
+    },
+    {
+      "path": "apps/mobile/app/_layout.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "27e0ce3f4ed44f2520ba366f2ef636bf9a663954a64a054dc2dd89f3d1f36434"
+    },
+    {
+      "path": "apps/mobile/app/account/sessions.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "2251a9104ed0133dcbe6960f75804e9ad7c415437275ec3717613a816d5e0b83"
+    },
+    {
+      "path": "apps/mobile/app/auth/callback.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "a15a16a7a73c1681a305956dbcda16ae84eed85316d74b4919286fdd8b8f02e7"
+    },
+    {
+      "path": "apps/mobile/app/diagnostics.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "2a25d9cf3acf76b7eadd97df42f7b9df4e1326cffb6a3a94085cc794c4255a54"
+    },
+    {
+      "path": "apps/mobile/app/index.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "6ad2c137f771fe2ab2d047b5eeb0f7f546fbaaea84a2553df20a5ed9642f463e"
+    },
+    {
+      "path": "apps/mobile/app/locked-reauth.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "aa15088d4624ee8e245eca8c65900469412a24f29aefdd15d8c748e7f03218fd"
+    },
+    {
+      "path": "apps/mobile/app/more/sync.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "33eecc93a295c8e154603b714875be92ad91d1acf74faef53a39a5e8e210386b"
+    },
+    {
+      "path": "apps/mobile/app/profile.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "080f3215bb91c13bbda2af9d3ccd4845f0e69ab81baf771747565809b6dde0d2"
+    },
+    {
+      "path": "apps/mobile/app/recover-password.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "c921d8593f0087acf2b21c020abbcace0bfd7c78ea4d09403e31a2ded7d3e091"
+    },
+    {
+      "path": "apps/mobile/app/reset-password.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "03cd2b4aac9b0c6dccc65363a6e70c1090d2881c76408c5f2b066f2e12a7d0ac"
+    },
+    {
+      "path": "apps/mobile/app/saved.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "456cc55410cb1d9fe14a85e7b40abac50747b4469fd1f993c77d4f1f5d262f50"
+    },
+    {
+      "path": "apps/mobile/app/shell.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "ac6ec0ba7a8efb24b3166f32e416317a7cf8df146077f740aea69ce1135eb445"
+    },
+    {
+      "path": "apps/mobile/app/sign-in.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "fae03fb79b336e57ae8cff4235ce9ca40d9d9e0e8e45358c0864ce7927645f09"
+    },
+    {
+      "path": "apps/mobile/app/sign-up.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "db8aade8ba215da7647a402f139a5d648814e20c912326fb5e07f3bf3b394290"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/boundaries.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "3fa405ac9e025121d420791039176c7ce36b2d3f00ca8b5dec6812e04a5034d9"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/checklist/edit.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "051661a49378e177a5f33df53762c3c70a5cf34054665930f6faefc5b9e7ad0b"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/checklist/index.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "55e2754ed3251d3687a6a226ccd4a89ec047461eb0a4abf05e084d979e8954ae"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/details.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "14e6308754e67926ff50b1b336127a2b76f82541d22b7875aafd4877b70792f3"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/execution/activity.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "9ce0cf10131631dda7f1fbfc0f659d27970a29bbf01f90b73f768984be81f80f"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/execution/delay.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "a7a2eded5839790b4c47a11c5c3b547d322ab93b2f14a75958b3bd4414ab90b5"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/execution/disruption.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "506805173a7b4a8ee9fd90719b6e39ac21a4bd6b799d2db387294e72d1ccd281"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/execution/tour.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "231432cbdd2e4088d23bc51bb0432474672c9cc479fa6cef8547c07f1b8326b6"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/execution/transport.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "006b7cdeb90ac926957407ba7654d0ab46ec6edeefc8beff841495dbaabbd62b"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/explore/[routeId].tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "eb2262cf60bdcddca1b8a38cc4c1239e0b26ce9408b3d31192b9110cb10ff38e"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/explore/compare.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "ad79381d36b810c26bc244110b8276d127350af6f240d96c7b268b71fc383c9f"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/explore/index.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "a672d5ad6e44fed7e7b6285abc4bad9573f09b8309fdf6458ec4525b0089b76d"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/index.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "e0c76f4b343d6e3994e003db68106410ca6c839678410e4ea028055ef8845874"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/lifecycle.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "27ee96d2a0132e7b0dbe2b7df4e134493ac2a081262221e7ec22d444841fb88d"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/money.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "a53e2833c0bd9395cda8ccf6f5c9b9c987429c9d6e2787ded24868389af37008"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/more/index.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "5a58bab00f04dffaf749f57d45e5344cc69c53b4f34d260ff8306e0a4032202b"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/more/sync.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "7c52a521935e788551e3b8cb6465512fbf7a4c6bd852275d9dc55d842abb1eb3"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/places/[placeId].tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "dffbf01eeaf4bf2fc61b79bf21fadb4b38a7e8afca23cf0edfe8745e1eb0b829"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/places/add.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "50bea31082987e0f85feb075018b20c552060793a6bfcd8f596df9c15abf8e1e"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/places/index.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "537e191f4627c7232354ac32c3976ff26233e3c6b8190f960fe27a5802184d63"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/plan/activity.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "827c101f72d2e7aa3e1d865e9ac2146ee2924fbde6df26483e4479294bc54339"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/plan/choose-place.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "2e3027c57c6095287dbd1430ea8fedc9415ebdd3a740ec8da3aa5649d0649578"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/plan/index.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "7bb6a6710bf7c4455f6107e08598a6f9e43411635330629e4926b48591db91a3"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/plan/structure-preview.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "21f8ec2858597a5bcab76936e787db136f39c67ec87a668e6e85fd0cbcb72740"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/plan/tools.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "145e41947b5afd11dce5ecbece65a106126ea911f688144bf91e5f1e707e3451"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/plan/transit/[transitId].tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "06bc9a921ef9d5fd3cf418b7c4cd27658f57e573774610d4fb5fb38fd5aafcfb"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/records/booking.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "4580b93e8d9efcaeb2a46893c8c202d228ce04f3d15b447178624b723b3a4922"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/records/bookings.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "e2fff6523e5f5069312cf55696ac58deebacc8e900057a4fb0c027b96587de68"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/records/lodging.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "8f0154f1ee9d6ebd6758deb89a6a09129f08db695543f550c588ec7f256c3323"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/records/lodgings.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "acc98c417a0a608dfe467cbfe9825948fc3b32073cc1189fbe0d26a60f492b8d"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/records/review.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "5561c35941056f1e5310e2e780c2381f654a1b44b97d80ae80da68ec41ce9f17"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/settings.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "ec671a1bac58362eb50079f8c6052e20dcc9bbddf9070d63c5af13ecf30de202"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/today.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "832cd45ca1f847047d5f7c6a0b48ed9f96f5f421d02a6d21da0c283243850d56"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/trash.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "6a9f54a622a8aae761f9be72d418aa223a56422b75ca97d8178025956103037b"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/wishlist/index.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "fc26195477caf96dbdbf0178df164bd93322364f96ac32bda5065acdb13c0e6f"
+    },
+    {
+      "path": "apps/mobile/app/trips/[tripId]/wishlist/manage.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "dfd704f6680780054a3b1d7cc6c4414199dbbd623e78398925d45631929ebd9d"
+    },
+    {
+      "path": "apps/mobile/app/trips/conflict/[operationId].tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "e308146ed42c88b765992586fc58fd1b28343bcb8c9745d93fcfc5625f56c5b3"
+    },
+    {
+      "path": "apps/mobile/app/trips/create.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "6baef71dafb5d37f7bae84e1f690cfac144b49e4c3a9483910a20583981b1bbd"
+    },
+    {
+      "path": "apps/mobile/app/trips/index.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "689f72248ad4777703dbe0876c6aaefcd5afb55f4121218551678da9e39961b3"
+    },
+    {
+      "path": "apps/mobile/app/trips/trash.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "1e8d00bb4e2a0f37e3c27bccc9c3e61af8c24f8b7c2667ec622108307874d502"
+    },
+    {
+      "path": "apps/mobile/assets/brand/wayfold-mark-96.png",
+      "normalization": "bytes",
+      "sha256": "94b951027fcd6d702c370ac1c3a66ac5914c1af8c8acd978a14a07ce7e2ff753"
+    },
+    {
+      "path": "apps/mobile/babel.config.js",
+      "normalization": "UTF-8 LF",
+      "sha256": "ca14da961b6d89fa6a839bbd68e0649fcf64a74c1f35cca53c06e842964fcd67"
+    },
+    {
+      "path": "apps/mobile/jest.config.js",
+      "normalization": "UTF-8 LF",
+      "sha256": "8ca0864d006a1d4135f821467bb9c1f69a3f5e9b22700c541361c79e8083b17b"
+    },
+    {
+      "path": "apps/mobile/jest.setup.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "0b313cfefb24ab5b27c3bcfab8d09002d213b7ac458361e95629ca63695878e4"
+    },
+    {
+      "path": "apps/mobile/package.json",
+      "normalization": "UTF-8 LF",
+      "sha256": "d746be924242dd224129cefc007f232420f5292fe410ce9541408c624d3ffdf6"
+    },
+    {
+      "path": "apps/mobile/plugins/withAndroidBootClockBridge.cjs",
+      "normalization": "UTF-8 LF",
+      "sha256": "f28cec11140bb6588e8bf01cd22ce3481377c28c48a8974140072e574232b23e"
+    },
+    {
+      "path": "apps/mobile/plugins/withAndroidSecurityHardening.cjs",
+      "normalization": "UTF-8 LF",
+      "sha256": "b3851c699a047516c3476024a3d8622889640c5303b46c2496cd55e536df14f3"
+    },
+    {
+      "path": "apps/mobile/pnpm-lock.yaml",
+      "normalization": "UTF-8 LF",
+      "sha256": "8aa3b34419eb786307b3bc8ced4c0ffb49f84f5a504133d1b591a3be76cb6c9d"
+    },
+    {
+      "path": "apps/mobile/scripts/build-r1-android-apk.mjs",
+      "normalization": "UTF-8 LF",
+      "sha256": "c54fa285f8a58d50823435afe4ad5c5853ebd31f5cf7788d9475b6c893e14c8f"
+    },
+    {
+      "path": "apps/mobile/scripts/check-android-bundle.mjs",
+      "normalization": "UTF-8 LF",
+      "sha256": "8292c955ad1ac9dd87c8c963e8e5edaa24473cf2434277de0ad30e6ab744bbdd"
+    },
+    {
+      "path": "apps/mobile/scripts/generate-api-types.mjs",
+      "normalization": "UTF-8 LF",
+      "sha256": "dadfbeb1d1e5b94b1c6ef5d1139e62f56596e90ecc320a52fb4fd8a18d10012b"
+    },
+    {
+      "path": "apps/mobile/scripts/validate-public-auth-env.cjs",
+      "normalization": "UTF-8 LF",
+      "sha256": "e3b178ff96df06aa6489b8b9f332778354773f18521446073e6f50412445c24d"
+    },
+    {
+      "path": "apps/mobile/src/bootstrap/config.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "70f2f733962fa5b05c6a23b341c4fffb046b4122eaaf7002763fbc24bcd888df"
+    },
+    {
+      "path": "apps/mobile/src/bootstrap/providers.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "cd8ed61679d25b0866816458b58a449ddd08cdb5043b0c5652153131adbcf605"
+    },
+    {
+      "path": "apps/mobile/src/domain/index.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "0e56b7b4625e8fc39af513c4270a33475dd99397877ba5692b0e5eaadd414791"
+    },
+    {
+      "path": "apps/mobile/src/domain/money/index.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "19517384e822e26e8c9d764593fc2350febcd9c03150561df6be813bc902bc49"
+    },
+    {
+      "path": "apps/mobile/src/domain/route/index.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "94abfb699104e1a755eb53dbfeac24050242a92af6388f087f4ae7b785e73318"
+    },
+    {
+      "path": "apps/mobile/src/domain/schedule/conflicts.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "489056ec698f8b66f4b1437bb6a5b896ae3f4f1c83e7cf81aa1552ce8b1919a3"
+    },
+    {
+      "path": "apps/mobile/src/domain/schedule/index.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "a753a936fa3218ea5619886c6cb261734bbef6acae5988894e3cb3c77afe4cc4"
+    },
+    {
+      "path": "apps/mobile/src/domain/schedule/transforms.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "4f5a7b214e7ce86440b508b811158978830b5e44e5ea87f58ae1ea912615124d"
+    },
+    {
+      "path": "apps/mobile/src/domain/schedule/types.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "ffddecc7015388b46eaeb31dccbcb41353af1b4499f95562826d9faa521fac69"
+    },
+    {
+      "path": "apps/mobile/src/domain/time/index.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "52689fe8bdbfbd007fb3478e6bfcca81d90ecfd1f93c65fd674e258f1b503f86"
+    },
+    {
+      "path": "apps/mobile/src/features/account/screens/AccountSessionsScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "efdb4cb17e75a1e3b6664b32d29b276aab7f4254e54b3303e678c9b72f7fbdf3"
+    },
+    {
+      "path": "apps/mobile/src/features/account/screens/ProfileScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "cffc90d97fd7ab4a9d370d083ece81da2ab1d87267f6292c4fc73fa8e87f18ae"
+    },
+    {
+      "path": "apps/mobile/src/features/auth/components/ProtectedRouteGate.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "9e2a901bf84ac4aa2cae72355a9107e338bc59f072adfa6591db716e4f2c15df"
+    },
+    {
+      "path": "apps/mobile/src/features/auth/errorCopy.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "c50cba15b08eba2d4066b0459bf0ba7f644d6a53185b8e6351908f109e80667d"
+    },
+    {
+      "path": "apps/mobile/src/features/auth/recoveryBridge.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "afe1bf5f00f0e613d7791678aa98449d2c9b17e7ed7b47982eb9304bfbe62014"
+    },
+    {
+      "path": "apps/mobile/src/features/auth/screens/LockedReauthScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "7af554d8aa8a330b39d7c9bb32754633051ea2fe1e141d0ee0a449413987eaba"
+    },
+    {
+      "path": "apps/mobile/src/features/auth/screens/RecoverPasswordScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "fd7e8ef7f27c76d94f3cc8f3de612e6e5004b2fb0abd74efcdca9a5c5a0b8f55"
+    },
+    {
+      "path": "apps/mobile/src/features/auth/screens/ResetPasswordScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "a44d1a60afc1dbc272d32ec95a1257cb7ec1da91bdccccea37cdb7f8e07f4ba4"
+    },
+    {
+      "path": "apps/mobile/src/features/auth/screens/SignInScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "c085f6ec0ca83c4f8bcfba210e6e3be7d369b767987c563bb3f98d1098e465a0"
+    },
+    {
+      "path": "apps/mobile/src/features/auth/screens/SignUpScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "49655a9fcdbd9d27d9216abb3be9764959c2c2f368ad9f253c511ce0e7f9c8f4"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/RecoveryActions.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "ff385e57eb03595e081952b397c4ec041571a63d937f758bcd2a86ac5809ae5e"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/TodayFacts.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "5798b8a664726eeacaf3397351eaa973eb3b543e14de579ea0a2ac9dd1f9975b"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/fixedInstantFields.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "ab4b681f38248307020d95e0538e80add415f3173a8e17bc79d5704adfed6c48"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/impactWorkspace.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "2dd94a3f96a500e2a46059a2bdb4d9826094fadb92e70b120cc523b8ec08fba0"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/moneyFields.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "910fad1fde11fb49eaba5da5379d9364ad5857b88ef179838652a91699cd2565"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/recordEditor.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "5f6bb38c72eec75a940049102d6502b213f6625a8391dc064144a981ef435990"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/DelayScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "da824bb9f3cd90c0b1dfa2529aa9112ad6ba0c18e9f4ff3fdc9c5b8d4a787d57"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/DisruptionScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "170379e3517e16bdc10de32eca9f111989917454e0db5b07442a0a378b9e620d"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/ExecutionActivityScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "6e187db9b36c685ded0d8d3ea102786ece83f4cae3c977f81c80cc80484865fd"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/ExecutionRecoveryScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "8fbeb591b6ebe5a47e4f770df7f714b49adee9136a4245b6c4eeb0cd782c8b70"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/LifecycleScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "5eb73e26aa2d80aacbb85a559198d06ba69a0b20d31e83962ac992c9e248e31d"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/RecordScreens.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "70eae8bbe9cf7d55589210e469e83187c48919c9240ea4d5b76414432e3280ec"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/ReviewScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "dc2eea6d3dd8fdb0e464e76e2e289a1b2b8583623eb0fed2fc7cf6834748a89c"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/SettingsScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "5891dc44887cced5b3629cabe517bd092b128505b7c20817ac98b849cd4e342d"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/TourScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "3488074463e8f5b26a62e98bc55aeb1a2ec39e80cf0f6b737fc70d2c6b70d13b"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/TransportScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "7227fbae6d5a0aba8f6c6720fef4f213fda211e2d3ebfe0f80b7b3b63d736ff0"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/screens/TrashScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "f4915608dbd3037d70b05b97891fdc221d37db108c5988c729f7f09bdf763558"
+    },
+    {
+      "path": "apps/mobile/src/features/execution/workspace.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "0ac018c14e08be2bd406aac6b56dded0bd1dfbdaa4be1abd72afd3f3eb6ea3e9"
+    },
+    {
+      "path": "apps/mobile/src/features/explore/RoutePairPicker.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "3b95b7a50e11332096fd208637a4a5bc826ef2697ca5c3f298b1def822030d18"
+    },
+    {
+      "path": "apps/mobile/src/features/explore/comparisonPresentation.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "6032d301013c8ee7ef689bbaa7b3d9ed902596cf284f3f389d3c01f958924ae1"
+    },
+    {
+      "path": "apps/mobile/src/features/explore/screens/CandidateRouteEditorScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "2ce88fed1af028688135eb7183354d35fbc47343e36096e045e718e6e3f5a41a"
+    },
+    {
+      "path": "apps/mobile/src/features/explore/screens/ExploreRoutesScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "2b60a96a44c597997fd2045a7f665d7b00df75a905bdec23397d38c8129827f0"
+    },
+    {
+      "path": "apps/mobile/src/features/explore/screens/RouteCompareScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "620c9efc8cf076c42d4c1833f4f6b9cb5ed8be60cdb07dfe089d406422e7cfe4"
+    },
+    {
+      "path": "apps/mobile/src/features/places/placeVisitPresentation.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "e2c539d5bc68368a67e09199eae9ae234834d3d8d8e4f5f7f716428cd094e0a6"
+    },
+    {
+      "path": "apps/mobile/src/features/places/screens/AddPlaceScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "d10b3cbf2f7d37b737a8a30b7fea9e48910dae812fd7fe84fb2812fbf7b72cea"
+    },
+    {
+      "path": "apps/mobile/src/features/places/screens/GlobalSavedScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "81690c10f4fda2100b02c2e9fc8ebde851be007f1b95017eb49a8fa0b773dca6"
+    },
+    {
+      "path": "apps/mobile/src/features/places/screens/TripPlacesScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "3f3c0ae7cf1b67b80586972aa062c5416325fc90947cfd13bc5fefc16d48d780"
+    },
+    {
+      "path": "apps/mobile/src/features/places/screens/TripWishlistScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "7fe9c973ef9a29cf5b1129bbd2b90be0487f6b8930aac9f2f2ed8abcdc017ee1"
+    },
+    {
+      "path": "apps/mobile/src/features/plan/planningContext.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "443a376e1e59be5cdece7c95b07417e7c18422ccc72dae06dad8ab7635e7575e"
+    },
+    {
+      "path": "apps/mobile/src/features/plan/screens/DayPlanScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "fe194b8eb53364726f41b87903e473ddd67ab751e0f4db3b91555fbd3eac456c"
+    },
+    {
+      "path": "apps/mobile/src/features/plan/screens/MaterializationConflictScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "74197132ac597909acdc0a7992a6a30e08b9309ad3f8a0bd3644ebb1a1b0d08d"
+    },
+    {
+      "path": "apps/mobile/src/features/plan/screens/ScheduleActivityScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "049db9592f7b93169f5a900ebfdb905c4e55f8c5e1406c84ceee3b5135f597cf"
+    },
+    {
+      "path": "apps/mobile/src/features/plan/screens/StructurePreviewScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "9dd21296ed838617dff179b4d51a218b1df08e9e730dd7c01925f6bea0d1a3ef"
+    },
+    {
+      "path": "apps/mobile/src/features/plan/screens/TransitComparatorScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "09bf764972eec6e7cdb15a00232a75ee32c0804fb7f2c7216f9830fc4fe73ac2"
+    },
+    {
+      "path": "apps/mobile/src/features/plan/screens/TripPlanScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "b8fd05b6b1af7dbc64a8d89bb490f8f7b3c9bb6c1c9253ae37659b0d8c3cf3ee"
+    },
+    {
+      "path": "apps/mobile/src/features/r1_1/shared.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "e46190057a389378fed18789842415fec11d90ed3fd73c9fb069b4f94116c694"
+    },
+    {
+      "path": "apps/mobile/src/features/r1_1/structureDraftBridge.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "f21ae1ac3f1c750be49707b2d0fef64ce6726f38d13ec89828601f06337982ea"
+    },
+    {
+      "path": "apps/mobile/src/features/r1_1/wireNormalizers.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "88edaf4c7f0b65ecb4c6bad449f9387438e5f55e02f81b66b98c4b905e3b3810"
+    },
+    {
+      "path": "apps/mobile/src/features/shell/authState.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "40c3b54fd11cb559c4c97d0d55da0e8dccf4016fddcf889abb7b4718a3150a52"
+    },
+    {
+      "path": "apps/mobile/src/features/shell/screens/DiagnosticsScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "953a4c36d70ff613b68c68662c58eb38d73204b5649afb5a71a9f2957f307272"
+    },
+    {
+      "path": "apps/mobile/src/features/shell/screens/FoundationShellScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "50f74c1da0305a42050f8ccd76a343af583dedf85dbbf9846d175154d09827cf"
+    },
+    {
+      "path": "apps/mobile/src/features/sync/screens/SyncDetailsScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "03143be8cae295d812a18b19b8aeb55edd2b982ab602fd35d49132c19ecdb849"
+    },
+    {
+      "path": "apps/mobile/src/features/trips/screens/CreateTripScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "8df7017e3c05687bdb6a549c0a559af7cefd4afd7711a5154d3104c831251a59"
+    },
+    {
+      "path": "apps/mobile/src/features/trips/screens/SyncConflictScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "b94931649767d0c3654a310429dabe0219deee64fa17967a3f1da4b0f5483a36"
+    },
+    {
+      "path": "apps/mobile/src/features/trips/screens/TripDetailScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "b274af96bc4ae81c813d0941557a837f9d712c401e9d3172f7993ee23d984dc7"
+    },
+    {
+      "path": "apps/mobile/src/features/trips/screens/TripMoneyScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "02debdc1904144e7197a89759b0f2668fe5a4d905a9f7ea0989507661c4a9aa7"
+    },
+    {
+      "path": "apps/mobile/src/features/trips/screens/TripMoreScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "7cb101aa68fca93ba48fb30342211c8c08b022fe68a1aee6bdd0739977da1dfa"
+    },
+    {
+      "path": "apps/mobile/src/features/trips/screens/TripOverviewScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "6470cd2f65507cc2642383c3e3c6efd1531a71fef39bf25cec909a09e351e12f"
+    },
+    {
+      "path": "apps/mobile/src/features/trips/screens/TripTodayScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "78dc42a86559f26d994660710fa73c232d86c278d113a29aa1afbc1bb11f7c6b"
+    },
+    {
+      "path": "apps/mobile/src/features/trips/screens/TripsListScreen.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "6738b839acda3a8bbf3d266f54cfe599a161b504b905fdaf9ec8a78ab0f3eab8"
+    },
+    {
+      "path": "apps/mobile/src/features/trips/tripHelpers.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "3f3cad8a91ac662618fa111e2bd552f0222aa638a950f9284f4442aaf0f6820c"
+    },
+    {
+      "path": "apps/mobile/src/i18n/en.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "457ac4c025dfd839b26e53932a2cca827b71c932f3051ab714f122d783a0943a"
+    },
+    {
+      "path": "apps/mobile/src/i18n/index.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "923cb0f86dbc2c0d363d9c7b00d83927c1cb79181eaed6005a8775cd9b87b279"
+    },
+    {
+      "path": "apps/mobile/src/platform/api/client.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "979fdb5ba193470f0c05ad8ecc12feacfcf7dad43490402540f684c9b641fc0f"
+    },
+    {
+      "path": "apps/mobile/src/platform/api/errors.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "57c7842af0257db9ca3cc39299384e0c340b705075486508e0334c7a849519f6"
+    },
+    {
+      "path": "apps/mobile/src/platform/auth/authClient.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "5fe87df13aa69f1c0e18db9c9c5f4b09b4f93320981cd20320342fb2558f20c1"
+    },
+    {
+      "path": "apps/mobile/src/platform/auth/sessionManager.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "40fef2db1bc571c86d1b18b0876064de9db736a76abf0d8c6255188e3b6a68ea"
+    },
+    {
+      "path": "apps/mobile/src/platform/contracts/money.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "00c8e90b20463cea302b821790a8416a9a733cfaa3b159e00b6f6a32a55d4aa3"
+    },
+    {
+      "path": "apps/mobile/src/platform/contracts/time.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "8c8665e26fb8484188cf3ee82cc699924e00c4b4233f1d0aa93951077214f175"
+    },
+    {
+      "path": "apps/mobile/src/platform/database/sqlcipherAdapter.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "895c50a3cf554fba3d118a1717777025163de9eeb0d9f48241fa8c593cc689e1"
+    },
+    {
+      "path": "apps/mobile/src/platform/database/sqlite.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "a96e584659a8eada195aee64908f45cd920182a6dada2d5157bda40e7bd39c71"
+    },
+    {
+      "path": "apps/mobile/src/platform/network/connectivity.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "22678f1c18481c63f0b70bbb5a61aa363e6e9b4d0d4a1c23d2c2f8f0847b5303"
+    },
+    {
+      "path": "apps/mobile/src/platform/security/contracts.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "8b736212eb535d63939e6b27fa180f7282196047068a8ebd625d6c74a1b337ff"
+    },
+    {
+      "path": "apps/mobile/src/platform/security/encryptedVault.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "45ae4bcfaaecefab25e13d2e579c22351cbd3ae893140cf20871d560e4845d0d"
+    },
+    {
+      "path": "apps/mobile/src/platform/security/keyVault.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "ead2f758ce60df3e271fc3e1d76520f83f00b39e7c7fde4d0fe223e09ad78bb6"
+    },
+    {
+      "path": "apps/mobile/src/platform/security/nativeCrypto.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "bc4689c33da381752f2804498a24f767b4c9e877163f5c43e912d0f05e2d696b"
+    },
+    {
+      "path": "apps/mobile/src/platform/security/primitives.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "bd9bb40bb12fd04226f78e70a93ffb64ea26d42146e2e3c36c184bd163d1583a"
+    },
+    {
+      "path": "apps/mobile/src/platform/security/startupBootstrap.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "aaa090c4be23cdef135fb92f3eb897e4119586ea328bdf11efe81222597c374b"
+    },
+    {
+      "path": "apps/mobile/src/platform/security/tokenStore.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "e0a99c169efe51ae1404201ad7f0ac8313600753cf8fd65d55eac295d4ff21a2"
+    },
+    {
+      "path": "apps/mobile/src/platform/sync/cursor.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "af8b75a437efaefdf59aaf839bc8d3b976dec46c3853dca5f92cd9c0fe21265f"
+    },
+    {
+      "path": "apps/mobile/src/platform/sync/offlineExecution.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "89f1d6b5d98030ebc4a346b5308a784085fd0de9c53ba2dc40b5e0d9cfc77fb6"
+    },
+    {
+      "path": "apps/mobile/src/platform/sync/offlineStructure.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "a8e8354600e72cdf8811b533b677c1356cd72234bae868db191d883dc5c2b617"
+    },
+    {
+      "path": "apps/mobile/src/platform/sync/syncCoordinator.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "c22addf1fe81dc6678fd4eacdafd385750aae899fb581cebde6ad30864923ba0"
+    },
+    {
+      "path": "apps/mobile/src/platform/sync/syncStore.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "87aada62bc33a358c6ee7bb1d24c861bb6be2fff567cdb64cc722e714275baba"
+    },
+    {
+      "path": "apps/mobile/src/platform/time/nativeClockBridge.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "9b1c65dd77b89e366a32c897c98512c71c079d68b0e28d571aceae2a9cd3f99b"
+    },
+    {
+      "path": "apps/mobile/src/platform/time/trustedClock.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "1fedff0519d1c7314ac197fb6166f8f9a3358f6475c72d0f7e320b91cbe3d3a2"
+    },
+    {
+      "path": "apps/mobile/src/shared/navigation/b51Nav.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "b650add44084af5474456338eb03fae096dd3dd2aefdb8e57134f956e3482b85"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/NavigationBar.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "acbdc6f1d9499940156fe10c31661c6df656d7c93997e83e7562e21402be1601"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/ScalablePrimitives.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "199794e552442032456c72929b1d3b54ed917fafe999213344802b8fba07259a"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/StateBanner.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "96185fa48ab76e3124726ca2bed43c1451e1e6bc812a0225a49a2ad068564629"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/SyncStatusBadge.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "323d7444ca6b59348f200aa9f6113c362963ca23ab854040714159ff3ed2964d"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/SyncStatusLine.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "8d958d15692e7aca86c54eb6e5105805cf3ffa3982d9f104dbc75a761d3aef03"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/WayfoldBrandHeader.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "7c2dea998335fe49e3f445e49a3ce47b85425089cc685b1f69cb3545651cb16f"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/accountDraftStore.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "d79ddcbe649104966430eeb3003dec8dafc9d50961d8f93759c0de6edc159897"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/fontLayout.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "2764fef58be3aac814986e073603eb54638003d837b56861f48f37dda9f9424e"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/fontLayoutCore.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "c5ae83d0f6c75b93018f677965f3c93a056d2ef7f89c4485158b8a95180d499d"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/hardwareFocus.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "3ad77c2fc25d99076c020aa734945a870f56ca15d1fec7a525ce5729a54709ed"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/theme.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "25a00f6d63f121977ebcd3e60a52e786e71e2efcddf53580ff019cf200251f83"
+    },
+    {
+      "path": "apps/mobile/src/shared/ui/tokens.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "9944ae81c09b262acb6910cb7c9c167b7be8524c6cdc77fc1dd01fcd01c2c9c7"
+    },
+    {
+      "path": "apps/mobile/tests/android.clock.plugin.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "d9919023a04da926931cf08923b15b2fb9bf647ca60405d59ed16b60f8f5482c"
+    },
+    {
+      "path": "apps/mobile/tests/android.security.plugin.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "c94761c23e116d55783d06cfe862c19d5048519d8167e13282b698183cf78434"
+    },
+    {
+      "path": "apps/mobile/tests/api.client.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "c7ce949d4f690a9d77eca405d3a1b9f771dadd4b8eec23ca8fe95442b65db3a3"
+    },
+    {
+      "path": "apps/mobile/tests/auth.client.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "d9328a5555fbcaf48be01a8959798f911f722153d1d1affe31af69e0641db7e8"
+    },
+    {
+      "path": "apps/mobile/tests/contracts.conformance.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "7f3ed91860084cd744d0e3fc41663d9b5c65cd2cbae734cb997d3a1b8b7077fa"
+    },
+    {
+      "path": "apps/mobile/tests/helpers/b5ProductionJourneys.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "6d2e82a53bc2624629eb81d2ac445f3b724e5e182b625f2e16136a0bac325720"
+    },
+    {
+      "path": "apps/mobile/tests/helpers/backendCommandValidator.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "51714023e372d01389fb0e389f1591f72960493d23d60e5509eadf19361ca6c3"
+    },
+    {
+      "path": "apps/mobile/tests/helpers/r1TestHarness.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "48cbf40f282f2c9094a029f5ed750a0176dbe3b413f362e8fd55c38c59152076"
+    },
+    {
+      "path": "apps/mobile/tests/helpers/realBackendRoundTrip.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "592dfe57a5cd54f52d4232edfb9637969bcea4f89dd386777ae464043b08bbfe"
+    },
+    {
+      "path": "apps/mobile/tests/helpers/realSqliteAdapter.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "2a0ead51ef18415dce63fb912a1f2903f615933d7207356ebebb9226b172c1a6"
+    },
+    {
+      "path": "apps/mobile/tests/helpers/sqlite_bridge.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "4e8f8c53ec5ebfee616c7f2653e04770c409df752050f22063f9b3228e3f8e04"
+    },
+    {
+      "path": "apps/mobile/tests/r1.auth.ui.test.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "072bcb95f30bfa371f8a9802eb3b8a46a03351057184d122fc52835f9f1e290f"
+    },
+    {
+      "path": "apps/mobile/tests/r1.fontlayout.200.test.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "f33bd6cabc346cb8a260cabd7e45d0bcd147ab4e26cef0d9fc2ea7977de9f061"
+    },
+    {
+      "path": "apps/mobile/tests/r1.router.deeplink.test.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "25f7f261b4f10d463365a93cb369ce649c79d04b55786e9c2c97dc6a0944bc92"
+    },
+    {
+      "path": "apps/mobile/tests/r1.trips.ui.test.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "e16c6a78cb98d78a151e6f8c9a32bceac9f269d83c7bb3bd18b9ac4735e97f6b"
+    },
+    {
+      "path": "apps/mobile/tests/r1_1.domain.conformance.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "60f626d044f0d62efbf41e8ccc03bfa0192678447747a7cb184887719bc10492"
+    },
+    {
+      "path": "apps/mobile/tests/r1_1.fontlayout.200.test.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "cbe2ac12a2769f966016abbc01ab593a484bf09a6b58064fe8ef44a547de4b57"
+    },
+    {
+      "path": "apps/mobile/tests/r1_1.sync.v2.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "ea4e4845eb79d59b3c704422ad6f48712b481e3f34cfe04288289c8daf840023"
+    },
+    {
+      "path": "apps/mobile/tests/r1_1.ui.flows.test.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "e0597e6e5439c6be668b62cafedcc00356100dd6d14a185766de7fd3c3d8ade9"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b4.execution.adapters.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "b4800bfaa0ed4e834dc0099ddb9d651b3aae6dc8f9fe65d90539132d010b0a58"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b4.migration.storage.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "9e27b5f5860000997f98d421a5fc297b15e110810c0dfa62435c933221b19201"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b4.review.regressions.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "0671af8c6ff15e10dd928983ef1997b51c17bb3950e7153ffbad2de25c2e4c6c"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b4.sync.v3.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "df82a47cb53f2221e7cb452d9e90efbd6c9af116510eb3ced6efaca767ea195c"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b4.trusted.clock.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "060e5e95aa1ac726d96074205419ffb70171bf84a921550b311762aa609788f8"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b5_1.journeys.test.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "31a502994db71989e77a304b398674f1a312f7ffca29500836be6bc2c562586d"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b5_1.theme.controls.test.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "3435c5228e4643733f0ac99efb8102a22fee72bd7fb7755b655b25adeb1d1602"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b5_2.journeys.test.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "bd3129aebbe4dedc04b7c6b168573cc41246000a3bff3067f47f23de12936b80"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b5_3.journeys.test.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "cd75e2428a44f29ec0473949e1c22b4e929890aa78e03c2dedb833bb10be6f4f"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2.b5_4.integration.test.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "6e1b00ee91918c8a5187096a5cb2bacfb1d8e3e3a956d9252d8f69f27dad3325"
+    },
+    {
+      "path": "apps/mobile/tests/r1_2_b1.execution.conformance.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "3aaec107da7b340d8a4071d6577deacd6468877cdedde7f9510f143a36ae6768"
+    },
+    {
+      "path": "apps/mobile/tests/security.storage.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "9b73621b4157b8b81ad72c114bf7d7bc6774fcaec8c1c65ff65e676c06e8f081"
+    },
+    {
+      "path": "apps/mobile/tests/shell.ui.test.tsx",
+      "normalization": "UTF-8 LF",
+      "sha256": "3e5f5f81ae1426731af8f3dabb83e6c41b34a60660b530eb7a5ee16f0dd7cf1e"
+    },
+    {
+      "path": "apps/mobile/tests/spike_money_01/moneyConformance.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "efae63ee85c0e1f2e4fd7931b9c276046f6ce71c0d7af69a7f2ed3b1f04f3ddc"
+    },
+    {
+      "path": "apps/mobile/tests/spike_money_01/moneyEngine.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "2c46daf8285ef4cd7650add3f4d964ca055b6d314c1f59b4e48e5a72bc54c99e"
+    },
+    {
+      "path": "apps/mobile/tests/sqlite.lifecycle.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "fb3855a3a6adde3c151440e9d8b72fd5bb16e073e4c7cdbcce710c97ba902f7a"
+    },
+    {
+      "path": "apps/mobile/tests/sync.coordinator.auth.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "204565f7ba69566bf0485ba7db37dcde25c98581f742f8a28e1d30d14f983cbe"
+    },
+    {
+      "path": "apps/mobile/tests/sync.store.test.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "545391936bbb4f3dc999b211ad44795c879cedf2431c3458a537d7ccf5d0d2eb"
+    },
+    {
+      "path": "apps/mobile/tsconfig.json",
+      "normalization": "UTF-8 LF",
+      "sha256": "d5596ae91ac719b658db29a6cdbf6d0f3cd535e8c10f0a67df51fbce882f6604"
+    },
+    {
+      "path": "backend/.dockerignore",
+      "normalization": "UTF-8 LF",
+      "sha256": "5884bd0333fc81f09c70c9dc353d961571bd60e7a9da822e0d7f8a265998bc73"
+    },
+    {
+      "path": "backend/.env.example",
+      "normalization": "UTF-8 LF",
+      "sha256": "0e10fe42f4ddedb784710ad92111e5a485785dda8346ea50a542733ecc1425d8"
+    },
+    {
+      "path": "backend/.python-version",
+      "normalization": "UTF-8 LF",
+      "sha256": "5ab05f548328863dd73c057cc6bde305fc62a87522b3f28eadb9bbdd3b1409be"
+    },
+    {
+      "path": "backend/Dockerfile",
+      "normalization": "UTF-8 LF",
+      "sha256": "283bba4df5464e9c13a70397981d3d73b2462f7a0e7e12bde239a260adc39bf9"
+    },
+    {
+      "path": "backend/alembic.ini",
+      "normalization": "UTF-8 LF",
+      "sha256": "86ef22cd55e1b29347985e24a1255b741dd1298e4ab4bb7e35d98886079bab88"
+    },
+    {
+      "path": "backend/migrations/env.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "35ca457e64c9b54630422cdf422ba953c8aaa1a77818da77e115d23bd16634f0"
+    },
+    {
+      "path": "backend/migrations/script.py.mako",
+      "normalization": "UTF-8 LF",
+      "sha256": "9c5fa0ad139ce4b2514ef53e0658c185a192880585840afdf4089bfe5d7459ab"
+    },
+    {
+      "path": "backend/migrations/versions/20261009_0001_foundation_baseline.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "f4dcbbdca4c784044f11eb386c7a088514142c1cbdea0a6278ce259f3c77ff6d"
+    },
+    {
+      "path": "backend/migrations/versions/20261025_0002_reliability_primitives.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "f7ebcc462faa304ed0eed683bb8b4ce5329bb6f30da3b1aa49a3d83470f563ba"
+    },
+    {
+      "path": "backend/migrations/versions/20261204_0003_accounts_and_sessions.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "4a4dab99c497e6869645b2605aeb8ef5125980635a31ea9b49b3057247f811e0"
+    },
+    {
+      "path": "backend/migrations/versions/20261204_0004_solo_trips_and_sync.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "2a72a787bfc5c6f98a06decca09acadc97d827f9d187a22b18929beaf2eefa08"
+    },
+    {
+      "path": "backend/migrations/versions/20261207_0005_r1_1_explore_plan_budget.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "2eabcbabeef6e5090c190defff2f6a14bff447c89d52394a5cb7e5381446459b"
+    },
+    {
+      "path": "backend/migrations/versions/20261208_0006_r1_1_materialized_temporal_events.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e0c6ec8cbd7f087699f23945928e672156421b88be9fd8216b05af3f933dd3bf"
+    },
+    {
+      "path": "backend/migrations/versions/20261209_0007_r1_1_places_wishlist_geo.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "c5c1963e3258d9af91b1647ba77dec49f8883d668ba09ea5b3f88ec9dbec48db"
+    },
+    {
+      "path": "backend/migrations/versions/20261209_0008_job01_worker_lifecycle_foundation.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "3e1449f38e582b396183787eca492192630cc10d2d3375af62c234347259a039"
+    },
+    {
+      "path": "backend/migrations/versions/20261214_0009_r1_2_solo_execution_tables.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "b1f285b6a45a8c6be84a84b01f155795f444f4f214cad9228eb005ce652014e2"
+    },
+    {
+      "path": "backend/migrations/versions/20261214_0010_r1_2_b3_lifecycle_and_maintenance.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "a8e22ffad3280805bfcf7d7af42950d32af1f05496a7fed75053f8557ed77693"
+    },
+    {
+      "path": "backend/migrations/versions/20261215_0011_r1_2_b3_tzdb_audit_lock_guard.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "4ddedac6140666b5f401f21da1174430f4aa6a0a8edf81728548432977450f25"
+    },
+    {
+      "path": "backend/pyproject.toml",
+      "normalization": "UTF-8 LF",
+      "sha256": "772d3ac69755f18d2f75140b27cc678954ecbda8c7ded5d270164020d039eadf"
+    },
+    {
+      "path": "backend/scripts/b7_fault_proxy.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "3cddabdc266143ad1b497c17de393947da0f8a968b7c8ca3a03e60637f666593"
+    },
+    {
+      "path": "backend/scripts/b7_fixtures.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "a356dc6f1149591c5bc1ea875550a099f666722cbb6705a5ecc0de37293b4ef3"
+    },
+    {
+      "path": "backend/scripts/bootstrap_test_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "a4b4d52550df5c162cc8c68b5b2c6d2cbe698980f643f18a74ae7c150b5f66f4"
+    },
+    {
+      "path": "backend/scripts/check_repo_hygiene.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "2ffd137d801a4a2dfa18e54eb52dde36ea5ffa0050f9494870ea178506f38a9f"
+    },
+    {
+      "path": "backend/scripts/dev_supabase_auth_stub.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "407aed70f001d70e1fcf544e7ab9b1dd384e80e45f2b0657b1313c81db198bee"
+    },
+    {
+      "path": "backend/scripts/export_openapi.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "8e6769de278de5baa23bdd3453ea042d72b67d2a4f3f2735dde5ee9c23034a09"
+    },
+    {
+      "path": "backend/scripts/run_live_supabase_auth_smoke.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "7d20beb428cf80c53fdff80973731888486a5b648b0f43b4b716833cfdef9601"
+    },
+    {
+      "path": "backend/scripts/verify_container_stack.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "578105ce9b2895f02d1d60016a697b780fea06530c95b89cceb9113cc727831d"
+    },
+    {
+      "path": "backend/src/travel_partner/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "03b197985fc1aeabcc31d7133ca3fbb90cedf17c3f91694e47b4b30834332826"
+    },
+    {
+      "path": "backend/src/travel_partner/api/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "98d29b6383e4cff3f88ecdfed831971d920dc0aa50b06f3714cac2be29c61860"
+    },
+    {
+      "path": "backend/src/travel_partner/api/dependencies.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "10ddd58e065476b1019f41f89271ae23d96b52054c0472267c6408588c0ba33a"
+    },
+    {
+      "path": "backend/src/travel_partner/api/errors.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "05b95334cc15e1148e38a9e2362346392cd85f313b11cbe852c0177ab6054744"
+    },
+    {
+      "path": "backend/src/travel_partner/api/middleware.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "940114c6b882981fb6e33106fb6cee4a44bc14b23fc819b1654aa2771113395c"
+    },
+    {
+      "path": "backend/src/travel_partner/api/routes.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "0c87b3a6ee2979857ffc0f60da8d506ef87c5ca14185b913418c0d596711ff79"
+    },
+    {
+      "path": "backend/src/travel_partner/api/strict_json.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "ecc9e4da853fdf9e212014eb4f8198e832be934647303c5bad640be980bb0cc2"
+    },
+    {
+      "path": "backend/src/travel_partner/bootstrap/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "18e74d01c6a66c240d11dfffe5aedf791625ac19c69c3c6c4ecba59ec2d3c087"
+    },
+    {
+      "path": "backend/src/travel_partner/bootstrap/app.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "cedd098731a77a8058320934742478286d9ab64ae6f5a0631aaac1f382336c36"
+    },
+    {
+      "path": "backend/src/travel_partner/bootstrap/config.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "f6c291cb0b9b8dffb9c4af3720e19a761b1ef76f549dfca45482242712cf43ea"
+    },
+    {
+      "path": "backend/src/travel_partner/bootstrap/worker.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "f3bc3d62dc15b3c473872fab92a7318273aca31b427599989fe2baf51191514e"
+    },
+    {
+      "path": "backend/src/travel_partner/bootstrap/worker_handlers.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "434e44a35c26c18d7f8b17c5a41a488caec430fcc052edb918b6b9939b8f127c"
+    },
+    {
+      "path": "backend/src/travel_partner/core/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "c9e9f4ab16f6fa23af537167809b6de58753e961ece4be6c6082076923e3c4a9"
+    },
+    {
+      "path": "backend/src/travel_partner/core/auth.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "180ae9fbb88508eea2668833d8fc75edc3aa901af01494cb7b74397a5cf006b6"
+    },
+    {
+      "path": "backend/src/travel_partner/core/canonical_json.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "b376c2b27401cbf9502ad62cd84e1f3b809041c3e67a05a1f2e10d17956b90a3"
+    },
+    {
+      "path": "backend/src/travel_partner/core/clock.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "b46fbe35e761530877ad23f6e3666721bd96d10e299e0653c5a2940b0618e592"
+    },
+    {
+      "path": "backend/src/travel_partner/core/errors.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "ae7c8e73cf599a82b98b16459097c120613ef91dd9e5cc83d109bfd87946e220"
+    },
+    {
+      "path": "backend/src/travel_partner/core/outbox_keys.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "82db4e7810495b947b3a37a64776a71cfe9c5f697f47a47ded943f2c032361a1"
+    },
+    {
+      "path": "backend/src/travel_partner/core/ports.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "969b539c871a3a65df6afba642737fc8fbc98740997bab472f7a54bcfc65e561"
+    },
+    {
+      "path": "backend/src/travel_partner/core/preview_tokens.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "fcfffa868c3321903dad77a0be468214b036665b013747f762732c2f69f26088"
+    },
+    {
+      "path": "backend/src/travel_partner/core/storage.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "adf936baf40bacf893c861515e90741667ca60b4cdf394a5a1d9afa9d098c60c"
+    },
+    {
+      "path": "backend/src/travel_partner/main.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "3fdf3c9d0d3f7622ee1f680986cf82da9db64c6298dae89099c795c5ba74b0bf"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "770b6f918d62a5048fa7b57bc0e2ff03507ec7e82d199545676ad8b343b4bf9e"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "d4434dff786ce390a09e835f0e2dabfbedd7128396ede220a0c4b939495af48f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/application/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "eae16e69dbe7fbc2b88d7bdd093c6019d0bda6d5d16b28ac135b0644d5027d2f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/application/ports.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "47aaaf2304f2350b6bb3cf7e3402a9a4207ea3d27556e12b54106085626b4a1e"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/application/service.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "812615e3ad4a1a2a487673d9dc4c4a8dde6e36d307615de9da2ef16a3690b0a8"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/domain/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e39693d14c2f2f99a0c60a20685e491b0c6d34546e7c0394fd985490e83547f6"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/domain/entities.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "cddb7165592b80a48978250cbdf42f0f4de74b8900c786a5c289d610e1020033"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/domain/policies.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e1425ce540964551d439c5b9564428850de1d8b64fad6ef90726249089007186"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/domain/validators.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "cdfccd17aefa5a4f1dfa0d7b1901a7365ae87c3898569e14ea4e7fc0290b8559"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/infrastructure/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e005a8cc6400d2156db6145342fec6412f7965624842a4716fc51af6c4178d89"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/infrastructure/models.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "8c48827036556cb9c45e5c181216395f036906ace30ac85e392a27f2bb7297d7"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/infrastructure/repositories.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "682bec76c9e148263b1dcbc49e34ff751f8c0f3596c9c02fca0079042b8bbe8c"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/presentation/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5e28451efb82952c918a95a817a83a8e85451d3e9f1bd3b718de0b34e8aeee15"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/presentation/router.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "4fa6030f6a49e0b1edb5d50bf122618d80de51d26801145f73fea440e4a3262e"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/accounts/presentation/schemas.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "1f5dc0bb2236ab8dc3523de93b10c33a3f7a9ae4fa2c9d09a3a4f46a01d0f19c"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/execution/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e25aade674fa7f7994ca6840a4f764a8fa219af635e77dfc34b74458d05e313b"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/execution/application/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "268abf8a230c996ec97602ccad6044a6305300fc5dcbe875a54c8604e35e373f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/execution/application/ports.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "40c0936c48defdfc2b582abdc8754f62d2c6fbd0f607527ce9e7fdb565e3cf9a"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/execution/application/service.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "c6d0c4bc6afe9f8c6d5b49c6bd7c0fcafddf20b6ab6765cafab8dbc800199657"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/execution/domain/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "83a271c189689812ddccac4fb6bd4a993a0cf4942ec6dc59dbca3cbe8715037d"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/execution/domain/entities.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "ca4ae689b790ea3b28d2f22fab2908516b92994b51228dc239fe5ca912dab01b"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/execution/infrastructure/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "39de68792974a814a2c77b81fb54a922619a06f6462aac0fa4c87606bfea0134"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/execution/infrastructure/models.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e79f8bd047ef6144e7f172ef306e24a0f9acd415dd721162c91b33731ae16945"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/execution/infrastructure/repositories.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "1dc152e9216a46e258689be4bbf3c85958531bf430b1d613d397c034079f3418"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/execution/presentation/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "555b587c796212bb73f709c3927bff53ffbc5c144af0d5d20d4981bd68077334"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/execution/presentation/router.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "77c0954a48b5370c277773e40eb70bdfb30ee63bb33a14230c21b7a56ad9a45e"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/execution/presentation/schemas.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "8102f204d2bd11671898066d327ee406a2008641517c1aca792f97a9e76e9c31"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "3103d460d1dd035df90e874ff08cf229b5d44c753b604da95c2f7312207c5b78"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/application/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/application/ports.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "6facdc344acc8b808ab4625c78742758f0450c1d65981ed45f5df8b78fe3542e"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/application/service.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "52790509fb18c6296c465014b4ab49f3040f5e9effa8e4d9036d0c0b7ba36256"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/application/structure_codec.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e1bf83d4077d0dd56ea393659ff1539f7d8c16f517db45598d4c363239c36f92"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/domain/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5091f192caa65f69f4d9174c4a467bef982bc7337cb9c008d8aed2e2318c05b0"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/domain/entities.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "77cc6c5150caf049435daebcd6dc6427a2d9e1917a2b65c5dfce28fbb1287f8d"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/domain/records.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "906205f011c50a3f5d0a4b5dec83545fb77c5914013c18a238d2aba9dc49f815"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/domain/structure.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "ca94199e6583e0dbe6fd4bc5179beaf263693456018c5405c3178e7996ad44f1"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/infrastructure/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/infrastructure/models.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "1b5288260779211cd1f557146958dc3306edfe73505f91908660d4ebc01b6a0e"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/infrastructure/repositories.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "03efbafd205bb548ec2b23ec38271a0aa844ae26b76d5e62fd17d8238242a4c5"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/presentation/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/presentation/router.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "19347fd1b8598cd6f295a2b84711f199e2c3e98b7a8b91d11bd59d280a750af8"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/exploration/presentation/schemas.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "515d7842e18d31f4fec778c0551a713c1280772b7e8cf9105562e1c1b62aa0c1"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "d418fe4052281b41b15738db99feeb5a2a9c4dd034e45530546e382d8c5de353"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/application/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/application/ports.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "24de5a5b8067ec2e5004dd161ffb51b2db8abd78181091f9317cf9220efe8193"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/application/service.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "7119c7dd024d0c05831d5bb93cd33386eb81ae6b73c85ce206380e1efacc727b"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/domain/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "4a4889b7fd6022fa0656747ab1980a0654ba3c70cea28384eb601cc1e8a949d6"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/domain/budget.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "2bff477cc5bdac9255b077ab9e7e32110fdb953ba992e89f6315b24767a9b0a0"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/domain/money.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "3bd64bbd9291c6b0800e3bfd2c27fd117fb643859b281ff8588f591ca847012f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/domain/records.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e436e3a13ee42229f1b432d576d488652f97f9d8a4752d1d14029efd9f3c147e"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/domain/splits.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "b2bf7d6b4e7aaa54f09e22e6b1c88329a38fd92d6851b5b0e07a200020bd5c0a"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/infrastructure/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/infrastructure/models.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e225b3ab3bc024462a3b47432711f3ca295476461e59af098ac5af8ae8782e84"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/infrastructure/repositories.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "774b4ea3a493b1842f326b07df18dc94a2beef93ea6a2b57d71380ed53616abd"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/presentation/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/presentation/router.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "3ee4edc85f4d34f2b92a64039bb3fd6b62d5f5aae81e41899a4d79572ff4ede3"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/finance/presentation/schemas.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "fc9226791eef238c671b30eddc7002daf392782de6603a7b3449b87e92adb7b7"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "8fae20edfa899cd57ac932213cd5c4e4525f014aad6e74538b00df9a097b5563"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/application/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/application/execution_adapter.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "9a6936c595debf476a2eb28ebacd0c6e2bceedea9836bf84504c6d4890b436c2"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/application/ports.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "ab4bf4829ff61e21cf8a201213ba99721dda8f5fb011f677433adb504a80e65d"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/application/service.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "70e444406d32f04b175075795cb572e934b91a983a3911fc3a0a172b5ef062df"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/application/structure_codec.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "4468e615b10f46a1ac2602ded8181580c29027a09b3efe21ce7edaba5f63efbc"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/domain/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "38405759299e3e6b47c5002889bea5bc1d910effe7a7781ef6b827d28d0b425f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/domain/entities.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "03cadd46775f05df32e510d0814e984dc6ea6ec558138f98dfd91795405643cc"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/domain/execution_conflicts.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "b3ae16c78b44b152b246c704ca8ff00265cdcbdad953f29cca6191c7320feaf1"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/domain/execution_transforms.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "ae9c0a85e6ed5bee202af356ec0e0772e5927d2373171e4bcfc5383b87d62e3c"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/domain/execution_types.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e9bfb6fe3376c4510f915960a853fbb1446637316aa32da61c368873d088fb87"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/domain/finalization.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "3487727100324aebdcdc3e18e6f53ad732acf05d244b800b350c7fc6efb04ba1"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/domain/records.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "68f94eae8ac753a3bb4057a5e2ef91665716eb9f495e4f7a380184e988a6a87f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/domain/structure.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "9f55522eb8e668e83211278a816fe3f8d4a39644888b16942d537f74f06675f7"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/domain/temporal.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "a8349edeabe5c73c18f111b1d45bc7d1d77141ceac242881448527e7d458ac8c"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/infrastructure/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/infrastructure/models.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "ade8c511d3413545a7b3435fff24aa6509d1c8ef583bce7323ffb9fec721f34b"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/infrastructure/repositories.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e3c123bd42b193a6701e60b4a0dfd05d2eb1acbbdc649c13190c5dedbd8c5f78"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/presentation/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5384bfdb2df380b6557cc7a71d16891415bccaa87699406e236f752c6415389f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/presentation/router.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "f1e13f8223634477a5c9bae77c01db993a264b560deb06f841f3c370dbbe5aff"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/itinerary/presentation/schemas.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5f6aad205150c9432c17e524b5efb8c924265a2bceb0aa4bb158499341075d96"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "295cc6d9766b97ea9484960e2bc1b480d9635756db77927811a6c5e1b472a31b"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/application/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "98ea624c7143774beadc099b1acae419fe62cc6bd4b312efaaf406726922366a"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/application/ports.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "909facdf893117e34a69a4857255fcaf39e54efc0f44fad5691af8a0bf48f83c"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/application/resilience.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e36e4fc7af923231a7bec64ec0802b32ee0bc461d637d819094f42ba2099e719"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/application/service.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "2816a332c11764ee5faa2af14260dfdba7768a8b86553fc21caf9e8fbbab5847"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/domain/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "1380953519face637850dc74b3d49363bcfa609818551cf6afac9da257bf2448"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/domain/deduplication.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e9bec6c7e373a33d4ac463d6d984d6224565c352afe9fa45736f9d00df025448"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/domain/entities.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "551e71423067591a3b81d6d8e8632f5e3581131e67a2b6cfe1f489815677c5e4"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/domain/locality.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "de0f78af3f075437e13bb8f72c7fd2b316ae8aa68bebc5e8ca1ba75db20a8bfd"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/domain/routing.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "cddcee65575b7ee59bd522b0e2a86b68dd1abd4e80eb80b39932908deeeb7a78"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/infrastructure/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "12107be3d23d45456a4da7952663174aebf9f1b3e622a583c3aa307a0b32bae0"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/infrastructure/geo.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "2e6cb8c380ed5466f8ebe4edca470f00430a3272378323849aaa155c8118f571"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/infrastructure/models.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "1198c5192aac54c460829afa00ea30ebd472354f3d72954e48e765769195791b"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/infrastructure/providers.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e31a672bac261319c4a03a14becc850f8e014fc6159b226cf54dc331025df788"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/infrastructure/repositories.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "d3c13596c5392d5622e5ec5ed575f62a6acd15dc597c9e7f2e78e8b266fdf94c"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/presentation/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "587c416e1ebb6c6e29798b87d846506e4d8c9ff5d35eb0b348e08ebd5272f0c0"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/presentation/router.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "7f5186dc93b721c146e3a233b1965f0695e69076ce288457444d7dcbb3303ebe"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/places/presentation/schemas.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "4a776b0e7c3a612d36b2c4e7050a86ef866e259b129013268f2b7e997e1f345e"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "a021894d014fba2c1513edb413c198748a9631786ed1fc9d7a9700a46df495b6"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/application/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "db52b09a45020c6cd99f7679a9577cb60c37cb7f1376497f1a8a143ec596c2d2"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/application/ports.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "c4a1f7ab3981cb0c741c783ea58b3662f9e1b2a98a02d0e7f3b1814662e8e62f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/application/r1_1_b3_handlers.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "d4d760bec9158501243d63bba39c7ac6661ab9ea2720cd9a154317f8669df939"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/application/r1_1_b4_handlers.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "084f79bcad62f25fcfe953491918746db2fcf3c19363cca86b68113462cf56b8"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/application/r1_1_handlers.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "02133e158d7db99944d76bf519e8d7ff472bc0ac6feb20f321f226fe4cf6f232"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/application/r1_2_b2_codec.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "34fc0c0e5141901f6c3ced4fd0f0ba8393eb21822cc332c988a40fbaf1112bb0"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/application/r1_2_b2_handlers.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "2a86cc071f47dc75443c1138608ce46e86c61e9b49e4f1bf54e2a693503e0c0f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/application/r1_2_b3_codec.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "39946de459ca8846c2e33d6f96c1e61a449e7d2b7fd3a363c098f5f996c43d59"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/application/r1_2_b3_handlers.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "a05edcc566545a204b05d960883207939afbd0cc86a4d18bdd89efc509e60280"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/application/r1_2_b3_hooks.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "2da3fe06c2fca552231a7786598d2328eb1cabbd48b4a76204ee9bfc0c1b63a1"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/application/service.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "f5f5e9e8babffc7017201a5659c7ad862364c9482f18bdc2e3d4e10ace66605f"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/domain/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "3ef370b5d31414c9c009e312c366e67675a94f11a077cdf149ef1b6a1b23432a"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/domain/entities.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "24946ac0cd993b8042d61e26ef6b3c6ac1ea8d665f4606ae46d6ac497fcba225"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/infrastructure/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "9f6400a1c4d2c0eeab8f57ed0967dd2a05da4b65182f56203d77431d5c365c7a"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/infrastructure/models.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "92126f8b033d9fb3d50e6bdb3a412d5169254c6e03fb8b350800854c9bdd6a5b"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/infrastructure/repositories.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "a91d9ae4ceaeb23eea26c6ddf8dbd75a4fba60d33c2cc512ac3290bf72423aff"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/presentation/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "4ed084859debdc0ae51f6bb027d15f4fcb7301be47ee0ed21bbd4b4b645c2cd9"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/presentation/router.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "2380c9209a8a800bb933d145475451babe62ae6459a2cb802fc31f8b0e9f0f11"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/sync/presentation/schemas.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "ac338c68c01b476d881e8028d79b2e2011f3d22ada28aa7e078f175c4c8fd6f0"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "377c0facaab29d28c29e85f335a65c57292f3960e53d0b270ecf726166be7bb3"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/application/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "cc3d25ea8819519ee1ae120c288d9abe0e6ff297ce97bf515b0989b203dbc066"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/application/ports.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "9836039ab538a177afed476f8d320a785a0bd70ad409004cfb9efd15f5ceed46"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/application/service.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "d38433c2bdd45364b8ab9b924c6c5b3004dc67574c7184ab1896f99d4c26aa3b"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/domain/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "293e850bca326c463111a5f9b5626b4b1876daf369cf8992ea14e99c433c0695"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/domain/entities.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "33b552cb91e776de41c8e139658f0e44f11a4ed7d0187b9aadf7f474435bbaf8"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/domain/lifecycle.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "97d4e5c2cd0df6ccfb745c0b28684ed8fedf7b4bc9dbe9c1b611cd25f208de35"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/domain/validators.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "b68f38ea094a35382693d4be7e69062e5eebfec0208f8202a4ddef1b617df1a1"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/infrastructure/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "aa4aaedc69078024c4343a4905f65ff8b29903ddd025e4aa105e767b99a6e962"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/infrastructure/models.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "4c2c71650f1452ff0f4f30053bddc351c3c9d51adc0f6a5669aeac8c608be107"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/infrastructure/repositories.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "67de0d9278f1c8dba6dff62cf0dd4923d486accce2e91b1ba11ac3e08526f2a7"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/presentation/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "be4e00e4b128475ecaf3ff5e02ae863ff89d7909f87b70b651e2332f8234b042"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/presentation/router.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "57f89ed63952e5e60d1298b7e877ba8dd636c2521865cbb51fe3a4089ea3e677"
+    },
+    {
+      "path": "backend/src/travel_partner/modules/trips/presentation/schemas.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "d3f2c282508a864c530f2139747caaa5332858e63f805a45afc53d624d04d674"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e56df1e0e09d4d025cec327567ff16eda656923262391a33e3c3dc759d148a67"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/audit.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "32cb9a81f603d426491f486c071b004ea39f934661321220b7dce9cc2d2996bc"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/crypto.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "973a3953e96798cbd0eb71caa0c7b9151aa8dd01c23fa0de54f70962da7bb0cc"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/database.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "81b965c3fb37455b42a8eae66b6c3cf8f55ab5050f7c4f80952c55dbac16274d"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/idempotency.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5c4507cab32ad1060eeb8709b4817ef2727cf71d02a2b84f25eab45217736c37"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/identity/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "b273bdc775cec6579d65c2112c6df09569e3e9b3907d919ef59754a238d77e45"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/identity/jwks.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "c5fc0fc275d2a58f660f5abc959d36235c42fded482a466706f0dd12436b737d"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/metrics.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "d62aad24371120263c08e2600ea340721b006cf8cbcde20c51b1a8c127c84983"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/models.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "2f4ceeee49ec2ab8d379557d76c55fd9bcdf0e0c1e8f46992b868c57f9b38b4c"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/observability.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "7f78e20115b85b1ea9bac56ffa1b1a6e21f83966bfa35c0e217957eab8fc2260"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/outbox.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "ac1efca292b78a10c39abada7b2e2583be2aa8a647d4eecc291af016a0c3fb28"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/schema_manifest.json",
+      "normalization": "UTF-8 LF",
+      "sha256": "67727b11a915b1d79d26e4d0ea6775153163e25b117bb304f252357c405c9bb2"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/schema_manifest.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "8e766bd8b7b863d23cebd140cba33d7ed717519c15ae5c0a0c3478e82d05f78f"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/storage/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "1f658a5d2a2d0d9518098d605a2ccacefc07dfd440887f214ec328f4e5877310"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/storage/factory.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "7e0f74e30bf029a6d872f085541f21d67e7bbb560a555b13751ab8e9edcb4a3f"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/storage/local.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "973e12fd1c01c1455cb1473cf3ddf8443c4d52936544a748989af737dbd0a68f"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/storage/s3.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "74ccf7d41c1cc8e31815973a18f00109b16979ee7b526abce9de9f658557b108"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/storage/service.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "672b288601452aefad205cd13915e4eaaff1efcbb5cd1bab13eb4c796ba0fede"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/storage/supabase.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "b17cb5d2774005bcf6464e3c79030aab36dc72ea7e0cf35d0f55e876128bc439"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/uow.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "d9a0e4e83083cc9553c360767f68b998231783cc3f35b27497be94ac8d38ceb7"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/worker_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "f5ebc5d738a434946e58e84b5e6baad87eac170baa13b166598f208b91f07fa1"
+    },
+    {
+      "path": "backend/src/travel_partner/platform/worker_operator.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "6656b98c05c61b5b4ece1c7dc3e8483a675299e082cd961d602b116234005c27"
+    },
+    {
+      "path": "backend/src/travel_partner/py.typed",
+      "normalization": "UTF-8 LF",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "backend/src/travel_partner/worker.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "4fe28f8e26465854e66b07c3eb05d71117b8ba03b25b786243bbdd813a6c04ac"
+    },
+    {
+      "path": "backend/tests/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "backend/tests/api/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "backend/tests/api/_in_memory_r1_1.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "9c1e56f66a62071bc6af359ee5f3b6974140e6d5ac46fa1b55a4fbaf74c930ee"
+    },
+    {
+      "path": "backend/tests/api/test_accounts_api.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "55ae8c130db92557aab38ae3cbdb9c5f26962eb367b4d80995d9a79201ef5a3c"
+    },
+    {
+      "path": "backend/tests/api/test_auth_me.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "52655a3d82a5829b7f6a9c900db34f6016cd084820594f3df5242d03c82aa99c"
+    },
+    {
+      "path": "backend/tests/api/test_errors_and_request_context.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "fc342d04b63cf6a485afd13a8cd413f0b8b5b460f9097028a0181daa410f5400"
+    },
+    {
+      "path": "backend/tests/api/test_health_and_openapi.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "b9e3dcfc434d919796c283296dfb8a7e1e92ef16d24c34ab9f107b58a4201273"
+    },
+    {
+      "path": "backend/tests/api/test_metrics_and_redaction.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "931789e435f1c7497b3383c6d2731688cb3dc663733b7e5d56b279a3c83984ce"
+    },
+    {
+      "path": "backend/tests/api/test_r1_1_explore_plan_budget_api.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "8d865883279e9acf5f27f3987d8c9dda5f53dbc247ae3caca39acd4a4ffa9595"
+    },
+    {
+      "path": "backend/tests/api/test_r1_1_places_wishlist_api.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "1030acb0d7cda7cc265456ff91e2ec1a5ec19cb18437f3e24f4bf1c22e45454f"
+    },
+    {
+      "path": "backend/tests/api/test_r1_1_structure_and_dates_api.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "a3de2df8fcb749578e147204fd0c0714bf26dbef5ba751d99c70818043ff4c3b"
+    },
+    {
+      "path": "backend/tests/api/test_r1_2_b2_sync_v3_api.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "a2c191563c823606948f767e142d80a8a70c6e4c1a638269772fc6e180157605"
+    },
+    {
+      "path": "backend/tests/api/test_r1_2_b3_sync_v3_api.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "52f2460aa81462593f4539cab7ee4c4904bc7a57efd98e11e11947eb35e81705"
+    },
+    {
+      "path": "backend/tests/api/test_trips_and_sync_api.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "0e213ae9b27dd1cc3841796d6a8e0ecd09bcbc68dec535d3d4c3ddb6cbed2b77"
+    },
+    {
+      "path": "backend/tests/architecture/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "backend/tests/architecture/test_layer_boundaries.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "da88ec7077091a22b60743ee7ead7551f557ffa82b93ba89f8cdf203736fc68b"
+    },
+    {
+      "path": "backend/tests/conftest.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5a8af86368ccb3e59a4380ae128fcb48d9a9ce371f55d4d5d1ca9128ed470b23"
+    },
+    {
+      "path": "backend/tests/integration/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "backend/tests/integration/_b0_worker_process_harness.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "c97d50e174c3c3563e2b985898276e62d5482636ae9f64c6b5012195e1a6a270"
+    },
+    {
+      "path": "backend/tests/integration/_worker_crash_harness.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "d820ca400609bfff6c6a4d6582ff84e77a49e1e31bcdab1816e305a49f96a1db"
+    },
+    {
+      "path": "backend/tests/integration/conftest.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "7829e156394b1c04a47eb3452e7c8ced878d6fb5b65ef1f799cd917a625c220c"
+    },
+    {
+      "path": "backend/tests/integration/test_accounts_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "d337194294a7434c1122e99a12ccb08567ed40a44bd49c07093d395642217c13"
+    },
+    {
+      "path": "backend/tests/integration/test_audit_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "753ba1350dd23d4bdf48fc3b8478960acf6e1dcc0fee62aa0600921d0ae41cbd"
+    },
+    {
+      "path": "backend/tests/integration/test_b7_fault_proxy_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e61227b8616fde0db3ed5307a9cbbf641597d828422351be75700c6c42f8b306"
+    },
+    {
+      "path": "backend/tests/integration/test_b7_fixtures_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "838d1bde6ecb42dffb0406659cf051883cd21930a3592a985fecac5fa8046798"
+    },
+    {
+      "path": "backend/tests/integration/test_db_uow_and_migrations.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "ca089938227511f8f6b01baecca92c0987c39f1a1955b89b9010d7414a19303a"
+    },
+    {
+      "path": "backend/tests/integration/test_driver_compatibility.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "10289e5bb0695063fbdece6c283803ddb94ab7006452fae0d68d47e026a0a4d2"
+    },
+    {
+      "path": "backend/tests/integration/test_idempotency_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "b03cebae341a356e7e30f0477687aa475e122f49b4a30e28db9c5a8ddbf06ecc"
+    },
+    {
+      "path": "backend/tests/integration/test_outbox_and_worker_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "dccda5079137b06592089b35be600bb1aa48abefdf23a92666515ff8262c4097"
+    },
+    {
+      "path": "backend/tests/integration/test_r1_1_explore_plan_budget_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "cca644acad8d69d4ad383dc1e8771fb627145ffb6954cd9036ec5c4ec2c26d50"
+    },
+    {
+      "path": "backend/tests/integration/test_r1_1_places_wishlist_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "05de05b789f0706f3da3079ffa3ef9e72185164cdd758d272fa1a8333b91f9d6"
+    },
+    {
+      "path": "backend/tests/integration/test_r1_1_structure_and_dates_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "046b951bf0f40edf984c873440e1694db033bd2e41d3a5792e9aa910fa3254a3"
+    },
+    {
+      "path": "backend/tests/integration/test_r1_2_b0_dlq_cli_and_metrics_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "32cc5c36e6638dc96d8412f0e6a363fa327246c6d295e25ae3c7cad8127e8e3a"
+    },
+    {
+      "path": "backend/tests/integration/test_r1_2_b0_queue_scheduler_and_processes_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "32fa95a4cb6601a16658858a291ae97a4039b76a55174bee749c525f8f62fa54"
+    },
+    {
+      "path": "backend/tests/integration/test_r1_2_b0_roles_migration_and_sql_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "492f285570521b7300f3d5d6f8f734f21bf2605646b0a6a69e11473eeddb29cd"
+    },
+    {
+      "path": "backend/tests/integration/test_r1_2_b2_commands_sync_v3_and_concurrency_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "b3f367457ba46df96b75f58b31e96ec370f87a50cbeb187a5df96969f9a91279"
+    },
+    {
+      "path": "backend/tests/integration/test_r1_2_b2_migration_rls_and_authority_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "a8617fe5b7c3668c1f1f1217dcf1901a01e329908f548e3ee0d47f3abdfb934a"
+    },
+    {
+      "path": "backend/tests/integration/test_r1_2_b3_lifecycle_and_maintenance_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "4196b5033cd3261b707a38e1d746f233804f95abe63997d085004396db3d4d54"
+    },
+    {
+      "path": "backend/tests/integration/test_readiness_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "f2ae93ab1ad89261c7cebd803d2adbe55a66d1aa61c3d3c638062b82c00da0b5"
+    },
+    {
+      "path": "backend/tests/integration/test_trips_and_sync_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "1a7f8d44d2dcbe2a213acd4bbbd4fee9e52d0e1bf65512d60a4c20975ba3f08a"
+    },
+    {
+      "path": "backend/tests/integration/test_worker_metrics_db.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e178d581aa2eb744210816df3b068782ed4ac62bde50e5cf7775443b5b8b810c"
+    },
+    {
+      "path": "backend/tests/unit/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "backend/tests/unit/spike_money_01/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "992eacd2430e86f5329402447c01bca2180eb6eac6619b134d5afe23bde97e2a"
+    },
+    {
+      "path": "backend/tests/unit/spike_money_01/money_conformance_vectors_v1.json",
+      "normalization": "UTF-8 LF",
+      "sha256": "f7865caed6be1bc396c2f2f9a7276e58e33334fd22c8a5efa418093c5c5588f0"
+    },
+    {
+      "path": "backend/tests/unit/spike_money_01/money_prototype.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "a3530f7c9c78805e9bb69f3e067166e2b54f27c770eededbc52ce6cc8cb9030f"
+    },
+    {
+      "path": "backend/tests/unit/spike_money_01/test_money_01.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "805facf2d9e854981dc219756f56865b7811bfcd7de9d43b396d737a7659da25"
+    },
+    {
+      "path": "backend/tests/unit/spike_offsec_doc_00/__init__.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5d3e7b0c9b5e5f39ae378464d531aabedec90015a4f37c36312770c4f9398a86"
+    },
+    {
+      "path": "backend/tests/unit/spike_offsec_doc_00/doc00_prototype.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "658aa69449814893bc0f2b64408460016423c86db10401486214f3077808ed32"
+    },
+    {
+      "path": "backend/tests/unit/spike_offsec_doc_00/test_offsec_doc_00.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "1d2ace5605e3932d8a5c6c9f01631ce34d1912e7ff8943e43d5e745da9c12dc6"
+    },
+    {
+      "path": "backend/tests/unit/test_accounts_domain_and_auth.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "134b145b19763bb5835af386fdf797bb8c2866186f603571f75339be698dd49d"
+    },
+    {
+      "path": "backend/tests/unit/test_audit_writer.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "56be7149800623c154accd4f3a6669ba8c2dd3ead038a0aa4ebc490187a8e749"
+    },
+    {
+      "path": "backend/tests/unit/test_auth_jwks.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "be9845b735e06c57a808bdf8fdf1f39e2f84e75013b64f4acec02893c996e1a8"
+    },
+    {
+      "path": "backend/tests/unit/test_b7_fault_proxy.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "6eb159bd0ae0a6407489b46364bbf1c97e622d4476b7c9a2527044591b9bee77"
+    },
+    {
+      "path": "backend/tests/unit/test_b7_fixtures.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5c318437bbc74b6e6a90c40d4ae0239b7f19df2401861c0827925eac6d16ba45"
+    },
+    {
+      "path": "backend/tests/unit/test_conformance_fixtures.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "10610ee543f661c1199811fa571ae1e998cc04e79baccd8d599a35bf347277a3"
+    },
+    {
+      "path": "backend/tests/unit/test_container_and_ci_harness.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "484e37ce73a8c6395907331866446696db121333affa49230f533562885b0bfa"
+    },
+    {
+      "path": "backend/tests/unit/test_db_actor_context.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "cd4b56a0de889a98d9b1c3498f1cce43bd8376fbc7bdaa68356aed0478974356"
+    },
+    {
+      "path": "backend/tests/unit/test_dev_supabase_auth_stub.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "f0005621daa77d1fb037436647a562e9e3c89669886923c65cca6edee65494d1"
+    },
+    {
+      "path": "backend/tests/unit/test_idempotency_payloads.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "30cc1b54510b306387202159b2b7aff7f55882641382c907dff4e7a8e73a80b5"
+    },
+    {
+      "path": "backend/tests/unit/test_lifespan.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "3f3bc881db0ac9501211771380f48ef31213ce5fb5d31f9edd4c41c3b907f8fa"
+    },
+    {
+      "path": "backend/tests/unit/test_live_supabase_auth_smoke.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "1be66758c42986f65b90bc01bb38861c4ff68cfe71cc6a78ff2e0d8da06f6d97"
+    },
+    {
+      "path": "backend/tests/unit/test_observability_config.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "9a9fd3a5965276d820084a98f9569147d9fc2edccd93be6167dab753631149f2"
+    },
+    {
+      "path": "backend/tests/unit/test_operational_handoff.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "06806168ced82242c709fd0c1c4caf47292d5247100a5b5a9a3b0230ae21bbde"
+    },
+    {
+      "path": "backend/tests/unit/test_places_domain_and_resilience.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "9d411a48a8b0bd918c8396705ec13ac34b0902d09c1a26847c0eee0ef88a99a7"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_1_money_domain.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "37e26c82238e53567075c024d124d0277296f54462323025761d8f6f34f9102b"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_1_route_domain.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "88f14ce547aa55edf4e15b76744d5047a530fb1f03513663c0ef70abc7bb7e41"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_1_time_domain.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "45bfccfea6f129170dca0b8ed50ff23c91b32e9e97bf2348405850a004475c21"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_2_b0_operator_policy_and_metrics.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "fedac72419fa23e62a20845bfb0b43f8e4b6cfdf4e15646a4e9e0e1e7c0968c4"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_2_b0_queue_and_heartbeat.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "375521ccbe49a079e9ba8b023c74a35786e3b05433d382fb994a6f9f397be571"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_2_b0_worker_config_and_bootstrap.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "2280e8e7c52e697b552229a996fa73d254e06eb860bb345dbb9f5da4546d3178"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_2_b1_execution_domain.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "d4796558205ca5ee2db21ac85550718d16fd1339f91743fc5a409a6b5679b39b"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_2_b1_execution_properties.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "eb8522809ef8422a594245962c2b3c6483d71fa076e158cb264b024ebe6d08b8"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_2_b2_handlers_and_privacy.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "e86cb326c98223a90fe94aadd447721fa51ea907f514e4f6db49c5f3e3e17ed3"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_2_b2_migration_and_contract.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "132a5de855cd7e995c397b6e313b20145662bac3cf6ca35de5cfd717c2832d6e"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_2_b2_single_authority_records.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "7fa199b82f1e65b97bb0d1187ab430628e436c93a1f8b6978529ce6097e025d7"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_2_b3_lifecycle_domain.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "a6c617742d68736bb7603fdb5c6a750003d371438440dc72a12d998cc1eba218"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_2_b3_migration_and_contract.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "b92abb5fac1af9e9d91564ee1beef3c8e3d42591060dca6b15564720b367b081"
+    },
+    {
+      "path": "backend/tests/unit/test_r1_2_b3_worker_config_and_handlers.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "327784aa03fe0fb3b0e9892ce9b9895967ff84e94aadda0a4bb54a7134fd5b8b"
+    },
+    {
+      "path": "backend/tests/unit/test_reliability_core.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "2d5d6f08fd215a64489619e857658efedd14ac0c21fc3bcc75f2405093cd6512"
+    },
+    {
+      "path": "backend/tests/unit/test_runtime_compatibility.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "c8802ce564451c73da544603be6c91fd26fc0defdb25d68e190324eda95da71e"
+    },
+    {
+      "path": "backend/tests/unit/test_settings.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "29e0a3e520024da3811b488c91e1e96a3ffda4b8acf662a42adae2d75502c978"
+    },
+    {
+      "path": "backend/tests/unit/test_storage_conformance.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "5dfa325755e9a5f448b645a370696f4715268a127f0ea62368033eb699eb9a2c"
+    },
+    {
+      "path": "backend/tests/unit/test_trips_and_sync_domain.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "6a2d070e6e71ec4ad8b8fb85811745ae275f3607dfc006ec772849a9ccf7cd68"
+    },
+    {
+      "path": "backend/tests/unit/test_worker_and_outbox.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "98855696cad3144be27da6b0f9e3a6011deaee2e652fd61c6428beee69c4bbe6"
+    },
+    {
+      "path": "backend/uv.lock",
+      "normalization": "UTF-8 LF",
+      "sha256": "52a25f3981af903585838fd7d28921fc73ff1549951291336602f93d9cc5d4cf"
+    },
+    {
+      "path": "contracts/conformance/execution-v1.json",
+      "normalization": "UTF-8 LF",
+      "sha256": "f78dfbbad59ac314ba746f79bf2240089d25a3c464d388cfa637e6ed24ea9385"
+    },
+    {
+      "path": "contracts/conformance/money-conformance-v1.json",
+      "normalization": "UTF-8 LF",
+      "sha256": "d409202c3933e5faf6bbcac26ba75f679f74d3dcf914e765bfdab15dd7a0ffed"
+    },
+    {
+      "path": "contracts/conformance/money-v1.json",
+      "normalization": "UTF-8 LF",
+      "sha256": "f281028f5c147688fe39da44ff48c9da0d2d87cf5b8fdd275861b979a153baed"
+    },
+    {
+      "path": "contracts/conformance/route-time-conformance-v1.json",
+      "normalization": "UTF-8 LF",
+      "sha256": "52eb265a7511fe71cb28be38ac115f4403edb4dad618b96c483ed7b83ce3803d"
+    },
+    {
+      "path": "contracts/conformance/time-v1.json",
+      "normalization": "UTF-8 LF",
+      "sha256": "4788bc4be08cbad161b0ed0fd5e4eefac29aedf3c9f8d2eb48b341ac989adb4a"
+    },
+    {
+      "path": "contracts/generated/openapi.d.ts",
+      "normalization": "UTF-8 LF",
+      "sha256": "da012a7cccffb31c2692416935d318d5ead2759aaeaf6bdb168387dad1887dba"
+    },
+    {
+      "path": "contracts/openapi.json",
+      "normalization": "UTF-8 LF",
+      "sha256": "849e1d1ed3728382ebee2382520c9edc57d79a7d60a49af823106aba729d936c"
+    },
+    {
+      "path": "docker-compose.observability.yml",
+      "normalization": "UTF-8 LF",
+      "sha256": "0489553a885c076dd3b6286cfda78f1f34ce4e23a0d3b2d827cbf30bd27a0666"
+    },
+    {
+      "path": "docker-compose.yml",
+      "normalization": "UTF-8 LF",
+      "sha256": "e177ef9bc296be0aca74a7204b4b7df0d41df4fe9b5927060e99095a5643661b"
+    },
+    {
+      "path": "infra/observability/alloy/config.alloy",
+      "normalization": "UTF-8 LF",
+      "sha256": "8bd1e21e17703bd9d76cff1838c6573112b20211afc934b0c952129cbf08623e"
+    },
+    {
+      "path": "infra/observability/grafana/dashboards/travel-partner-overview.json",
+      "normalization": "UTF-8 LF",
+      "sha256": "bda5d581b325d0b61c7424baaf12cbff49ca9cd536aed60a52f2f018cf4e206f"
+    },
+    {
+      "path": "infra/observability/grafana/provisioning/alerting/alerts.yml",
+      "normalization": "UTF-8 LF",
+      "sha256": "c91014aacec746b7f1372d2516ceb4c925d08b1a1128c80e3b124ab79813eb88"
+    },
+    {
+      "path": "infra/observability/grafana/provisioning/dashboards/dashboards.yml",
+      "normalization": "UTF-8 LF",
+      "sha256": "a8ae24df1d249728c4f4305742586b2df0dd13087d45087cb9efdcbb8d0d9ad7"
+    },
+    {
+      "path": "infra/observability/grafana/provisioning/datasources/datasources.yml",
+      "normalization": "UTF-8 LF",
+      "sha256": "088f7092a6fa28569526710232c9824fb7e7caa2c9cf1f5d0437567f917864b0"
+    },
+    {
+      "path": "infra/observability/loki/loki-config.yml",
+      "normalization": "UTF-8 LF",
+      "sha256": "8b2d3df263803faf15d82fa9a07f0a669f1eec9e6175171a53cef155d0826f11"
+    },
+    {
+      "path": "infra/observability/prometheus/prometheus.yml",
+      "normalization": "UTF-8 LF",
+      "sha256": "65dc883b4d619b3420f4e554da4a1e64a233d38f659b70df5e0a439993d166fc"
+    },
+    {
+      "path": "infra/postgres/init/01-roles.sql",
+      "normalization": "UTF-8 LF",
+      "sha256": "69f5283519e9ed5c8d5a3ed35741651e01dd8f820ba39f0cea7c5cf38af45185"
+    },
+    {
+      "path": "infra/postgres/init/02-test-database.sh",
+      "normalization": "UTF-8 LF",
+      "sha256": "92fe142841ee50e15e5694198c1323d4242809b5ee1f37d0cbb3ba04362d5bf4"
+    },
+    {
+      "path": "tools/b6-android-probe/AndroidManifest.xml",
+      "normalization": "UTF-8 LF",
+      "sha256": "271f7503e23a343517d57095a89869ef55f1ac8294f32f75c71aff39664dce83"
+    },
+    {
+      "path": "tools/b6-android-probe/Probe.java",
+      "normalization": "UTF-8 LF",
+      "sha256": "18e8ae0cce9fe27744c9886b8756b963988f4ffb4203dbed52ce7f5aa2f29b34"
+    },
+    {
+      "path": "tools/b6-android-probe/README.md",
+      "normalization": "UTF-8 LF",
+      "sha256": "6df414cf561a42b6df494a58933a5237c6744bb1b5ef3b1544a7a18ed3e69cad"
+    },
+    {
+      "path": "tools/b6-android-probe/build.mjs",
+      "normalization": "UTF-8 LF",
+      "sha256": "c6010010df994cead0e6a22b8d1062cd6d154ec02634227c1da1026a01db2c08"
+    },
+    {
+      "path": "tools/b6-android-probe/drive.py",
+      "normalization": "UTF-8 LF",
+      "sha256": "61153553f083734367f03bb9d647a223864ee8a3697f1952fa68b0490698cd09"
+    }
+  ],
+  "artifacts": [
+    {
+      "mode": "standard_dev_debug_apk",
+      "source_commit": "625a56f8ed4601a3de04c344375fbe0e6a565fa3",
+      "abi": "arm64-v8a",
+      "package": "com.travelpartner.mobile",
+      "version_name": "0.1.0",
+      "version_code": 1,
+      "bytes": 56969307,
+      "sha256": "7f5ff1c47886f8e8db9418956b915151976adbc15e33b7c8679c636ab9ed585c",
+      "build_summary_sha256": "9f87844fe222b9a74e5ab040783728749f4ec94477006afab545ecdb40dc583c",
+      "started_at_utc": "2026-12-17T03:55:37.801Z",
+      "finished_at_utc": "2026-12-17T03:58:28.698Z",
+      "native_clock_classes_present": true,
+      "prebuild_checks": {
+        "sqlcipher_gradle_property": true,
+        "application_id_com_travelpartner_mobile": true,
+        "no_spike_closure_entry": true,
+        "manifest_allow_backup_false": true,
+        "manifest_full_backup_rules": true,
+        "manifest_data_extraction_rules": true,
+        "manifest_network_security_config": true,
+        "manifest_travelpartner_scheme": true,
+        "manifest_no_global_cleartext": true,
+        "debug_manifest_no_global_cleartext": true,
+        "release_net_config_forbids_cleartext": true,
+        "debug_loopback_net_config_matches_env": true,
+        "backup_rules_xml_exists": true,
+        "data_extraction_rules_xml_exists": true,
+        "main_activity_flag_secure": true,
+        "main_activity_display_metrics_refresh": true,
+        "main_activity_fontscale_reload": true,
+        "main_application_crypto_package": true,
+        "main_application_no_spike_crypto": true,
+        "travel_partner_crypto_module_exists": true,
+        "travel_partner_crypto_package_exists": true
+      },
+      "apk_checks": {
+        "badging_package_com_travelpartner_mobile": true,
+        "manifest_allow_backup_false": true,
+        "manifest_data_extraction_rules": true,
+        "manifest_full_backup_content": true,
+        "manifest_network_security_config": true,
+        "manifest_debuggable_true": true,
+        "manifest_no_global_uses_cleartext": true,
+        "manifest_travelpartner_scheme": true,
+        "has_tp_backup_rules_xml": true,
+        "has_tp_data_extraction_rules_xml": true,
+        "has_tp_network_security_config_xml": true,
+        "has_native_expo_sqlite_so": true,
+        "has_native_sqlcipher_libcrypto_so": true,
+        "has_embedded_js_bundle": false,
+        "dex_has_travel_partner_crypto_module": true,
+        "dex_has_travel_partner_crypto_package": true,
+        "dex_has_expo_secure_store_module": true,
+        "dex_has_expo_sqlite_module": true,
+        "dex_no_spike_closure_crypto": true
+      }
+    },
+    {
+      "mode": "standalone_offline_debug_apk",
+      "source_commit": "625a56f8ed4601a3de04c344375fbe0e6a565fa3",
+      "abi": "arm64-v8a",
+      "package": "com.travelpartner.mobile",
+      "version_name": "0.1.0",
+      "version_code": 1,
+      "bytes": 59437747,
+      "sha256": "a0e3b43edc0e0fd7a4b81453c542f2928e40e134e82755e4d0d51e908c6e6f96",
+      "build_summary_sha256": "9808f4fb3d676792a30f5a4c5ba329ea3c4536d6623233a1eab7ea193899c7d0",
+      "started_at_utc": "2026-12-17T03:58:29.673Z",
+      "finished_at_utc": "2026-12-17T04:02:19.837Z",
+      "native_clock_classes_present": true,
+      "prebuild_checks": {
+        "sqlcipher_gradle_property": true,
+        "application_id_com_travelpartner_mobile": true,
+        "no_spike_closure_entry": true,
+        "manifest_allow_backup_false": true,
+        "manifest_full_backup_rules": true,
+        "manifest_data_extraction_rules": true,
+        "manifest_network_security_config": true,
+        "manifest_travelpartner_scheme": true,
+        "manifest_no_global_cleartext": true,
+        "debug_manifest_no_global_cleartext": true,
+        "release_net_config_forbids_cleartext": true,
+        "debug_loopback_net_config_matches_env": true,
+        "backup_rules_xml_exists": true,
+        "data_extraction_rules_xml_exists": true,
+        "main_activity_flag_secure": true,
+        "main_activity_display_metrics_refresh": true,
+        "main_activity_fontscale_reload": true,
+        "main_application_crypto_package": true,
+        "main_application_no_spike_crypto": true,
+        "travel_partner_crypto_module_exists": true,
+        "travel_partner_crypto_package_exists": true
+      },
+      "apk_checks": {
+        "badging_package_com_travelpartner_mobile": true,
+        "manifest_allow_backup_false": true,
+        "manifest_data_extraction_rules": true,
+        "manifest_full_backup_content": true,
+        "manifest_network_security_config": true,
+        "manifest_debuggable_true": true,
+        "manifest_no_global_uses_cleartext": true,
+        "manifest_travelpartner_scheme": true,
+        "has_tp_backup_rules_xml": true,
+        "has_tp_data_extraction_rules_xml": true,
+        "has_tp_network_security_config_xml": true,
+        "has_native_expo_sqlite_so": true,
+        "has_native_sqlcipher_libcrypto_so": true,
+        "has_embedded_js_bundle": true,
+        "dex_has_travel_partner_crypto_module": true,
+        "dex_has_travel_partner_crypto_package": true,
+        "dex_has_expo_secure_store_module": true,
+        "dex_has_expo_sqlite_module": true,
+        "dex_no_spike_closure_crypto": true
+      }
+    }
+  ]
+}
