@@ -9,7 +9,9 @@ import type { ExecutionEditorIntent } from "@/platform/sync/offlineExecution";
 import { ActionButton, AdaptiveScreenContainer, ScalableText, SectionCard } from "@/shared/ui/ScalablePrimitives";
 import { StateBanner } from "@/shared/ui/StateBanner";
 import { en } from "@/i18n/en";
-import { clearAccountDraft, clearCommittedAccountDraft, readAccountDraft, subscribeCommittedDraft, writeAccountDraft } from "@/shared/ui/accountDraftStore";
+import { clearAccountDraft, clearCommittedAccountDraft, draftLease, readAccountDraft, subscribeCommittedDraft, writeAccountDraft } from "@/shared/ui/accountDraftStore";
+import { DraftForm, type DraftFormScope } from "@/shared/ui/DraftForm";
+import { beginDraftAction } from "@/shared/ui/draftCheckpoint";
 import { RecoveryActions, type RecoveryActionController } from "./RecoveryActions";
 
 export const textValue = (value: unknown, fallback = "") => typeof value === "string" ? value : value == null ? fallback : String(value);
@@ -81,17 +83,29 @@ export function useExecutionDraft<T>(w: ExecutionWorkspace, task: string, initia
     const draftKey = `b53:${w.trip?.id ?? "unavailable"}:${task}`;
     const scope = `${w.accountId}:${draftKey}`;
     const instance = useRef({});
+    const lease=useRef({scope,value:draftLease(w.accountId??"",draftKey)});
+    if(lease.current.scope!==scope)lease.current={scope,value:draftLease(w.accountId??"",draftKey)};
     const [state, setState] = useState<{ scope: string; value: T | null }>({ scope, value: null });
     useEffect(() => {
         if (!initial || !w.trip || !w.accountId || w.runtime.sessionPhase !== "AUTHENTICATED") return;
-        setState(s => s.scope === scope && s.value !== null ? s : { scope, value: readAccountDraft<T>(w.accountId, draftKey) ?? initial });
+        setState(s => {
+            if(s.scope===scope&&s.value!==null)return s;
+            const restored=readAccountDraft<T>(w.accountId,draftKey);
+            return {scope,value:restored&&typeof restored==="object"?{...initial,...restored}:initial};
+        });
     }, [scope, Boolean(initial), w.runtime.sessionPhase]);
     const value = state.scope === scope ? state.value : null;
     useEffect(() => subscribeCommittedDraft((account, key, submitted, origin) => {
         if (origin !== instance.current && account === w.accountId && key === draftKey) setState(s => s.scope === scope && s.value === submitted ? { scope, value: null } : s);
     }), [scope]);
-    useEffect(() => { if (value !== null && w.trip && w.runtime.sessionPhase === "AUTHENTICATED") writeAccountDraft(w.accountId, draftKey, value); }, [value, scope, w.runtime.sessionPhase, Boolean(w.trip)]);
-    return { value, set: (value: T) => setState({ scope, value }), clear: () => clearAccountDraft(w.accountId, draftKey), committed: () => clearCommittedAccountDraft(w.accountId, draftKey, value, instance.current), draftKey };
+    useEffect(() => { if (value !== null && w.trip && w.runtime.sessionPhase === "AUTHENTICATED") writeAccountDraft(w.accountId, draftKey, value,lease.current.value); }, [value, scope, w.runtime.sessionPhase, Boolean(w.trip)]);
+    const editingStarted=()=>{
+        if(!w.accountId||!w.trip||w.runtime.sessionPhase!=="AUTHENTICATED")return;
+        const now=draftLease(w.accountId,draftKey),previous=lease.current.value;
+        if(now.all===previous.all&&now.account===previous.account&&now.trip===previous.trip)lease.current={scope,value:now};
+    };
+    return { value, set: (value: T) => {writeAccountDraft(w.accountId,draftKey,value,lease.current.value);setState({scope,value});}, editingStarted,
+        clear: () => clearAccountDraft(w.accountId, draftKey), committed: () => clearCommittedAccountDraft(w.accountId, draftKey, value, instance.current), draftKey };
 }
 
 /** Synchronous single flight, scoped before and after the final runtime await. */
@@ -102,16 +116,17 @@ export function useExecutionAction(w: ExecutionWorkspace) {
     const identity = useRef(w.key); identity.current = w.trip ? w.key : `${w.key}:unavailable`;
     const run = async (action: () => Promise<unknown>, done?: () => void) => {
         if (gate.current || !w.trip || w.runtime.sessionPhase !== "AUTHENTICATED") return;
+        const finishDraftAction=beginDraftAction();if(!finishDraftAction)return;
         gate.current = true; setBusy(true); setError(null);
         const key = w.key;
         try { await action(); if (mounted.current && identity.current === key) done?.(); }
         catch (e) { if (mounted.current && identity.current === key) setError(executionErrorMessage(e)); }
-        finally { gate.current = false; if (mounted.current) setBusy(false); }
+        finally { gate.current = false; if (mounted.current) setBusy(false); finishDraftAction(); }
     };
     return { busy, error, run, isBusy: () => gate.current, clearError: () => setError(null) };
 }
 
-export function ExecutionShell({ w, title, children, testID, active = "plan", busy = false, action }: { w: ExecutionWorkspace; title: string; children?: React.ReactNode; testID: string; active?: "plan" | "more"; busy?: boolean; action?: RecoveryActionController }) {
+export function ExecutionShell({ w, title, children, testID, active = "plan", busy = false, action, draftScope }: { w: ExecutionWorkspace; title: string; children?: React.ReactNode; testID: string; active?: "plan" | "more"; busy?: boolean; action?: RecoveryActionController; draftScope?:DraftFormScope }) {
     if (!w.trip) return <AdaptiveScreenContainer testID="execution-trip-unavailable"><StateBanner tone="warning" title="Trip unavailable" message="This trip is unavailable or access was removed. Protected fields and navigation are hidden."/></AdaptiveScreenContainer>;
     return <AdaptiveScreenContainer testID={testID}><ScalableText accessibilityRole="header" style={{ fontSize: 28, fontWeight: "500" }}>{title}</ScalableText>
         <ScalableText>{w.trip?.title ?? "Trip unavailable"}</ScalableText>
@@ -121,7 +136,7 @@ export function ExecutionShell({ w, title, children, testID, active = "plan", bu
         {w.error && <StateBanner tone="error" title="Data unavailable" message={w.error} actionLabel="Retry" onAction={w.reload}/>}
         {w.data?.availability === "V3_BOOTSTRAP_REQUIRED" && <StateBanner tone="info" title="Update saved data" message="Sync v3 bootstrap must finish before these records are available. This is not an empty collection."/>}
         {w.recoveryOperationId && w.trip && action && <RecoveryActions tripId={w.trip.id} operationId={w.recoveryOperationId} action={action}/>}
-        {w.data?.availability === "READY" && children}
+        {w.data?.availability === "READY" && (draftScope?<DraftForm scope={draftScope}>{children}</DraftForm>:children)}
         <View pointerEvents={busy ? "none" : "auto"} accessibilityElementsHidden={busy} importantForAccessibility={busy ? "no-hide-descendants" : "auto"}><PlanningFooter tripId={w.trip?.id ?? ""} active={active}/></View>
     </AdaptiveScreenContainer>;
 }

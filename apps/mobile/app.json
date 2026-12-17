@@ -19,7 +19,8 @@
       "expo-sqlite",
       "expo-secure-store",
       "./plugins/withAndroidSecurityHardening.cjs",
-      "./plugins/withAndroidBootClockBridge.cjs"
+      "./plugins/withAndroidBootClockBridge.cjs",
+      "./plugins/withAndroidDraftCheckpoint.cjs"
     ],
     "experiments": {
       "typedRoutes": true

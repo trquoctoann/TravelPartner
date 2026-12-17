@@ -16,12 +16,18 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.FileInputStream;
+import java.security.MessageDigest;
 
 /** Test-only semantic observer. Never disables FLAG_SECURE or reads app storage. */
 public final class Probe extends Instrumentation {
     private Bundle arguments;
     private UiAutomation automation;
     private long queryCount, queryNanos;
+    private boolean redactContent;
+    private String digest(String value) throws Exception {
+        byte[] bytes=MessageDigest.getInstance("SHA-256").digest(value.getBytes("UTF-8"));
+        StringBuilder result=new StringBuilder();for(byte b:bytes)result.append(String.format("%02x",b&255));return result.toString();
+    }
 
     @Override public void onCreate(Bundle args) { super.onCreate(args); arguments = args; start(); }
 
@@ -43,8 +49,10 @@ public final class Probe extends Instrumentation {
         if (!pkg.equals("com.travelpartner.mobile")) return;
         Rect bounds = new Rect(); node.getBoundsInScreen(bounds);
         JSONObject row = new JSONObject();
-        row.put("text", node.isPassword() ? "[password]" : String.valueOf(node.getText()));
-        row.put("description", String.valueOf(node.getContentDescription()));
+        String actualText=String.valueOf(node.getText()),actualDescription=String.valueOf(node.getContentDescription());
+        row.put("text", node.isPassword() ? "[password]" : redactContent ? "[redacted]" : actualText);
+        row.put("description",redactContent?"[redacted]":actualDescription);
+        if(redactContent&&!node.isPassword()){row.put("text_sha256",digest(actualText));row.put("text_length",actualText.length());row.put("description_sha256",digest(actualDescription));}
         row.put("id", String.valueOf(node.getViewIdResourceName()));
         row.put("class", String.valueOf(node.getClassName()));
         row.put("bounds", bounds.flattenToString());
@@ -107,6 +115,7 @@ public final class Probe extends Instrumentation {
     @Override public void onStart() {
         Bundle answer=new Bundle(); JSONArray outcomes=new JSONArray();
         try {
+            redactContent="true".equals(arguments.getString("redactContent","false"));
             automation=getUiAutomation(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
             AccessibilityServiceInfo info=automation.getServiceInfo();
             info.flags |= AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS | AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
@@ -163,6 +172,23 @@ public final class Probe extends Instrumentation {
                     if(node==null)throw new IllegalStateException("Target missing for action "+kind+" at index "+i);
                     boolean ok;
                     if (kind.equals("wait")) ok=true;
+                    else if(kind.equals("verify")) {
+                        if(node.isPassword())throw new IllegalArgumentException("Credential inspection is forbidden");
+                        String hash=digest(String.valueOf(node.getText()));outcome.put("text_sha256",hash);
+                        if(action.has("sha256")&&!action.getString("sha256").equals(hash))throw new IllegalStateException("Input digest mismatch");
+                        outcome.put("selection_start",node.getTextSelectionStart());outcome.put("selection_end",node.getTextSelectionEnd());outcome.put("focused",node.isFocused());ok=true;
+                    }
+                    else if(kind.equals("rapidFont")) {
+                        if(!node.isEditable()||node.isPassword())throw new IllegalArgumentException("Only a non-credential product edit is allowed");
+                        String scale=action.getString("scale");if(!scale.equals("1")&&!scale.equals("1.45")&&!scale.equals("2"))throw new IllegalArgumentException("Unapproved font scale");
+                        JSONArray values=action.getJSONArray("values");if(values.length()>64)throw new IllegalArgumentException("Too many test edits");
+                        for(int n=0;n<values.length();n++){
+                            String value=values.getString(n);if(value.length()>4096)throw new IllegalArgumentException("Test edit too large");
+                            Bundle edit=new Bundle();edit.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,value);
+                            if(!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,edit))throw new IllegalStateException("Native edit rejected");
+                        }
+                        shell("settings put system font_scale "+scale);outcome.put("edit_count",values.length());outcome.put("requested_font",scale);ok=true;
+                    }
                     else if (kind.equals("renderInfo")) {
                         node.refreshWithExtraData(AccessibilityNodeInfo.EXTRA_DATA_RENDERING_INFO_KEY,new Bundle());
                         AccessibilityNodeInfo.ExtraRenderingInfo rendering=node.getExtraRenderingInfo();

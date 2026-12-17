@@ -19,6 +19,7 @@ import {
   useAdaptiveFontLayout,
 } from "@/shared/ui/fontLayout";
 import { StateBanner } from "@/shared/ui/StateBanner";
+import {inspectDraftCheckpoint} from "@/shared/ui/draftCheckpoint";
 
 export const HARDWARE_KEYSTORE_QUERY_KEY = ["hardware-keystore-capabilities"] as const;
 
@@ -29,6 +30,7 @@ export interface DiagnosticsScreenProps {
 export function DiagnosticsScreen({ onBack }: DiagnosticsScreenProps): React.JSX.Element {
   const { t } = useTranslation();
   const metrics = useAdaptiveFontLayout();
+  const draftCheckpoint=inspectDraftCheckpoint();
   const queryClient = useQueryClient();
   const {
     config,
@@ -75,6 +77,11 @@ export function DiagnosticsScreen({ onBack }: DiagnosticsScreenProps): React.JSX
 
   return (
     <AdaptiveScreenContainer testID="diagnostics-screen">
+      <SectionCard title="Process-local draft continuity" testID="diagnostics-draft-checkpoint">
+        <ScalableText testID="diagnostics-draft-counts">{draftCheckpoint
+          ? `Runtime attachments: ${draftCheckpoint.runtimes} · Acknowledged handoffs: ${draftCheckpoint.handoffs} · Lawful hydrations: ${draftCheckpoint.hydrations} · ${draftCheckpoint.status}`
+          : "Native text-size handoff is unavailable; editing data is never persisted as a substitute."}</ScalableText>
+      </SectionCard>
       <SectionCard title={t("navigation.diagnosticsTitle")} testID="diagnostics-env-card">
         <ScalableText softBreak style={{ fontSize: metrics.bodyFontSize }}>
           {`${t("diagnostics.environmentLabel")}: ${config.environment}`}

@@ -12,13 +12,14 @@ from typing import Any
 
 
 class NativeDriver:
-    def __init__(self, *, serial: str, adb: str, output: Path) -> None:
+    def __init__(self, *, serial: str, adb: str, output: Path, redact_content: bool = False) -> None:
         local = Path(__file__).resolve().parents[2] / ".local"
         self.output = output.resolve()
         if not self.output.is_relative_to(local.resolve()):
             raise ValueError("Raw output must be under repository .local/")
         self.output.mkdir(parents=True, exist_ok=True)
         self.serial, self.adb, self.sequence = serial, adb, 0
+        self.redact_content = redact_content
 
     def shell(self, *args: str) -> str:
         result = subprocess.run(
@@ -32,7 +33,7 @@ class NativeDriver:
     def run(self, actions: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
         self.sequence += 1
         encoded = base64.b64encode(json.dumps(actions, ensure_ascii=False).encode()).decode()
-        raw = self.shell("am", "instrument", "-w", "-e", "plan", encoded,
+        raw = self.shell("am", "instrument", "-w", "-e", "plan", encoded,"-e","redactContent",str(self.redact_content).lower(),
                          "com.travelpartner.b6probe/com.travelpartner.b6probe.Probe")
         name = f"{dt.datetime.now(dt.UTC).strftime('%Y%m%dT%H%M%S%f')}-{self.sequence:04}-{label}.txt"
         path = self.output / name
@@ -82,8 +83,9 @@ class NativeDriver:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             node = self.by_id(self.nodes("wait-new-receipt"), identity)
-            if node is not None and node["text"] != before:
-                return node["text"]
+            key = "text_sha256" if self.redact_content else "text"
+            if node is not None and node[key] != before:
+                return node[key]
         raise AssertionError("No new receipt; an initially empty/loading projection is not success")
 
     def sync(self) -> list[dict[str, Any]]:
@@ -98,8 +100,14 @@ class NativeDriver:
         else:
             raise AssertionError("Current sync did not settle; competing presses remain forbidden")
         self.tap("sync-details-sync-now-button")
-        self.wait_changed_text("sync-details-last-synced", before_node["text"])
+        self.wait_changed_text("sync-details-last-synced", before_node["text_sha256" if self.redact_content else "text"])
         return self.nodes("new-sync-result")
+
+    def verify_text(self, identity: str, expected: str) -> dict[str, Any]:
+        import hashlib
+        self.ensure(identity)
+        return self.run([{"action": "verify", "id": identity,
+                          "sha256": hashlib.sha256(expected.encode()).hexdigest()}], "verify-digest")[0]
 
     def back(self) -> None:
         self.shell("input", "keyevent", "KEYCODE_BACK")

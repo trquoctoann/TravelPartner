@@ -21,6 +21,8 @@ import {
   useAdaptiveFontLayout,
 } from "./fontLayoutCore";
 import { useHardwareFocus } from "./hardwareFocus";
+import { useCheckpointInput } from "./DraftForm";
+import { isDraftCaptureActive } from "./draftCheckpoint";
 import { colors, geometry, radii, spacing } from "./tokens";
 
 export interface ScalableTextProps extends Omit<TextProps, "maxFontSizeMultiplier"> {
@@ -167,6 +169,7 @@ export function FormField({
 }: FormFieldProps): React.JSX.Element {
   const metrics = useAdaptiveFontLayout();
   const inputRef = useRef<TextInput>(null);
+  const changeText = useCheckpointInput(inputRef,testID,inputProps);
   const focus = useHardwareFocus(inputRef, !editable);
   const combinedHint = [errorText, helperText, inputProps.accessibilityHint]
     .filter((part): part is string => Boolean(part && part.trim().length > 0))
@@ -179,6 +182,7 @@ export function FormField({
       </ScalableText>
       <TextInput
         {...inputProps}
+        onChangeText={changeText}
         ref={inputRef}
         testID={testID}
         editable={editable}
@@ -302,7 +306,7 @@ export function ActionButton({
       : baseStyles.buttonTextInverted;
 
   const handlePress = (): void => {
-    if (isDisabled) {
+    if (isDisabled || isDraftCaptureActive()) {
       return;
     }
     onPress();

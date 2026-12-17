@@ -190,6 +190,8 @@ import {
   clearDraftsExceptAccount,
 } from "../shared/ui/accountDraftStore";
 import { travelPartnerTheme } from "../shared/ui/theme";
+import {detachDraftRuntime,hydrateDraftCheckpoint,installDraftCheckpoint} from "../shared/ui/draftCheckpoint";
+import {DraftUpdateNotice} from "../shared/ui/DraftUpdateNotice";
 import { loadMobileConfig, type MobileConfig } from "./config";
 
 export type AuthLockBootState =
@@ -924,6 +926,7 @@ export function AppProviders({
   const syncCoordinatorRef = useRef<SyncCoordinator | null>(null);
   const trustedClockRef = useRef<TrustedClockService | null>(null);
   const triggerDetachRef = useRef<{ detach(): void } | null>(null);
+  useEffect(()=>installDraftCheckpoint(),[]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -942,7 +945,7 @@ export function AppProviders({
         active.vault.lock();
         void active.db.closeAsync().catch(() => undefined);
       }
-      clearAllAccountDrafts();
+      detachDraftRuntime();
       queryClient.clear();
     };
   }, [cancelPendingRetry, queryClient]);
@@ -1322,6 +1325,7 @@ export function AppProviders({
         }
         await storage.store.saveAccountProfile(bootstrap);
         await storage.store.setAuthState("AUTHENTICATED");
+        await hydrateDraftCheckpoint(bootstrap.account_id,bootstrap.session_epoch,(await storage.store.listVisibleTrips()).map(t=>t.id));
         if (mountedRef.current) {
           setAuthLockState("READY");
           setAuthSyncState("AUTHENTICATED");
@@ -1510,6 +1514,8 @@ export function AppProviders({
             const coordinator = await attachAccountRuntime(opened);
             const attachmentSeq = runtimeAttachmentSeqRef.current;
             await refreshLocalTrips();
+            const draftProfile=await opened.store.getAccountProfile();
+            if(draftProfile)await hydrateDraftCheckpoint(opened.accountId,draftProfile.sessionEpoch,(await opened.store.listVisibleTrips()).map(t=>t.id));
             if (active) {
               setSessionPhase("AUTHENTICATED");
             }
@@ -3744,7 +3750,7 @@ export function AppProviders({
     <I18nextProvider i18n={mobileI18n}>
       <QueryClientProvider client={queryClient}>
         <PaperProvider theme={travelPartnerTheme}>
-          <AppRuntimeContext.Provider value={contextValue}>{children}</AppRuntimeContext.Provider>
+          <AppRuntimeContext.Provider value={contextValue}>{children}<DraftUpdateNotice/></AppRuntimeContext.Provider>
         </PaperProvider>
       </QueryClientProvider>
     </I18nextProvider>
