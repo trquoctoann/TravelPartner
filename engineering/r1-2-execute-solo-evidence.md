@@ -1,5 +1,7 @@
 # R1.2 Execute Solo — validation checkpoint
 
+> **Independent decision — 2026-12-17:** CHANGES REQUIRED / B6 BLOCKED. Fresh reviewer 352/352 across 30 suites and types/API/config/Hermes pass; source/receipt/APK hashes and exact-HEAD CI verified. See [independent review](r1-2-b6-review-2026-12-17.md). [ADR-009](adr/009-process-local-draft-continuity.md) and the [continuation prompt/checklist](r1-2-b6-remediation-prompt.md) authorize bounded draft/latency/remaining native remediation; no app fix or device test was made in this review. Original producer evidence below is retained; no B6/R1.2 acceptance.
+
 2026-12-17, Asia/Bangkok. **PARTIALLY VERIFIED — R1.2-B6 BLOCKED. R1.2 NOT RELEASED.** Independent acceptance and deferral decisions remain with the original Architect/Reviewer.
 
 Accepted B0–B5.4 and earlier R1.0/R1.1/JOB-01 authorities retain their scopes; B54-F1 remains closed. Assignment `1b0920c853e70dba38e590e987eefce3f5768ade`; owned source repairs `496b22a`, `222d439`, `625a56f`. Final application source is **`625a56f8ed4601a3de04c344375fbe0e6a565fa3`**; evidence/tool publication is separate.

@@ -1,5 +1,7 @@
 # R1.2-B6 execution evidence
 
+> **Independent review — 2026-12-17:** CHANGES REQUIRED / B6 BLOCKED at `bd6c70e` (application source `625a56f`), B6-R1/R2/R3 open. [ADR-009](adr/009-process-local-draft-continuity.md) now approves the bounded RAM-only draft-continuity approach; its implementation/physical verification remain pending. See the [review](r1-2-b6-review-2026-12-17.md) and [continuation prompt/checklist](r1-2-b6-remediation-prompt.md). The producer report below remains its original checkpoint, including all failures, timing samples and limits.
+
 2026-12-17, Asia/Bangkok. **PARTIALLY VERIFIED — R1.2-B6 BLOCKED.** Executor evidence only; independent acceptance/deferral decisions stay with the original Architect/Reviewer. R1.2 is not released and R1.3 has not started. Earlier acceptances/closed findings and platform exclusions remain intact. The [assignment](r1-2-b6-implementation-prompt.md), [independent checklist](r1-2-b6-acceptance-checklist.md) and pre-action [matrix](r1-2-b6-execution-matrix.md) remain authoritative; the executor has not marked the independent checklist accepted.
 
 ## Blocking findings and remaining execution
