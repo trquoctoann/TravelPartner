@@ -23,6 +23,8 @@
  * 5. Production native JCA AES-256-GCM + AndroidKeyStore inspection module
  *    (`TravelPartnerCryptoModule.kt` / `TravelPartnerCryptoPackage.kt`) registered in
  *    `MainApplication.kt`, excluding all test-only closure harness hooks.
+ * 6. Application-owned no-disk-cache HTTP policy, installed before React/network startup,
+ *    with bounded removal of legacy plaintext HTTP responses. Encrypted offline data is retained.
  */
 
 "use strict";
@@ -469,6 +471,52 @@ function injectCryptoPackageIntoMainApplication(contents) {
   throw new Error("Could not locate PackageList(this).packages in MainApplication.kt");
 }
 
+function buildTravelPartnerHttpCachePolicyKt(androidPackage) {
+  return `package ${androidPackage}
+
+import android.app.Application
+import com.facebook.react.modules.network.OkHttpClientProvider
+import java.io.File
+
+/** API offline state belongs only to the encrypted store, never an HTTP response cache. */
+object TravelPartnerHttpCachePolicy {
+  fun install(application: Application) {
+    // Public application configuration of the locked RN client, not a vendor patch.
+    OkHttpClientProvider.setOkHttpClientFactory {
+      OkHttpClientProvider.createClientBuilder().cache(null).build()
+    }
+    removeLegacyCache(File(application.cacheDir.canonicalFile, "http-cache"))
+  }
+
+  private fun removeLegacyCache(root: File) {
+    // Fail before JS/network bootstrap if legacy plaintext cannot be removed safely.
+    fun remove(entry: File) {
+      check(entry.canonicalFile == entry.absoluteFile &&
+        (entry == root || entry.path.startsWith(root.path + File.separator))) {
+        "Unsafe legacy HTTP cache path"
+      }
+      if (!entry.exists()) return
+      if (entry.isDirectory) {
+        val children = checkNotNull(entry.listFiles()) { "Legacy HTTP cache is inaccessible" }
+        children.forEach { remove(it) }
+      }
+      check(entry.delete() || !entry.exists()) { "Legacy HTTP cache could not be removed" }
+    }
+    remove(root)
+  }
+}
+`;
+}
+
+function injectHttpCachePolicyIntoMainApplication(contents) {
+  if (contents.includes("TravelPartnerHttpCachePolicy.install(this)")) return contents;
+  const onCreate = /override\s+fun\s+onCreate\(\)\s*\{\s*super\.onCreate\(\)/;
+  if (!onCreate.test(contents)) {
+    throw new Error("Could not locate Application.onCreate before network bootstrap");
+  }
+  return contents.replace(onCreate, "$&\n    TravelPartnerHttpCachePolicy.install(this)");
+}
+
 function withAndroidSecurityHardening(config, options = {}) {
   assertSafePublicAuthEnv(process.env);
   const allowDebugLoopbackCleartext = resolveAllowDebugLoopbackCleartext(options, process.env);
@@ -553,6 +601,11 @@ function withAndroidSecurityHardening(config, options = {}) {
         buildTravelPartnerCryptoPackageKt(androidPackage),
         "utf-8"
       );
+      fs.writeFileSync(
+        path.join(pkgDir, "TravelPartnerHttpCachePolicy.kt"),
+        buildTravelPartnerHttpCachePolicyKt(androidPackage),
+        "utf-8"
+      );
       return modConfig;
     },
   ]);
@@ -566,6 +619,9 @@ function withAndroidSecurityHardening(config, options = {}) {
   // 5. Register production TravelPartnerCryptoPackage in MainApplication.kt.
   config = withMainApplication(config, (modConfig) => {
     modConfig.modResults.contents = injectCryptoPackageIntoMainApplication(
+      modConfig.modResults.contents
+    );
+    modConfig.modResults.contents = injectHttpCachePolicyIntoMainApplication(
       modConfig.modResults.contents
     );
     return modConfig;
@@ -584,3 +640,5 @@ module.exports.buildTravelPartnerCryptoPackageKt = buildTravelPartnerCryptoPacka
 module.exports.injectSecurityIntoMainActivity = injectSecurityIntoMainActivity;
 module.exports.injectCryptoPackageIntoMainApplication = injectCryptoPackageIntoMainApplication;
 module.exports.resolveAllowDebugLoopbackCleartext = resolveAllowDebugLoopbackCleartext;
+module.exports.buildTravelPartnerHttpCachePolicyKt = buildTravelPartnerHttpCachePolicyKt;
+module.exports.injectHttpCachePolicyIntoMainApplication = injectHttpCachePolicyIntoMainApplication;

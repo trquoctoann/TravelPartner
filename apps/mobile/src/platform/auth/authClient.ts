@@ -439,6 +439,7 @@ export class SupabaseAuthClient implements AuthProviderClient {
     const headers: Record<string, string> = {
       Accept: "application/json",
       apikey: this.publishableKey,
+      "Cache-Control": "no-store",
     };
     if (params.body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -451,6 +452,7 @@ export class SupabaseAuthClient implements AuthProviderClient {
     try {
       response = await this.fetchImpl(`${this.authBaseUrl}${params.path}`, {
         method: params.method,
+        cache: "no-store",
         headers,
         ...(params.body !== undefined ? { body: JSON.stringify(params.body) } : {}),
         signal: controller.signal,

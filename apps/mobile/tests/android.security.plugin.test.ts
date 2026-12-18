@@ -38,6 +38,22 @@ class MainApplication : Application(), ReactApplication {
 `;
 
 describe("withAndroidSecurityHardening production Expo config plugin", () => {
+  it("installs the cache policy before React/network startup and is idempotent", () => {
+    const original = `class MainApplication : Application() {
+      override fun onCreate() {
+        super.onCreate()
+        SoLoader.init(this, false)
+      }
+    }`;
+    const patched = withAndroidSecurityHardening.injectHttpCachePolicyIntoMainApplication(original);
+    expect(patched.indexOf("TravelPartnerHttpCachePolicy.install(this)")).toBeLessThan(
+      patched.indexOf("SoLoader.init")
+    );
+    expect(withAndroidSecurityHardening.injectHttpCachePolicyIntoMainApplication(patched)).toBe(patched);
+    expect(() => withAndroidSecurityHardening.injectHttpCachePolicyIntoMainApplication("class Unknown {}"))
+      .toThrow("before network bootstrap");
+  });
+
   it("is registered in apps/mobile/app.json strictly after expo-secure-store", () => {
     const plugins: unknown[] = appJson.expo.plugins;
     const secureStoreIdx = plugins.indexOf("expo-secure-store");

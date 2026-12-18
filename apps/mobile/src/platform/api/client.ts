@@ -323,6 +323,8 @@ export function createTravelPartnerApiClient(
         headers.set(key, value);
       });
     }
+    // Offline authority belongs to the encrypted store, never OkHttp/browser response files.
+    headers.set("Cache-Control", "no-store");
     const correlationId = makeCorrelationId();
     if (CORRELATION_ID_RE.test(correlationId) && !headers.has("X-Correlation-ID")) {
       headers.set("X-Correlation-ID", correlationId);
@@ -331,6 +333,7 @@ export function createTravelPartnerApiClient(
     try {
       return await baseFetch(input, {
         ...init,
+        cache: "no-store",
         headers,
         signal: init?.signal ?? controller.signal,
       });

@@ -23,6 +23,7 @@ public final class Probe extends Instrumentation {
     private Bundle arguments;
     private UiAutomation automation;
     private long queryCount, queryNanos;
+    private long queryRootNanos, queryFindNanos, firstProductEventNanos;
     private boolean redactContent;
     private String digest(String value) throws Exception {
         byte[] bytes=MessageDigest.getInstance("SHA-256").digest(value.getBytes("UTF-8"));
@@ -138,6 +139,7 @@ public final class Probe extends Instrumentation {
                     if (action.optBoolean("cold",false)) shell("am force-stop com.travelpartner.mobile");
                     started=SystemClock.elapsedRealtimeNanos();
                     queryCount=0; queryNanos=0;
+                    queryRootNanos=0; queryFindNanos=0; firstProductEventNanos=0;
                     if(action.optString("observer","").equals("events")) {
                         final String route=uri; final JSONObject target=action.getJSONObject("ready");
                         automation.executeAndWaitForEvent(() -> {
@@ -146,14 +148,21 @@ public final class Probe extends Instrumentation {
                         }, event -> {
                             if(!"com.travelpartner.mobile".contentEquals(String.valueOf(event.getPackageName()))) return false;
                             long queryStarted=SystemClock.elapsedRealtimeNanos();
+                            if(firstProductEventNanos==0)firstProductEventNanos=queryStarted;
                             AccessibilityNodeInfo root=automation.getRootInActiveWindow();
+                            long rootFinished=SystemClock.elapsedRealtimeNanos();
                             AccessibilityNodeInfo node=find(root,target);
+                            queryRootNanos+=rootFinished-queryStarted;
+                            queryFindNanos+=SystemClock.elapsedRealtimeNanos()-rootFinished;
                             boolean available=node!=null && (!target.optBoolean("enabled",false) || node.isEnabled());
                             if(node!=null)node.recycle();if(root!=null)root.recycle();
                             queryCount++;queryNanos+=SystemClock.elapsedRealtimeNanos()-queryStarted;return available;
                         },15000);
                         outcome.put("observer","native accessibility events");
                         outcome.put("readiness_queries",queryCount);outcome.put("readiness_query_ms",queryNanos/1000000.0);
+                        outcome.put("root_query_ms",queryRootNanos/1000000.0);
+                        outcome.put("target_search_ms",queryFindNanos/1000000.0);
+                        outcome.put("first_product_event_ms",firstProductEventNanos==0?JSONObject.NULL:(firstProductEventNanos-started)/1000000.0);
                         outcome.put("elapsed_ms",(SystemClock.elapsedRealtimeNanos()-started)/1000000.0);outcomes.put(outcome);continue;
                     }
                     // executeShellCommand is an argument command, not a POSIX shell quoting API.
