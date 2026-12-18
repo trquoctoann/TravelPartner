@@ -46,6 +46,8 @@ export function resolveOutputDir(rawArg, repoRoot = REPO_ROOT) {
 
 const require = createRequire(import.meta.url);
 const { assertSafePublicAuthEnv } = require("./validate-public-auth-env.cjs");
+const { verifyLockedSdk } = require("./verify-locked-sdk.cjs");
+const { verifyNativeToolchain } = require("./verify-native-toolchain.cjs");
 
 function locateAndroidSdk() {
   const candidates = [
@@ -334,6 +336,16 @@ function main() {
 
   // Enforce privileged Supabase key rejection before running native prebuild or Gradle.
   assertSafePublicAuthEnv(buildEnv, { requireInNonLocal: true });
+  const sdkGuards = verifyLockedSdk();
+  const toolchain = verifyNativeToolchain({ sdkDir, javaHome, pins: sdkGuards.toolchain, env: buildEnv });
+  if (fs.existsSync(outputDir) && fs.readdirSync(outputDir).length) {
+    throw new Error("Refusing to overwrite build provenance; use a fresh ignored output directory");
+  }
+  fs.mkdirSync(outputDir, { recursive: true });
+  buildEnv.TP_NATIVE_PROVENANCE_DIR = outputDir;
+  buildEnv.TP_SDK_MANIFEST = path.join(MOBILE_ROOT, "patches/locked-sdk-guards.json");
+  fs.writeFileSync(path.join(outputDir, "locked-sdk-source-inputs.json"),
+    JSON.stringify(sdkGuards, null, 2));
 
   const gitState = readGitState();
   const startedAt = new Date().toISOString();
@@ -357,7 +369,8 @@ function main() {
     }
 
     const gradlew = process.platform === "win32" ? "gradlew.bat" : "./gradlew";
-    const gradleArgs = [":app:assembleDebug", "--no-daemon"];
+    const gradleArgs = [":app:assembleDebug", ":app:travelPartnerNativeDependencyReceipt", "--no-daemon",
+      "--init-script", path.join(MOBILE_ROOT, "scripts/locked-sdk-source-build.init.gradle")];
     if (abiArg && abiArg !== "all") {
       gradleArgs.push(`-PreactNativeArchitectures=${abiArg}`);
     }
@@ -379,6 +392,11 @@ function main() {
     if (!fs.existsSync(builtApk)) {
       throw new Error(`Expected APK missing at ${builtApk}`);
     }
+    // Fail before publishing/copying any APK if consumed bytecode/DEX guards are absent.
+    runOrThrow(process.env.TP_PYTHON ?? "python", [
+      path.join(REPO_ROOT, "tools/b6-android-probe/verify_sdk_bytecode.py"),
+      "--mobile", MOBILE_ROOT, "--apk", builtApk, "--output", outputDir, "--sdk", sdkDir,
+    ], { cwd: REPO_ROOT, env: buildEnv });
 
     fs.mkdirSync(outputDir, { recursive: true });
     const apkFilename = standaloneOffline ? "app-debug-standalone-offline.apk" : "app-debug.apk";
@@ -444,6 +462,10 @@ function main() {
       started_at_utc: startedAt,
       finished_at_utc: new Date().toISOString(),
       ...gitState,
+      locked_sdk_manifest_sha256: sdkGuards.manifest_sha256,
+      native_toolchain: toolchain,
+      native_dependency_receipt_sha256: sha256File(path.join(outputDir, "gradle-native-resolution.json")),
+      compiled_sdk_guard_receipt_sha256: sha256File(path.join(outputDir, "compiled-sdk-guards.json")),
       build_mode: standaloneOffline ? "standalone_offline_debug_apk" : "standard_dev_debug_apk",
       environment,
       abi_filter: abiArg,

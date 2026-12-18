@@ -1,0 +1,49 @@
+diff --git a/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.java b/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.java
+index 0c4e4351be264a54d02128647fc2b2e6711c094c..bd67ea4920d4520193d34c530b431aae1fcd0530 100644
+--- a/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.java
++++ b/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.java
+@@ -113,6 +113,14 @@ public class TextLayoutManager {
+     sTagToSpannableCache.remove(reactTag);
+   }
+ 
++  /** Removes only the exact view generation that last published this cache entry. */
++  public static void deleteCachedSpannableForTag(int reactTag, @Nullable Spannable expected) {
++    if (expected != null) {
++      sTagToSpannableCache.computeIfPresent(
++          reactTag, (tag, current) -> current == expected ? null : current);
++    }
++  }
++
+   public static boolean isRTL(MapBuffer attributedString) {
+     // TODO: Don't read AS_KEY_FRAGMENTS, which may be expensive, and is not present when using
+     // cached Spannable
+diff --git a/ReactAndroid/src/main/java/com/facebook/react/views/textinput/ReactEditText.java b/ReactAndroid/src/main/java/com/facebook/react/views/textinput/ReactEditText.java
+index 639914b63cc4468d4fb3db279692e6b7557f7ca6..aaa3c5e19ccba55dba8fcba0613ce86fc42c20ea 100644
+--- a/ReactAndroid/src/main/java/com/facebook/react/views/textinput/ReactEditText.java
++++ b/ReactAndroid/src/main/java/com/facebook/react/views/textinput/ReactEditText.java
+@@ -94,6 +94,8 @@ import java.util.Objects;
+  */
+ public class ReactEditText extends AppCompatEditText {
+ 
++  @Nullable private SpannableStringBuilder mLastCachedSpannable;
++
+   private final InputMethodManager mInputMethodManager;
+   private final String TAG = ReactEditText.class.getSimpleName();
+   public static final boolean DEBUG_MODE = ReactBuildConfig.DEBUG && false;
+@@ -232,7 +234,7 @@ public class ReactEditText extends AppCompatEditText {
+     if (DEBUG_MODE) {
+       FLog.e(TAG, "finalize[" + getId() + "] delete cached spannable");
+     }
+-    TextLayoutManager.deleteCachedSpannableForTag(getId());
++    TextLayoutManager.deleteCachedSpannableForTag(getId(), mLastCachedSpannable);
+   }
+ 
+   // After the text changes inside an EditText, TextView checks if a layout() has been requested.
+@@ -1285,6 +1287,7 @@ public class ReactEditText extends AppCompatEditText {
+     }
+ 
+     addSpansFromStyleAttributes(sb);
++    mLastCachedSpannable = sb;
+     TextLayoutManager.setCachedSpannableForTag(getId(), sb);
+   }
+ 

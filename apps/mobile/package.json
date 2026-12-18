@@ -14,7 +14,9 @@
     "test": "jest --watchAll=false",
     "check:bundle:android": "node scripts/check-android-bundle.mjs",
     "build:android:debug": "node scripts/build-r1-android-apk.mjs",
-    "check:expo-deps": "expo install --check"
+    "check:expo-deps": "expo install --check",
+    "postinstall": "node scripts/verify-locked-sdk.cjs",
+    "check:sdk-guards": "node scripts/verify-locked-sdk.cjs"
   },
   "dependencies": {
     "@tanstack/react-query": "5.108.4",
@@ -47,5 +49,11 @@
     "openapi-typescript": "7.13.0",
     "react-test-renderer": "18.3.1",
     "typescript": "5.7.3"
+  },
+  "pnpm": {
+    "patchedDependencies": {
+      "react-native@0.76.9": "patches/react-native@0.76.9.patch",
+      "expo-modules-core@2.2.3": "patches/expo-modules-core@2.2.3.patch"
+    }
   }
 }

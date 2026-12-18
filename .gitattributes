@@ -1,2 +1,5 @@
 # Ensure shell scripts mounted into Linux containers always keep LF line endings on Windows.
 *.sh text eol=lf
+# Unified patches encode empty context lines as one space; keep those bytes intact.
+apps/mobile/patches/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
+apps/mobile/patches/*.json text eol=lf

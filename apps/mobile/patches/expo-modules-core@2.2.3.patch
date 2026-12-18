@@ -1,0 +1,13 @@
+diff --git a/android/src/main/java/expo/modules/kotlin/jni/JNIDeallocator.kt b/android/src/main/java/expo/modules/kotlin/jni/JNIDeallocator.kt
+index ffba46ad74b05973791860fdded1c3555649909a..8f24d542cc555031f019738332ebf80b9f69146d 100644
+--- a/android/src/main/java/expo/modules/kotlin/jni/JNIDeallocator.kt
++++ b/android/src/main/java/expo/modules/kotlin/jni/JNIDeallocator.kt
+@@ -34,7 +34,7 @@ class JNIDeallocator(shouldCreateDestructorThread: Boolean = true) : AutoCloseab
+             // Referent of PhantomReference were garbage collected so we can remove it from our registry.
+             // Note that we don't have to call `deallocate` method - it was called [com.facebook.jni.HybridData].
+             val current = referenceQueue.remove()
+-            synchronized(this) {
++            synchronized(this@JNIDeallocator) {
+               destructorMap.remove(current)
+             }
+           } catch (e: InterruptedException) {

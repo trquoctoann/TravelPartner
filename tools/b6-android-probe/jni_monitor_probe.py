@@ -7,7 +7,14 @@ out=(root/sys.argv[1]).resolve()
 if not out.is_relative_to((root/'.local').resolve()):raise SystemExit('Output must stay below ignored .local/')
 out.mkdir(parents=True,exist_ok=False)
 core=root/'apps/mobile/node_modules/expo-modules-core/android/src/main/java'
-source=core/'expo/modules/kotlin/jni/JNIDeallocator.kt';original=source.read_text();assert original.count('synchronized(this) {')==4
+source=core/'expo/modules/kotlin/jni/JNIDeallocator.kt';installed=source.read_text(encoding='utf8')
+pins=json.loads((root/'apps/mobile/patches/locked-sdk-guards.json').read_text(encoding='utf8'))
+pin=next(p for p in pins['packages'] if p['name']=='expo-modules-core')['files'][0]
+actual=hashlib.sha256(source.read_bytes()).hexdigest()
+assert actual in [pin['original_sha256'],pin['patched_sha256']],'Unexpected JNI source bytes'
+original=installed.replace('synchronized(this@JNIDeallocator) {\n              destructorMap.remove(current)','synchronized(this) {\n              destructorMap.remove(current)')
+assert hashlib.sha256(original.encode()).hexdigest()==pin['original_sha256']
+assert original.count('synchronized(this) {')==4
 fixed=original.replace('synchronized(this) {\n              destructorMap.remove(current)','synchronized(this@JNIDeallocator) {\n              destructorMap.remove(current)')
 assert fixed!=original
 cache=Path.home()/'.gradle/caches/modules-2/files-2.1'
@@ -51,5 +58,5 @@ for label,text in [('original',original),('proposed-owner-monitor',fixed)]:
  r=subprocess.run(['java','-cp',os.pathsep.join([str(classes),str(stdlib)]),'expo.modules.kotlin.jni.ProbeKt'],capture_output=True,text=True,timeout=15,check=True)
  with (target/'run.log').open('x') as f:f.write(r.stdout+r.stderr)
  rows.append({'variant':label,'result':r.stdout.strip(),'source_sha256':hashlib.sha256(text.encode()).hexdigest()})
-with (out/'jni-monitor-proposal-01.json').open('x') as f:json.dump({'locked_package':'expo-modules-core2.2.3','source_original_bytes_sha256':hashlib.sha256(source.read_bytes()).hexdigest(),'scope':'Host JVM; actual locked Kotlin source and separately patched ignored copy; no product SDK or dependency file changed; deterministic enqueue during close, not physical proof','results':rows},f,indent=2)
+with (out/'jni-monitor-proposal-01.json').open('x') as f:json.dump({'locked_package':'expo-modules-core2.2.3','installed_source_sha256':actual,'original_source_sha256':pin['original_sha256'],'patched_source_sha256':pin['patched_sha256'],'scope':'Host JVM; exact locked original and approved owner-monitor source variants compiled in ignored copies; this probe does not edit installed dependencies; deterministic enqueue during close, not physical proof','results':rows},f,indent=2)
 print(json.dumps(rows))

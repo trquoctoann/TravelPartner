@@ -20,7 +20,8 @@
       "expo-secure-store",
       "./plugins/withAndroidSecurityHardening.cjs",
       "./plugins/withAndroidBootClockBridge.cjs",
-      "./plugins/withAndroidDraftCheckpoint.cjs"
+      "./plugins/withAndroidDraftCheckpoint.cjs",
+      "./plugins/withLockedSdkSourceBuild.cjs"
     ],
     "experiments": {
       "typedRoutes": true

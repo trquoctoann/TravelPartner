@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "authority": "engineering/r1-2-b6-sdk-lifetime-decision-2026-12-18.md",
+  "package_manager": "pnpm@9.15.4",
+  "packages": [
+    {
+      "name": "react-native",
+      "version": "0.76.9",
+      "patch": "patches/react-native@0.76.9.patch",
+      "patch_sha256_lf": "7a3be3a321926d444ee064c4d309e4107e348b15828ee5757af8adfc53035286",
+      "files": [
+        {
+          "path": "ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.java",
+          "original_sha256": "d72260e56cc8f1334e0e3f4eac31dd42e8aeb172100bc84512eee11d13f03338",
+          "patched_sha256": "256177007582b92bbcdcf32ba72ea9a9bb919e7cc93db079fac4747ed650b34e"
+        },
+        {
+          "path": "ReactAndroid/src/main/java/com/facebook/react/views/textinput/ReactEditText.java",
+          "original_sha256": "086de31108f7bb8caffa44b152b97db9d4581c5877b92c10a82d14a21de73cf3",
+          "patched_sha256": "fd9794c3bdbda76d86d5d9300e33cb506e282b52c1d50fee361a3e0bfcf32ad2"
+        }
+      ]
+    },
+    {
+      "name": "expo-modules-core",
+      "version": "2.2.3",
+      "patch": "patches/expo-modules-core@2.2.3.patch",
+      "patch_sha256_lf": "ce051f8cbd121615f03b1a62e80465aaff8b2da5fe833a7bdecedb6469964cc9",
+      "files": [
+        {
+          "path": "android/src/main/java/expo/modules/kotlin/jni/JNIDeallocator.kt",
+          "original_sha256": "db55b2fc44170b07ef5147a1c54df0596b488cfe250e1ba1ab3cd0c42cb44a67",
+          "patched_sha256": "3e9b03e8c3dad5e6dbb251034be0be3d858db8ae8ab385151e44a768199134cd"
+        }
+      ]
+    }
+  ],
+  "react_native_build_source_sha256": {
+    "settings.gradle.kts": "dfd68676a80c6586634b2291e66d7e12dc3a11d4ba7148b411cd46cce069f05f",
+    "build.gradle.kts": "b066c931658550c458ef1a8810395d086e4f8254be99acb6ffc947df26b9b72b",
+    "ReactAndroid/build.gradle.kts": "35c33a3643dace46a773d0e852f715be8792a4f7e7ea34183a8d7606ae8815f5",
+    "ReactAndroid/hermes-engine/build.gradle.kts": "1a834a3ba329fe4038b8944a2942c4ddcaaa198cfe1a85301236810ad3496608",
+    "gradle/libs.versions.toml": "a06a70d8b94da2589196dddf10cdd7d58df65b0df860ac269c1b4951bca26895",
+    "sdks/.hermesversion": "42762790db42512897c1379a0d11d93e291dc2c1e254b148d4a45532b72d700c",
+    "gradle.properties": "3c615e2ed6188701d1d496405e5189b638afbb8aa499413ff97e94d938ad6a6b",
+    "ReactAndroid/gradle.properties": "cf90670d8388b627199b13597a682523216723354724c72b17feb3dc91c7c31f"
+  },
+  "toolchain": {
+    "java_major": 17,
+    "ndk": "26.1.10909125",
+    "cmake": "3.22.1",
+    "react_android": "0.76.9",
+    "hermes_artifact": "com.facebook.react:hermes-android:0.76.9",
+    "hermes_revision": "hermes-2024-11-12-RNv0.76.2-5b4aa20c719830dcf5684832b89a6edb95ac3d64",
+    "hermes_policy": "Consume unchanged official locked AAR; substitute only React Android and the RN source project compileOnly Hermes dependency; never compile/use main/nightly Hermes",
+    "hermes_debug_aar_sha256": "e880c60e82d2b7ea8783fc645680ca105bd22f45e603d9fb8721f219f7b2f935"
+  },
+  "react_android_native_archives": [
+    {
+      "file": "boost_1_83_0.tar.gz",
+      "url": "https://archives.boost.io/release/1.83.0/source/boost_1_83_0.tar.gz",
+      "sha256": "c0685b68dd44cc46574cce86c4e17c0f611b15e195be9848dfd0769a0a207628"
+    },
+    {
+      "file": "double-conversion-1.1.6.tar.gz",
+      "url": "https://github.com/google/double-conversion/archive/v1.1.6.tar.gz",
+      "sha256": "6b850acd8e88515764472c52973277744a945f9a769a93968efc42efef64d67a"
+    },
+    {
+      "file": "folly-2024.10.14.00.tar.gz",
+      "url": "https://github.com/facebook/folly/archive/v2024.10.14.00.tar.gz",
+      "sha256": "d134d3501b244a7612aea175b40720966f5c4809f45d76565c983422d06a6b08"
+    },
+    {
+      "file": "fast_float-6.1.4.tar.gz",
+      "url": "https://github.com/fastfloat/fast_float/archive/v6.1.4.tar.gz",
+      "sha256": "12cb6d250824160ca16bcb9d51f0ca7693d0d10cb444f34f1093bc02acfce704"
+    },
+    {
+      "file": "fmt-11.0.2.tar.gz",
+      "url": "https://github.com/fmtlib/fmt/archive/11.0.2.tar.gz",
+      "sha256": "6cb1e6d37bdcb756dbbe59be438790db409cdb4868c66e888d5df9f13f7c027f"
+    },
+    {
+      "file": "glog-0.3.5.tar.gz",
+      "url": "https://github.com/google/glog/archive/v0.3.5.tar.gz",
+      "sha256": "7580e408a2c0b5a89ca214739978ce6ff480b5e7d8d7698a2aa92fadc484d1e0"
+    },
+    {
+      "file": "gtest.tar.gz",
+      "url": "https://github.com/google/googletest/archive/refs/tags/release-1.12.1.tar.gz",
+      "sha256": "81964fe578e9bd7c94dfdb09c8e4d6e6759e19967e397dbea48d1c10e45d0df2"
+    }
+  ]
+}

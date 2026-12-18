@@ -1,0 +1,108 @@
+// Application-owned build plumbing for the approved RN0.76.9 source backport.
+// The two package patches contain all vendor behavior changes. Hermes is unchanged.
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+import java.security.MessageDigest
+import org.gradle.api.attributes.Attribute
+
+def digest = { File file ->
+    MessageDigest.getInstance('SHA-256').digest(file.bytes).encodeHex().toString()
+}
+gradle.beforeProject { targetProject ->
+    if (targetProject.rootProject.name == 'react-native-build-from-source' &&
+        targetProject.path == ':packages:react-native:ReactAndroid') {
+        targetProject.configurations.configureEach { configuration ->
+            configuration.resolutionStrategy.dependencySubstitution {
+                substitute(project(':packages:react-native:ReactAndroid:hermes-engine'))
+                    .using(module('com.facebook.react:hermes-android:0.76.9'))
+                    .because('Keep the original locked Hermes artifact while source-building the approved RN Java guards')
+            }
+        }
+        targetProject.afterEvaluate {
+            def manifest = new JsonSlurper().parse(new File(System.getenv('TP_SDK_MANIFEST')))
+            if (JavaVersion.current().majorVersion != manifest.toolchain.java_major.toString() ||
+                targetProject.version.toString() != manifest.toolchain.react_android ||
+                targetProject.android.ndkVersion != manifest.toolchain.ndk ||
+                targetProject.android.externalNativeBuild.cmake.version != manifest.toolchain.cmake) {
+                throw new GradleException('React Android source toolchain differs from locked JDK/NDK/CMake')
+            }
+            def verification = targetProject.tasks.register('travelPartnerVerifyNativeArchives') {
+                dependsOn('downloadBoost', 'downloadDoubleConversion', 'downloadFolly',
+                    'downloadFastFloat', 'downloadFmt', 'downloadGlog', 'downloadGtest')
+                doLast {
+                    manifest.react_android_native_archives.each { row ->
+                        def archive = new File(targetProject.layout.buildDirectory.get().asFile, 'downloads/' + row.file)
+                        if (!archive.isFile() || digest(archive) != row.sha256) {
+                            throw new GradleException('Locked native source archive mismatch: ' + row.file)
+                        }
+                    }
+                }
+            }
+            ['prepareBoost', 'prepareDoubleConversion', 'prepareFolly', 'prepareFastFloat',
+             'prepareFmt', 'prepareGlog', 'prepareGtest'].each { name ->
+                targetProject.tasks.named(name).configure { dependsOn(verification) }
+            }
+        }
+    }
+    if (targetProject.path == ':app' && targetProject.rootProject.name != 'react-native-build-from-source') {
+        def nativeArtifacts = { String type ->
+            targetProject.configurations.getByName('debugRuntimeClasspath').incoming.artifactView {
+                attributes { attribute(Attribute.of('artifactType', String), type) }
+                componentFilter { id ->
+                    def name = id.displayName
+                    name.startsWith('com.facebook.react:') ||
+                        name.contains(':packages:react-native:ReactAndroid') ||
+                        name.endsWith(':expo-modules-core')
+                }
+            }.artifacts
+        }
+        targetProject.tasks.register('travelPartnerNativeDependencyReceipt') {
+            dependsOn { nativeArtifacts('aar').artifactFiles }
+            dependsOn { nativeArtifacts('android-classes-jar').artifactFiles }
+            dependsOn(':expo-modules-core:bundleDebugAar')
+            dependsOn {
+                gradle.includedBuilds.find {
+                    it.projectDir.canonicalFile == new File(targetProject.rootDir, '../node_modules/react-native').canonicalFile
+                }.task(':packages:react-native:ReactAndroid:bundleDebugAar')
+            }
+            doLast {
+                def destination = System.getenv('TP_NATIVE_PROVENANCE_DIR')
+                if (!destination) throw new GradleException('TP_NATIVE_PROVENANCE_DIR is required')
+                def configuration = targetProject.configurations.getByName('debugRuntimeClasspath')
+                def components = configuration.incoming.resolutionResult.allComponents.collect {
+                    [id: it.id.displayName, reason: it.selectionReason.toString()]
+                }
+                def react = components.findAll { it.id.contains(':packages:react-native:ReactAndroid') && !it.id.contains('hermes-engine') }
+                if (react.isEmpty()) throw new GradleException('Patched React Android source project was not consumed')
+                def consumed = nativeArtifacts('aar').artifacts
+                def hermes = consumed.findAll {
+                    it.id.componentIdentifier.displayName == 'com.facebook.react:hermes-android:0.76.9'
+                }
+                if (hermes.size() != 1) {
+                    throw new GradleException('Unexpected Hermes runtime artifact')
+                }
+                def artifacts = consumed.collect {
+                    [id: it.id.componentIdentifier.displayName, file: it.file.absolutePath, sha256: digest(it.file)]
+                }
+                // Android project runtime variants expose class jars, not AARs. Bind the actual
+                // consumed jars to source-built AARs and verify identical class bytes downstream.
+                def runtimeClasses = nativeArtifacts('android-classes-jar').artifacts.collect {
+                    [id: it.id.componentIdentifier.displayName, file: it.file.absolutePath, sha256: digest(it.file)]
+                }
+                def reactAar = new File(targetProject.rootDir, '../node_modules/react-native/ReactAndroid/build/outputs/aar/ReactAndroid-debug.aar')
+                def expoAar = new File(targetProject.rootDir, '../node_modules/expo-modules-core/android/build/outputs/aar/expo-modules-core-debug.aar')
+                [reactAar, expoAar].each { if (!it.isFile()) throw new GradleException('Missing source-built AAR: ' + it) }
+                artifacts.add([id: react[0].id, file: reactAar.absolutePath, sha256: digest(reactAar)])
+                artifacts.add([id: 'project :expo-modules-core', file: expoAar.absolutePath, sha256: digest(expoAar)])
+                def target = new File(destination, 'gradle-native-resolution.json')
+                target.parentFile.mkdirs()
+                target.text = JsonOutput.prettyPrint(JsonOutput.toJson([
+                    react_source_components: react, artifacts: artifacts, consumed_runtime_class_jars: runtimeClasses,
+                    hermes_policy: 'Unmodified official Hermes0.76.9 AAR; no Hermes source substitution',
+                    java_version: System.getProperty('java.version'),
+                    components: components
+                ]))
+            }
+        }
+    }
+}
