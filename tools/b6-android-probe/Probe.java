@@ -178,17 +178,20 @@ public final class Probe extends Instrumentation {
                         if(action.has("sha256")&&!action.getString("sha256").equals(hash))throw new IllegalStateException("Input digest mismatch");
                         outcome.put("selection_start",node.getTextSelectionStart());outcome.put("selection_end",node.getTextSelectionEnd());outcome.put("focused",node.isFocused());ok=true;
                     }
-                    else if(kind.equals("rapidFont")) {
-                        if(!node.isEditable()||node.isPassword())throw new IllegalArgumentException("Only a non-credential product edit is allowed");
+                    else if(kind.equals("rapidFont")||kind.equals("fontScale")) {
+                        if(node.isPassword()||kind.equals("rapidFont")&&!node.isEditable())throw new IllegalArgumentException("Only non-credential product input/context is allowed");
                         outcome.put("original_focused",node.isFocused());
-                        String scale=action.getString("scale");if(!scale.equals("1")&&!scale.equals("1.45")&&!scale.equals("2"))throw new IllegalArgumentException("Unapproved font scale");
-                        JSONArray values=action.getJSONArray("values");if(values.length()>64)throw new IllegalArgumentException("Too many test edits");
+                        JSONArray scales=action.optJSONArray("scales");if(scales==null)scales=new JSONArray().put(action.getString("scale"));
+                        if(scales.length()<1||scales.length()>6)throw new IllegalArgumentException("Unapproved font burst size");
+                        for(int n=0;n<scales.length();n++){String scale=scales.getString(n);if(!scale.equals("1")&&!scale.equals("1.45")&&!scale.equals("2"))throw new IllegalArgumentException("Unapproved font scale");}
+                        JSONArray values=kind.equals("rapidFont")?action.getJSONArray("values"):new JSONArray();if(values.length()>64)throw new IllegalArgumentException("Too many test edits");
                         for(int n=0;n<values.length();n++){
                             String value=values.getString(n);if(value.length()>4096)throw new IllegalArgumentException("Test edit too large");
                             Bundle edit=new Bundle();edit.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,value);
                             if(!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,edit))throw new IllegalStateException("Native edit rejected");
                         }
-                        shell("settings put system font_scale "+scale);outcome.put("edit_count",values.length());outcome.put("requested_font",scale);
+                        for(int n=0;n<scales.length();n++)shell("settings put system font_scale "+scales.getString(n));
+                        outcome.put("edit_count",values.length());outcome.put("requested_font",scales.getString(scales.length()-1));outcome.put("requested_fonts",scales);
                         if(action.optBoolean("awaitEditorReplacement",false)) {
                             long replacementDeadline=SystemClock.elapsedRealtime()+15000;
                             while(node.refresh()&&SystemClock.elapsedRealtime()<replacementDeadline)SystemClock.sleep(20);
