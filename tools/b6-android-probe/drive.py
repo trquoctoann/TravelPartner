@@ -12,7 +12,8 @@ from typing import Any
 
 
 class NativeDriver:
-    def __init__(self, *, serial: str, adb: str, output: Path, redact_content: bool = False) -> None:
+    def __init__(self, *, serial: str, adb: str, output: Path, redact_content: bool = False,
+                 settle_snapshots: bool = True) -> None:
         local = Path(__file__).resolve().parents[2] / ".local"
         self.output = output.resolve()
         if not self.output.is_relative_to(local.resolve()):
@@ -20,6 +21,7 @@ class NativeDriver:
         self.output.mkdir(parents=True, exist_ok=True)
         self.serial, self.adb, self.sequence = serial, adb, 0
         self.redact_content = redact_content
+        self.settle_snapshots = settle_snapshots
 
     def shell(self, *args: str) -> str:
         result = subprocess.run(
@@ -45,7 +47,7 @@ class NativeDriver:
         raise AssertionError(f"Native observation failed: {path.name}; partial results retained")
 
     def nodes(self, label: str = "snapshot") -> list[dict[str, Any]]:
-        result = self.run([{"action": "dump"}], label)[0]
+        result = self.run([{"action": "dump", "settle": self.settle_snapshots}], label)[0]
         if result.get("root_package") != "com.travelpartner.mobile":
             raise AssertionError("Product is not the active accessible window; wake/unlock normally")
         return result["nodes"]
@@ -56,12 +58,20 @@ class NativeDriver:
 
     def ensure(self, identity: str, *, scroll_limit: int = 10) -> dict[str, Any]:
         for attempt in range(scroll_limit + 1):
-            node = self.by_id(self.nodes("find"), identity)
+            nodes = self.nodes("find")
+            node = self.by_id(nodes, identity)
             if node is not None:
                 return node
             if attempt == scroll_limit:
                 break
-            self.run([{"action": "scroll", "class": "android.widget.ScrollView"}], "scroll-to-target")
+            target = next((row for row in nodes if row["id"] == identity), None)
+            viewport = next((row for row in nodes
+                             if row["class"] == "android.widget.ScrollView" and row["visible"]), None)
+            backward = bool(target and viewport and
+                            (int(target["bounds"].split()[1]) < int(viewport["bounds"].split()[1]) or
+                             int(target["bounds"].split()[3]) <= int(viewport["bounds"].split()[1])))
+            self.run([{"action": "scroll", "class": "android.widget.ScrollView",
+                       "backward": backward}], "scroll-to-target")
         raise AssertionError(f"Visible target absent after bounded scrolling: {identity}")
 
     def set_text(self, identity: str, value: str) -> None:

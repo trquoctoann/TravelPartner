@@ -126,7 +126,7 @@ public final class Probe extends Instrumentation {
                 JSONObject outcome=new JSONObject(); outcome.put("action",kind);
                 long started=SystemClock.elapsedRealtimeNanos();
                 if (kind.equals("dump")) {
-                    automation.waitForIdle(100,3000);
+                    if(action.optBoolean("settle",true))automation.waitForIdle(100,3000);
                     JSONArray nodes=new JSONArray(); AccessibilityNodeInfo root=automation.getRootInActiveWindow();
                     long rootDeadline=SystemClock.elapsedRealtime()+3000;
                     while(root==null && SystemClock.elapsedRealtime()<rootDeadline) { SystemClock.sleep(20); root=automation.getRootInActiveWindow(); }
