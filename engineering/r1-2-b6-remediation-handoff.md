@@ -2,6 +2,8 @@
 
 2026-12-18, Asia/Bangkok. **IN PROGRESS — NOT ACCEPTED.** Independent acceptance remains with the original Architect. The owner connected the designated device and requested continuation today; fresh inventory/window and execution receipts are recorded in the remediation ledger. Yesterday's unavailability is historical. Use live inventory and current ownership rather than historical wireless endpoints.
 
+Current additional finding: the counts-only native audit found plaintext sync-response canaries in8 HTTP-cache bodies. The owned application cache-policy/no-store remediation has a real locked-provider JVM proof and is undergoing final regression/new APK validation. Thec93f3b0 build/timing/journey subset below is retained pre-cache-fix evidence; it cannot certify this later native startup change. The separate SDK lifetime proposal remains unapplied pending Architect review.
+
 Read the [remediation evidence](r1-2-b6-remediation-evidence.md), [executable continuation](r1-2-b6-remediation-prompt.md), [ADR-009](adr/009-process-local-draft-continuity.md), [independent review](r1-2-b6-review-2026-12-17.md) and [original checklist](r1-2-b6-acceptance-checklist.md). The original evidence/manifests and independent dispositions remain unchanged.
 
 ## Resume without repeating completed host preparation
@@ -26,13 +28,13 @@ These are executor evidence states, not independent acceptance.
 | C03 | Narrow proof plus29 broader-family font changes pass. The30th (Disruption2→1) leaves a blank renderer; manual same-PID recovery loses latest input. SDK proposal pending; final families/width/IME/bursts remain. |
 | C04 | Destroyed-JS/independent-holder host lock/purge/scope/generation cases pass. Final native lock/switch/revoke/wipe/busy/late and failed capture cases remain. |
 | C05 | Host production routes/real SQLite prove unsaved restore, one Save, no auto-submit and Cancel; host older-save/newer-edit fencing passes. Final native action races remain. |
-| C06 | Full35 suites/396 tests, types/API/config/Hermes pass after the Today repair, with failed/rerun history retained; later source changes require affected/final regression. |
-| C07 | Source13 standard/standalone builds, installed hashes/security/bootstrap pass. Rebuild and affected retest are required for the later Today repair source. |
-| C08 | Source13 offline10 warm meet2s;5 cold are separately reported. Online2/5 exceed3s. Final post-repair APK measurement/diagnosis remains. |
-| C09 | BLOCKED: remaining native J01–J02 pair/day/place/identity/return permutations. |
+| C06 | Cache-policy source5239c65: full36 suites/399 tests, types/API/config/Hermes pass, including prior396 tests. The initial new-test type error and all previous failed/interrupted/rerun history remain. |
+| C07 | Both current Today-repair artifacts rebuilt atb6ef9e5/applicationc93f3b0; installed hashes/security/bootstrap verified. Standard SHA1f2f298c…, standalone SHAf0b3d2b8…. Any later SDK/application change requires rebuild and affected retest. |
+| C08 | Current standalone: offline10/10 warm≤2s (max1522.98ms),5 full cold separately reported (median3721.093847ms). Online1/5 still exceeds3s (4111.726154ms): BLOCKED; all attempts retained. |
+| C09 | Actual UI-created trip/three ideas/explicit any-two Keep+Replace/zero-write compare/adopt B vsAnchor A pass. Selected-day private save-only/Must-go/Cancel exact Day2/one RELATIVE_DAY activity Save with seconds/null UTC pass. Remaining repeated-city/transfer/DayTrip/duplicate/category/budget permutations are BLOCKED. |
 | C10 | BLOCKED: remaining native J03–J04 decisions/records/transport/history/atomic Save. |
-| C11 | BLOCKED: remaining native J05–J06 preferences/B54-F1/lifecycle/manual-worker races. |
-| C12 | BLOCKED: final native J07 dependent recovery/protocol/rollback/transaction interruption/durability. |
+| C11 | Actual native B54-F1 real409/Keep zero-write/identified Discard/renew3 enabled/real ACK pass, as do four invalid range checks. Full preference/default completion, later-source/reauth and lifecycle/manual-worker residuals remain explicit. |
+| C12 | One actual WAL-event SIGKILL followed by offline cold reopen retains exactly one complete task+intent and genuine reconnect ACK with no duplicate. This does not certify exact internal pre-commit interruption, failed-Save UI rollback, dependents or the remaining protocol permutations: BLOCKED. |
 | C13 | BLOCKED: final native J08 purge/privacy/clock/offline/saved-work retests affected by bridge changes. |
 | C14 | BLOCKED: remaining native time/money/zone/DST/relative/FX/history and full font/IME states. Named incapable hardware is separate. |
 | C15 | All36 original rows mapped in the execution matrix; unexecuted core branches remain explicit. |

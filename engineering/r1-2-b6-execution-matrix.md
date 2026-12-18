@@ -2,6 +2,8 @@
 
 > **Independent review checkpoint — 2026-12-17:** B6 remains BLOCKED at `bd6c70e`, source `625a56f`. The pre-action plan and original observations below are preserved. Use the [review](r1-2-b6-review-2026-12-17.md), current [36-row dispositions](r1-2-b6-acceptance-checklist.md) and [continuation residual matrix/checklist](r1-2-b6-remediation-prompt.md) for the next execution. [ADR-009](adr/009-process-local-draft-continuity.md) is approved for implementation, not yet verified.
 
+> **Producer continuation — 2026-12-18:** The original matrix/history below remains unchanged. See the separately identified [remediation 36-row map](r1-2-b6-remediation-matrix.md), [ledger](r1-2-b6-remediation-evidence.md) and [source/artifact manifest](r1-2-b6-remediation-source-manifest.json) for current applicationc93f3b0/buildb6ef9e5. R1's real renderer/draft failure and pending SDK decision, R2's online breach and R3's explicit native residuals keep B6 BLOCKED. This is no independent acceptance or release.
+
 2026-12-17, Asia/Bangkok. Executor plan and proposed evidence dispositions only; independent acceptance remains with the Architect. Baseline `1b0920c853e70dba38e590e987eefce3f5768ade`; accepted B5.4 `c0f3a8d`, source `1aa2270`. Earlier acceptances/findings and platform deferrals remain intact. This matrix precedes database creation, native builds and device changes.
 
 ## Entry and ownership
