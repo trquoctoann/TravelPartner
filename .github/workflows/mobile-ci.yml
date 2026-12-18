@@ -90,7 +90,15 @@ jobs:
           java-version: "17"
 
       - name: Install the unchanged locked Android source toolchain
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;26.1.10909125' 'cmake;3.22.1'
+        run: |
+          sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          manager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$manager"
+          "$manager" 'platforms;android-35' 'build-tools;35.0.0' 'ndk;26.1.10909125' 'cmake;3.22.1'
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "$sdk_root/platform-tools" >> "$GITHUB_PATH"
+          echo "$sdk_root/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
 
       - name: Reproduce the hash-locked package patches
         working-directory: apps/mobile
@@ -107,14 +115,5 @@ jobs:
           python3 tools/b6-android-probe/text_cache_ownership_probe.py .local/ci-cache-ownership
           python3 tools/b6-android-probe/jni_monitor_probe.py .local/ci-jni-monitor
 
-      - name: Retain native provenance and disassembly without binaries or private resources
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: locked-sdk-native-provenance
-          path: |
-            .local/ci-sdk-*/*.json
-            .local/ci-sdk-*/*.txt
-            .local/ci-cache-ownership/*.json
-            .local/ci-jni-monitor/*.json
-          if-no-files-found: warn
+      # Builders print sanitized hash/toolchain summaries to the job log. Product binaries,
+      # ignored receipt trees and private resources are never uploaded as CI artifacts.
