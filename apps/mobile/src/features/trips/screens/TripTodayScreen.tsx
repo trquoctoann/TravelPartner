@@ -41,6 +41,7 @@ export interface TripTodayScreenProps {
 }
 
 interface LoadedTodayState {
+  readonly sourceKey?: string;
   readonly tripId: string;
   readonly loading: boolean;
   readonly error: string | null;
@@ -147,8 +148,14 @@ export function TripTodayScreen({
     createEmptyTodayState(tripId, Boolean(trip))
   );
   const loadSeqRef = useRef(0);
-  const activeKeyRef = useRef({ tripId, accountId, sessionPhase });
-  activeKeyRef.current = { tripId, accountId, sessionPhase };
+  const focus = useRef({ active: false, epoch: 0 });
+  if (isFocused && !focus.current.active) focus.current.epoch += 1;
+  focus.current.active = isFocused;
+  // Provider refreshes may replace an identical trip object. That is not new saved input.
+  // A real revision, changed value or focus epoch still requires the complete guarded read.
+  const sourceKey = JSON.stringify([tripId, accountId, sessionPhase, localDataRevision, trip, focus.current.epoch]);
+  const activeKeyRef = useRef({ tripId, accountId, sessionPhase, sourceKey });
+  activeKeyRef.current = { tripId, accountId, sessionPhase, sourceKey };
 
   useEffect(() => {
     loadSeqRef.current += 1;
@@ -159,14 +166,14 @@ export function TripTodayScreen({
     if (!isFocused) return;
 
     if (!trip || sessionPhase !== "AUTHENTICATED" || !accountId) {
-      setLoaded(createEmptyTodayState(tripId, false));
+      setLoaded({ ...createEmptyTodayState(tripId, false), sourceKey });
       return;
     }
 
     setLoaded((prev) =>
       prev.tripId === tripId
-        ? { ...prev, loading: true, error: null, accessRevoked: false }
-        : createEmptyTodayState(tripId, true)
+        ? { ...prev, sourceKey, loading: true, error: null, accessRevoked: false }
+        : { ...createEmptyTodayState(tripId, true), sourceKey }
     );
 
     let cancelled = false;
@@ -175,6 +182,7 @@ export function TripTodayScreen({
       loadSeqRef.current === seq &&
       activeKeyRef.current.tripId === tripId &&
       activeKeyRef.current.accountId === accountId &&
+      activeKeyRef.current.sourceKey === sourceKey &&
       activeKeyRef.current.sessionPhase === "AUTHENTICATED";
 
     const runLoad = async (): Promise<void> => {
@@ -186,6 +194,7 @@ export function TripTodayScreen({
           return;
         }
         setLoaded({
+          sourceKey,
           tripId,
           loading: false,
           error: null,
@@ -199,6 +208,7 @@ export function TripTodayScreen({
         if (error instanceof ScopeAccessRevokedError) {
           setLoaded({
             ...createEmptyTodayState(tripId, false),
+            sourceKey,
             accessRevoked: true,
             error: "Access to this trip was revoked on this device.",
           });
@@ -224,12 +234,13 @@ export function TripTodayScreen({
     return () => {
       cancelled = true;
     };
-  }, [accountId, isFocused, loadTripTodayLocalFirst, localDataRevision, sessionPhase, t, trip, tripId]);
+  }, [sourceKey, isFocused, loadTripTodayLocalFirst, t]);
 
   // A retained native-stack route keeps state for Back, but not its full hidden item tree.
   if (!isFocused) return null;
 
-  if (!trip || loaded.accessRevoked) {
+  const currentLoaded = loaded.tripId === tripId && loaded.sourceKey === sourceKey;
+  if (!trip || currentLoaded && loaded.accessRevoked) {
     return (
       <AdaptiveScreenContainer testID="trip-today-not-found-screen">
         <StateBanner
@@ -244,7 +255,8 @@ export function TripTodayScreen({
     );
   }
 
-  const safeLoaded = loaded.tripId === tripId ? loaded : createEmptyTodayState(tripId, true);
+  // Never briefly expose the previous actionable tree before a refocus/revision effect runs.
+  const safeLoaded = currentLoaded ? loaded : createEmptyTodayState(tripId, true);
   const readResult = safeLoaded.result;
   const projection = readResult?.availability === "READY" ? readResult.data : null;
   const effectivePhase = projection?.effectiveTripState ?? trip.status;
