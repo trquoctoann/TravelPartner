@@ -1,5 +1,7 @@
 # ADR-009 — Process-local draft continuity during Android font reload
 
+> **Bounded implementation exception — 2026-12-18:** The [Architect SDK decision](../r1-2-b6-sdk-lifetime-decision-2026-12-18.md) now authorizes exactly the two locked-version vendor lifetime guards and reproducible native build integration after demonstrated renderer failures. All RAM-only, lawful hydration, security/Save/Cancel/purge and physical-validation requirements below remain. No SDK version upgrade or B6 acceptance is granted. See the [current review](../r1-2-b6-remediation-review-2026-12-18.md).
+
 | Attribute | Decision |
 | --- | --- |
 | Date | 2026-12-17, Asia/Bangkok |

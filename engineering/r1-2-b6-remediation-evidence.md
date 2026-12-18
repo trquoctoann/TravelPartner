@@ -1,5 +1,7 @@
 # R1.2-B6 remediation execution ledger
 
+> **Independent review — 2026-12-18:** CHANGES REQUIRED / B6 BLOCKED at `1a4e14d`, application source `5239c65`, build HEAD `b53f692`. [Review](r1-2-b6-remediation-review-2026-12-18.md) verifies fresh399/399 host tests and bounded HTTP-cache closure. The [SDK decision](r1-2-b6-sdk-lifetime-decision-2026-12-18.md) now authorizes the two locked-version lifetime guards for implementation, not acceptance. Original producer observations, source/APK identities, failed/rerun history and limits below remain historical receipts. Use the [current continuation](r1-2-b6-sdk-continuation-prompt.md).
+
 2026-12-17, Asia/Bangkok. **IN PROGRESS — NOT ACCEPTED.** This continues [the executable assignment](r1-2-b6-remediation-prompt.md) and [ADR-009](adr/009-process-local-draft-continuity.md). Original [evidence](r1-2-b6-evidence.md), manifests, failed/rerun receipts and independent dispositions remain historical and unmodified. Independent acceptance remains with the original Architect/Reviewer.
 
 ## Entry and ownership, before implementation

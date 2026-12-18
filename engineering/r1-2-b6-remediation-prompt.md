@@ -1,5 +1,7 @@
 # R1.2-B6 continuation — Draft continuity, Today latency and remaining native gates
 
+> **Current continuation — 2026-12-18:** [Independent review](r1-2-b6-remediation-review-2026-12-18.md) retains B6 BLOCKED at `1a4e14d`, application `5239c65`. The [SDK decision](r1-2-b6-sdk-lifetime-decision-2026-12-18.md) approves only two locked-version lifetime guards and their reproducible native integration. Execute the [current SDK continuation/checklist](r1-2-b6-sdk-continuation-prompt.md) together with the original C01–C17 below; approval does not close the native failure, latency or coverage gaps.
+
 2026-12-17, Asia/Bangkok. **READY FOR BOUNDED IMPLEMENTATION / VALIDATION. B6 remains BLOCKED.** Use the owner's selected ChatGPT Sol 6.1 Extra High setting. This is continuation of B6, not a new milestone, release approval or reopening of accepted B0–B5.4.
 
 ## Assignment

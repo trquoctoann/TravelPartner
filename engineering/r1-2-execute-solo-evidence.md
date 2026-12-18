@@ -1,5 +1,7 @@
 # R1.2 Execute Solo — validation checkpoint
 
+> **Current independent decision — 2026-12-18:** [Review](r1-2-b6-remediation-review-2026-12-18.md) at `1a4e14d` (app `5239c65`, builds `b53f692`): CHANGES REQUIRED / B6 BLOCKED. Fresh399/399 across36 suites, source/receipt/APK integrity and exact-HEAD CI verified; observed HTTP-cache defect closed within scope. [Two locked-version SDK guards approved](r1-2-b6-sdk-lifetime-decision-2026-12-18.md) for implementation only; [next continuation](r1-2-b6-sdk-continuation-prompt.md). R1 renderer/draft, R2 offline/online SLA and R3 native gaps remain; earlier dated checkpoint/source identities below are historical.
+
 > **Independent decision — 2026-12-17:** CHANGES REQUIRED / B6 BLOCKED. Fresh reviewer 352/352 across 30 suites and types/API/config/Hermes pass; source/receipt/APK hashes and exact-HEAD CI verified. See [independent review](r1-2-b6-review-2026-12-17.md). [ADR-009](adr/009-process-local-draft-continuity.md) and the [continuation prompt/checklist](r1-2-b6-remediation-prompt.md) authorize bounded draft/latency/remaining native remediation; no app fix or device test was made in this review. Original producer evidence below is retained; no B6/R1.2 acceptance.
 
 2026-12-17, Asia/Bangkok. **PARTIALLY VERIFIED — R1.2-B6 BLOCKED. R1.2 NOT RELEASED.** Independent acceptance and deferral decisions remain with the original Architect/Reviewer.

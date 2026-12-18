@@ -1,5 +1,7 @@
 # B6 — proposed locked-SDK lifetime guards
 
+> **Architect decision — 2026-12-18:** [Approved for bounded implementation/validation](r1-2-b6-sdk-lifetime-decision-2026-12-18.md): exactly the two semantic lifetime guards, locked versions and reproducible source-build/compiled-byte verification. This supersedes the approval-pending status of the historical proposal below. No patch was applied by the reviewer and no physical closure/B6 acceptance is granted. Follow the [current continuation](r1-2-b6-sdk-continuation-prompt.md).
+
 2026-12-18. **PROPOSAL ONLY — NOT APPROVED OR APPLIED.** This is a concrete dependency decision for the original Architect, not B6 acceptance. Package/lock files and installed production dependency sources remain unchanged.
 
 ## Evidence and current blocker
