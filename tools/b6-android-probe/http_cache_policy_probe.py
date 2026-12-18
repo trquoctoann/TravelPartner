@@ -23,8 +23,8 @@ compiler = [jar("org.jetbrains.kotlin", "kotlin-compiler-embeddable", "1.9.25"),
             jar("org.jetbrains.kotlin", "kotlin-reflect", "1.6.10"),
             jar("org.jetbrains.intellij.deps", "trove4j", "1.0.20200330"),
             jar("org.jetbrains", "annotations", "13.0")]
-runtime = [stdlib, jar("com.squareup.okhttp3", "okhttp", "4.12.0"),
-           jar("com.squareup.okio", "okio-jvm", "3.6.0")]
+runtime = [stdlib, jar("com.squareup.okhttp3", "okhttp", "4.9.2"),
+           jar("com.squareup.okio", "okio", "2.9.0")]
 policy = subprocess.check_output([
     "node", "-e",
     "process.stdout.write(require('./apps/mobile/plugins/withAndroidSecurityHardening.cjs')"
@@ -100,7 +100,7 @@ result = subprocess.run(["java", "--add-modules=jdk.httpserver", "-cp",
                          "com.travelpartner.mobile.ProbeKt", str(target / "sandbox")],
                         capture_output=True, text=True, timeout=30, check=True)
 (target / "run.log").write_text(result.stdout + result.stderr, encoding="utf-8")
-receipt = {"scope": "Host JVM: actual generated Kotlin policy and locked RN provider/OkHttp; minimal Android context/cookie stubs, not Android bootstrap/Keystore proof",
+receipt = {"okhttp_version": "4.9.2", "okio_version": "2.9.0", "scope": "Host JVM: actual generated Kotlin policy and locked RN provider/OkHttp; minimal Android context/cookie stubs, not Android bootstrap/Keystore proof",
            "policy_sha256": hashlib.sha256(policy.encode()).hexdigest(),
            "locked_source_hashes": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in source_files},
            "results": result.stdout.splitlines()}
