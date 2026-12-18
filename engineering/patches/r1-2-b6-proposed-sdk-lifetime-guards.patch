@@ -1,50 +1,20 @@
 --- a/apps/mobile/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.java
 +++ b/apps/mobile/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/text/TextLayoutManager.java
-@@ -112,6 +112,9 @@
-     }
-     sTagToSpannableCache.remove(reactTag);
-   }
+@@ -114,0 +115,3 @@
 +
 +  // Remove only this view generation; a later Hermes runtime can reuse the tag.
 +  public static void deleteCachedSpannableForTag(int tag,Spannable expected){if(expected!=null)sTagToSpannableCache.computeIfPresent(tag,(key,current)->current==expected?null:current);}
- 
-   public static boolean isRTL(MapBuffer attributedString) {
-     // TODO: Don't read AS_KEY_FRAGMENTS, which may be expensive, and is not present when using
 --- a/apps/mobile/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/textinput/ReactEditText.java
 +++ b/apps/mobile/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/textinput/ReactEditText.java
-@@ -93,6 +93,7 @@
-  * VisibleForTesting from {@link TextInputEventsTestCase}.
-  */
- public class ReactEditText extends AppCompatEditText {
+@@ -95,0 +96 @@
 +  @Nullable private SpannableStringBuilder mLastCachedSpannable;
- 
-   private final InputMethodManager mInputMethodManager;
-   private final String TAG = ReactEditText.class.getSimpleName();
-@@ -232,7 +233,7 @@
-     if (DEBUG_MODE) {
-       FLog.e(TAG, "finalize[" + getId() + "] delete cached spannable");
-     }
+@@ -235 +236 @@
 -    TextLayoutManager.deleteCachedSpannableForTag(getId());
 +    TextLayoutManager.deleteCachedSpannableForTag(getId(), mLastCachedSpannable);
-   }
- 
-   // After the text changes inside an EditText, TextView checks if a layout() has been requested.
-@@ -1285,6 +1286,7 @@
-     }
- 
-     addSpansFromStyleAttributes(sb);
+@@ -1287,0 +1289 @@
 +    mLastCachedSpannable = sb;
-     TextLayoutManager.setCachedSpannableForTag(getId(), sb);
-   }
- 
 --- a/apps/mobile/node_modules/expo-modules-core/android/src/main/java/expo/modules/kotlin/jni/JNIDeallocator.kt
 +++ b/apps/mobile/node_modules/expo-modules-core/android/src/main/java/expo/modules/kotlin/jni/JNIDeallocator.kt
-@@ -34,7 +34,7 @@
-             // Referent of PhantomReference were garbage collected so we can remove it from our registry.
-             // Note that we don't have to call `deallocate` method - it was called [com.facebook.jni.HybridData].
-             val current = referenceQueue.remove()
+@@ -37 +37 @@
 -            synchronized(this) {
 +            synchronized(this@JNIDeallocator) {
-               destructorMap.remove(current)
-             }
-           } catch (e: InterruptedException) {

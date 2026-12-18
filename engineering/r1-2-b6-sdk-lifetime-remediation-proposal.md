@@ -23,6 +23,8 @@ The [proposed patch](patches/r1-2-b6-proposed-sdk-lifetime-guards.patch) changes
 1. RN text cache: retain the current view's last cached spannable reference and atomically remove the cache entry only when it is still that exact object. Preserve existing current-owner cleanup and the existing one-argument API.
 2. Expo JNI collector: lock the enclosing `JNIDeallocator`, matching its existing add/teardown/inspection monitor.
 
+The review artifact uses a zero-context unified diff (`git apply --unidiff-zero`) to avoid whitespace-only context lines in the tracked patch. It was checked and applied only to a separate ignored diagnostic source copy; the original installed dependency hashes remained unchanged. This is patch applicability evidence, not an approved native artifact or production application.
+
 No version bump, new dependency, server/schema/protocol/domain/clock/queue change, persistent draft, secret serialization, automatic submission, UI redesign or weakened secure-window behavior is proposed. This nevertheless changes vendor SDK behavior beyond the approved RAM holder; it is explicitly submitted for an Architect decision. It is not silently treated as already authorized by ADR-009.
 
 Unmodified installed-source SHA256:
