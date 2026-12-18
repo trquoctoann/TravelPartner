@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2026-12-18T03:36:24.533306+00:00",
+  "generated_at_utc": "2026-12-18T03:45:16.217397+00:00",
   "status": "PARTIALLY VERIFIED \u2014 B6 BLOCKED; no independent acceptance",
   "application_source_commit": "5239c65c6a520825d0f6ff2e90fd23b963710695",
   "build_head": "b53f692d0de3ad9fd83f602991d9d786de0103dc",
@@ -1513,8 +1513,8 @@
     },
     {
       "path": ".local/b6-adr009-20261218/api.stdout.log",
-      "bytes": 205233,
-      "sha256": "5c63ffd073a62d784427f552420ea46abbcd058fb39717eaae99a8ae70f0c1a7"
+      "bytes": 208562,
+      "sha256": "bb8c26d8d7be21cf7747dfb77ab19a7ebb54fb2b7f7c2c3f329761ddd15f4543"
     },
     {
       "path": ".local/b6-adr009-20261218/auth.stderr.log",
@@ -1647,6 +1647,21 @@
       "sha256": "9dc610ee4700df64fd572c036e605cfd348acbf63602df232b8fef0d6e400c70"
     },
     {
+      "path": ".local/b6-adr009-20261218/ci-033733266148.json",
+      "bytes": 1272,
+      "sha256": "be662ebcfba6a490a834e02f92d4a1db9ededfd42f857d475f917b349122581b"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/ci-033921356209.json",
+      "bytes": 1272,
+      "sha256": "97d0200f94e68f3a70a3aa24acf2b9f77fecf649324e7a2b4db960bf63adb145"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/ci-034357047886.json",
+      "bytes": 1278,
+      "sha256": "2b6ff7a0e03f8e608c5b89687c5d656efc868542831a87889ae65616b1b32eeb"
+    },
+    {
       "path": ".local/b6-adr009-20261218/device-initial.json",
       "bytes": 1430,
       "sha256": "5459f16d7c58148a07196bd43e5e23ec1d991f852e38211523d4a21f44c63b25"
@@ -1677,6 +1692,11 @@
       "sha256": "89343a492c88de438b2995d56f91757591611c6ae2e89118280693a0177d58b3"
     },
     {
+      "path": ".local/b6-adr009-20261218/docs-publication-01.log",
+      "bytes": 100,
+      "sha256": "89343a492c88de438b2995d56f91757591611c6ae2e89118280693a0177d58b3"
+    },
+    {
       "path": ".local/b6-adr009-20261218/failure-dump-01.log",
       "bytes": 238,
       "sha256": "6815cf7031f2b7208619d125f285563ecfb22947fa0eb6d961be2519b0e380ca"
@@ -1692,9 +1712,49 @@
       "sha256": "22151146d1bd31431da8f0493c00c004d7e6343b69f5b709968c5606f613a284"
     },
     {
+      "path": ".local/b6-adr009-20261218/final-container-ownership.json",
+      "bytes": 571,
+      "sha256": "57738dbf66491a47d5d10bbf478d173060a9d5d8f0410e7cc9b0ab6e7b481538"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/final-device-restoration.json",
+      "bytes": 1570,
+      "sha256": "9b122b574ea82857d6106009638b1cfd4a191d05290a1e72361d64885e7de14d"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/final-device-restore-verify-02.log",
+      "bytes": 799,
+      "sha256": "d7a47b4b1c38060a4c34933c2802500887704bc2d1bdc2d5b5db3a1555a758f0"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/final-device-restore-verify-03.log",
+      "bytes": 1458,
+      "sha256": "0e76d57df16cbf0043d949c2c19ec9614b90368c920563eb71248b9301f216de"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/final-docker-desktop-stop-01.log",
+      "bytes": 29,
+      "sha256": "c4ed0e5b1c3f7042bc1743fd09ea47af6ecc5878e72f6a444895489894af51b0"
+    },
+    {
       "path": ".local/b6-adr009-20261218/final-fetch-01.log",
       "bytes": 98,
       "sha256": "84808eda9e523cfef7d9dc512b5db8c16341f177e4728811484e57b7df2eb775"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/final-host-process-ownership.json",
+      "bytes": 454,
+      "sha256": "7334a3166861a21529370c8d22b39e11e47a8f332cfd3428161d1d7abc46eb56"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/final-host-restoration.json",
+      "bytes": 1312,
+      "sha256": "7acdc4728ec4173867caa619cdf0520c699bd203f334180078395f227d2fd60a"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/final-host-stop-02.log",
+      "bytes": 522,
+      "sha256": "4ed8179b9153544e3703b2e4e8dd3d47210db05bb7a3b18fdfd7ad7c14b208a8"
     },
     {
       "path": ".local/b6-adr009-20261218/final-source-reuse-integrity-01.json",
@@ -1803,6 +1863,11 @@
     },
     {
       "path": ".local/b6-adr009-20261218/hygiene-final-01.log",
+      "bytes": 34,
+      "sha256": "06923fcbc523c3a4a717cfd14e3f5f3eac96a9a78cf994d788ec281b07239139"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/hygiene-publication-01.log",
       "bytes": 34,
       "sha256": "06923fcbc523c3a4a717cfd14e3f5f3eac96a9a78cf994d788ec281b07239139"
     },
@@ -4775,6 +4840,156 @@
       "path": ".local/b6-adr009-20261218/native-final-owner-setup-01.log",
       "bytes": 274,
       "sha256": "4202a206a0abe38ce605d1b6480d635319c2179d359dd8c9e1d42fe0707f9f5f"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-01.log",
+      "bytes": 1371,
+      "sha256": "bdb1a2d75bcda3bc8ac1ebc1a20f6d48cb2b157d9b554d0349caecbb0c585c06"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033841949653-0001-open-route.txt",
+      "bytes": 305,
+      "sha256": "17f5182a0f52fc1742405a3c74103983d3eba3b0ef57f5592da0bd050a7ff49b"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033842949486-0002-find.txt",
+      "bytes": 20742,
+      "sha256": "7c9aeed48e2adbe5150fb61615f68bbb0f4086d8b5984464fc2d01eb6144f635"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033843577808-0003-verify-digest.txt",
+      "bytes": 240,
+      "sha256": "178a3ec8b5fc1c001440e5b0654a254900e5fcce424b8f948ced5b25e37232cf"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033845047367-0004-open-route.txt",
+      "bytes": 305,
+      "sha256": "c7a56618554f75e1ca1c4fc3fc464ede73f351c730046bb33138c3395e7a3d30"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033850869877-0005-find.txt",
+      "bytes": 167227,
+      "sha256": "d2c3c4ef3c40c8b6c2af03e82b7f44b3354d0b497d9fc78d057f9c422db2a569"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033851601526-0006-scroll-to-target.txt",
+      "bytes": 100,
+      "sha256": "7bbc400007a5ab989bd97e5ba2f6b3ec0e22030960dda2d85324337999e7d62a"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033857122264-0007-find.txt",
+      "bytes": 167152,
+      "sha256": "e065b7e16b61c281b6624c4cb9e4fc21c34e9a1f2ca33739b4b41fbb879bfc79"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033857884091-0008-scroll-to-target.txt",
+      "bytes": 103,
+      "sha256": "cfda832305e26dc68455dad570a7ef3ab53b5e7d3ef4cf231dc055b7f66ee7db"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033903811143-0009-find.txt",
+      "bytes": 167117,
+      "sha256": "7066765f3530e009f88284953ef7df14257bfb17be845cbdffa588b5f4b20a93"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033904563736-0010-scroll-to-target.txt",
+      "bytes": 103,
+      "sha256": "2fc3d09c25e0f80667456a7d192df4e5f897f75290a9d06068738571cc7153d6"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033910581362-0011-find.txt",
+      "bytes": 167084,
+      "sha256": "f5baffe3142bbc45817d356033db361b868b7c06b13a0d7a34b3e476e37f3f7c"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033911338278-0012-scroll-to-target.txt",
+      "bytes": 102,
+      "sha256": "3ab30ba41edaef8dc8724dff9716bfa408eed11f6c949e557891ef5e55a01f08"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033917628081-0013-find.txt",
+      "bytes": 167048,
+      "sha256": "105cc5ecaeb140ff9665d214db0b7816013d7a40f3ced320c1b09046db759529"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033918428990-0014-scroll-to-target.txt",
+      "bytes": 103,
+      "sha256": "5919d8216698b4e925e619f9921852dc1f937a097894ab65adfea5e7a7026ea7"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033924102187-0015-find.txt",
+      "bytes": 167029,
+      "sha256": "c2fa796be18eeb3f722768b0824896f8ba6ef8d7125b92544b3509e838e13d51"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033924882035-0016-scroll-to-target.txt",
+      "bytes": 103,
+      "sha256": "318c6a3101cd5dcbc8ade58c332f9e902e91b37e9ba08e475fc946bcc157b87f"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033930735942-0017-find.txt",
+      "bytes": 167032,
+      "sha256": "bfdb15ef9c87ccd033798eeb99e4f6465a2089666e2d109dd9388ed3c7618564"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033931539322-0018-scroll-to-target.txt",
+      "bytes": 103,
+      "sha256": "bec6d788c604688dae3ddf415d16c432d0a2d62728bc5203563750d8b4fb8abc"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033937372041-0019-find.txt",
+      "bytes": 167031,
+      "sha256": "6dc333cf269d6140b885b808ff9523d31a4cca54d7ce58ce0794b95bb4580d54"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033938115062-0020-scroll-to-target.txt",
+      "bytes": 103,
+      "sha256": "cf9d48cd0d2cf9d48774ed4de19d3d952532fa3a16df39edd7ffe34403e704c8"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033943912172-0021-find.txt",
+      "bytes": 167063,
+      "sha256": "103f0739b4fab910178fa30958c4be5c876cc4bce61982dc87a90f751db00b08"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033944691698-0022-scroll-to-target.txt",
+      "bytes": 103,
+      "sha256": "1ad1d97deaf3151ada2a1cdb05d8ccb92b21e68452fa3db8be58ad86fe60a5b5"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033950737163-0023-find.txt",
+      "bytes": 167094,
+      "sha256": "70b0e1c8426991a7c48e1323069527626ed69723c6e7890c2978f5295dd64259"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033951379716-0024-scroll-to-target.txt",
+      "bytes": 103,
+      "sha256": "059079eb19cd352c2635e9d32d867cbe69ca9ccc17e47a05aeee83a1721fc682"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033957249444-0025-find.txt",
+      "bytes": 167130,
+      "sha256": "448dfdae856f4630829b5bfbf45915229329e5cc98e6236a63ff5716436c8965"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T033959237446-0026-touch-target.txt",
+      "bytes": 102,
+      "sha256": "2984bf32544846d280527ff31e4be3973ba92e2746d2376ce35765dc905c5180"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/20261218T034002045416-0027-wait-destination.txt",
+      "bytes": 103,
+      "sha256": "1200d149d402be78a61a7129be7f698d9f4c1105769b73aaad0a2cce3adf1b75"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/journey.jsonl",
+      "bytes": 907,
+      "sha256": "2661e179f2d1e0b13a13f9eca3dd7c2b8d4e0b6b39d215632b8dae2f66d24de4"
+    },
+    {
+      "path": ".local/b6-adr009-20261218/native-final-restore-033840149579/provenance.json",
+      "bytes": 249,
+      "sha256": "6a7f9e77229e5ca5c6177ac4fc7a3ce5cb9a36cafe2735836b46d90e59bec4f4"
     },
     {
       "path": ".local/b6-adr009-20261218/native-font-series-011923801583/20261218T011925769544-0001-open-route.txt",
@@ -11242,6 +11457,11 @@
       "sha256": "31a53d21030fca7798ffdb859b87845a8288eba8536d77cd1aeb18011a20ea4e"
     },
     {
+      "path": ".local/b6-adr009-20261218/push-final-remediation-01.log",
+      "bytes": 88,
+      "sha256": "d301978ea14c10422ec8e872d33e3556d2f3cecfbf2097f5d01ff142283d9f11"
+    },
+    {
       "path": ".local/b6-adr009-20261218/reboot-state-01.json",
       "bytes": 303,
       "sha256": "a2c06a54bd258e3f9e2aceab7e8f701d9f8ac2e73f7a6661174556d5ed01017a"
@@ -11471,5 +11691,27 @@
       "bytes": 285,
       "sha256": "8c502b682a10f485e47edad5a71ac2c5bc7cd692c5f453ffc6ad4e2460a5fa4b"
     }
-  ]
+  ],
+  "restoration": {
+    "final-device-restoration.json": {
+      "path": ".local/b6-adr009-20261218/final-device-restoration.json",
+      "sha256": "9b122b574ea82857d6106009638b1cfd4a191d05290a1e72361d64885e7de14d"
+    },
+    "final-host-restoration.json": {
+      "path": ".local/b6-adr009-20261218/final-host-restoration.json",
+      "sha256": "7acdc4728ec4173867caa619cdf0520c699bd203f334180078395f227d2fd60a"
+    },
+    "final-host-process-ownership.json": {
+      "path": ".local/b6-adr009-20261218/final-host-process-ownership.json",
+      "sha256": "7334a3166861a21529370c8d22b39e11e47a8f332cfd3428161d1d7abc46eb56"
+    }
+  },
+  "owner_pilot": {
+    "artifact": "Final standalone source5239c65/SHAcbf9d0ce\u2026",
+    "font": 1.0,
+    "participant": "Familiar owner",
+    "reported_outcome": "All3 requested checks normal: rapid accented typing/selection, keyboard Save/Cancel/background return, Today/Plan/More/Booking Cancel layout, protected Recents preview",
+    "duration": "Not reported/measured",
+    "limits": "No novice, TalkBack, hardware keyboard, max-font or live-reload closure"
+  }
 }
