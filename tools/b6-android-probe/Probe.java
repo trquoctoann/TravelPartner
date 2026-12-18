@@ -3,6 +3,9 @@ package com.travelpartner.b6probe;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.app.UiAutomation;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.graphics.Rect;
 import android.os.Bundle;
@@ -126,7 +129,28 @@ public final class Probe extends Instrumentation {
                 JSONObject action=actions.getJSONObject(i); String kind=action.getString("action");
                 JSONObject outcome=new JSONObject(); outcome.put("action",kind);
                 long started=SystemClock.elapsedRealtimeNanos();
-                if (kind.equals("dump")) {
+                if(kind.equals("clockSample")) {
+                    outcome.put("elapsed_realtime_ms",SystemClock.elapsedRealtime());
+                    outcome.put("uptime_ms",SystemClock.uptimeMillis());
+                    outcome.put("scope","Observer monotonic OS readings only; never product/server clock authority");
+                } else if (kind.equals("clipboardCanarySet") || kind.equals("clipboardCanaryVerify") || kind.equals("clipboardCanaryClear")) {
+                    // Operator-only, explicit current owner authorization; never inspect an old clip.
+                    if(!action.optBoolean("ownerAuthorized",false))throw new IllegalArgumentException("Current clipboard impact authorization is required");
+                    String value=action.getString("canary");
+                    if(!value.matches("B6SDK_CANARY_[A-Za-z0-9_-]{8,96}"))throw new IllegalArgumentException("Only bounded disposable non-credential clipboard canaries are allowed");
+                    ClipboardManager clipboard=(ClipboardManager)getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+                    automation.adoptShellPermissionIdentity("android.permission.READ_CLIPBOARD_IN_BACKGROUND");
+                    try {
+                        if(kind.equals("clipboardCanarySet"))clipboard.setPrimaryClip(ClipData.newPlainText("TravelPartner B6 SDK canary",value));
+                        ClipData clip=clipboard.getPrimaryClip();
+                        boolean owned=clip!=null&&clip.getItemCount()==1&&"TravelPartner B6 SDK canary".contentEquals(clip.getDescription().getLabel());
+                        // getText does not resolve URIs or open any user document. No non-owned content is read.
+                        if(owned)owned=value.contentEquals(clip.getItemAt(0).getText());
+                        if(!owned)throw new IllegalStateException("Task canary unavailable or clipboard ownership changed; unrelated clip untouched");
+                        outcome.put("owned_canary_matches",true);outcome.put("canary_sha256",digest(value));
+                        if(kind.equals("clipboardCanaryClear")){clipboard.clearPrimaryClip();outcome.put("owned_canary_cleared",true);}
+                    } finally {automation.dropShellPermissionIdentity();}
+                } else if (kind.equals("dump")) {
                     if(action.optBoolean("settle",true))automation.waitForIdle(100,3000);
                     JSONArray nodes=new JSONArray(); AccessibilityNodeInfo root=automation.getRootInActiveWindow();
                     long rootDeadline=SystemClock.elapsedRealtime()+3000;
@@ -198,6 +222,15 @@ public final class Probe extends Instrumentation {
                             String value=values.getString(n);if(value.length()>4096)throw new IllegalArgumentException("Test edit too large");
                             Bundle edit=new Bundle();edit.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,value);
                             if(!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,edit))throw new IllegalStateException("Native edit rejected");
+                        }
+                        if(action.has("selection")) {
+                            if(!kind.equals("rapidFont"))throw new IllegalArgumentException("Selection requires a non-credential editing action");
+                            JSONArray range=action.getJSONArray("selection");node.refresh();
+                            int start=range.getInt(0),end=range.getInt(1),length=String.valueOf(node.getText()).length();
+                            if(range.length()!=2||start<0||end<start||end>length)throw new IllegalArgumentException("Invalid native selection range");
+                            Bundle selection=new Bundle();selection.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT,start);selection.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT,end);
+                            if(!node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION,selection))throw new IllegalStateException("Native selection rejected");
+                            node.refresh();outcome.put("delivered_selection_start",node.getTextSelectionStart());outcome.put("delivered_selection_end",node.getTextSelectionEnd());
                         }
                         for(int n=0;n<scales.length();n++)shell("settings put system font_scale "+scales.getString(n));
                         outcome.put("edit_count",values.length());outcome.put("requested_font",scales.getString(scales.length()-1));outcome.put("requested_fonts",scales);
